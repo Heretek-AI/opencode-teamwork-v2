@@ -160,6 +160,28 @@ function isIdPartChar(ch) {
 }
 
 /**
+ * @param {string} text
+ * @param {number} start index just past the `//`
+ * @returns {number}
+ */
+function skipLineComment(text, start) {
+  let i = start;
+  while (i < text.length && !isLineTerminatorChar(text[i] ?? "")) i += 1;
+  return i;
+}
+
+/**
+ * @param {string} text
+ * @param {number} start index just past the `/*`
+ * @returns {number}
+ */
+function skipBlockComment(text, start) {
+  let i = start;
+  while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) i += 1;
+  return i < text.length ? i + 2 : i;
+}
+
+/**
  * Skip whitespace and comments; used for allowed whitespace/comment gaps
  * between module syntax tokens (#776).
  * @param {string} text
@@ -175,19 +197,90 @@ function skipTrivia(text, start) {
       continue;
     }
     if (ch === "/" && text[i + 1] === "/") {
-      i += 2;
-      while (i < text.length && !isLineTerminatorChar(text[i] ?? "")) i += 1;
+      i = skipLineComment(text, i + 2);
       continue;
     }
     if (ch === "/" && text[i + 1] === "*") {
-      i += 2;
-      while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) i += 1;
-      if (i < text.length) i += 2;
+      i = skipBlockComment(text, i + 2);
       continue;
     }
     break;
   }
   return i;
+}
+
+/** Simple single-character escape sequences. */
+const SIMPLE_ESCAPES = new Map([
+  ["b", "\b"],
+  ["f", "\f"],
+  ["n", "\n"],
+  ["r", "\r"],
+  ["t", "\t"],
+  ["v", "\v"],
+  ["0", "\0"],
+]);
+
+/**
+ * @typedef {{ text: string, next: number }} DecodedEscape
+ */
+
+/**
+ * @param {string} raw
+ * @param {number} start index of the first hex digit after `\x`
+ * @returns {DecodedEscape}
+ */
+function decodeHexEscape(raw, start) {
+  const hex = raw.slice(start, start + 2);
+  if (/^[0-9a-fA-F]{2}$/.test(hex)) {
+    return { text: String.fromCodePoint(Number.parseInt(hex, 16)), next: start + 2 };
+  }
+  return { text: "x", next: start };
+}
+
+/**
+ * @param {string} raw
+ * @param {number} start index of `{` after `\u`
+ * @returns {DecodedEscape}
+ */
+function decodeBracedUnicodeEscape(raw, start) {
+  const close = raw.indexOf("}", start + 1);
+  const hex = close === -1 ? "" : raw.slice(start + 1, close);
+  if (!/^[0-9a-fA-F]+$/.test(hex)) return { text: "u", next: start };
+  const codePoint = Number.parseInt(hex, 16);
+  if (codePoint > 0x10ffff) return { text: "u", next: start };
+  return { text: String.fromCodePoint(codePoint), next: close + 1 };
+}
+
+/**
+ * @param {string} raw
+ * @param {number} start index just past the escape character
+ * @returns {DecodedEscape}
+ */
+function decodeUnicodeEscape(raw, start) {
+  if (raw[start] === "{") return decodeBracedUnicodeEscape(raw, start);
+  const hex = raw.slice(start, start + 4);
+  if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+    return { text: String.fromCodePoint(Number.parseInt(hex, 16)), next: start + 4 };
+  }
+  return { text: "u", next: start };
+}
+
+/**
+ * @param {string} raw
+ * @param {string} esc
+ * @param {number} start index just past the escape character
+ * @returns {DecodedEscape}
+ */
+function decodeEscapeSequence(raw, esc, start) {
+  if (esc === "\r") {
+    return { text: "", next: raw[start] === "\n" ? start + 1 : start };
+  }
+  if (esc === "\n" || esc === "\u2028" || esc === "\u2029") {
+    return { text: "", next: start };
+  }
+  if (esc === "x") return decodeHexEscape(raw, start);
+  if (esc === "u") return decodeUnicodeEscape(raw, start);
+  return { text: SIMPLE_ESCAPES.get(esc) ?? esc, next: start };
 }
 
 /**
@@ -209,73 +302,9 @@ function decodeStringLiteralContent(raw) {
     if (i >= raw.length) break;
     const esc = raw[i] ?? "";
     i += 1;
-    if (esc === "\r") {
-      if (raw[i] === "\n") i += 1;
-      continue;
-    }
-    if (esc === "\n" || esc === "\u2028" || esc === "\u2029") continue;
-    if (esc === "x") {
-      const hex = raw.slice(i, i + 2);
-      if (/^[0-9a-fA-F]{2}$/.test(hex)) {
-        out += String.fromCodePoint(Number.parseInt(hex, 16));
-        i += 2;
-      } else {
-        out += "x";
-      }
-      continue;
-    }
-    if (esc === "u") {
-      if (raw[i] === "{") {
-        const close = raw.indexOf("}", i + 1);
-        const hex = close === -1 ? "" : raw.slice(i + 1, close);
-        if (/^[0-9a-fA-F]+$/.test(hex)) {
-          const codePoint = Number.parseInt(hex, 16);
-          if (codePoint <= 0x10ffff) {
-            out += String.fromCodePoint(codePoint);
-            i = close + 1;
-          } else {
-            out += "u";
-          }
-        } else {
-          out += "u";
-        }
-      } else {
-        const hex = raw.slice(i, i + 4);
-        if (/^[0-9a-fA-F]{4}$/.test(hex)) {
-          out += String.fromCodePoint(Number.parseInt(hex, 16));
-          i += 4;
-        } else {
-          out += "u";
-        }
-      }
-      continue;
-    }
-    switch (esc) {
-      case "b":
-        out += "\b";
-        break;
-      case "f":
-        out += "\f";
-        break;
-      case "n":
-        out += "\n";
-        break;
-      case "r":
-        out += "\r";
-        break;
-      case "t":
-        out += "\t";
-        break;
-      case "v":
-        out += "\v";
-        break;
-      case "0":
-        out += "\0";
-        break;
-      default:
-        out += esc;
-        break;
-    }
+    const decoded = decodeEscapeSequence(raw, esc, i);
+    out += decoded.text;
+    i = decoded.next;
   }
   return out;
 }
@@ -372,6 +401,17 @@ function scanSpecifierString(text, start) {
 }
 
 /**
+ * @param {string} text
+ * @param {number} start
+ * @returns {number}
+ */
+function skipRegexFlags(text, start) {
+  let i = start;
+  while (i < text.length && isIdPartChar(text[i] ?? "")) i += 1;
+  return i;
+}
+
+/**
  * End index of a regex literal at `start`, or -1 when it looks unterminated
  * (a `/` that is division stays punctuation) (#776).
  * @param {string} text
@@ -390,18 +430,10 @@ function scanRegexLiteral(text, start) {
     }
     if (ch === "[") {
       inClass = true;
-      i += 1;
-      continue;
-    }
-    if (ch === "]") {
+    } else if (ch === "]") {
       inClass = false;
-      i += 1;
-      continue;
-    }
-    if (ch === "/" && !inClass) {
-      i += 1;
-      while (i < text.length && isIdPartChar(text[i] ?? "")) i += 1;
-      return i;
+    } else if (ch === "/" && !inClass) {
+      return skipRegexFlags(text, i + 1);
     }
     i += 1;
   }
@@ -507,6 +539,983 @@ function findBuiltinCallOpen(text, wordStart, wordEnd, parenContext) {
 }
 
 /**
+ * @typedef {{
+ *   kind: "call" | "group" | "control" | "function-expr",
+ *   keyword: string | null,
+ *   openIndex: number,
+ *   sawSemicolon: boolean,
+ *   braceDepth: number,
+ * }} ParenFrame
+ */
+
+/**
+ * @typedef {{
+ *   braceDepth: number,
+ *   parenDepth: number,
+ *   ternaryDepth: number,
+ * }} LabelCandidate
+ */
+
+/**
+ * @typedef {{ braceDepth: number, parenDepth: number }} TernaryDepth
+ * @typedef {{ parenDepth: number, braceDepth: number }} ClassExprDepth
+ * @typedef {{ kind: "template" | "interp", depth: number }} TemplateFrame
+ */
+
+/**
+ * @typedef {{
+ *   lineBreakBefore: boolean,
+ *   asiAfterRestricted: boolean,
+ *   afterControlParen: boolean,
+ *   afterControlKeyword: string | null,
+ *   afterArrow: boolean,
+ *   afterOptionalChain: boolean,
+ *   afterFuncExprParen: boolean,
+ *   pendingLabelBefore: LabelCandidate | null,
+ * }} TokenContext
+ */
+
+/**
+ * @typedef {{
+ *   start: number,
+ *   afterDot: boolean,
+ *   declarationAfterLineBreak: boolean,
+ *   topParen: ParenFrame | undefined,
+ *   inForHeader: boolean,
+ * }} IdentifierContext
+ */
+
+/**
+ * @param {string} text
+ * @param {number} start
+ * @returns {{ word: string, end: number }}
+ */
+function scanWordAt(text, start) {
+  if (start >= text.length || !isIdStartChar(text[start] ?? "")) {
+    return { word: "", end: start };
+  }
+  let end = start + 1;
+  while (end < text.length && isIdPartChar(text[end] ?? "")) end += 1;
+  return { word: text.slice(start, end), end };
+}
+
+/**
+ * @param {string} text
+ * @param {number} k
+ * @returns {boolean}
+ */
+function isExportClauseStart(text, k) {
+  if (text[k] === "{" || text[k] === "*") return true;
+  if (!isIdStartChar(text[k] ?? "")) return false;
+  if (text.slice(k, k + 4) !== "type" || isIdPartChar(text[k + 4] ?? "")) {
+    return false;
+  }
+  const k2 = skipTrivia(text, k + 4);
+  return text[k2] === "{" || text[k2] === "*";
+}
+
+class SpecifierScanner {
+  /**
+   * @param {string} text
+   */
+  constructor(text) {
+    this.text = text;
+    this.n = text.length;
+    this.i = 0;
+    /** @type {ScannedLiteral[]} */
+    this.specifiers = [];
+    /** @type {TemplateFrame[]} */
+    this.stack = [];
+    /** @type {TokenKind} */
+    this.lastToken = "none";
+    this.lastKeyword = "";
+    this.lastKeywordWasForDeclaration = false;
+    this.inModuleClause = false;
+    /** @type {ParenFrame[]} */
+    this.parenContext = [];
+    /** @type {boolean[]} */
+    this.braceContext = [];
+    this.lastClosedControl = false;
+    /** @type {string | null} */
+    this.lastClosedControlKeyword = null;
+    this.lastWasArrow = false;
+    this.lastWasOptionalChain = false;
+    this.inStatementStart = true;
+    this.pendingFuncExpr = false;
+    this.lastClosedFuncExpr = false;
+    /** @type {ClassExprDepth[]} */
+    this.pendingClassExprDepths = [];
+    /** @type {number[]} */
+    this.switchBodyDepths = [];
+    /** @type {LabelCandidate[]} */
+    this.pendingSwitchLabels = [];
+    /** @type {LabelCandidate | null} */
+    this.pendingLabelCandidate = null;
+    /** @type {TernaryDepth[]} */
+    this.ternaryDepths = [];
+    this.lineBreakBeforeToken = false;
+    /** @type {TokenContext} */
+    this.tok = {
+      lineBreakBefore: false,
+      asiAfterRestricted: false,
+      afterControlParen: false,
+      afterControlKeyword: null,
+      afterArrow: false,
+      afterOptionalChain: false,
+      afterFuncExprParen: false,
+      pendingLabelBefore: null,
+    };
+  }
+
+  collect() {
+    while (this.i < this.n) {
+      const top = this.stack.at(-1);
+      const ch = this.text[this.i] ?? "";
+      if (top?.kind === "template") {
+        this.consumeTemplateChar(ch);
+        continue;
+      }
+      if (this.consumeTrivia(ch)) continue;
+      this.snapshotTokenContext();
+      this.consumeToken(ch);
+    }
+    return this.specifiers;
+  }
+
+  /**
+   * @param {string} ch
+   */
+  consumeTemplateChar(ch) {
+    if (ch === "\\") {
+      this.i += 2;
+      return;
+    }
+    if (ch === "`") {
+      this.stack.pop();
+      this.i += 1;
+      this.lastToken = "value";
+      this.lastKeyword = "";
+      this.inStatementStart = false;
+      return;
+    }
+    if (ch === "$" && this.text[this.i + 1] === "{") {
+      this.stack.push({ kind: "interp", depth: 1 });
+      this.i += 2;
+      this.lastToken = "punct";
+      this.lastKeyword = "";
+      this.inModuleClause = false;
+      this.inStatementStart = false;
+      return;
+    }
+    this.i += 1;
+  }
+
+  /**
+   * @param {string} ch
+   * @returns {boolean}
+   */
+  consumeTrivia(ch) {
+    if (isSpaceChar(ch)) {
+      if (isLineTerminatorChar(ch)) this.lineBreakBeforeToken = true;
+      this.i += 1;
+      return true;
+    }
+    if (ch === "/" && this.text[this.i + 1] === "/") {
+      this.i = skipLineComment(this.text, this.i + 2);
+      return true;
+    }
+    if (ch === "/" && this.text[this.i + 1] === "*") {
+      this.skipBlockCommentTrivia();
+      return true;
+    }
+    return false;
+  }
+
+  skipBlockCommentTrivia() {
+    this.i += 2;
+    while (
+      this.i < this.n &&
+      !(this.text[this.i] === "*" && this.text[this.i + 1] === "/")
+    ) {
+      if (isLineTerminatorChar(this.text[this.i] ?? "")) {
+        this.lineBreakBeforeToken = true;
+      }
+      this.i += 1;
+    }
+    if (this.i < this.n) this.i += 2;
+  }
+
+  snapshotTokenContext() {
+    const lineBreakBefore = this.lineBreakBeforeToken;
+    this.lineBreakBeforeToken = false;
+    const asiAfterRestricted =
+      lineBreakBefore &&
+      (this.lastToken === "keyword" || this.lastToken === "value") &&
+      ASI_RESTRICTED_KEYWORDS.has(this.lastKeyword);
+    const afterControlParen = this.lastClosedControl;
+    const afterControlKeyword = afterControlParen
+      ? this.lastClosedControlKeyword
+      : null;
+    this.lastClosedControl = false;
+    this.lastClosedControlKeyword = null;
+    const afterArrow = this.lastWasArrow;
+    this.lastWasArrow = false;
+    const afterOptionalChain = this.lastWasOptionalChain;
+    this.lastWasOptionalChain = false;
+    const afterFuncExprParen = this.lastClosedFuncExpr;
+    this.lastClosedFuncExpr = false;
+    const pendingLabelBefore = this.pendingLabelCandidate;
+    this.pendingLabelCandidate = null;
+    this.tok = {
+      lineBreakBefore,
+      asiAfterRestricted,
+      afterControlParen,
+      afterControlKeyword,
+      afterArrow,
+      afterOptionalChain,
+      afterFuncExprParen,
+      pendingLabelBefore,
+    };
+  }
+
+  /**
+   * @param {string} ch
+   */
+  consumeToken(ch) {
+    if (this.tryRegexLiteral(ch)) return;
+    if (this.tryQuotedLiteral(ch)) return;
+    if (this.tryTemplateStart(ch)) return;
+    if (isIdStartChar(ch)) {
+      this.scanIdentifier();
+      return;
+    }
+    if (ch >= "0" && ch <= "9") {
+      this.scanNumber();
+      return;
+    }
+    if (this.consumeInterpolationBrace(ch)) return;
+    this.scanPunctuation(ch);
+  }
+
+  /**
+   * @param {string} ch
+   * @returns {boolean}
+   */
+  tryRegexLiteral(ch) {
+    if (ch !== "/" || !isRegexAllowed(this.lastToken, this.lastKeyword)) {
+      return false;
+    }
+    const end = scanRegexLiteral(this.text, this.i);
+    if (end === -1) return false;
+    this.i = end;
+    this.lastToken = "value";
+    this.lastKeyword = "";
+    this.inStatementStart = false;
+    return true;
+  }
+
+  /**
+   * @param {string} ch
+   * @returns {boolean}
+   */
+  tryQuotedLiteral(ch) {
+    if (ch !== "'" && ch !== '"') return false;
+    const lit = scanQuotedLiteral(this.text, this.i);
+    if (lit === undefined) {
+      this.i += 1;
+      this.lastToken = "punct";
+      this.lastKeyword = "";
+      this.inStatementStart = false;
+      return true;
+    }
+    this.i = lit.end;
+    this.lastToken = "value";
+    this.lastKeyword = "";
+    this.inStatementStart = false;
+    return true;
+  }
+
+  /**
+   * @param {string} ch
+   * @returns {boolean}
+   */
+  tryTemplateStart(ch) {
+    if (ch !== "`") return false;
+    this.stack.push({ kind: "template", depth: 0 });
+    this.i += 1;
+    return true;
+  }
+
+  scanNumber() {
+    this.i = scanNumberLiteral(this.text, this.i);
+    this.lastToken = "value";
+    this.lastKeyword = "";
+    this.inStatementStart = false;
+  }
+
+  /**
+   * @param {string} ch
+   * @returns {boolean}
+   */
+  consumeInterpolationBrace(ch) {
+    const top = this.stack.at(-1);
+    if (top?.kind !== "interp") return false;
+    if (ch === "{") {
+      top.depth += 1;
+      return false;
+    }
+    if (ch !== "}") return false;
+    top.depth -= 1;
+    if (top.depth !== 0) return false;
+    this.stack.pop();
+    this.i += 1;
+    return true;
+  }
+
+  scanIdentifier() {
+    const start = this.i;
+    let end = start + 1;
+    while (end < this.n && isIdPartChar(this.text[end] ?? "")) end += 1;
+    this.i = end;
+    const word = this.text.slice(start, end);
+    const afterDot = this.lastToken === "dot";
+    const declarationAfterLineBreak =
+      (this.tok.lineBreakBefore && this.lastToken === "value") ||
+      this.tok.asiAfterRestricted;
+    const topParen = this.parenContext.at(-1);
+    const inForHeader =
+      topParen?.kind === "control" &&
+      topParen.keyword === "for" &&
+      topParen.braceDepth === this.braceContext.length &&
+      !topParen.sawSemicolon;
+    if (!afterDot && (this.inStatementStart || this.tok.asiAfterRestricted)) {
+      this.pendingLabelCandidate = {
+        braceDepth: this.braceContext.length,
+        parenDepth: this.parenContext.length,
+        ternaryDepth: this.ternaryDepths.length,
+      };
+    }
+    /** @type {IdentifierContext} */
+    const info = {
+      start,
+      afterDot,
+      declarationAfterLineBreak,
+      topParen,
+      inForHeader,
+    };
+    if (this.handleIdentifierKeyword(word, info)) return;
+    if (word === "await" && this.lastToken === "value" && this.lastKeyword === "for") {
+      return;
+    }
+    this.finishIdentifier(word, info);
+  }
+
+  /**
+   * @param {string} word
+   * @param {IdentifierContext} info
+   * @returns {boolean}
+   */
+  handleIdentifierKeyword(word, info) {
+    if (word === "require" && !info.afterDot) {
+      this.scanRequireKeyword(word, info.start);
+      return true;
+    }
+    if (word === "import" && this.lastToken !== "dot") {
+      this.scanImportKeyword(word);
+      return true;
+    }
+    if (word === "export" && this.lastToken !== "dot") {
+      this.scanExportKeyword(word);
+      return true;
+    }
+    if (word === "from" && this.lastToken !== "dot" && this.inModuleClause) {
+      this.scanFromKeyword(word);
+      return true;
+    }
+    if (word === "function" && !info.afterDot) {
+      this.scanFunctionKeyword(word, info.declarationAfterLineBreak);
+      return true;
+    }
+    if (word === "class" && !info.afterDot) {
+      this.scanClassKeyword(word, info.declarationAfterLineBreak);
+      return true;
+    }
+    if (!info.afterDot && (word === "case" || word === "default")) {
+      this.recordSwitchLabelCandidate(word);
+    }
+    return false;
+  }
+
+  /**
+   * @param {string} word
+   * @param {number} start
+   */
+  scanRequireKeyword(word, start) {
+    const callOpen = findBuiltinCallOpen(this.text, start, this.i, this.parenContext);
+    if (callOpen !== -1) {
+      const lit = scanCallSpecifierArgument(this.text, callOpen);
+      if (lit !== undefined) this.specifiers.push(lit);
+    }
+    this.lastToken = "value";
+    this.lastKeyword = word;
+    this.inModuleClause = false;
+    this.inStatementStart = false;
+  }
+
+  /**
+   * @param {string} word
+   */
+  scanImportKeyword(word) {
+    const k = skipTrivia(this.text, this.i);
+    const next = this.text[k] ?? "";
+    if (next === "'" || next === '"') {
+      if (this.consumeQuotedSpecifierLiteral(k)) return;
+    } else if (next === "(") {
+      this.consumeDynamicImport(k);
+      return;
+    } else {
+      this.inModuleClause = next === "{" || next === "*" || isIdStartChar(next);
+    }
+    this.lastToken = "keyword";
+    this.lastKeyword = word;
+    this.inStatementStart = false;
+  }
+
+  /**
+   * @param {number} k
+   * @returns {boolean}
+   */
+  consumeQuotedSpecifierLiteral(k) {
+    const lit = scanQuotedLiteral(this.text, k);
+    if (lit === undefined) return false;
+    this.specifiers.push(lit);
+    this.i = lit.end;
+    this.lastToken = "value";
+    this.lastKeyword = "";
+    this.inModuleClause = false;
+    this.inStatementStart = false;
+    return true;
+  }
+
+  /**
+   * @param {number} k
+   */
+  consumeDynamicImport(k) {
+    const lit = scanCallSpecifierArgument(this.text, k);
+    if (lit !== undefined) this.specifiers.push(lit);
+    this.inModuleClause = false;
+    this.lastToken = "value";
+    this.lastKeyword = "";
+    this.inStatementStart = false;
+  }
+
+  /**
+   * @param {string} word
+   */
+  scanExportKeyword(word) {
+    const k = skipTrivia(this.text, this.i);
+    this.inModuleClause = isExportClauseStart(this.text, k);
+    this.lastToken = "keyword";
+    this.lastKeyword = word;
+    this.inStatementStart = true;
+  }
+
+  /**
+   * @param {string} word
+   */
+  scanFromKeyword(word) {
+    const k = skipTrivia(this.text, this.i);
+    const next = this.text[k] ?? "";
+    if ((next === "'" || next === '"') && this.consumeQuotedSpecifierLiteral(k)) {
+      return;
+    }
+    this.lastToken = "value";
+    this.lastKeyword = word;
+    this.inStatementStart = false;
+  }
+
+  /**
+   * @param {string} word
+   * @param {boolean} declarationAfterLineBreak
+   */
+  scanFunctionKeyword(word, declarationAfterLineBreak) {
+    if (!this.inStatementStart && !declarationAfterLineBreak) {
+      this.pendingFuncExpr = true;
+    }
+    this.lastToken = "keyword";
+    this.lastKeyword = word;
+    this.inStatementStart = false;
+  }
+
+  /**
+   * @param {string} word
+   * @param {boolean} declarationAfterLineBreak
+   */
+  scanClassKeyword(word, declarationAfterLineBreak) {
+    const nextChar = this.text[skipTrivia(this.text, this.i)] ?? "";
+    if (
+      !this.inStatementStart &&
+      !declarationAfterLineBreak &&
+      nextChar !== ":" &&
+      nextChar !== "("
+    ) {
+      this.pendingClassExprDepths.push({
+        parenDepth: this.parenContext.length,
+        braceDepth: this.braceContext.length,
+      });
+    }
+    this.lastToken = "keyword";
+    this.lastKeyword = word;
+    this.inStatementStart = false;
+  }
+
+  /**
+   * @param {string} word
+   */
+  recordSwitchLabelCandidate(word) {
+    const switchDepth = this.switchBodyDepths.at(-1);
+    const isDefaultLabel =
+      word !== "default" || this.text[skipTrivia(this.text, this.i)] === ":";
+    if (
+      switchDepth !== undefined &&
+      this.braceContext.length === switchDepth &&
+      (word === "case" || isDefaultLabel)
+    ) {
+      this.pendingSwitchLabels.push({
+        braceDepth: this.braceContext.length,
+        parenDepth: this.parenContext.length,
+        ternaryDepth: this.ternaryDepths.length,
+      });
+    }
+  }
+
+  /**
+   * @param {string} word
+   * @param {IdentifierContext} info
+   */
+  finishIdentifier(word, info) {
+    const isForDeclaration = this.isForDeclarationKeyword(word, info);
+    const isForOfOperator = this.isForOfOperator(word, info.inForHeader);
+    const regexKeyword =
+      (word !== "of" || isForOfOperator) &&
+      REGEX_ALLOWED_WORDS.has(word) &&
+      !info.afterDot;
+    this.updateIdentifierStatementStart(
+      word,
+      info.afterDot,
+      info.declarationAfterLineBreak,
+    );
+    this.lastToken = regexKeyword ? "keyword" : "value";
+    this.lastKeyword = info.afterDot ? "" : word;
+    this.lastKeywordWasForDeclaration = info.afterDot ? false : isForDeclaration;
+  }
+
+  /**
+   * @param {string} word
+   * @param {IdentifierContext} info
+   * @returns {boolean}
+   */
+  isForDeclarationKeyword(word, info) {
+    const firstForHeaderToken =
+      info.topParen !== undefined &&
+      skipTrivia(this.text, info.topParen.openIndex + 1) === info.start;
+    let isDeclaration =
+      info.inForHeader && firstForHeaderToken && FOR_DECLARATION_WORDS.has(word);
+    if (isDeclaration && word === "using") {
+      const next = scanWordAt(this.text, skipTrivia(this.text, this.i));
+      if (next.word === "of") {
+        const after = scanWordAt(this.text, skipTrivia(this.text, next.end));
+        isDeclaration = after.word === "of";
+      }
+    }
+    return isDeclaration;
+  }
+
+  /**
+   * @param {string} word
+   * @param {boolean} inForHeader
+   * @returns {boolean}
+   */
+  isForOfOperator(word, inForHeader) {
+    return (
+      word === "of" &&
+      inForHeader &&
+      this.lastToken === "value" &&
+      !(FOR_DECLARATION_WORDS.has(this.lastKeyword) && this.lastKeywordWasForDeclaration)
+    );
+  }
+
+  /**
+   * @param {string} word
+   * @param {boolean} afterDot
+   * @param {boolean} declarationAfterLineBreak
+   */
+  updateIdentifierStatementStart(word, afterDot, declarationAfterLineBreak) {
+    if (word === "async" && !afterDot) {
+      if (declarationAfterLineBreak) this.inStatementStart = true;
+      return;
+    }
+    const statementKeyword =
+      word === "else" ||
+      word === "do" ||
+      word === "try" ||
+      word === "finally" ||
+      word === "default";
+    this.inStatementStart = !afterDot && statementKeyword;
+  }
+
+  /**
+   * @param {string} ch
+   */
+  scanPunctuation(ch) {
+    if (ch === "?") {
+      this.scanQuestion();
+      return;
+    }
+    if (ch === ":") {
+      this.scanColon();
+      return;
+    }
+    if (ch === "(") {
+      this.scanOpenParen();
+      return;
+    }
+    if (ch === ")") {
+      this.scanCloseParen();
+      return;
+    }
+    if (ch === "]") {
+      this.scanCloseBracket();
+      return;
+    }
+    if (ch === "{") {
+      this.scanOpenBrace();
+      return;
+    }
+    if (ch === "}") {
+      this.scanCloseBrace();
+      return;
+    }
+    if (ch === ";") {
+      this.scanSemicolon();
+      return;
+    }
+    this.scanOtherPunctuation(ch);
+  }
+
+  scanQuestion() {
+    if (this.text[this.i + 1] === ".") {
+      this.i += 2;
+      this.lastToken = "dot";
+      this.lastKeyword = "";
+      this.lastWasOptionalChain = true;
+      this.inStatementStart = false;
+      return;
+    }
+    if (this.text[this.i + 1] === "?") {
+      this.i += 2;
+      this.lastToken = "punct";
+      this.lastKeyword = "";
+      this.inStatementStart = false;
+      return;
+    }
+    this.ternaryDepths.push({
+      braceDepth: this.braceContext.length,
+      parenDepth: this.parenContext.length,
+    });
+    this.i += 1;
+    this.lastToken = "punct";
+    this.lastKeyword = "";
+    this.inStatementStart = false;
+  }
+
+  scanColon() {
+    if (this.matchesPendingSwitchLabel()) {
+      this.pendingSwitchLabels.pop();
+      this.consumeLabelColon();
+      return;
+    }
+    if (this.matchesPendingLabelCandidate()) {
+      this.consumeLabelColon();
+      return;
+    }
+    this.popTernaryIfMatching();
+    this.i += 1;
+    this.lastToken = "punct";
+    this.lastKeyword = "";
+    this.inStatementStart = false;
+  }
+
+  /**
+   * @returns {boolean}
+   */
+  matchesPendingSwitchLabel() {
+    const label = this.pendingSwitchLabels.at(-1);
+    return (
+      label?.braceDepth === this.braceContext.length &&
+      label.parenDepth === this.parenContext.length &&
+      label.ternaryDepth === this.ternaryDepths.length
+    );
+  }
+
+  /**
+   * @returns {boolean}
+   */
+  matchesPendingLabelCandidate() {
+    const label = this.tok.pendingLabelBefore;
+    return (
+      label !== null &&
+      label.braceDepth === this.braceContext.length &&
+      label.parenDepth === this.parenContext.length &&
+      label.ternaryDepth === this.ternaryDepths.length
+    );
+  }
+
+  popTernaryIfMatching() {
+    const ternary = this.ternaryDepths.at(-1);
+    if (
+      ternary?.braceDepth === this.braceContext.length &&
+      ternary.parenDepth === this.parenContext.length
+    ) {
+      this.ternaryDepths.pop();
+    }
+  }
+
+  consumeLabelColon() {
+    this.i += 1;
+    this.lastToken = "none";
+    this.lastKeyword = "";
+    this.inStatementStart = true;
+    this.inModuleClause = false;
+  }
+
+  scanOpenParen() {
+    const control =
+      (this.lastToken === "keyword" || this.lastToken === "value") &&
+      CONTROL_FLOW_PAREN_WORDS.has(this.lastKeyword);
+    /** @type {"call" | "group" | "control" | "function-expr"} */
+    let frameKind = "group";
+    /** @type {string | null} */
+    let frameKeyword = null;
+    if (this.pendingFuncExpr) {
+      frameKind = "function-expr";
+      this.pendingFuncExpr = false;
+    } else if (control) {
+      frameKind = "control";
+      frameKeyword = this.lastKeyword;
+    } else if (this.lastToken === "value" || this.tok.afterOptionalChain) {
+      frameKind = "call";
+    }
+    this.parenContext.push({
+      kind: frameKind,
+      keyword: frameKeyword,
+      openIndex: this.i,
+      sawSemicolon: false,
+      braceDepth: this.braceContext.length,
+    });
+    this.i += 1;
+    this.lastToken = "punct";
+    this.lastKeyword = "";
+    this.inStatementStart = false;
+    this.inModuleClause = false;
+  }
+
+  scanCloseParen() {
+    const closedFrame = this.parenContext.pop();
+    const isFuncExpr = closedFrame?.kind === "function-expr";
+    const control = closedFrame?.kind === "control";
+    this.lastClosedControl = control;
+    const closedKeyword = closedFrame?.keyword ?? null;
+    this.lastClosedControlKeyword = control ? closedKeyword : null;
+    this.lastClosedFuncExpr = isFuncExpr;
+    this.i += 1;
+    this.lastToken = control ? "punct" : "value";
+    this.lastKeyword = "";
+    this.inStatementStart = control;
+    this.inModuleClause = false;
+  }
+
+  scanCloseBracket() {
+    this.i += 1;
+    this.lastToken = "value";
+    this.lastKeyword = "";
+    this.inStatementStart = false;
+    this.inModuleClause = false;
+  }
+
+  /**
+   * @returns {boolean}
+   */
+  consumePendingClassExprBrace() {
+    if (this.tok.afterFuncExprParen) return false;
+    const pending = this.pendingClassExprDepths.at(-1);
+    if (
+      pending === undefined ||
+      pending.parenDepth !== this.parenContext.length ||
+      pending.braceDepth !== this.braceContext.length
+    ) {
+      return false;
+    }
+    this.pendingClassExprDepths.pop();
+    return true;
+  }
+
+  /**
+   * @param {boolean} isClassExprBrace
+   * @returns {boolean}
+   */
+  isObjectBrace(isClassExprBrace) {
+    if (isClassExprBrace || this.tok.afterFuncExprParen) return true;
+    if (
+      this.tok.afterControlParen ||
+      this.tok.afterArrow ||
+      this.tok.asiAfterRestricted
+    ) {
+      return false;
+    }
+    return (
+      this.lastToken === "punct" ||
+      (this.lastToken === "keyword" && OBJECT_EXPR_KEYWORDS.has(this.lastKeyword))
+    );
+  }
+
+  scanOpenBrace() {
+    const isClassExprBrace = this.consumePendingClassExprBrace();
+    const objectBrace = this.isObjectBrace(isClassExprBrace);
+    this.braceContext.push(objectBrace);
+    if (this.tok.afterControlParen && this.tok.afterControlKeyword === "switch") {
+      this.switchBodyDepths.push(this.braceContext.length);
+    }
+    this.pendingFuncExpr = false;
+    this.i += 1;
+    this.lastToken = "punct";
+    this.lastKeyword = "";
+    this.inStatementStart =
+      !objectBrace || this.tok.afterFuncExprParen || isClassExprBrace;
+  }
+
+  /**
+   * @param {number} closingBraceDepth
+   */
+  closeSwitchBody(closingBraceDepth) {
+    if (this.switchBodyDepths.at(-1) !== closingBraceDepth) return;
+    this.switchBodyDepths.pop();
+    while (
+      this.pendingSwitchLabels.length > 0 &&
+      (this.pendingSwitchLabels.at(-1)?.braceDepth ?? 0) >= closingBraceDepth
+    ) {
+      this.pendingSwitchLabels.pop();
+    }
+  }
+
+  scanCloseBrace() {
+    const closingBraceDepth = this.braceContext.length;
+    this.closeSwitchBody(closingBraceDepth);
+    const objectBrace = this.braceContext.pop() === true;
+    this.pendingFuncExpr = false;
+    this.i += 1;
+    this.lastToken = objectBrace ? "value" : "punct";
+    this.lastKeyword = "";
+    this.inStatementStart = !objectBrace;
+  }
+
+  scanSemicolon() {
+    const topForFrame = this.parenContext.at(-1);
+    if (
+      topForFrame?.kind === "control" &&
+      topForFrame.keyword === "for" &&
+      topForFrame.braceDepth === this.braceContext.length
+    ) {
+      topForFrame.sawSemicolon = true;
+    }
+    this.pendingFuncExpr = false;
+    this.i += 1;
+    this.lastToken = "none";
+    this.lastKeyword = "";
+    this.inStatementStart = true;
+    this.inModuleClause = false;
+  }
+
+  /**
+   * @param {string} ch
+   */
+  scanOtherPunctuation(ch) {
+    if (this.text.startsWith("...", this.i)) {
+      this.scanSpread();
+      return;
+    }
+    if (
+      (ch === "+" && this.text[this.i + 1] === "+") ||
+      (ch === "-" && this.text[this.i + 1] === "-")
+    ) {
+      this.scanIncrement();
+      return;
+    }
+    if (ch === ".") {
+      this.scanDot();
+      return;
+    }
+    if (ch === "=" && this.text[this.i + 1] === ">") {
+      this.scanArrow();
+      return;
+    }
+    if (ch === "*" || ch === ",") {
+      this.scanStarOrComma();
+      return;
+    }
+    this.scanUnknown();
+  }
+
+  scanSpread() {
+    this.i += 3;
+    this.lastToken = "punct";
+    this.lastKeyword = "";
+    this.inStatementStart = false;
+    this.inModuleClause = false;
+  }
+
+  scanIncrement() {
+    this.i += 2;
+    if (this.lastToken !== "value") this.lastToken = "punct";
+    this.lastKeyword = "";
+    this.inStatementStart = false;
+    this.inModuleClause = false;
+  }
+
+  scanDot() {
+    this.i += 1;
+    this.lastToken = "dot";
+    this.lastKeyword = "";
+    this.inStatementStart = false;
+    this.inModuleClause = false;
+  }
+
+  scanArrow() {
+    this.i += 2;
+    this.lastToken = "punct";
+    this.lastKeyword = "";
+    this.lastWasArrow = true;
+    this.inStatementStart = false;
+    this.inModuleClause = false;
+  }
+
+  scanStarOrComma() {
+    this.i += 1;
+    this.lastToken = "punct";
+    this.lastKeyword = "";
+    this.inStatementStart = false;
+  }
+
+  scanUnknown() {
+    this.i += 1;
+    this.lastToken = "punct";
+    this.lastKeyword = "";
+    this.inStatementStart = false;
+    this.inModuleClause = false;
+  }
+}
+
+/**
  * Collect actual JS module specifier string literals (static import/export
  * `from`, side-effect `import`, dynamic `import(...)` and `require(...)`)
  * while skipping comments, string/template data and regex literals (#776).
@@ -517,601 +1526,7 @@ function findBuiltinCallOpen(text, wordStart, wordEnd, parenContext) {
  * @returns {ScannedLiteral[]}
  */
 function collectSpecifierLiterals(text) {
-  /** @type {ScannedLiteral[]} */
-  const specifiers = [];
-  /** @type {Array<{ kind: "template" | "interp", depth: number }>} */
-  const stack = [];
-  /** @type {TokenKind} */
-  let lastToken = "none";
-  let lastKeyword = "";
-  let lastKeywordWasForDeclaration = false;
-  let inModuleClause = false;
-  /** @type {Array<{ kind: "call" | "group" | "control" | "function-expr", keyword: string | null, openIndex: number, sawSemicolon: boolean, braceDepth: number }>} */
-  const parenContext = [];
-  /** @type {boolean[]} */
-  const braceContext = [];
-  let lastClosedControl = false;
-  let lastClosedControlKeyword = null;
-  let lastWasArrow = false;
-  let lastWasOptionalChain = false;
-  let inStatementStart = true;
-  let pendingFuncExpr = false;
-  let lastClosedFuncExpr = false;
-  /** @type {Array<{ parenDepth: number, braceDepth: number }>} */
-  const pendingClassExprDepths = [];
-  /** @type {number[]} */
-  const switchBodyDepths = [];
-  /** @type {Array<{ braceDepth: number, parenDepth: number, ternaryDepth: number }>} */
-  const pendingSwitchLabels = [];
-  /** @type {{ braceDepth: number, parenDepth: number, ternaryDepth: number } | null} */
-  let pendingLabelCandidate = null;
-  /** @type {Array<{ braceDepth: number, parenDepth: number }>} */
-  const ternaryDepths = [];
-  let lineBreakBeforeToken = false;
-  let i = 0;
-  const n = text.length;
-  while (i < n) {
-    const top = stack.at(-1);
-    const ch = text[i] ?? "";
-    if (top?.kind === "template") {
-      if (ch === "\\") {
-        i += 2;
-        continue;
-      }
-      if (ch === "`") {
-        stack.pop();
-        i += 1;
-        lastToken = "value";
-        lastKeyword = "";
-        inStatementStart = false;
-        continue;
-      }
-      if (ch === "$" && text[i + 1] === "{") {
-        stack.push({ kind: "interp", depth: 1 });
-        i += 2;
-        lastToken = "punct";
-        lastKeyword = "";
-        inModuleClause = false;
-        inStatementStart = false;
-        continue;
-      }
-      i += 1;
-      continue;
-    }
-    if (isSpaceChar(ch)) {
-      if (isLineTerminatorChar(ch)) lineBreakBeforeToken = true;
-      i += 1;
-      continue;
-    }
-    if (ch === "/" && text[i + 1] === "/") {
-      i += 2;
-      while (i < n && !isLineTerminatorChar(text[i] ?? "")) i += 1;
-      continue;
-    }
-    if (ch === "/" && text[i + 1] === "*") {
-      i += 2;
-      while (i < n && !(text[i] === "*" && text[i + 1] === "/")) {
-        if (isLineTerminatorChar(text[i] ?? "")) lineBreakBeforeToken = true;
-        i += 1;
-      }
-      if (i < n) i += 2;
-      continue;
-    }
-    const lineBreakBefore = lineBreakBeforeToken;
-    lineBreakBeforeToken = false;
-    const asiAfterRestricted =
-      lineBreakBefore &&
-      (lastToken === "keyword" || lastToken === "value") &&
-      ASI_RESTRICTED_KEYWORDS.has(lastKeyword);
-    const afterControlParen = lastClosedControl;
-    const afterControlKeyword = afterControlParen ? lastClosedControlKeyword : null;
-    lastClosedControl = false;
-    lastClosedControlKeyword = null;
-    const afterArrow = lastWasArrow;
-    lastWasArrow = false;
-    const afterOptionalChain = lastWasOptionalChain;
-    lastWasOptionalChain = false;
-    const afterFuncExprParen = lastClosedFuncExpr;
-    lastClosedFuncExpr = false;
-    const pendingLabelBefore = pendingLabelCandidate;
-    pendingLabelCandidate = null;
-    if (ch === "/" && isRegexAllowed(lastToken, lastKeyword)) {
-      const end = scanRegexLiteral(text, i);
-      if (end !== -1) {
-        i = end;
-        lastToken = "value";
-        lastKeyword = "";
-        inStatementStart = false;
-        continue;
-      }
-    }
-    if (ch === "'" || ch === '"') {
-      const lit = scanQuotedLiteral(text, i);
-      if (lit === undefined) {
-        i += 1;
-        lastToken = "punct";
-        lastKeyword = "";
-        inStatementStart = false;
-        continue;
-      }
-      i = lit.end;
-      lastToken = "value";
-      lastKeyword = "";
-      inStatementStart = false;
-      continue;
-    }
-    if (ch === "`") {
-      stack.push({ kind: "template", depth: 0 });
-      i += 1;
-      continue;
-    }
-    if (isIdStartChar(ch)) {
-      const start = i;
-      i += 1;
-      while (i < n && isIdPartChar(text[i] ?? "")) i += 1;
-      const word = text.slice(start, i);
-      /** @type {boolean} */
-      const afterDot = lastToken === "dot";
-      const declarationAfterLineBreak =
-        (lineBreakBefore && lastToken === "value") || asiAfterRestricted;
-      const topParen = parenContext.at(-1);
-      const inForHeader =
-        topParen?.kind === "control" &&
-        topParen.keyword === "for" &&
-        topParen.braceDepth === braceContext.length &&
-        !topParen.sawSemicolon;
-      const wordAtStatementStart = inStatementStart || asiAfterRestricted;
-      if (!afterDot && wordAtStatementStart) {
-        pendingLabelCandidate = {
-          braceDepth: braceContext.length,
-          parenDepth: parenContext.length,
-          ternaryDepth: ternaryDepths.length,
-        };
-      }
-      if (word === "require" && !afterDot) {
-        const callOpen = findBuiltinCallOpen(text, start, i, parenContext);
-        if (callOpen !== -1) {
-          const lit = scanCallSpecifierArgument(text, callOpen);
-          if (lit !== undefined) specifiers.push(lit);
-        }
-        lastToken = "value";
-        lastKeyword = word;
-        inModuleClause = false;
-        inStatementStart = false;
-        continue;
-      } else if (word === "import" && lastToken !== "dot") {
-        const k = skipTrivia(text, i);
-        const next = text[k] ?? "";
-        if (next === "'" || next === '"') {
-          const lit = scanQuotedLiteral(text, k);
-          if (lit !== undefined) {
-            specifiers.push(lit);
-            i = lit.end;
-            lastToken = "value";
-            lastKeyword = "";
-            inModuleClause = false;
-            inStatementStart = false;
-            continue;
-          }
-        } else if (next === "(") {
-          const lit = scanCallSpecifierArgument(text, k);
-          if (lit !== undefined) specifiers.push(lit);
-          inModuleClause = false;
-          lastToken = "value";
-          lastKeyword = "";
-          inStatementStart = false;
-          continue;
-        } else if (next === "{" || next === "*" || isIdStartChar(next)) {
-          inModuleClause = true;
-        } else {
-          inModuleClause = false;
-        }
-        lastToken = "keyword";
-        lastKeyword = word;
-        inStatementStart = false;
-        continue;
-      } else if (word === "export" && lastToken !== "dot") {
-        const k = skipTrivia(text, i);
-        let clause = false;
-        if (text[k] === "{" || text[k] === "*") {
-          clause = true;
-        } else if (isIdStartChar(text[k] ?? "")) {
-          if (text.slice(k, k + 4) === "type" && !isIdPartChar(text[k + 4] ?? "")) {
-            const k2 = skipTrivia(text, k + 4);
-            if (text[k2] === "{" || text[k2] === "*") clause = true;
-          }
-        }
-        inModuleClause = clause;
-        lastToken = "keyword";
-        lastKeyword = word;
-        inStatementStart = true;
-        continue;
-      } else if (word === "from" && lastToken !== "dot" && inModuleClause) {
-        const k = skipTrivia(text, i);
-        const next = text[k] ?? "";
-        if (next === "'" || next === '"') {
-          const lit = scanQuotedLiteral(text, k);
-          if (lit !== undefined) {
-            specifiers.push(lit);
-            i = lit.end;
-            lastToken = "value";
-            lastKeyword = "";
-            inModuleClause = false;
-            inStatementStart = false;
-            continue;
-          }
-        }
-        lastToken = "value";
-        lastKeyword = word;
-        inStatementStart = false;
-        continue;
-      } else if (word === "function" && !afterDot) {
-        if (!inStatementStart && !declarationAfterLineBreak) pendingFuncExpr = true;
-        lastToken = "keyword";
-        lastKeyword = word;
-        inStatementStart = false;
-        continue;
-      } else if (word === "class" && !afterDot) {
-        const nextChar = text[skipTrivia(text, i)] ?? "";
-        if (
-          !inStatementStart &&
-          !declarationAfterLineBreak &&
-          nextChar !== ":" &&
-          nextChar !== "("
-        ) {
-          pendingClassExprDepths.push({
-            parenDepth: parenContext.length,
-            braceDepth: braceContext.length,
-          });
-        }
-        lastToken = "keyword";
-        lastKeyword = word;
-        inStatementStart = false;
-        continue;
-      } else if (!afterDot && (word === "case" || word === "default")) {
-        const switchDepth = switchBodyDepths.at(-1);
-        const isDefaultLabel =
-          word !== "default" || text[skipTrivia(text, i)] === ":";
-        if (
-          switchDepth !== undefined &&
-          braceContext.length === switchDepth &&
-          (word === "case" || isDefaultLabel)
-        ) {
-          pendingSwitchLabels.push({
-            braceDepth: braceContext.length,
-            parenDepth: parenContext.length,
-            ternaryDepth: ternaryDepths.length,
-          });
-        }
-      }
-      if (word === "await" && lastToken === "value" && lastKeyword === "for") {
-        // `for await (...)`: keep the pending control-flow keyword so the
-        // condition `)` restores statement position after it.
-        continue;
-      }
-      // Track declaration keywords by position, not spelling: a binding
-      // named `using` (e.g. `for (const using of /.../)`) must not suppress
-      // the real for...of operator. `using` itself is only a declaration
-      // keyword at the first for-header position when not directly followed
-      // by the `of` operator (unless a second `of` names the binding).
-      const firstForHeaderToken =
-        topParen !== undefined && skipTrivia(text, topParen.openIndex + 1) === start;
-      let wordIsForDeclarationKeyword =
-        inForHeader && firstForHeaderToken && FOR_DECLARATION_WORDS.has(word);
-      if (wordIsForDeclarationKeyword && word === "using") {
-        const nextStart = skipTrivia(text, i);
-        let nextEnd = nextStart;
-        if (nextStart < n && isIdStartChar(text[nextStart] ?? "")) {
-          nextEnd = nextStart + 1;
-          while (nextEnd < n && isIdPartChar(text[nextEnd] ?? "")) nextEnd += 1;
-        }
-        const nextWord = nextEnd > nextStart ? text.slice(nextStart, nextEnd) : "";
-        if (nextWord === "of") {
-          const afterNext = skipTrivia(text, nextEnd);
-          let afterEnd = afterNext;
-          if (afterNext < n && isIdStartChar(text[afterNext] ?? "")) {
-            afterEnd = afterNext + 1;
-            while (afterEnd < n && isIdPartChar(text[afterEnd] ?? "")) afterEnd += 1;
-          }
-          const afterWord = afterEnd > afterNext ? text.slice(afterNext, afterEnd) : "";
-          wordIsForDeclarationKeyword = afterWord === "of";
-        }
-      }
-      // `of` is a regex-allowed keyword only as a for...of operator; in
-      // expressions (`of / require("fs") / 2`) it is an identifier operand.
-      /** @type {boolean} */
-      const isForOfOperator =
-        word === "of" &&
-        inForHeader &&
-        lastToken === "value" &&
-        !(FOR_DECLARATION_WORDS.has(lastKeyword) && lastKeywordWasForDeclaration);
-      /** @type {boolean} */
-      const regexKeyword =
-        (word !== "of" || isForOfOperator) &&
-        REGEX_ALLOWED_WORDS.has(word) &&
-        !afterDot;
-      if (word === "async" && !afterDot) {
-        // Preserve statement/expression position across `async` so
-        // `async function` declarations stay blocks while `async function`
-        // expressions remain expression values (#933).
-        if (declarationAfterLineBreak) inStatementStart = true;
-      } else if (
-        !afterDot &&
-        (word === "else" ||
-          word === "do" ||
-          word === "try" ||
-          word === "finally" ||
-          word === "default")
-      ) {
-        inStatementStart = true;
-      } else {
-        inStatementStart = false;
-      }
-      lastToken = regexKeyword ? "keyword" : "value";
-      lastKeyword = afterDot ? "" : word;
-      lastKeywordWasForDeclaration = afterDot ? false : wordIsForDeclarationKeyword;
-      continue;
-    }
-    if (ch >= "0" && ch <= "9") {
-      i = scanNumberLiteral(text, i);
-      lastToken = "value";
-      lastKeyword = "";
-      inStatementStart = false;
-      continue;
-    }
-    if (top?.kind === "interp") {
-      if (ch === "{") {
-        top.depth += 1;
-      } else if (ch === "}") {
-        top.depth -= 1;
-        if (top.depth === 0) {
-          stack.pop();
-          i += 1;
-          continue;
-        }
-      }
-    }
-    if (ch === "?" && text[i + 1] === ".") {
-      i += 2;
-      lastToken = "dot";
-      lastKeyword = "";
-      lastWasOptionalChain = true;
-      inStatementStart = false;
-      continue;
-    }
-    if (ch === "?" && text[i + 1] === "?") {
-      i += 2;
-      lastToken = "punct";
-      lastKeyword = "";
-      inStatementStart = false;
-      continue;
-    }
-    if (ch === "?") {
-      ternaryDepths.push({ braceDepth: braceContext.length, parenDepth: parenContext.length });
-      i += 1;
-      lastToken = "punct";
-      lastKeyword = "";
-      inStatementStart = false;
-      continue;
-    }
-    if (ch === ":") {
-      const pendingLabel = pendingSwitchLabels.at(-1);
-      if (
-        pendingLabel?.braceDepth === braceContext.length &&
-        pendingLabel.parenDepth === parenContext.length &&
-        pendingLabel.ternaryDepth === ternaryDepths.length
-      ) {
-        pendingSwitchLabels.pop();
-        i += 1;
-        lastToken = "none";
-        lastKeyword = "";
-        inStatementStart = true;
-        if (inModuleClause) inModuleClause = false;
-        continue;
-      }
-      if (
-        pendingLabelBefore !== null &&
-        pendingLabelBefore.braceDepth === braceContext.length &&
-        pendingLabelBefore.parenDepth === parenContext.length &&
-        pendingLabelBefore.ternaryDepth === ternaryDepths.length
-      ) {
-        i += 1;
-        lastToken = "none";
-        lastKeyword = "";
-        inStatementStart = true;
-        if (inModuleClause) inModuleClause = false;
-        continue;
-      }
-      const ternary = ternaryDepths.at(-1);
-      if (
-        ternary?.braceDepth === braceContext.length &&
-        ternary.parenDepth === parenContext.length
-      ) {
-        ternaryDepths.pop();
-      }
-      i += 1;
-      lastToken = "punct";
-      lastKeyword = "";
-      inStatementStart = false;
-      continue;
-    }
-    if (text.startsWith("...", i)) {
-      i += 3;
-      lastToken = "punct";
-      lastKeyword = "";
-      inStatementStart = false;
-      if (inModuleClause) inModuleClause = false;
-      continue;
-    }
-    if ((ch === "+" && text[i + 1] === "+") || (ch === "-" && text[i + 1] === "-")) {
-      i += 2;
-      if (lastToken !== "value") lastToken = "punct";
-      lastKeyword = "";
-      inStatementStart = false;
-      if (inModuleClause) inModuleClause = false;
-      continue;
-    }
-    if (ch === ".") {
-      i += 1;
-      lastToken = "dot";
-      lastKeyword = "";
-      inStatementStart = false;
-      if (inModuleClause) inModuleClause = false;
-      continue;
-    }
-    if (ch === "(") {
-      const control =
-        (lastToken === "keyword" || lastToken === "value") &&
-        CONTROL_FLOW_PAREN_WORDS.has(lastKeyword);
-      /** @type {"call" | "group" | "control" | "function-expr"} */
-      let frameKind = "group";
-      let frameKeyword = null;
-      if (pendingFuncExpr) {
-        frameKind = "function-expr";
-        pendingFuncExpr = false;
-      } else if (control) {
-        frameKind = "control";
-        frameKeyword = lastKeyword;
-      } else if (lastToken === "value" || afterOptionalChain) {
-        frameKind = "call";
-      }
-      parenContext.push({
-        kind: frameKind,
-        keyword: frameKeyword,
-        openIndex: i,
-        sawSemicolon: false,
-        braceDepth: braceContext.length,
-      });
-      i += 1;
-      lastToken = "punct";
-      lastKeyword = "";
-      inStatementStart = false;
-      if (inModuleClause) inModuleClause = false;
-      continue;
-    }
-    if (ch === ")") {
-      // `)` ending a control-flow condition (`if (x) /re/`) returns to
-      // statement position, where `/` starts a regex; a call/group `)`
-      // still ends an operand (`(a) / b` is division) (#776).
-      // `)` ending a function expression parameter list flags its body `{`
-      // as an expression brace (#933).
-      const closedFrame = parenContext.pop();
-      const isFuncExpr = closedFrame?.kind === "function-expr";
-      const control = closedFrame?.kind === "control";
-      lastClosedControl = control;
-      lastClosedControlKeyword = control ? closedFrame?.keyword ?? null : null;
-      lastClosedFuncExpr = isFuncExpr;
-      i += 1;
-      lastToken = control ? "punct" : "value";
-      lastKeyword = "";
-      inStatementStart = control;
-      if (inModuleClause) inModuleClause = false;
-      continue;
-    }
-    if (ch === "]") {
-      i += 1;
-      lastToken = "value";
-      lastKeyword = "";
-      inStatementStart = false;
-      if (inModuleClause) inModuleClause = false;
-      continue;
-    }
-    if (ch === "{") {
-      // Object-literal, function-expression, and class-expression braces end
-      // an expression operand (following `/` is division); statement blocks
-      // end at statement position (following `/` starts a regex) (#776/#933).
-      let isClassExprBrace = false;
-      const pendingClassExpr = pendingClassExprDepths.at(-1);
-      if (
-        !afterFuncExprParen &&
-        pendingClassExpr?.parenDepth === parenContext.length &&
-        pendingClassExpr.braceDepth === braceContext.length
-      ) {
-        pendingClassExprDepths.pop();
-        isClassExprBrace = true;
-      }
-      const objectBrace =
-        isClassExprBrace ||
-        afterFuncExprParen ||
-        (!afterControlParen &&
-          !afterArrow &&
-          !asiAfterRestricted &&
-          (lastToken === "punct" ||
-            (lastToken === "keyword" && OBJECT_EXPR_KEYWORDS.has(lastKeyword))));
-      braceContext.push(objectBrace);
-      if (afterControlParen && afterControlKeyword === "switch") {
-        switchBodyDepths.push(braceContext.length);
-      }
-      pendingFuncExpr = false;
-      i += 1;
-      lastToken = "punct";
-      lastKeyword = "";
-      inStatementStart = !objectBrace || afterFuncExprParen || isClassExprBrace;
-      continue;
-    }
-    if (ch === "}") {
-      const closingBraceDepth = braceContext.length;
-      if (
-        switchBodyDepths.length > 0 &&
-        switchBodyDepths.at(-1) === closingBraceDepth
-      ) {
-        switchBodyDepths.pop();
-        while (
-          pendingSwitchLabels.length > 0 &&
-          (pendingSwitchLabels.at(-1)?.braceDepth ?? 0) >=
-            closingBraceDepth
-        ) {
-          pendingSwitchLabels.pop();
-        }
-      }
-      const objectBrace = braceContext.pop() === true;
-      pendingFuncExpr = false;
-      i += 1;
-      lastToken = objectBrace ? "value" : "punct";
-      lastKeyword = "";
-      inStatementStart = !objectBrace;
-      continue;
-    }
-    if (ch === ";") {
-      const topForFrame = parenContext.at(-1);
-      if (
-        topForFrame?.kind === "control" &&
-        topForFrame.keyword === "for" &&
-        topForFrame.braceDepth === braceContext.length
-      ) {
-        topForFrame.sawSemicolon = true;
-      }
-      pendingFuncExpr = false;
-      i += 1;
-      lastToken = "none";
-      lastKeyword = "";
-      inStatementStart = true;
-      if (inModuleClause) inModuleClause = false;
-      continue;
-    }
-    if (ch === "=" && text[i + 1] === ">") {
-      i += 2;
-      lastToken = "punct";
-      lastKeyword = "";
-      lastWasArrow = true;
-      inStatementStart = false;
-      if (inModuleClause) inModuleClause = false;
-      continue;
-    }
-    if (ch === "*" || ch === ",") {
-      i += 1;
-      lastToken = "punct";
-      lastKeyword = "";
-      inStatementStart = false;
-      continue;
-    }
-    i += 1;
-    lastToken = "punct";
-    lastKeyword = "";
-    inStatementStart = false;
-    if (inModuleClause) inModuleClause = false;
-  }
-  return specifiers;
+  return new SpecifierScanner(text).collect();
 }
 
 /**
