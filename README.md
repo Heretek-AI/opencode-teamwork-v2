@@ -1,21 +1,23 @@
 # @heretek-ai/opencode-teamwork-v2
 
 Antigravity-style swarm orchestration for OpenCode, rebuilt clean-room.
-Current release: [`v1.2.0`](https://github.com/Heretek-AI/opencode-teamwork-v2/releases/tag/v1.2.0)
-(2026-12-26) — the full greenfield system (Tier 3 swarm completion plus the
-2026-12-23, 2026-12-25 and 2026-12-26 audit remediation cycles:
+Current release: [`v1.3.0`](https://github.com/Heretek-AI/opencode-teamwork-v2/releases/tag/v1.3.0)
+(2026-12-28) — the full greenfield system (Tier 3 swarm completion plus the
+2026-12-23, 2026-12-25, 2026-12-26, 2026-12-27, 2026-12-27-r2,
+2026-12-27-r3 + re, and 2026-12-28 audit remediation cycles:
 [PR #488](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/488),
 [PR #669](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/669),
-[PR #801](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/801) and
-[PR #888](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/888)) on top of the
+[PR #801](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/801),
+[PR #888](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/888),
+[PR #940](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/940),
+Epic #1093, Epic #1282, and
+[PR #1325](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/1325),
+Epic #1324) plus the `contrib/agy-sandbox/` gateway sandbox for live
+`/teamwork` analysis without a Google account. Previous release:
+[`v1.2.0`](https://github.com/Heretek-AI/opencode-teamwork-v2/releases/tag/v1.2.0)
+(2026-12-26), on top of the
 [`v0.1.0`](https://github.com/Heretek-AI/opencode-teamwork-v2/releases/tag/v0.1.0)
-greenfield rebuild (PR #111). Main since `v1.2.0` adds the unreleased
-gateway sandbox for live `/teamwork` analysis, the 2026-12-27 audit
-remediation cycle ([PR #940](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/940),
-Epic #939), the 2026-12-27-r2 remediation cycle (Epic #1093, Audit #941),
-and the 2026-12-27-r3 + re remediation cycle (Epic #1282; Audit Epics
-
-## 1095 and #1273)
+greenfield rebuild (PR #111).
 
 One Teamwork run mirrors the `agy` 1.6.4 native-swarm topology
 (`docs/GROUND_TRUTH.md` §4): a **coordinator** creates a run, briefs named
@@ -44,7 +46,7 @@ whose text starts `[done] brief=#<N> <summary>`. Standing roles: **narrator** (w
 Verified against **OpenCode v2.6.7** (host runtime contract in
 `GROUND_TRUTH.md` §9). Zero runtime dependencies.
 
-### Layout
+## Layout
 
 | Path | What |
 |---|---|
@@ -206,12 +208,13 @@ remediation, Tier 1 hardening, the merged #488 audit remediation, and the
 Epic #668) shipped together as `v1.1.0`; the 2026-12-25 and 2026-12-26
 cycle remediations ([PR #801](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/801),
 Epic #800; [PR #888](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/888),
-Epic #887) shipped as `v1.2.0`; main after `v1.2.0` carries the 2026-12-27
-cycle remediation ([PR #940](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/940),
+Epic #887) shipped as `v1.2.0`; the 2026-12-27 cycle remediation
+([PR #940](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/940),
 Epic #939), the 2026-12-27-r2 cycle remediation (Epic #1093, Audit #941),
-the 2026-12-27-r3 + re cycle remediation (Epic #1282; Audit Epics #1095,
-
-## 1273), and the gateway sandbox. Keep Sonar's open cognitive-complexity
+the 2026-12-27-r3 + re cycle remediation (Epic #1282; Audit Epics #1095
+and #1273), the gateway sandbox, and the 2026-12-28 cycle remediation
+([PR #1325](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/1325),
+Epic #1324) shipped as `v1.3.0`. Keep Sonar's open cognitive-complexity
 
 follow-up [#650](https://github.com/Heretek-AI/opencode-teamwork-v2/issues/650)
 in the quality-debt queue.

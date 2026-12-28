@@ -2,7 +2,14 @@
 
 All notable changes documented here (Keep a Changelog, Semver).
 
-## [Unreleased]
+## [1.3.0] - 2026-12-28 — Gateway sandbox + audit remediation cycles 2026-12-27, 2026-12-27-r2, 2026-12-27-r3 + re, 2026-12-28
+
+Supersedes `v1.2.0` (GitHub release; npm publish intentionally not run
+for this cut). Contains everything on `main` since `v1.2.0`: the
+gateway sandbox, four audit-remediation cycles, the chainsaw test
+audit, and CI timing hardening. Details per cycle below (the
+2026-12-28 entry follows; 2026-12-27-r3 + re, 2026-12-27-r2, and
+2026-12-27 entries follow that).
 
 - **Audit remediation cycle 2026-12-28 (Epic #1324 / Audit Epic #1285)**:
   all 21/21 Wave-2 verified findings fixed (P0/P1 vacuous; P2 2/2,

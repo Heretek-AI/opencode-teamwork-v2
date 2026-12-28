@@ -1,4 +1,4 @@
-# Security policy (greenfield 1.2.0)
+# Security policy (greenfield 1.3.0)
 
 ## Reporting
 
@@ -87,4 +87,4 @@ credentials as usual.
 Containment does not defend against a same-UID local writer able to swap
 files between checks (TOCTOU within the run dir). Role boundaries in
 `agents/*.md` are prompts, not enforcement, except where noted above
-(audit F3). There is no cryptographic signing/provenance in 1.2.0.
+(audit F3). There is no cryptographic signing/provenance in 1.3.0.
