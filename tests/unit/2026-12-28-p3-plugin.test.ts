@@ -499,6 +499,81 @@ describe("#1311 async editor.add cross-fire rollback race", () => {
     expect(notes.filter((n) => n.includes("tool registration degraded"))).toHaveLength(0);
   });
 
+  test("CR: both overlapping fires rejecting still degrades and prunes (no phantom dispatch)", async () => {
+    const recorder = createLogRecorder();
+    let savedCb: ((editor: ToolEditor) => void) | null = null;
+    const cleanup = plugin.setup({
+      location: { directory: projectDir },
+      log: recorder.log,
+      tool: {
+        transform: (fn: (editor: ToolEditor) => void) => {
+          savedCb = fn;
+          return { dispose: () => {} };
+        },
+        hook: () => ({ dispose: () => {} }),
+      },
+      permission: { hook: () => ({ dispose: () => {} }) },
+    } as unknown as PluginContext);
+    expect(savedCb).not.toBeNull();
+    const rejecters: Array<(err: Error) => void> = [];
+    const pendingEditor = {
+      namespace: () => {},
+      add: () =>
+        new Promise((_resolve, reject) => {
+          rejecters.push(reject as (err: Error) => void);
+        }),
+    } as unknown as ToolEditor;
+    savedCb!(pendingEditor);
+    savedCb!(pendingEditor);
+    await sleep(20);
+    for (const rej of rejecters) rej(new Error("both-fires-reject"));
+    await sleep(40);
+    expect(recorder.logs.some((l) => l.startsWith("INFO:") && l.includes("registered 19 tools"))).toBe(false);
+    expect(recorder.logs.some((l) => l.includes("tool registration degraded"))).toBe(true);
+    expect(recorder.logs.some((l) => l.includes("(registered 0 tools)"))).toBe(true);
+    const notes = cleanup();
+    expect(notes.filter((n) => n.includes("tool registration degraded: editor.add(")).length).toBeGreaterThan(0);
+  });
+
+  test("CR: duplicate-only rollback removes only its own fire's notes", async () => {
+    const recorder = createLogRecorder();
+    let savedCb: ((editor: ToolEditor) => void) | null = null;
+    const cleanup = plugin.setup({
+      location: { directory: projectDir },
+      log: recorder.log,
+      tool: {
+        transform: (fn: (editor: ToolEditor) => void) => {
+          savedCb = fn;
+          return { dispose: () => {} };
+        },
+        hook: () => ({ dispose: () => {} }),
+      },
+      permission: { hook: () => ({ dispose: () => {} }) },
+    } as unknown as PluginContext);
+    expect(savedCb).not.toBeNull();
+    // Fire 1: pending adds (reject later, after fire 2 confirms).
+    const rejecters: Array<(err: Error) => void> = [];
+    savedCb!({
+      namespace: () => {},
+      add: () =>
+        new Promise((_resolve, reject) => {
+          rejecters.push(reject as (err: Error) => void);
+        }),
+    } as unknown as ToolEditor);
+    // Fire 2: namespace fails (real degradation note must survive).
+    savedCb!({
+      namespace: () => {
+        throw new Error("ns-boom");
+      },
+      add: () => true,
+    } as unknown as ToolEditor);
+    await sleep(20);
+    for (const rej of rejecters) rej(new Error("late-fire1-reject"));
+    await sleep(40);
+    const notes = cleanup();
+    expect(notes.some((n) => n.includes("editor.namespace failed") && n.includes("ns-boom"))).toBe(true);
+  });
+
   test("control: single-fire async add rejections still degrade loudly", async () => {
     const recorder = createLogRecorder();
     const cleanup = plugin.setup({

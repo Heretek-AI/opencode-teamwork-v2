@@ -11,6 +11,7 @@ import {
   createRun,
   detectStall,
   landMemberWorkspace,
+  markWorkspaceLanded,
   recoverStaleBoardLock,
 } from "../../src/core/index.ts";
 import type { MemberRecord } from "../../src/core/index.ts";
@@ -365,6 +366,42 @@ describe("#1320 reflog-only sole-copy commits", () => {
         expect(land.commitsAhead).toBeGreaterThanOrEqual(1);
         expect(land.landed).toBe(false);
         expect(existsSync(wsDir)).toBe(true);
+      },
+    );
+  }
+
+  // CR (PR #1325): an explicit landing must survive amending the landed
+  // commit (pre-amend SHA stays reflog-only); later sole-copy work must
+  // still veto. Both modes pin the branch tip, so both are exercised.
+  for (const mode of ["share", "branch"] as const) {
+    test(
+      `${mode} mode: amend after explicit land keeps landed; new sole commit after re-land still vetoes`,
+      { timeout: 30_000 },
+      () => {
+        const { xdg, project } = makeProject(`reflog-amend-${mode}`);
+        writeFileSync(join(project, "a.txt"), "base\n");
+        const base = commitAll(project, "base");
+        const opts = { xdgDataHome: xdg };
+        const rec = createRun(project, { goal: "reflog-amend", xdgDataHome: xdg });
+        addMember(rec.runDir, { name: "w1", role: "worker", workspace: { mode } }, opts);
+        const ws = createMemberWorkspace(rec.runDir, project, "w1", mode, opts);
+        const wsDir = ws.path;
+        if (wsDir === undefined || ws.branch === undefined) throw new Error("workspace missing");
+        writeFileSync(join(wsDir, "a.txt"), "v1\n");
+        commitAll(wsDir, "v1");
+        markWorkspaceLanded(rec.runDir, "w1", opts);
+        expect(landMemberWorkspace(rec.runDir, "w1", opts).landed).toBe(true);
+        // Amend the landed commit (rewrite subject), then re-check.
+        git(wsDir, ["commit", "-q", "--amend", "-m", "v1-amended"]);
+        const afterAmend = landMemberWorkspace(rec.runDir, "w1", opts);
+        expect(afterAmend.landed).toBe(true);
+        // A later unacknowledged sole-copy commit still vetoes.
+        writeFileSync(join(wsDir, "a.txt"), "v2\n");
+        commitAll(wsDir, "v2");
+        const afterNew = landMemberWorkspace(rec.runDir, "w1", opts);
+        expect(afterNew.landed).toBe(false);
+        expect(afterNew.commitsAhead).toBeGreaterThanOrEqual(1);
+        expect(base).toBeTruthy();
       },
     );
   }

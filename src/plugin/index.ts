@@ -15832,6 +15832,15 @@ const plugin = {
     // has since re-registered in this setup.
     let transformFireCounter = 0;
     const latestRegisteringFire = new Map<string, number>();
+    // CR (PR #1325): names with at least one claim that settled as
+    // accepted (sync-accept or thenable resolved non-false). A late
+    // rejection rolls back the provisional entry only when no claim
+    // for the name ever confirmed — a failed attempt must not erase a
+    // successful registration, and a name whose attempts all failed
+    // must not stay dispatchable.
+    const confirmedRegistered = new Set<string>();
+    // Unsettled thenable add attempts per name (all fires of this setup).
+    const pendingAddAttempts = new Map<string, number>();
     // #818: this setup's own execute registry for workflow `call_tool`
     // dispatch and host bare-name alias resolution — never shared across
     // setups, and released by this setup's cleanup on unload.
@@ -15962,8 +15971,10 @@ const plugin = {
               clearWatchdog();
               const fireGeneration = ++transformFireCounter;
               const namesBeforeFire = new Set(cumulativeRegistered);
-              const notesBeforeFire = notes.length;
-              const toolsFailureBeforeFire = toolsFailure;
+              // CR (PR #1325): this fire's own `notes` entries, by identity,
+              // so duplicate-only cleanup removes only what this fire wrote
+              // — never notes other fires appended meanwhile.
+              const ownNotes: string[] = [];
               let localFailure: string | undefined;
               let localOtherFailure = false;
               const localAddFailedNames: string[] = [];
@@ -15972,14 +15983,20 @@ const plugin = {
               const fail = (message: string): void => {
                 if (localFailure === undefined) localFailure = message;
                 recordToolsFailure(message);
+                ownNotes.push(`tool registration degraded: ${message}`);
               };
               // #1311: this name was re-registered by a later transform fire;
               // this fire's late settlement no longer owns it.
               const isSupersededByLaterFire = (name: string): boolean =>
                 (latestRegisteringFire.get(name) ?? 0) > fireGeneration;
               const rollbackRejectedAdd = (toolDef: ToolDefinition): void => {
-                if (namesBeforeFire.has(toolDef.name)) return;
-                if (isSupersededByLaterFire(toolDef.name)) return;
+                // CR (PR #1325): prune the provisional entry only when no
+                // claim for the name ever confirmed and none is still
+                // pending — a later fire's pending/successful claim stands,
+                // and when every attempt has failed the name must go.
+                if (confirmedRegistered.has(toolDef.name)) return;
+                if ((pendingAddAttempts.get(toolDef.name) ?? 0) > 0) return;
+                if ((latestRegisteringFire.get(toolDef.name) ?? 0) > fireGeneration) return;
                 latestRegisteringFire.delete(toolDef.name);
                 toolExecuteRegistry.delete(toolDef.name);
                 cumulativeRegistered.delete(toolDef.name);
@@ -15997,11 +16014,17 @@ const plugin = {
                   !localOtherFailure &&
                   localAddFailedNames.length > 0 &&
                   localAddFailedNames.every(
-                    (name) => namesBeforeFire.has(name) || isSupersededByLaterFire(name),
+                    (name) =>
+                      confirmedRegistered.has(name) ||
+                      (namesBeforeFire.has(name) && cumulativeRegistered.has(name) && confirmedRegistered.has(name)),
                   );
                 if (duplicateOnlyFailure) {
-                  notes.length = notesBeforeFire;
-                  toolsFailure = toolsFailureBeforeFire;
+                  // CR (PR #1325): remove only this fire's own failure
+                  // notes; other fires' notes/toolsFailure stand.
+                  for (const own of ownNotes) {
+                    const at = notes.lastIndexOf(own);
+                    if (at >= 0) notes.splice(at, 1);
+                  }
                   emitToolSignal(undefined, cumulativeRegistered.size);
                 } else {
                   emitToolSignal(localFailure, cumulativeRegistered.size);
@@ -16061,8 +16084,16 @@ const plugin = {
                       // #1311: claim ownership for this fire until settlement;
                       // a later fire re-registering the name supersedes us.
                       latestRegisteringFire.set(toolDef.name, fireGeneration);
+                      pendingAddAttempts.set(toolDef.name, (pendingAddAttempts.get(toolDef.name) ?? 0) + 1);
+                      const settleAttempt = (accepted: boolean): void => {
+                        const left = (pendingAddAttempts.get(toolDef.name) ?? 1) - 1;
+                        if (left <= 0) pendingAddAttempts.delete(toolDef.name);
+                        else pendingAddAttempts.set(toolDef.name, left);
+                        if (accepted) confirmedRegistered.add(toolDef.name);
+                      };
                       Promise.resolve(addResult).then(
                         (resolved: unknown) => {
+                          settleAttempt(resolved !== false);
                           if (resolved === false && !isSupersededByLaterFire(toolDef.name)) {
                             rollbackRejectedAdd(toolDef);
                             if (!cleanupCalled) {
@@ -16073,10 +16104,12 @@ const plugin = {
                           settleEditorOp();
                         },
                         (error: unknown) => {
+                          settleAttempt(false);
                           // #1311: a name a later fire re-registered stands in
                           // the catalog — this late rejection must neither
-                          // prune it nor degrade this setup.
-                          if (!isSupersededByLaterFire(toolDef.name)) {
+                          // prune it nor degrade this setup. When every
+                          // claim failed, rollback+degrade still happen.
+                          if (!isSupersededByLaterFire(toolDef.name) || !confirmedRegistered.has(toolDef.name)) {
                             rollbackRejectedAdd(toolDef);
                             if (!cleanupCalled) {
                               localAddFailedNames.push(toolDef.name);
@@ -16101,6 +16134,7 @@ const plugin = {
                     }
                     // #1311: sync acceptance claims this name for this fire.
                     latestRegisteringFire.set(toolDef.name, fireGeneration);
+                    confirmedRegistered.add(toolDef.name);
                     return true;
                   } catch (error) {
                     localAddFailedNames.push(toolDef.name);
@@ -16231,6 +16265,8 @@ const plugin = {
         // in the same process keep their own isolated registries.
         toolExecuteRegistry.clear();
         latestRegisteringFire.clear();
+        confirmedRegistered.clear();
+        pendingAddAttempts.clear();
         notes.push("cleanup: plugin unloaded");
         if (cancelledOnUnload > 0) {
           notes.push(`cleanup: cancelled ${cancelledOnUnload} running workflow(s) on unload (#333)`);

@@ -872,14 +872,17 @@ function isNoopCallStatement(raw, noopNames) {
  * `let y="a", z=[1];` — #1305): every declarator binds a simple name
  * (an optional TS type annotation is stripped) to a pure literal
  * expression. Destructuring patterns, missing initialisers and
- * effectful initialisers are never judged pure.
+ * effectful initialisers are never judged pure. `var` is excluded:
+ * its function-scoped binding can update a value read after the catch
+ * (`var failed=false; try{throw 1}catch{var failed=true} return failed`)
+ * so the declaration is not provably dead without scope analysis.
  * @param {string} raw masked statement
  * @returns {boolean}
  */
 function isDeadPureDeclaration(raw) {
   const s = trimWhitespace(raw);
   let rest = "";
-  for (const word of ["const", "let", "var"]) {
+  for (const word of ["const", "let"]) {
     if (startsWithWord(s, 0, word)) {
       rest = trimWhitespace(s.slice(word.length));
       break;

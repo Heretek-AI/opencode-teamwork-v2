@@ -5916,6 +5916,16 @@ export interface MemberWorkspace {
    */
   landedHead?: string;
   /**
+   * Reflog head SHAs an explicit landing acknowledged (#1320 follow-up):
+   * a commit amended after landing leaves its pre-amend SHA in the
+   * reflog only, and that SHA is not an ancestor of the amended pin —
+   * without this record the next refresh would clear the landing and
+   * count the acknowledged rewrite twice. Refresh treats reflog SHAs
+   * at-or-ancestors of these heads as accounted; later sole-copy
+   * reflog commits stay protected. Absent on legacy records.
+   */
+  landedReflogHeads?: string[];
+  /**
    * Owning checkout root the workspace was created under (canonical
    * project dir at creation). Runs resolve across linked worktrees, so
    * creation may happen under a caller checkout different from
@@ -6236,6 +6246,21 @@ function parseWorkspacePresentFields(
   }
   if (ownField(raw, "landedHead") !== undefined) {
     out.landedHead = requireRegistryString(ownField(raw, "landedHead"), `${what}.landedHead`);
+  }
+  if (ownField(raw, "landedReflogHeads") !== undefined) {
+    const rawHeads = ownField(raw, "landedReflogHeads");
+    if (!Array.isArray(rawHeads)) return failInvalidMember(`${what}.landedReflogHeads must be an array`);
+    if (rawHeads.length > 100) {
+      return failInvalidMember(`${what}.landedReflogHeads must contain at most 100 entries`);
+    }
+    const heads: string[] = [];
+    for (const entry of rawHeads) {
+      const head = requireRegistryString(entry, `${what}.landedReflogHeads`);
+      if (!GIT_SHA_PATTERN.test(head)) return failInvalidMember(`${what}.landedReflogHeads entry is not a git sha`);
+      const lowered = head.toLowerCase();
+      if (!heads.includes(lowered)) heads.push(lowered);
+    }
+    out.landedReflogHeads = heads;
   }
   if (ownField(raw, "rootDir") !== undefined) out.rootDir = requireRunRecordPathString(ownField(raw, "rootDir"), `${what}.rootDir`);
   return out;
@@ -8670,6 +8695,12 @@ function refreshMemberWorkspaceInner(
       if (branchTipSha !== undefined) accountedTips.push(branchTipSha);
       const landedPin = member.workspace.landedHead?.toLowerCase();
       if (landedPin !== undefined && GIT_SHA_PATTERN.test(landedPin)) accountedTips.push(landedPin);
+      // #1320 follow-up: reflog heads an explicit landing acknowledged
+      // (e.g. the pre-amend SHA) are accounted like the pin itself, so
+      // an amended-and-landed commit is not double-counted or un-landed.
+      for (const head of member.workspace.landedReflogHeads ?? []) {
+        if (GIT_SHA_PATTERN.test(head)) accountedTips.push(head.toLowerCase());
+      }
       let projectTips: string[] | undefined;
       const rangesBeforeReflog = aheadRanges.length;
       for (const sha of reflogShas) {
@@ -8730,6 +8761,33 @@ function refreshMemberWorkspaceInner(
         return failGitIo(`cannot revalidate land state for member ${member.name}`, beyond);
       }
       landed = branchTipSha === member.workspace.landedHead.toLowerCase() && beyond.status === 0;
+      if (!landed && member.workspace.landedReflogHeads !== undefined) {
+        // CR (PR #1325): an amend rewrites the tip/HEAD off the pin; when
+        // the pre-rewrite SHA (the pin) is an acknowledged reflog head
+        // and the new tip shares the pin's parent (one rewrite, no new
+        // divergent work), the explicit landing still holds. A later
+        // commit on top has a different parent chain and vetoes below.
+        const pin = member.workspace.landedHead.toLowerCase();
+        const acknowledged = new Set(member.workspace.landedReflogHeads.map((h) => h.toLowerCase()));
+        if (acknowledged.has(pin) && branchTipSha !== pin) {
+          const rewriteAction = `cannot check reflog rewrite to refresh workspace for member ${member.name}`;
+          const parentOf = (sha: string): string | undefined => {
+            const res = runGit(["-C", branchRepo, "rev-parse", `${sha}^`]);
+            if (!gitOk(res)) return undefined;
+            const text = res.stdout.trim().toLowerCase();
+            return GIT_SHA_PATTERN.test(text) ? text : undefined;
+          };
+          const pinParent = parentOf(pin);
+          const tipParent = parentOf(branchTipSha);
+          const headIsTipOrBehind = isSharedWorkspace
+            ? headSha === branchTipSha ||
+              shaIsAncestorInRepo(branchRepo, headSha, branchTipSha, rewriteAction)
+            : beyond.status === 0;
+          if (pinParent !== undefined && pinParent === tipParent && headIsTipOrBehind) {
+            landed = true;
+          }
+        }
+      }
     } else {
       landed = headSha === member.workspace.landedHead.toLowerCase();
     }
@@ -8821,8 +8879,26 @@ export function markWorkspaceLanded(
   const workspacePatch: MemberWorkspace = { ...refreshed, landed: true };
   if (landedHead !== undefined) {
     workspacePatch.landedHead = landedHead;
+    // #1320 follow-up: this explicit landing acknowledges the reflog
+    // heads observable now, so a later amend's pre-rewrite SHA cannot
+    // clear the landing or double-count. Refresh unions prior records.
+    const markWsPath = refreshed.path;
+    const markBranchRepo = refreshed.mode === "share" || markWsPath === undefined
+      ? canonicalProjectDir(loadRun(runDir, options).projectDir)
+      : markWsPath;
+    const acknowledged = new Set<string>((refreshed.landedReflogHeads ?? []).map((h) => h.toLowerCase()));
+    if (markWsPath !== undefined) {
+      for (const sha of reflogEntryShas(markWsPath, "HEAD", memberName)) acknowledged.add(sha.toLowerCase());
+    }
+    if (refreshed.branch !== undefined) {
+      for (const sha of reflogEntryShas(markBranchRepo, `refs/heads/${refreshed.branch}`, memberName)) {
+        acknowledged.add(sha.toLowerCase());
+      }
+    }
+    workspacePatch.landedReflogHeads = [...acknowledged].slice(0, 100);
   } else {
     delete workspacePatch.landedHead;
+    delete workspacePatch.landedReflogHeads;
   }
   const updated = updateMember(
     runDir,

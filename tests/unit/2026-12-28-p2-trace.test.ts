@@ -145,4 +145,33 @@ print(json.dumps(out))
     expect(data.paths.at(-1)).toContain("signature_policy=strict");
     expect(data.line).toContain("ok=1");
   });
+
+  // CR (PR #1325): numeric/bool/null credential scalars must redact to a
+  // quoted "[REDACTED]" (valid JSON), and multi-pair cookie values must
+  // stay fully masked past signature/credential pairs.
+  test("JSON scalar credentials stay valid JSON; cookie tails stay masked (CR)", () => {
+    const stubBody = [
+      "cat <<'EOF'",
+      '{"credential":123,"signature":true,"ok":1}',
+      '{"token": 42, "ok": 1}',
+      "cookie=sid=HEAD; signature=SIG; session=SYNTH_COOKIE_TAIL_CR",
+      "EOF",
+    ].join("\n");
+    withTraceFixture(stubBody, (fixture) => {
+      const result = runHarness(fixture, {
+        agyArgs: ["--model", LOCKED_MODEL, "--print=cr-scalars"],
+      });
+      expect(result.status).toBe(0);
+      const stdout = readIfExists(join(result.bundle, "stdout.log")) ?? "";
+      expect(stdout).not.toContain("SYNTH_COOKIE_TAIL_CR");
+      expect(stdout).not.toContain("signature=SIG");
+      const credLine = stdout.split("\n").find((l) => l.includes("credential")) ?? "";
+      expect(credLine).toContain('"credential":"[REDACTED]"');
+      expect(credLine).toContain('"signature":"[REDACTED]"');
+      expect(() => JSON.parse(credLine)).not.toThrow();
+      const tokenLine = stdout.split("\n").find((l) => l.includes("token")) ?? "";
+      expect(tokenLine).toContain('"token": "[REDACTED]"');
+      expect(() => JSON.parse(tokenLine)).not.toThrow();
+    });
+  });
 });

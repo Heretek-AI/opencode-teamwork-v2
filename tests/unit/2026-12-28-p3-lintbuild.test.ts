@@ -4,7 +4,6 @@ import {
   cpSync,
   copyFileSync,
   existsSync,
-  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -35,7 +34,6 @@ describe("#1305 lint pure-swallow try/catch shapes", () => {
       "try{}catch{ (0,!1); }",
       "try{}catch{ const x=1; }",
       "try{}catch{ let x=1; }",
-      "try{}catch{ var x=0; }",
       'try{}catch{ const x="hi"; }',
       "try{}catch{ const x=[1,2]; }",
       "try{}catch{ const x={a:1}; }",
@@ -57,6 +55,9 @@ describe("#1305 lint pure-swallow try/catch shapes", () => {
 
   test("controls stay unflagged: effectful, deliberate return, unknown handlers", () => {
     const passing = [
+      // CR: `var` is function-scoped — its catch initializer can update a
+      // value read after the catch, so it is never judged dead.
+      "try{}catch{ var x=0; }",
       "try{}catch{ foo(); }",
       "try{}catch{ x++; }",
       "try{}catch{ return; }",

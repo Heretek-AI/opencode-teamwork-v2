@@ -2015,8 +2015,26 @@ export function incompleteMembers(messages: readonly BoardMessage[]): string[] {
   for (const message of messages) {
     const author = resolveStatusMember(statusMemberName(message.from), knownMembers);
     if (author === "coordinator") {
+      // CR: brief each distinct exact @token for its own recipient — core
+      // collapses `@alice @alice-` into one stored mention, so resolving
+      // per stored mention alone would lose the prefix member's brief.
+      // Yield rule (#23): a token-only candidate that never posted yields
+      // to an exact-name author of the trimmed base (`@alice-` briefs
+      // `alice` when only `alice` exists); poster tokens stay exact
+      // (#1310) and unposted tokens with no exact-name author are the
+      // identity themselves (#1185).
+      const coveredBases = new Set<string>();
+      for (const token of exactMentionTokensFromText(message.text)) {
+        if (token === "" || token === "all" || token === "coordinator" || !knownMembers.has(token)) continue;
+        const base = trimTrailingHyphens(token);
+        const recipient = authorNames.has(token) || !authorNames.has(base) ? token : base;
+        briefSeq.set(recipient, Math.max(briefSeq.get(recipient) ?? -1, message.seq));
+        coveredBases.add(base);
+      }
       for (const mention of message.mentions) {
-        const name = resolveStatusMention(statusMemberName(mention), message.text, knownMembers, authorNames);
+        const raw = statusMemberName(mention);
+        if (coveredBases.has(trimTrailingHyphens(raw))) continue;
+        const name = resolveStatusMention(raw, message.text, knownMembers, authorNames);
         if (name !== "" && name !== "all" && name !== "coordinator") {
           briefSeq.set(name, Math.max(briefSeq.get(name) ?? -1, message.seq));
         }
@@ -2059,7 +2077,9 @@ function trimTrailingHyphens(value: string): string {
 /** Exact @mention tokens from text with trailing hyphens preserved for status name resolution. */
 function exactMentionTokensFromText(text: string): string[] {
   const out: string[] = [];
-  for (const match of text.matchAll(/(?:^|[^\p{L}\p{Decimal_Number}._%+\-@])@+([\p{L}\p{Decimal_Number}][\p{L}\p{Decimal_Number}_-]*)(?![\p{L}\p{Decimal_Number}_-])(?!\.[\p{L}])/gu)) {
+  // CR: core mentionsFromText strips backtick-quoted spans, so a quoted
+  // `@alice-` is not a mention — token extraction must skip them too.
+  for (const match of text.replace(/`[^`\n]*`/g, " ").matchAll(/(?:^|[^\p{L}\p{Decimal_Number}._%+\-@])@+([\p{L}\p{Decimal_Number}][\p{L}\p{Decimal_Number}_-]*)(?![\p{L}\p{Decimal_Number}_-])(?!\.[\p{L}])/gu)) {
     const name = match[1];
     if (name === undefined) continue;
     const normalized = name.toLowerCase();
@@ -2135,8 +2155,9 @@ function resolveStatusMention(
     if (authors.has(name)) return name;
     return longestName(candidates);
   }
-  if (known.has(name)) return name;
-  return resolveStatusMember(name, known);
+  // No unquoted exact token names this brief: the stored mention stands
+  // verbatim (a backtick-quoted `@alice-` must not re-key it to alice-).
+  return name;
 }
 
 /** Parse the anchored `[done] brief=#<N>` binding; malformed binding tokens are not legacy unbound. */

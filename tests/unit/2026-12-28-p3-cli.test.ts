@@ -93,6 +93,37 @@ describe("#1310 incomplete= must not resurrect a cleared alice- brief when alice
     expect(incompleteMembers(done)).toEqual([]);
   });
 
+  test("CR: backtick-quoted @alice- is not a brief for alice- (core strips quoted spans)", () => {
+    // Stored mention is alice (core). alice- has posted; a quoted token
+    // must not re-key the brief to alice-.
+    const quoted = normalizeBoardMessages([
+      { seq: 1, from: "coordinator", text: "see `@alice-` please work", mentions: ["alice"] },
+      { seq: 2, from: "alice-", text: "alice- regular post", mentions: [] },
+      { seq: 3, from: "alice", text: "[done] brief=#1 finished", mentions: ["coordinator"] },
+    ]);
+    expect(incompleteMembers(quoted)).toEqual([]);
+    const wrongDone = normalizeBoardMessages([
+      { seq: 1, from: "coordinator", text: "see `@alice-` please work", mentions: ["alice"] },
+      { seq: 2, from: "alice-", text: "alice- regular post", mentions: [] },
+      { seq: 3, from: "alice-", text: "[done] brief=#1 finished", mentions: ["coordinator"] },
+    ]);
+    expect(incompleteMembers(wrongDone)).toEqual(["alice"]);
+  });
+
+  test("CR: `@alice @alice-` briefs both members; only-alice- completion leaves alice incomplete", () => {
+    const onlyHyphenDone = normalizeBoardMessages([
+      { seq: 1, from: "coordinator", text: "@alice @alice- please work", mentions: ["alice"] },
+      { seq: 2, from: "alice-", text: "[done] brief=#1 finished", mentions: ["coordinator"] },
+    ]);
+    expect(incompleteMembers(onlyHyphenDone)).toEqual(["alice"]);
+    const bothDone = normalizeBoardMessages([
+      { seq: 1, from: "coordinator", text: "@alice @alice- please work", mentions: ["alice"] },
+      { seq: 2, from: "alice-", text: "[done] brief=#1 finished theirs", mentions: ["coordinator"] },
+      { seq: 3, from: "alice", text: "[done] brief=#1 finished mine", mentions: ["coordinator"] },
+    ]);
+    expect(incompleteMembers(bothDone)).toEqual([]);
+  });
+
   test("status: incomplete=none after alice- bound completion even once alice has posted", async () => {
     const root = makeTemp("1310-status");
     const proj = join(root, "proj");
