@@ -4,6 +4,7 @@ FROM ubuntu:24.04
 
 ARG AGY_VERSION=1.6.4
 ARG AGY_SHA256=043f28fec0cb2dcf11e48e3789bef1c3588ed820a852bb0f02ddcd666132c9b9
+ARG AGY_TARBALL_SHA256=67034c90fbd89a50bf474a1031c2aef8a4af9233ee9bab085a103636cd417ff0
 
 ENV DEBIAN_FRONTEND=noninteractive
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
@@ -23,8 +24,9 @@ RUN apt-get update \
         tar \
     && rm -rf /var/lib/apt/lists/*
 
-# Tarball digest for the default pinned AGY_VERSION=1.6.4 release asset.
-ADD --checksum=sha256:67034c90fbd89a50bf474a1031c2aef8a4af9233ee9bab085a103636cd417ff0 \
+# Tarball digest for the pinned release asset; override together with
+# AGY_VERSION and AGY_SHA256 when building a different release.
+ADD --checksum=sha256:${AGY_TARBALL_SHA256} \
     "https://github.com/google-antigravity/antigravity-cli/releases/download/${AGY_VERSION}/agy_cli_linux_x64.tar.gz" \
     /tmp/agy.tar.gz
 

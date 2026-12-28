@@ -15,6 +15,7 @@ def resolve_within(path: str, base_dir: str, label: str = "path") -> str:
     """
     resolved = os.path.realpath(path)
     base_dir = os.path.realpath(base_dir)
-    if resolved != base_dir and not resolved.startswith(base_dir + os.sep):
+    prefix = os.sep if base_dir == os.sep else base_dir + os.sep
+    if resolved != base_dir and not resolved.startswith(prefix):
         raise ValueError(f"{label} {path!r} is outside allowed directory")
     return resolved

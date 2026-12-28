@@ -2557,7 +2557,7 @@ print(json.dumps(results))
   test("compose passes AGY_VERSION/AGY_SHA256 build args and ships a no-build override", () => {
     const compose = readFileSync(COMPOSE_YAML, "utf8");
     expect(compose).toMatch(
-      /build:\s*\n\s+context:\s*\.\s*\n\s+dockerfile:\s*Dockerfile\s*\n\s+args:\s*\n\s+AGY_VERSION:\s*\$\{AGY_VERSION:-1\.6\.4\}\s*\n\s+AGY_SHA256:\s*\$\{AGY_SHA256:-043f28fec0cb2dcf11e48e3789bef1c3588ed820a852bb0f02ddcd666132c9b9\}/,
+      /build:\s*\n\s+context:\s*\.\s*\n\s+dockerfile:\s*Dockerfile\s*\n\s+args:\s*\n\s+AGY_VERSION:\s*\$\{AGY_VERSION:-1\.6\.4\}\s*\n\s+AGY_SHA256:\s*\$\{AGY_SHA256:-043f28fec0cb2dcf11e48e3789bef1c3588ed820a852bb0f02ddcd666132c9b9\}\s*\n\s+AGY_TARBALL_SHA256:\s*\$\{AGY_TARBALL_SHA256:-67034c90fbd89a50bf474a1031c2aef8a4af9233ee9bab085a103636cd417ff0\}/,
     );
     const nobuild = readFileSync(NOBUILD_YAML, "utf8");
     expect(nobuild).toContain("sandbox:");
@@ -2579,7 +2579,7 @@ print(json.dumps(results))
         "#!/usr/bin/env bash",
         "set -euo pipefail",
         'printf \'CALL %s\\n\' "$*" >> "$FAKE_DOCKER_LOG"',
-        'printf \'ENV AGY_VERSION=%s AGY_SHA256=%s\\n\' "${AGY_VERSION-}" "${AGY_SHA256-}" >> "$FAKE_DOCKER_LOG"',
+        'printf \'ENV AGY_VERSION=%s AGY_SHA256=%s TARBALL=%s\\n\' "${AGY_VERSION-}" "${AGY_SHA256-}" "${AGY_TARBALL_SHA256-}" >> "$FAKE_DOCKER_LOG"',
         "exit 0",
         "",
       ].join("\n"),
@@ -2592,6 +2592,7 @@ print(json.dumps(results))
       FAKE_DOCKER_LOG: logPath,
       AGY_VERSION: "1.6.5",
       AGY_SHA256: "deadbeef",
+      AGY_TARBALL_SHA256: "cafebabe",
     };
     delete env.AGY_SANDBOX_MAGPIE_KEY;
     const res = spawnSync(
@@ -2623,12 +2624,13 @@ print(json.dumps(results))
     expect(call).toContain("--pull never");
     expect(call).not.toContain(" build ");
     expect(call.trim().endsWith("sandbox")).toBe(true);
-    expect(envLine).toBe("ENV AGY_VERSION=1.6.5 AGY_SHA256=deadbeef");
+    expect(envLine).toBe("ENV AGY_VERSION=1.6.5 AGY_SHA256=deadbeef TARBALL=cafebabe");
 
     writeFileSync(logPath, "");
     const envDefault: NodeJS.ProcessEnv = { ...env };
     delete envDefault.AGY_VERSION;
     delete envDefault.AGY_SHA256;
+    delete envDefault.AGY_TARBALL_SHA256;
     const resDefault = spawnSync(
       "bash",
       [
@@ -2652,7 +2654,7 @@ print(json.dumps(results))
         .split("\n")
         .find((line) => line.startsWith("ENV ")) ?? "";
     expect(defaultEnvLine).toBe(
-      "ENV AGY_VERSION=1.6.4 AGY_SHA256=043f28fec0cb2dcf11e48e3789bef1c3588ed820a852bb0f02ddcd666132c9b9",
+      "ENV AGY_VERSION=1.6.4 AGY_SHA256=043f28fec0cb2dcf11e48e3789bef1c3588ed820a852bb0f02ddcd666132c9b9 TARBALL=67034c90fbd89a50bf474a1031c2aef8a4af9233ee9bab085a103636cd417ff0",
     );
   });
 
@@ -2952,12 +2954,18 @@ with tempfile.TemporaryDirectory() as td:
             results[name] = "accepted"
         except ValueError as exc:
             results[name] = "ValueError: " + str(exc)
+    try:
+        mock_gateway.load_scenario(good, "/")
+        results["root"] = "accepted"
+    except ValueError as exc:
+        results["root"] = "ValueError: " + str(exc)
     print(json.dumps(results))
 `;
     const res = runPython(py);
     expect(res.status, res.stderr).toBe(0);
     const data = JSON.parse(res.stdout) as Record<string, string>;
     expect(data.inside).toBe("accepted");
+    expect(data.root).toBe("accepted");
     for (const name of ["outside", "symlink", "dotdot"]) {
       expect(data[name], name).toMatch(/^ValueError: scenario path .* outside allowed directory/);
     }
@@ -2990,12 +2998,18 @@ with tempfile.TemporaryDirectory() as td:
             results[name] = "accepted"
         except ValueError as exc:
             results[name] = "ValueError: " + str(exc)
+    try:
+        alias_proxy.ProxyState("http://127.0.0.1:1", {}, "k", inner, log_root="/")
+        results["root"] = "accepted"
+    except ValueError as exc:
+        results["root"] = "ValueError: " + str(exc)
     print(json.dumps(results))
 `;
     const res = runPython(py);
     expect(res.status, res.stderr).toBe(0);
     const data = JSON.parse(res.stdout) as Record<string, string>;
     expect(data.inside).toBe("accepted");
+    expect(data.root).toBe("accepted");
     for (const name of ["outside", "symlink", "dotdot"]) {
       expect(data[name], name).toMatch(/^ValueError: log path .* outside allowed directory/);
     }
