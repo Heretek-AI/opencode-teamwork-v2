@@ -15,6 +15,18 @@ All notable changes documented here (Keep a Changelog, Semver).
   `modelProvider: "gemini"` was verified to send `/teamwork` literally
   instead of expanding it. See `contrib/agy-sandbox/README.md` and
   `docs/NOTES.md`.
+- **Audit remediation cycle 2026-12-27-r3 + re (Epic #1282 / Audit Epics
+  #1095 + #1273)**: all 164/164 Wave-2 verified findings fixed (P0/P1
+  vacuous; P2 42/42, P3 122/122): core store/git containment, publish,
+  lock, workspace and legacy-tolerance hardening; plugin tool/workflow/
+  authz/shell-guard/config/session-ID fixes; CLI parsing/doctor/status/
+  tiers/board fixes; trace redaction/attribution/snapshot/flag fixes;
+  agy-sandbox dump/gateway/proxy/validation/redaction fixes; lint gate
+  hardenings and Bun-only package scripts; sandbox/trace test pins and
+  fixture-leak fixes; GT/TIER3/agents doc sync; host `~/.gemini` brain/
+  conversation-store permission repair (#1178, #1271). Independent
+  verification, sabotage spot-check and final gate recorded in
+  `docs/NOTES.md`.
 - **Audit remediation cycle 2026-12-27-r2 (Epic #1093 / Audit Epic #941)**:
   all 134/134 Wave-2 verified findings fixed in strict severity waves
   (P0 vacuous, P1 4, P2 30, P3 100): git configured-hook and empty-filter

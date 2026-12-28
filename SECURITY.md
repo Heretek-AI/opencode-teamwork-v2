@@ -69,6 +69,19 @@ paths). The 2026-12-27-r2 verification found and repaired world-readable
 config/backup modes on the audited host (all credential-bearing config
 files `0600`, dirs `0700`); rotate any exposed credentials as usual.
 
+The 2026-12-27-r3 audit extended that hygiene scope to the rest of
+`~/.gemini/antigravity-cli/`: 22 world-readable `brain/**/.system_generated/`
+log/task/step/message files held GitHub-token-shaped values, and 9
+world-readable conversation SQLite stores (`conversation_summaries.db` plus
+8 `conversations/*.db`) held credential-shaped values, with two
+`settings.json.rea.backup*` files also world-readable. Keep the whole
+`~/.gemini/antigravity-cli/` tree owner-only (`0700` dirs, `0600` files) and
+audit without printing values. On the audited host those dirs/files were
+repaired to `0700`/`0600` (post-repair audit: zero world/group-readable
+credential-bearing brain files or conversation DBs); mode repair does not
+invalidate tokens already copied elsewhere, so rotate any exposed
+credentials as usual.
+
 ## Non-goals
 
 Containment does not defend against a same-UID local writer able to swap

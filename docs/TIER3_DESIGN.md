@@ -370,7 +370,7 @@ v2 per §Q4d (signature unchanged; v1 dual-read on listing).
 ### 3.3 (3C) Park/wake + session binding in the plugin
 
 - `board_wait` becomes **blocking** (replaces the 2A non-blocking interim):
-  input adds `timeoutMs?: integer` (default 25000, clamp [0, 55000]).
+  input adds `timeoutMs?: integer` (default 25000, integer [0, 55000]; out-of-range rejected).
   Execute: first-touch bind (§Q3) → loop every 250ms:
   `messagesFor(member, runDir, sinceSeq, …, registryWakeOptions)` non-empty
   → update receipts (`lastReadSeq`, `parkedSinceSeq`) → return
