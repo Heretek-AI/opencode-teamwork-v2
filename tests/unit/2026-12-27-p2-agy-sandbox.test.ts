@@ -530,15 +530,17 @@ describe("dump.sh (#928, #923)", () => {
 
   test("leaves no truncated archive, sha256, temp file, or orphaned meta.json on tar failure", () => {
     const scratch = makeTempDir("agy-dump-fail-");
-    const unreadable = join(scratch, "run2", "home", "unreadable");
     try {
       const runDir = join(scratch, "run2");
       const tracesDir = join(scratch, "traces");
       mkdirSync(join(runDir, "home"), { recursive: true });
-      writeFileSync(unreadable, "secret");
-      chmodSync(unreadable, 0o000);
+      writeFileSync(join(runDir, "home", "unreadable"), "secret");
 
       const failOut = join(tracesDir, "probe", "fail.tar.gz");
+      // #1225: a chmod-000 input is still readable by root/CAP_DAC_OVERRIDE
+      // (e.g. container/CI runners), so it cannot force tar to fail. An
+      // invalid GNU tar option fails on every uid before any archive is
+      // written, exercising the same dump.sh failure-cleanup path.
       const res = spawnSync(
         "bash",
         [
@@ -552,18 +554,21 @@ describe("dump.sh (#928, #923)", () => {
           "--output",
           failOut,
         ],
-        { encoding: "utf8" },
+        {
+          encoding: "utf8",
+          env: { ...process.env, TAR_OPTIONS: "--tw-force-tar-failure" },
+        },
       );
 
       expect(res.status).not.toBe(0);
+      expect(res.stderr).toContain("tar");
       expect(existsSync(failOut)).toBe(false);
       expect(existsSync(`${failOut}.sha256`)).toBe(false);
       expect(existsSync(join(runDir, "interactive-dump.meta.json"))).toBe(false);
-      expect(readdirSync(join(tracesDir, "probe")).filter((n) => n.includes(".tmp."))).toEqual([]);
+      const leftovers = readdirSync(join(tracesDir, "probe"));
+      expect(leftovers.filter((n) => n.includes(".tmp."))).toEqual([]);
+      expect(leftovers.filter((n) => n.includes(".meta."))).toEqual([]);
     } finally {
-      if (existsSync(unreadable)) {
-        chmodSync(unreadable, 0o644);
-      }
       rmSync(scratch, { recursive: true, force: true });
     }
   });
