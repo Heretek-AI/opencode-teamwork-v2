@@ -48,9 +48,10 @@ What it does:
 
 1. Builds the image (Ubuntu 24.04 + pinned agy 1.6.4, sha256
    `043f28fec0cb2dcf11e48e3789bef1c3588ed820a852bb0f02ddcd666132c9b9`,
-   verified during build). `AGY_VERSION` and `AGY_SHA256` are passed as
-   Compose/Docker build args (and drive the `agy-sandbox:<version>` tag);
-   override both together so the tag and verified binary stay in sync.
+   verified during build). `AGY_VERSION`, `AGY_SHA256` and
+   `AGY_TARBALL_SHA256` are passed as Compose/Docker build args (and drive
+   the `agy-sandbox:<version>` tag); override all three together so the
+   tag, archive checksum and verified binary stay in sync.
 2. Starts `mock_gateway.py` on `127.0.0.1:8787` with
    `scenarios/teamwork-smoke.json` (no external network;
    Compose service uses `network_mode: none`).

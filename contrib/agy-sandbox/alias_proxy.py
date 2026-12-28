@@ -33,6 +33,10 @@ from redaction import (
     redact_log_line,
     redact_path_query,
 )
+from sandbox_paths import resolve_within
+
+LOG_ROOT_ENV = "AGY_SANDBOX_LOG_ROOT"
+DEFAULT_LOG_ROOT = "/workspace/.agy-sandbox"
 
 MODEL_PATH = re.compile(
     r"^(?P<prefix>/v1beta/models/)(?P<model>[^:/?#]+)(?P<rest>(?::[^/?#]+)?(?:[/?#].*)?)$"
@@ -63,13 +67,34 @@ SKIP_FORWARD_HEADERS = REDACTED_HEADERS | {
 MAX_CHUNKED_BODY_BYTES = 64 * 1024 * 1024
 
 
+def sanitize_upstream_path(path: str) -> str:
+    """Validate and percent-encode the client-derived upstream request path."""
+    parsed = urllib.parse.urlsplit(path)
+    if not parsed.path.startswith("/"):
+        raise ValueError("upstream path must be absolute")
+    decoded_path = urllib.parse.unquote(parsed.path)
+    if any(segment in {".", ".."} for segment in decoded_path.split("/")):
+        raise ValueError("upstream path must not contain dot segments")
+    encoded_path = urllib.parse.quote(decoded_path, safe="/:@!$&'()*+,;=-._~")
+    if parsed.query:
+        return f"{encoded_path}?{parsed.query}"
+    return encoded_path
+
+
 class ProxyState:
     def __init__(
-        self, upstream: str, model_map: dict[str, str], upstream_key: str, log_path: str
+        self,
+        upstream: str,
+        model_map: dict[str, str],
+        upstream_key: str,
+        log_path: str,
+        log_root: str | None = None,
     ):
         parsed = urllib.parse.urlparse(upstream)
         if parsed.scheme not in {"http", "https"} or not parsed.hostname:
             raise ValueError(f"invalid upstream URL: {upstream}")
+        if log_root is not None:
+            log_path = resolve_within(log_path, log_root, "log path")
         self.scheme = parsed.scheme
         self.host = parsed.hostname
         self.port = parsed.port or (443 if parsed.scheme == "https" else 80)
@@ -187,7 +212,7 @@ class ProxyState:
                 raise ValueError("bad replace journal span")
             payload = rest[:length]
             original = rest[length:]
-        except (json.JSONDecodeError, ValueError):
+        except ValueError:
             self._discard_replace_journal()
             return
         try:
@@ -241,7 +266,7 @@ class ProxyState:
                     handle.write(original)
                     self._sync_handle(handle)
                 restored = True
-            except BaseException:
+            except OSError:
                 restored = False
             if restored:
                 self._discard_replace_journal()
@@ -276,7 +301,7 @@ class ProxyState:
             return self.seq
 
     def _append_entry_locked(self, entry: dict[str, Any]) -> None:
-        data = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
+        data = self._encode_entry(entry)
         try:
             start = os.path.getsize(self.log_path)
         except OSError:
@@ -288,45 +313,52 @@ class ProxyState:
             self.log_last_seq = seq
             self.log_last_span = (start, start + len(data))
 
+    @staticmethod
+    def _entry_seq(raw: bytes) -> Any:
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            return None
+        return parsed.get("seq") if isinstance(parsed, dict) else None
+
+    @staticmethod
+    def _encode_entry(entry: dict[str, Any]) -> bytes:
+        return (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
+
+    def _copy_rewritten_entries(
+        self,
+        out: Any,
+        updates: dict[int, dict[str, Any]],
+    ) -> None:
+        seen: set[int] = set()
+        try:
+            inp = open(self.log_path, "rb")
+        except FileNotFoundError:
+            inp = None
+        if inp is not None:
+            with inp:
+                for raw in inp:
+                    seq = self._entry_seq(raw)
+                    if (
+                        isinstance(seq, int)
+                        and not isinstance(seq, bool)
+                        and seq in updates
+                    ):
+                        raw = self._encode_entry(updates[seq])
+                        seen.add(seq)
+                    out.write(raw)
+        for seq, entry in updates.items():
+            if seq not in seen:
+                out.write(self._encode_entry(entry))
+
     def _rewrite_entries_locked(self, updates: dict[int, dict[str, Any]]) -> None:
         directory = os.path.dirname(os.path.abspath(self.log_path)) or "."
         fd, tmp_path = tempfile.mkstemp(
             prefix=f".{os.path.basename(self.log_path)}.tmp.", dir=directory
         )
-        seen: set[int] = set()
         try:
             with os.fdopen(fd, "wb") as out:
-                try:
-                    inp = open(self.log_path, "rb")
-                except FileNotFoundError:
-                    inp = None
-                if inp is not None:
-                    with inp:
-                        for raw in inp:
-                            seq: Any = None
-                            try:
-                                parsed = json.loads(raw.decode("utf-8"))
-                                if isinstance(parsed, dict):
-                                    seq = parsed.get("seq")
-                            except (UnicodeDecodeError, json.JSONDecodeError):
-                                pass
-                            if (
-                                isinstance(seq, int)
-                                and not isinstance(seq, bool)
-                                and seq in updates
-                            ):
-                                raw = (
-                                    json.dumps(updates[seq], ensure_ascii=False) + "\n"
-                                ).encode("utf-8")
-                                seen.add(seq)
-                            out.write(raw)
-                for seq, entry in updates.items():
-                    if seq not in seen:
-                        out.write(
-                            (json.dumps(entry, ensure_ascii=False) + "\n").encode(
-                                "utf-8"
-                            )
-                        )
+                self._copy_rewritten_entries(out, updates)
             os.replace(tmp_path, self.log_path)
         except BaseException:
             try:
@@ -410,33 +442,40 @@ class ProxyHandler(BaseHTTPRequestHandler):
     def state(self) -> ProxyState:
         return self.server.state  # type: ignore[attr-defined]
 
+    @staticmethod
+    def _parse_chunk_size(size_line: bytes) -> int:
+        if not size_line:
+            raise ValueError("truncated chunked request body")
+        if not size_line.endswith(b"\n"):
+            raise ValueError("chunk size line too long")
+        size_token = size_line.strip().split(b";", 1)[0].strip()
+        if not size_token:
+            raise ValueError("empty chunk size")
+        try:
+            size = int(size_token, 16)
+        except ValueError as error:
+            raise ValueError(f"invalid chunk size: {size_token!r}") from error
+        if size < 0:
+            raise ValueError("negative chunk size")
+        return size
+
+    def _read_chunk_trailers(self) -> None:
+        while True:
+            trailer = self.rfile.readline(8192)
+            if trailer == b"":
+                raise ValueError("truncated chunked request trailer")
+            if not trailer.endswith(b"\n"):
+                raise ValueError("chunked request trailer line too long")
+            if trailer in {b"\r\n", b"\n"}:
+                return
+
     def _read_chunked_body(self) -> bytes:
         chunks: list[bytes] = []
         total = 0
         while True:
-            size_line = self.rfile.readline(8192)
-            if not size_line:
-                raise ValueError("truncated chunked request body")
-            if not size_line.endswith(b"\n"):
-                raise ValueError("chunk size line too long")
-            size_token = size_line.strip().split(b";", 1)[0].strip()
-            if not size_token:
-                raise ValueError("empty chunk size")
-            try:
-                size = int(size_token, 16)
-            except ValueError as error:
-                raise ValueError(f"invalid chunk size: {size_token!r}") from error
-            if size < 0:
-                raise ValueError("negative chunk size")
+            size = self._parse_chunk_size(self.rfile.readline(8192))
             if size == 0:
-                while True:
-                    trailer = self.rfile.readline(8192)
-                    if trailer == b"":
-                        raise ValueError("truncated chunked request trailer")
-                    if not trailer.endswith(b"\n"):
-                        raise ValueError("chunked request trailer line too long")
-                    if trailer in {b"\r\n", b"\n"}:
-                        break
+                self._read_chunk_trailers()
                 break
             total += size
             if total > MAX_CHUNKED_BODY_BYTES:
@@ -445,8 +484,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             if len(chunk) != size:
                 raise ValueError("truncated chunk data")
             chunks.append(chunk)
-            delimiter = self.rfile.read(2)
-            if delimiter != b"\r\n":
+            if self.rfile.read(2) != b"\r\n":
                 raise ValueError("missing CRLF after chunk data")
         return b"".join(chunks)
 
@@ -523,15 +561,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             return
         self.forward("POST", body)
 
-    def forward(self, method: str, body: bytes) -> None:
-        mapped_path, original_model, mapped_model = self.mapped_path()
-        seq = self.state.next_seq()
-        parsed_body: Any = None
-        if body:
-            try:
-                parsed_body = json.loads(body.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                parsed_body = {"_raw": body.decode("utf-8", "replace")}
+    def _upstream_headers(self) -> dict[str, str]:
         headers: dict[str, str] = {}
         for key, value in self.headers.items():
             if key.lower() in SKIP_FORWARD_HEADERS:
@@ -540,7 +570,86 @@ class ProxyHandler(BaseHTTPRequestHandler):
         if self.state.upstream_key:
             headers["Authorization"] = f"Bearer {self.state.upstream_key}"
         headers["Accept-Encoding"] = "identity"
-        upstream_path = self.state.base_path + mapped_path
+        return headers
+
+    @staticmethod
+    def _parsed_body(body: bytes) -> Any:
+        if not body:
+            return None
+        try:
+            return json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return {"_raw": body.decode("utf-8", "replace")}
+
+    def _open_upstream(self) -> http.client.HTTPConnection:
+        if self.state.scheme == "https":
+            return http.client.HTTPSConnection(
+                self.state.host, self.state.port, timeout=600
+            )
+        return http.client.HTTPConnection(self.state.host, self.state.port, timeout=600)
+
+    def _copy_upstream_headers(self, response: http.client.HTTPResponse) -> None:
+        for key, value in response.getheaders():
+            if key.lower() in {"transfer-encoding", "content-length", "connection"}:
+                continue
+            self.send_header(key, value)
+
+    def _relay_stream(self, response: http.client.HTTPResponse) -> None:
+        self.send_response(response.status)
+        self._copy_upstream_headers(response)
+        self.send_header("Connection", "close")
+        self.close_connection = True
+        self.end_headers()
+        self.wfile.flush()
+        while True:
+            # read1 returns whatever upstream bytes are available now
+            # instead of blocking until a full read buffer accumulates.
+            chunk = response.read1(65536)
+            if not chunk:
+                return
+            self.wfile.write(chunk)
+            self.wfile.flush()
+
+    def _send_body(self, response: http.client.HTTPResponse, data: bytes) -> None:
+        self.send_response(response.status)
+        self._copy_upstream_headers(response)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Connection", "close")
+        self.close_connection = True
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _handle_forward_error(
+        self, log_entry: dict[str, Any], error: Exception, headers_sent: bool
+    ) -> None:
+        self.state.update_pending_log(log_entry, error=str(error))
+        if headers_sent:
+            self.close_connection = True
+            return
+        try:
+            self.send_json(
+                {
+                    "error": {
+                        "code": 502,
+                        "message": f"alias proxy upstream error: {error}",
+                    }
+                },
+                502,
+            )
+        except OSError:
+            pass
+
+    def forward(self, method: str, body: bytes) -> None:
+        mapped_path, original_model, mapped_model = self.mapped_path()
+        try:
+            upstream_path = self.state.base_path + sanitize_upstream_path(mapped_path)
+        except ValueError as error:
+            self.send_json(
+                {"error": {"code": 400, "message": f"invalid upstream path: {error}"}},
+                400,
+            )
+            return
+        seq = self.state.next_seq()
         log_entry: dict[str, Any] = {
             "ts": time.time(),
             "seq": seq,
@@ -550,79 +659,32 @@ class ProxyHandler(BaseHTTPRequestHandler):
             "original_model": original_model,
             "mapped_model": mapped_model,
             "headers": self.redacted_headers(),
-            "body": parsed_body,
+            "body": self._parsed_body(body),
         }
         self.state.register_pending_log(log_entry)
         conn: http.client.HTTPConnection | None = None
         headers_sent = False
         try:
-            if self.state.scheme == "https":
-                conn = http.client.HTTPSConnection(
-                    self.state.host, self.state.port, timeout=600
-                )
-            else:
-                conn = http.client.HTTPConnection(
-                    self.state.host, self.state.port, timeout=600
-                )
+            conn = self._open_upstream()
             conn.request(
-                method, upstream_path, body=body if body else None, headers=headers
+                method,
+                upstream_path,
+                body=body if body else None,
+                headers=self._upstream_headers(),
             )
             response = conn.getresponse()
-            status = response.status
+            self.state.update_pending_log(log_entry, upstream_status=response.status)
             content_type = response.getheader("Content-Type") or ""
             media_type = content_type.split(";", 1)[0].strip().lower()
-            self.state.update_pending_log(log_entry, upstream_status=status)
             if media_type == "text/event-stream":
                 headers_sent = True
-                self.send_response(status)
-                for key, value in response.getheaders():
-                    lower = key.lower()
-                    if lower in {"transfer-encoding", "content-length", "connection"}:
-                        continue
-                    self.send_header(key, value)
-                self.send_header("Connection", "close")
-                self.close_connection = True
-                self.end_headers()
-                self.wfile.flush()
-                while True:
-                    # read1 returns whatever upstream bytes are available now
-                    # instead of blocking until a full read buffer accumulates.
-                    chunk = response.read1(65536)
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
-                    self.wfile.flush()
+                self._relay_stream(response)
             else:
                 data = response.read()
                 headers_sent = True
-                self.send_response(status)
-                for key, value in response.getheaders():
-                    lower = key.lower()
-                    if lower in {"transfer-encoding", "content-length", "connection"}:
-                        continue
-                    self.send_header(key, value)
-                self.send_header("Content-Length", str(len(data)))
-                self.send_header("Connection", "close")
-                self.close_connection = True
-                self.end_headers()
-                self.wfile.write(data)
+                self._send_body(response, data)
         except Exception as error:  # noqa: BLE001 - request failure must surface as 502 before headers
-            self.state.update_pending_log(log_entry, error=str(error))
-            if not headers_sent:
-                try:
-                    self.send_json(
-                        {
-                            "error": {
-                                "code": 502,
-                                "message": f"alias proxy upstream error: {error}",
-                            }
-                        },
-                        502,
-                    )
-                except OSError:
-                    pass
-            else:
-                self.close_connection = True
+            self._handle_forward_error(log_entry, error, headers_sent)
         finally:
             if conn is not None:
                 conn.close()
@@ -691,7 +753,14 @@ def main(argv: list[str] | None = None) -> int:
     upstream_key = ""
     if args.upstream_key_stdin:
         upstream_key = sys.stdin.readline().rstrip("\r\n")
-    state = ProxyState(args.upstream, parse_map(args.map), upstream_key, args.log)
+    log_root = os.environ.get(LOG_ROOT_ENV, DEFAULT_LOG_ROOT)
+    state = ProxyState(
+        args.upstream,
+        parse_map(args.map),
+        upstream_key,
+        args.log,
+        log_root=log_root,
+    )
     server = ProxyServer((args.listen_host, args.port), ProxyHandler, state)
     actual_port = server.server_address[1]
     print(f"PROXY_LISTENING {actual_port}", flush=True)
