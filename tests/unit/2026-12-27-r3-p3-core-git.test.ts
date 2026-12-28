@@ -421,6 +421,8 @@ describe("#1257 branch land guard counts nested linked-worktree HEAD commits", (
     addWorker(rec.runDir, opts, "alice", "branch");
     const ws = createMemberWorkspace(rec.runDir, project, "alice", "branch", opts);
     const wsDir = ws.path as string;
+    git(wsDir, ["config", "user.email", "t@example.com"]);
+    git(wsDir, ["config", "user.name", "Tester"]);
     const inner = join(wsDir, ".git", "hidden");
     git(wsDir, ["worktree", "add", "--detach", ".git/hidden", "HEAD"]);
     writeFileSync(join(inner, "hidden.txt"), "sole-copy hidden worktree commit\n");
