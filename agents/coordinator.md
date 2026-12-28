@@ -147,11 +147,12 @@ value (finish gate: empty/non-JSON/invalid fails with `WorkflowError`).
 failure interrupts siblings); `pipeline` is sequential. `budget` limits
 {max_tokens?, max_agents?, max_seconds?|timeout?} breach with
 `BudgetExceeded` (tokens = input+output+reasoning, cache excluded). No
-try/catch in specs: step failure fails the workflow. Failures return
+try/catch: step failure fails the workflow. Failures return
 `{status:"failed", error}` JSON — read `status`. Poll
 `teamwork_workflow_status` — required `workflowId`, optional `cancel:true`
-(coordinator-only; cancels runaways) — for background runs; records are
-process-local. Wrap fan-outs in `budget` steps — else unbounded bills.
+(coordinator or workflow-owning session; cancels runaways) — for background
+runs; records are process-local. Wrap fan-outs in `budget` steps — else
+unbounded bills.
 
 **Workflow vs swarm:** use `teamwork_workflow_run` for a bounded one-call
 job (finish gate + `budget`); use `teamwork_swarm_add` for long-lived board
@@ -161,7 +162,7 @@ members (briefs, receipts, wake/kill, channels).
 
 1. Create the run: `teamwork_run_create` with the goal (optional `goal`).
    Write the plan with `teamwork_plan_write` (required `runId`, `plan`).
-   `plan.json` must carry every validator-required field, cut by outcome (§8):
+   `plan.json` must carry every validator-required field (§8):
    closed shapes — unknown top-level, `goal`, or thread keys are rejected:
    top-level `goal`, `tasks`, `threads` (1–6 entries); `goal{title,line}`
    with `title` a non-empty string of 4–8 words and `line` a non-empty
@@ -184,15 +185,15 @@ members (briefs, receipts, wake/kill, channels).
    extends it with a dash** (`parser-1` alongside `parser-1-2` is forbidden):
    the wake filter treats `@parser-1` as a prefix of `parser-1-2`, waking the
    sibling on a brief not assigned to it while `status` (exact-name only)
-   never tracks it. The brief is BOTH the worker session's spawn prompt AND
+   never tracks it. The brief is BOTH the spawn prompt AND
    this posted `@name <brief>`: the worker's first blocking
    `teamwork_board_wait` from `#seq` − 1 returns the brief post as its wake.
    Via `teamwork_swarm_add` the tool posts `@name <brief>` then prompts the
    session with a `[teamwork brief]` block (`runId:` / `memberName:` /
    `briefSeq:`; `briefSeq:` is the post's exact `#seq`, also returned as
-   `createdSeq`) — do not post first or predict `#seq`. Manual path only (a
-   session you spawn yourself): post first, then carry that `#seq` in the
-   spawn prompt — an unposted brief has no wake; a post-only brief sits until
+   `createdSeq`) — do not post first or predict `#seq`. Manual path only
+   (self-spawned session): post first, then carry that `#seq` in the spawn
+   prompt — an unposted brief has no wake; a post-only brief sits until
    spawn. The brief must carry: `runId`, owner scope, must-not-touch
    files/areas, context, done-test, **and the evidence artifact the worker
    must land and cite** (read-only tasks too — e.g. an `evidence.md`
@@ -201,8 +202,7 @@ members (briefs, receipts, wake/kill, channels).
    workers cannot spawn subagents (frontmatter deny + plugin spawn hook)
    and have no peer-messaging tool; board is their only channel. Plugin/MCP
    surfaces follow host/project config: `swarm_add` passes only
-   agent/location/model and does not strip plugins/MCP — never treat a
-   worker session as plugin/MCP-free.
+   agent/location/model and does not strip plugins/MCP.
 5. Wait with `teamwork_board_wait`: it BLOCKS (up to `timeoutMs`) until a
    waking post lands, the member is killed, the host aborts, or the
    deadline passes, returning `{outcome, messages, headSeq}`
@@ -252,7 +252,7 @@ members (briefs, receipts, wake/kill, channels).
    session. Only when the bound session is gone (member unbound or killed)
    spawn a replacement under a fresh name — preferably fresh
    `teamwork_swarm_add` (brief post + `[teamwork brief]` prompt, step 3).
-   Manual path only (a session you spawn yourself): post the new brief
+   Manual path only (self-spawned session): post the new brief
    (`@name …`), then spawn a fresh worker session told to await its own
    brief first — its first blocking wait from that brief's `#seq` − 1
    returns a wake (not 0: earlier briefs would arrive too; the **newest

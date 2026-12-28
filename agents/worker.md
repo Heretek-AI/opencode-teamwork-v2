@@ -93,7 +93,7 @@ shard base shorter than your name, e.g. `@parser` for `parser-1`),
 `narrator-N`/`monitor-N` shards — are all-channel, `verifier` is not; `main`
 is implicit; never your own posts). Precision matters twice: (1) a brief
 to your exact name may wake a sibling whose name extends yours (forbidden
-naming — treat a brief not naming you exactly as not yours and say so);
+naming — treat a brief not naming you exactly as not yours);
 (2) a prefix-addressed post is a group wake, not your brief, unless it also
 names you exactly. `@name` is a doorbell, not a CC: a post to another
 member is not yours — do not scale to it. Park with `teamwork_board_wait`

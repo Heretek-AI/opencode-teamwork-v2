@@ -24,12 +24,17 @@ Phase 0 live check (2026-12-26, agy 1.6.4, isolated `$HOME`, local mock):
 The sandbox defaults to the recognised builtin id `gemini-4-neon` as the
 agy-side model id, so the full builtin profile applies (65,536 max output
 tokens, thinking enabled with `thinkingLevel: "HIGH"`). A custom `--model ID`
-sets `AGY_LLM_GATEWAY_MODELS` inline; on pinned agy 1.6.4 that path sends
-`maxOutputTokens: 65535` with `thinkingConfig {includeThoughts: true,
-thinkingBudget: 4096}` and no `not a recognized model family` / 4096-cap
-warning — not the 4096-token cap + no-thinking fallback documented for an
-unrecognized/unlisted custom id. A tiny alias proxy maps the agy-side id to
-the actual backend.
+sets `AGY_LLM_GATEWAY_MODELS` inline; on pinned agy 1.6.4 a recognized-family
+custom id (e.g. `gemini-custom-probe`) sends `maxOutputTokens: 65535` with
+`thinkingConfig {includeThoughts: true, thinkingBudget: 4096}` and no
+`not a recognized model family` / 4096-cap warning. An inline-listed custom id
+outside a recognized family (e.g. `acme-custom`) still gets the documented
+4096-token cap + no-thinking fallback (`includeThoughts: false`,
+`thinkingBudget: 0`) and logs the family-cap warning (`Resolving models from
+Tier 1 (Inline models.list)`; `"acme-custom" is not a recognized model
+family`). The 65,535 profile is thus limited to recognized-family custom ids,
+not every inline custom id. A tiny alias proxy maps the agy-side id to the
+actual backend.
 
 ## Quick start (offline deterministic mock)
 
