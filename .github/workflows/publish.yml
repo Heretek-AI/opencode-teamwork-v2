@@ -1,0 +1,371 @@
+name: Publish Package
+
+# Publishes to npm using Trusted Publishing (OIDC) — no NPM_TOKEN secret.
+#
+# One-time setup on npmjs.com (after the package exists):
+#   Package → Settings → Trusted publishing → GitHub Actions
+#     Organization or user : Heretek-AI
+#     Repository           : opencode-teamwork-v2
+#     Workflow filename    : publish.yml
+#     Allowed actions      : npm publish   (npm stage publish is always allowed)
+#   Then Package → Settings → Publishing access:
+#     "Require two-factor authentication and disallow tokens"
+#
+# Release flow:
+#   bump "version" in package.json, add the CHANGELOG entry, commit,
+#   tag vX.Y.Z, push the tag -> this workflow verifies and publishes.
+#
+# PRIVILEGE BOUNDARY
+# ------------------
+# `verify` runs the test suite and builds the release tarball with
+# `contents: read` only: no OIDC token, no registry credential, so a
+# test-writable script cannot mint a trusted-publishing token.
+#
+# `publish` is the only job with `id-token: write`. The workflow has no
+# `workflow_dispatch` trigger: only a pushed `v*` tag can start it. It
+# runs no lifecycle script from the checkout: it downloads the tarball
+# built by `verify`, verifies the sha256, the tarball's package.json and
+# its exact file set against the tagged commit, checks tag provenance
+# inline, and publishes that tarball. npm itself runs from a clean temp
+# cwd with an empty temporary NPM_CONFIG_USERCONFIG and an explicit
+# --registry, so a repository .npmrc/.yarnrc cannot redirect the registry,
+# inject credentials or change the publish tag.
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Test and pack
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      artifact_name: ${{ steps.release.outputs.artifact_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # full history: the release-tag guard needs origin/main
+          fetch-tags: true
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+          no-cache: true # never cache in release builds
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+          package-manager-cache: false # never cache in release builds
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile --ignore-scripts
+
+      - name: Release consistency
+        run: |
+          set -euo pipefail
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "::error::worktree is not clean before release checks"
+            git status --porcelain
+            exit 1
+          fi
+          node scripts/check-release.mjs
+
+      - name: Typecheck, lint, unit tests, build
+        run: bun run check
+
+      # A release tag must be an ancestor of origin/main, so a tag on a
+      # detached or sibling commit cannot publish code that main does not
+      # contain. This unprivileged job may run the script check above; the
+      # privileged job repeats the check inline without executing a checkout
+      # script.
+      - name: Release tag provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --tags --force origin
+          git fetch --force origin "main:refs/remotes/origin/main"
+          tag="$GITHUB_REF_NAME"
+          if [[ ! "$tag" =~ ^v[0-9A-Za-z][0-9A-Za-z._-]{0,63}$ ]]; then
+            echo "::error::refusing to publish: invalid release tag name $tag"
+            exit 1
+          fi
+          tag_commit="$(git rev-parse "refs/tags/${tag}^{commit}")"
+          if ! git merge-base --is-ancestor "$tag_commit" "refs/remotes/origin/main"; then
+            echo "::error::refusing to publish: ${tag} (${tag_commit:0:12}) is not an ancestor of origin/main"
+            exit 1
+          fi
+          echo "tag ${tag} (${tag_commit:0:12}) is an ancestor of origin/main"
+
+      # Build the exact artifact the privileged job publishes from a clean
+      # checkout of the tag commit, so the tests above cannot alter the packed
+      # bytes. `bun run build` emits dist/ from the clean tree, and
+      # `--ignore-scripts` keeps `npm pack` from running repository lifecycle
+      # scripts a second time.
+      - name: Build the release tarball
+        id: release
+        env:
+          NPM_CONFIG_USERCONFIG: ${{ runner.temp }}/npm-pack-userconfig
+        run: |
+          set -euo pipefail
+          : > "$NPM_CONFIG_USERCONFIG"
+          clean="$RUNNER_TEMP/clean"
+          git worktree add --detach "$clean" "$GITHUB_SHA"
+          cd "$clean"
+          bun install --frozen-lockfile --ignore-scripts
+          bun run build
+          mkdir -p "$RUNNER_TEMP/release"
+          npm pack --ignore-scripts --json --pack-destination "$RUNNER_TEMP/release" > "$RUNNER_TEMP/pack-release.json"
+          node <<'NODE'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const crypto = require("node:crypto");
+          const fail = (message) => { console.error("release-pack: " + message); process.exit(1); };
+          const dir = path.join(process.env.RUNNER_TEMP, "release");
+          let meta;
+          try {
+            meta = JSON.parse(fs.readFileSync(path.join(process.env.RUNNER_TEMP, "pack-release.json"), "utf8"))[0];
+          } catch (error) {
+            fail("npm pack --json is unreadable (" + (error instanceof Error ? error.message : String(error)) + ")");
+          }
+          if (!meta || !/^[A-Za-z0-9._-]+\.tgz$/.test(String(meta.filename ?? ""))) fail("npm pack returned an unsafe tarball filename");
+          const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+          if (meta.name !== pkg.name || meta.version !== pkg.version) {
+            fail("packed " + meta.name + "@" + meta.version + " does not match package.json " + pkg.name + "@" + pkg.version);
+          }
+          const expected = ["AGENTS.md", "CHANGELOG.md", "LICENSE", "README.md", "SECURITY.md", "agents/coordinator.md", "agents/monitor.md", "agents/narrator.md", "agents/verifier.md", "agents/worker.md", "dist/cli/index.d.ts", "dist/cli/index.js", "dist/core/index.d.ts", "dist/core/index.js", "dist/plugin/index.d.ts", "dist/plugin/index.js", "docs/GROUND_TRUTH.md", "package.json", "src/cli/index.ts", "src/core/index.ts", "src/plugin/index.ts"].sort();
+          const packed = (Array.isArray(meta.files) ? meta.files.map((file) => file.path) : []).sort();
+          const missing = expected.filter((entry) => !packed.includes(entry));
+          const extra = packed.filter((entry) => !expected.includes(entry));
+          if (missing.length > 0 || extra.length > 0) {
+            fail("packed file set differs from the expected shipped files" + (missing.length > 0 ? "; missing: " + missing.join(", ") : "") + (extra.length > 0 ? "; unexpected: " + extra.join(", ") : ""));
+          }
+          const tarball = path.join(dir, meta.filename);
+          let bytes;
+          try {
+            bytes = fs.readFileSync(tarball);
+          } catch (error) {
+            fail("tarball is unreadable (" + (error instanceof Error ? error.message : String(error)) + ")");
+          }
+          const sha256 = crypto.createHash("sha256").update(bytes).digest("hex");
+          fs.writeFileSync(path.join(dir, "release.json"), JSON.stringify({
+            filename: meta.filename,
+            name: meta.name,
+            version: meta.version,
+            sha256,
+          }, null, 2) + "\n");
+          fs.writeFileSync(path.join(dir, "tarball.sha256"), sha256 + "  " + meta.filename + "\n");
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, "artifact_name=npm-release-" + process.env.GITHUB_RUN_ATTEMPT + "\n");
+          console.log("release tarball: " + meta.filename);
+          console.log("sha256:          " + sha256);
+          NODE
+          test -s "$RUNNER_TEMP/release/tarball.sha256"
+
+      - name: Upload the release tarball
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.release.outputs.artifact_name }}
+          path: ${{ runner.temp }}/release
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish verified tarball
+    needs: verify
+    # The workflow only runs on a pushed `v*` tag; this repeats the gate at the
+    # job level so a future trigger cannot reach the OIDC-token-bearing job.
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write # Required for OIDC trusted publishing
+    steps:
+      # Fresh checkout at the same commit. Nothing from the test job's writable
+      # workspace is reused; only its tarball artifact is consumed below.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      # No `registry-url`: it writes a runner-level `.npmrc` that would compete
+      # with the explicit temp user config below. Every npm command passes an
+      # explicit --registry instead.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+          package-manager-cache: false # never cache in release builds
+
+      # Node 24 bundles npm 11.x; verify it is >= 11.5.1 for OIDC trusted
+      # publishing, and check the Node floor (>= 22.14) npm documents.
+      - name: Ensure OIDC-capable npm
+        env:
+          NPM_CONFIG_USERCONFIG: ${{ runner.temp }}/npm-userconfig
+        run: |
+          : > "$NPM_CONFIG_USERCONFIG"
+          npm --version
+          node -e 'const [M,m,p]=require("node:child_process").execSync("npm --version").toString().trim().split(".").map(Number); if(M<11||(M===11&&(m<5||(m===5&&p<1)))){console.error("npm too old for OIDC trusted publishing:",[M,m,p].join("."));process.exit(1)}'
+
+      - name: Download the release tarball
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.verify.outputs.artifact_name }}
+          path: ${{ runner.temp }}/release
+
+      # Verify before the OIDC token can be used: the artifact hash must match
+      # its manifest, the identity and file set inside the tarball must match
+      # this checkout and the expected shipped files, and the manifest's
+      # publishConfig/repository fields must be exactly what the explicit
+      # publish flags assume.
+      - name: Verify the tarball against the tagged commit
+        id: verify
+        env:
+          NPM_CONFIG_USERCONFIG: ${{ runner.temp }}/npm-verify-userconfig
+        run: |
+          set -euo pipefail
+          : > "$NPM_CONFIG_USERCONFIG"
+          node <<'NODE'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const crypto = require("node:crypto");
+          const { execFileSync } = require("node:child_process");
+          const fail = (message) => { console.error("verify-release: " + message); process.exit(1); };
+          const dir = path.join(process.env.RUNNER_TEMP, "release");
+          let meta;
+          try {
+            meta = JSON.parse(fs.readFileSync(path.join(dir, "release.json"), "utf8"));
+          } catch (error) {
+            fail("release.json is unreadable (" + (error instanceof Error ? error.message : String(error)) + ")");
+          }
+          if (!/^[A-Za-z0-9._-]+\.tgz$/.test(String(meta.filename ?? ""))) fail("unsafe tarball filename");
+          const tarball = path.join(dir, meta.filename);
+          let bytes;
+          try {
+            bytes = fs.readFileSync(tarball);
+          } catch (error) {
+            fail("tarball is unreadable (" + (error instanceof Error ? error.message : String(error)) + ")");
+          }
+          const sha256 = crypto.createHash("sha256").update(bytes).digest("hex");
+          if (sha256 !== meta.sha256) fail("tarball sha256 does not match release.json");
+          let recorded;
+          try {
+            recorded = fs.readFileSync(path.join(dir, "tarball.sha256"), "utf8").trim().split(/\s+/)[0];
+          } catch (error) {
+            fail("tarball.sha256 is unreadable (" + (error instanceof Error ? error.message : String(error)) + ")");
+          }
+          if (recorded !== sha256) fail("tarball.sha256 does not match the downloaded tarball");
+          const pkg = JSON.parse(fs.readFileSync(path.join(process.env.GITHUB_WORKSPACE, "package.json"), "utf8"));
+          if (meta.name !== pkg.name || meta.version !== pkg.version) {
+            fail("artifact " + meta.name + "@" + meta.version + " does not match package.json " + pkg.name + "@" + pkg.version);
+          }
+          if (pkg.publishConfig === null || typeof pkg.publishConfig !== "object" || Array.isArray(pkg.publishConfig)) {
+            fail("package.json publishConfig is not an object");
+          }
+          const forbidden = Object.keys(pkg.publishConfig).filter((key) => key !== "access");
+          if (forbidden.length > 0) {
+            fail("refusing to publish: publishConfig has forbidden key(s) " + forbidden.join(", ") + "; only \"access\" is allowed");
+          }
+          if (pkg.publishConfig.access !== "public") fail("publishConfig.access must be \"public\"");
+          const expectedRepository = "git+https://github.com/" + process.env.GITHUB_REPOSITORY + ".git";
+          if (pkg.repository?.url !== expectedRepository) {
+            fail("package.json repository.url " + JSON.stringify(pkg.repository?.url) + " does not match " + expectedRepository);
+          }
+          let tarPkg;
+          try {
+            tarPkg = JSON.parse(execFileSync("tar", ["-xOzf", tarball, "package/package.json"], { encoding: "utf8" }));
+          } catch (error) {
+            fail("cannot read package/package.json from the tarball (" + (error instanceof Error ? error.message : String(error)) + ")");
+          }
+          if (tarPkg.name !== pkg.name || tarPkg.version !== pkg.version) {
+            fail("tarball package.json identity does not match the tagged checkout");
+          }
+          if (tarPkg.repository?.url !== expectedRepository) fail("tarball repository.url does not match the GitHub repository");
+          if (tarPkg.publishConfig?.access !== "public" || Object.keys(tarPkg.publishConfig ?? {}).some((key) => key !== "access")) {
+            fail("tarball publishConfig must allow only access: public");
+          }
+          const expectedFiles = ["AGENTS.md", "CHANGELOG.md", "LICENSE", "README.md", "SECURITY.md", "agents/coordinator.md", "agents/monitor.md", "agents/narrator.md", "agents/verifier.md", "agents/worker.md", "dist/cli/index.d.ts", "dist/cli/index.js", "dist/core/index.d.ts", "dist/core/index.js", "dist/plugin/index.d.ts", "dist/plugin/index.js", "docs/GROUND_TRUTH.md", "package.json", "src/cli/index.ts", "src/core/index.ts", "src/plugin/index.ts"].map((entry) => "package/" + entry).sort();
+          let tarFiles;
+          try {
+            tarFiles = execFileSync("tar", ["-tzf", tarball], { encoding: "utf8" }).split("\n").map((line) => line.trim()).filter((line) => line.length > 0 && !line.endsWith("/")).sort();
+          } catch (error) {
+            fail("cannot list the tarball (" + (error instanceof Error ? error.message : String(error)) + ")");
+          }
+          if (tarFiles.join("\n") !== expectedFiles.join("\n")) {
+            fail("tarball file set does not match the expected shipped files:\n" + tarFiles.join("\n"));
+          }
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, "tarball_path=" + tarball + "\n");
+          console.log("verified " + meta.filename + " (sha256 " + sha256 + ") against the tagged commit");
+          NODE
+
+      # Privileged-job guard, inline on purpose: the OIDC-bearing job must not
+      # execute scripts/check-release.mjs (or any other script) from the
+      # checkout, because the tag can point at a commit whose test-writable
+      # files were modified. The workflow definition itself is loaded from the
+      # tag ref, so CODEOWNERS on `.github/workflows/` and the tag ruleset are
+      # the outer guard; this check is defence in depth. Never rewrite a tag.
+      - name: Release tag provenance and version (inline)
+        id: tagcheck
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          if [[ ! "$tag" =~ ^v[0-9A-Za-z][0-9A-Za-z._-]{0,63}$ ]]; then
+            echo "::error::refusing to publish: invalid release tag name $tag"
+            exit 1
+          fi
+          node <<'NODE'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const pkg = JSON.parse(fs.readFileSync(path.join(process.env.GITHUB_WORKSPACE, "package.json"), "utf8"));
+          const expected = "v" + pkg.version;
+          const actual = process.env.GITHUB_REF_NAME;
+          if (actual !== expected) {
+            console.error("refusing to publish: tag " + actual + " does not match package.json " + expected);
+            process.exit(1);
+          }
+          const distTag = pkg.version.includes("-") ? "next" : "latest";
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, "dist_tag=" + distTag + "\n");
+          NODE
+          git fetch --tags --force origin
+          git fetch --force origin "main:refs/remotes/origin/main"
+          if ! git rev-parse --verify --quiet "refs/tags/${tag}^{commit}" > /dev/null; then
+            echo "::error::refusing to publish: tag ${tag} does not resolve"
+            exit 1
+          fi
+          tag_commit="$(git rev-parse "refs/tags/${tag}^{commit}")"
+          if ! git merge-base --is-ancestor "$tag_commit" "refs/remotes/origin/main"; then
+            echo "::error::refusing to publish: ${tag} (${tag_commit:0:12}) is not an ancestor of origin/main"
+            exit 1
+          fi
+          echo "tag ${tag} (${tag_commit:0:12}) is an ancestor of origin/main"
+
+      # `repository.url` in package.json must exactly match this GitHub repo or
+      # provenance/OIDC verification fails. npm generates provenance
+      # automatically under trusted publishing — no --provenance flag needed.
+      # Publishing a tarball runs no repository lifecycle scripts. The temp
+      # cwd and empty user config mean no checkout `.npmrc` is consulted; the
+      # registry and dist-tag are explicit.
+      - name: Publish
+        env:
+          TARBALL: ${{ steps.verify.outputs.tarball_path }}
+          DIST_TAG: ${{ steps.tagcheck.outputs.dist_tag }}
+          NPM_CONFIG_USERCONFIG: ${{ runner.temp }}/npm-publish-userconfig
+        run: |
+          set -euo pipefail
+          if [[ "$DIST_TAG" != "latest" && "$DIST_TAG" != "next" ]]; then
+            echo "::error::refusing to publish: unexpected dist-tag '$DIST_TAG'"
+            exit 1
+          fi
+          : > "$NPM_CONFIG_USERCONFIG"
+          mkdir -p "$RUNNER_TEMP/npm-publish"
+          cd "$RUNNER_TEMP/npm-publish"
+          npm publish --registry=https://registry.npmjs.org --tag "$DIST_TAG" --access public "$TARBALL"

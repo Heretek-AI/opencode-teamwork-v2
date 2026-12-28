@@ -2,6 +2,20 @@
 
 All notable changes documented here (Keep a Changelog, Semver).
 
+## [1.3.1] - 2026-12-28 — npm OIDC trusted-publishing release
+
+First npm release from the greenfield tree (the registry's previous
+`latest`, `1.0.5`, was the legacy layout). Adds the tag-triggered
+`Publish Package` workflow (`.github/workflows/publish.yml`): npm Trusted
+Publishing via GitHub Actions OIDC (no `NPM_TOKEN` secret),
+`id-token: write` isolated to the publish job, a clean-checkout tarball
+built in the unprivileged verify job and verified by sha256, identity and
+exact file set before `npm publish`, with automatic provenance. Adds
+`publishConfig.access: "public"` and the release preflight
+`scripts/check-release.mjs`; bumps `package.json`/core `VERSION` to
+1.3.1 (description, README, SECURITY and packaging-test version pins
+synced). Code is otherwise identical to `v1.3.0`.
+
 ## [1.3.0] - 2026-12-28 — Gateway sandbox + audit remediation cycles 2026-12-27, 2026-12-27-r2, 2026-12-27-r3 + re, 2026-12-28
 
 Supersedes `v1.2.0` (GitHub release; npm publish intentionally not run

@@ -1,8 +1,10 @@
 # @heretek-ai/opencode-teamwork-v2
 
 Antigravity-style swarm orchestration for OpenCode, rebuilt clean-room.
-Current release: [`v1.3.0`](https://github.com/Heretek-AI/opencode-teamwork-v2/releases/tag/v1.3.0)
-(2026-12-28) — the full greenfield system (Tier 3 swarm completion plus the
+Current release: [`v1.3.1`](https://github.com/Heretek-AI/opencode-teamwork-v2/releases/tag/v1.3.1)
+(2026-12-28) — the first npm-published cut from the greenfield tree (npm
+Trusted Publishing via GitHub Actions OIDC, no token; code identical to
+`v1.3.0`). Contains the full greenfield system (Tier 3 swarm completion plus the
 2026-12-23, 2026-12-25, 2026-12-26, 2026-12-27, 2026-12-27-r2,
 2026-12-27-r3 + re, and 2026-12-28 audit remediation cycles:
 [PR #488](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/488),
@@ -214,7 +216,8 @@ Epic #939), the 2026-12-27-r2 cycle remediation (Epic #1093, Audit #941),
 the 2026-12-27-r3 + re cycle remediation (Epic #1282; Audit Epics #1095
 and #1273), the gateway sandbox, and the 2026-12-28 cycle remediation
 ([PR #1325](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/1325),
-Epic #1324) shipped as `v1.3.0`. Keep Sonar's open cognitive-complexity
+Epic #1324) shipped as `v1.3.0`; `v1.3.1` adds the npm OIDC
+trusted-publishing workflow. Keep Sonar's open cognitive-complexity
 
 follow-up [#650](https://github.com/Heretek-AI/opencode-teamwork-v2/issues/650)
 in the quality-debt queue.

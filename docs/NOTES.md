@@ -829,3 +829,24 @@ provenance labels synced to `1.3.0`. Release-pin guards updated in
 release only (no npm publish), matching `v1.1.0`/`v1.2.0`; PR #1325
 review follow-ups (`40a17ab`) and the CI-identity test fix (`9a7c968`)
 are included. Verification at this tag is recorded in the PR.
+
+## Release 1.3.1 (2026-12-28)
+
+Cut from `main` at `ce1897d` (PR #1326 merge) on branch `release/1.3.1`:
+`package.json` + core `VERSION` → `1.3.1` (description synced) and
+`publishConfig.access: "public"` added; `.github/workflows/publish.yml`
+restored for the greenfield Bun tree — tag-triggered (`v*`), npm Trusted
+Publishing via GitHub Actions OIDC (no token; automatic provenance),
+`id-token: write` isolated to the publish job, verify job checks a clean
+worktree + runs `scripts/check-release.mjs` + `bun run check`, builds the
+tarball from a clean worktree, and the publish job verifies sha256,
+tarball identity/file set and tag provenance inline before
+`npm publish <tarball> --registry=https://registry.npmjs.org --tag
+latest|next --access public` (prerelease versions publish under `next`).
+`scripts/check-release.mjs` guards version semver (including no leading
+zeros in numeric identifiers), repository URL, `publishConfig` (only
+`access: public`), dated CHANGELOG entry and tag/version match. `CHANGELOG.md`, README current-release
+header/history, `SECURITY.md` heading/provenance wording and
+`tests/unit/packaging.test.ts` version pins synced. npm-side trusted
+publisher confirmation and the tag push are the remaining release steps;
+verification is recorded in the PR.
