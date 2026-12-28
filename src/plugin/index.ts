@@ -8322,7 +8322,8 @@ function assertBoundResumeBriefsCompatible(
   const boardSnapshot = readBoard(runDir, 0);
   for (const plan of resolvedPlans) {
     const existing = plan.existing;
-    if (existing === null || existing.sessionID === null) continue;
+    if (existing === null) continue;
+    if (existing.sessionID === null) continue;
     const briefText = `@${plan.name} ${plan.brief}`;
     const hasExactBrief = boardSnapshot.some(
       (message) => message.from === "coordinator" && message.text === briefText,
