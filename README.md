@@ -1,10 +1,11 @@
 # @heretek-ai/opencode-teamwork-v2
 
 Antigravity-style swarm orchestration for OpenCode, rebuilt clean-room.
-Current release: [`v1.3.1`](https://github.com/Heretek-AI/opencode-teamwork-v2/releases/tag/v1.3.1)
-(2026-12-28) — the first npm-published cut from the greenfield tree (npm
-Trusted Publishing via GitHub Actions OIDC, no token; code identical to
-`v1.3.0`). Contains the full greenfield system (Tier 3 swarm completion plus the
+Current release: [`v1.3.2`](https://github.com/Heretek-AI/opencode-teamwork-v2/releases/tag/v1.3.2)
+(2026-12-28) — the SonarCloud remediation release: all 647 open project
+issues cleared and the security Quality Gate green, on the first
+npm-published greenfield tree (`v1.3.1`; npm Trusted Publishing via GitHub
+Actions OIDC, no token). Contains the full greenfield system (Tier 3 swarm completion plus the
 2026-12-23, 2026-12-25, 2026-12-26, 2026-12-27, 2026-12-27-r2,
 2026-12-27-r3 + re, and 2026-12-28 audit remediation cycles:
 [PR #488](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/488),
@@ -15,11 +16,12 @@ Trusted Publishing via GitHub Actions OIDC, no token; code identical to
 Epic #1093, Epic #1282, and
 [PR #1325](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/1325),
 Epic #1324) plus the `contrib/agy-sandbox/` gateway sandbox for live
-`/teamwork` analysis without a Google account. Previous release:
+`/teamwork` analysis without a Google account. Previous releases:
+[`v1.3.1`](https://github.com/Heretek-AI/opencode-teamwork-v2/releases/tag/v1.3.1)
+(2026-12-28, first npm-published greenfield cut, code identical to `v1.3.0`),
 [`v1.2.0`](https://github.com/Heretek-AI/opencode-teamwork-v2/releases/tag/v1.2.0)
-(2026-12-26), on top of the
-[`v0.1.0`](https://github.com/Heretek-AI/opencode-teamwork-v2/releases/tag/v0.1.0)
-greenfield rebuild (PR #111).
+(2026-12-26), and the
+`v0.1.0` greenfield rebuild (PR #111).
 
 One Teamwork run mirrors the `agy` 1.6.4 native-swarm topology
 (`docs/GROUND_TRUTH.md` §4): a **coordinator** creates a run, briefs named
@@ -217,9 +219,9 @@ the 2026-12-27-r3 + re cycle remediation (Epic #1282; Audit Epics #1095
 and #1273), the gateway sandbox, and the 2026-12-28 cycle remediation
 ([PR #1325](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/1325),
 Epic #1324) shipped as `v1.3.0`; `v1.3.1` adds the npm OIDC
-trusted-publishing workflow. The 2026-12-28 SonarCloud remediation
-cleared all 647 open project issues (security gate green;
-cognitive-complexity follow-up
+trusted-publishing workflow; the 2026-12-28 SonarCloud remediation
+(PRs #1329–#1340) cleared all 647 open project issues and shipped as
+`v1.3.2` (security gate green; cognitive-complexity follow-up
 [#650](https://github.com/Heretek-AI/opencode-teamwork-v2/issues/650)
 paid down; 21 fleet-synced hook findings accepted pending
 Heretek-AI/.github#93).

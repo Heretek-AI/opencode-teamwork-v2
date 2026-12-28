@@ -1,7 +1,7 @@
 {
   "name": "@heretek-ai/opencode-teamwork-v2",
-  "version": "1.3.1",
-  "description": "Greenfield clean-room rebuild: full Tier 3 v1.3.1 Antigravity-style swarm orchestration for OpenCode — plugin, core and CLI with shared board channels, workspaces, workflows and standing roles (coordinator, workers, monitor, narrator, verifier).",
+  "version": "1.3.2",
+  "description": "Greenfield clean-room rebuild: full Tier 3 v1.3.2 Antigravity-style swarm orchestration for OpenCode — plugin, core and CLI with shared board channels, workspaces, workflows and standing roles (coordinator, workers, monitor, narrator, verifier).",
   "license": "MIT",
   "repository": {
     "type": "git",
