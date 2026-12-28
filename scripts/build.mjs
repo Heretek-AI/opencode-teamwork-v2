@@ -21,7 +21,8 @@
  * the bundles inline the local `src/core` module and reference only
  * `node:` builtins. Bun's bundler strips the `node:` prefix in
  * `--target=bun` output (#666), so the build rewrites bare builtin
- * specifiers in the bundles back to `node:` form after bundling and
+ * specifiers in every shipped artifact (the bundles and the
+ * tsc-emitted core artifact, #1303) back to `node:` form and
  * fails closed if any bare builtin specifier remains.
  *
  * Artifacts: dist/core/index.js (tsc), dist/plugin/index.js and
@@ -1180,6 +1181,11 @@ function main() {
     fail("typescript not installed (run `bun install` first); expected node_modules/typescript/bin/tsc");
   }
   runStep("tsc", process.execPath, [tscBin, "-p", "tsconfig.build.json"]);
+
+  // #1303: tsc passes source specifiers through verbatim, so the
+  // tsc-emitted core artifact gets the same rewrite/fail-closed pass
+  // as the bundles (#666) immediately after the tsc emit.
+  normalizeBuiltinSpecifiers(join(DIST_DIR, "core", "index.js"));
 
   // 2-3. Single-file bundles for the shipped entrypoints (package.json
   // `exports["."].default` and `bin`), so each loads copied alone (#394).
