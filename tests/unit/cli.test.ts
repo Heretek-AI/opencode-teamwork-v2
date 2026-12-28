@@ -707,13 +707,16 @@ describe("version probe discriminated states (#143/#151/#152)", () => {
   });
 
   test("#445: bare probe names resolve via absolute PATH entries only (never a relative/cwd entry)", () => {
+    // #1224: trustedBinDir anchors user classes on the /etc/passwd account
+    // home, so this fixture must live under the real homedir — always remove
+    // it before returning so the test never leaks .tw-* dirs into $HOME.
     const dir = mkdtempSync(join(homedir(), ".tw-probe-path-"));
     const binDir = join(dir, "bin");
-    mkdirSync(binDir, { recursive: true });
-    writeProbeScript(binDir, "oc-pathprobe", "#!/bin/sh\necho 'opencode v8.8.8'\n");
     const savedPath = process.env["PATH"];
     const savedCwd = process.cwd();
     try {
+      mkdirSync(binDir, { recursive: true });
+      writeProbeScript(binDir, "oc-pathprobe", "#!/bin/sh\necho 'opencode v8.8.8'\n");
       // Absolute entry: the bare name resolves to that absolute file.
       process.env["PATH"] = binDir;
       expect(defaultVersionProbe("oc-pathprobe", ["--version"])).toEqual({
@@ -734,6 +737,7 @@ describe("version probe discriminated states (#143/#151/#152)", () => {
       process.chdir(savedCwd);
       if (savedPath === undefined) delete process.env["PATH"];
       else process.env["PATH"] = savedPath;
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 
@@ -1707,23 +1711,33 @@ describe("P3 doctor cluster (#354/#349/#447/#443/#328/#387/#386/#439)", () => {
     // Seam (#387 x #342): the fake must live in a trusted-class dir
     // ($HOME/<seg>/bin, euid-owned, non-world-writable) — a tmpdir
     // shadow is correctly refused by core's trusted resolution now.
+    // #1224: remove the homedir fixture (and temp config/project dirs)
+    // before returning so passing runs never accumulate under $HOME.
     const fakeRoot = mkdtempSync(join(homedir(), ".tw-p3-fakebin-"));
     const fakeBin = join(fakeRoot, "bin");
-    mkdirSync(fakeBin, { recursive: true });
-    const marker = join(fakeBin, "argv0.txt");
-    writeFileSync(
-      join(fakeBin, "opencode"),
-      `#!/bin/sh\nprintf '%s' "$0" > "${marker}"\necho 'opencode v2.6.6'\n`,
-    );
-    chmodSync(join(fakeBin, "opencode"), 0o755);
-    const info = collectDoctorInfo({
-      env: { ...process.env, PATH: `${fakeBin}:${process.env["PATH"] ?? ""}` },
-      configPath: join(mkdtempSync(join(tmpdir(), "tw-p3-cfg-")), "opencode.json"),
-      projectDir: mkdtempSync(join(tmpdir(), "tw-p3-proj-")),
-      pluginPath: PLUGIN_PATH,
-    });
-    expect(info.opencodeProbe?.status).toBe("ok");
-    expect(readFileSync(marker, "utf8")).toBe(realpathSync(join(fakeBin, "opencode")));
+    const cfgDir = mkdtempSync(join(tmpdir(), "tw-p3-cfg-"));
+    const projDir = mkdtempSync(join(tmpdir(), "tw-p3-proj-"));
+    try {
+      mkdirSync(fakeBin, { recursive: true });
+      const marker = join(fakeBin, "argv0.txt");
+      writeFileSync(
+        join(fakeBin, "opencode"),
+        `#!/bin/sh\nprintf '%s' "$0" > "${marker}"\necho 'opencode v2.6.6'\n`,
+      );
+      chmodSync(join(fakeBin, "opencode"), 0o755);
+      const info = collectDoctorInfo({
+        env: { ...process.env, PATH: `${fakeBin}:${process.env["PATH"] ?? ""}` },
+        configPath: join(cfgDir, "opencode.json"),
+        projectDir: projDir,
+        pluginPath: PLUGIN_PATH,
+      });
+      expect(info.opencodeProbe?.status).toBe("ok");
+      expect(readFileSync(marker, "utf8")).toBe(realpathSync(join(fakeBin, "opencode")));
+    } finally {
+      rmSync(fakeRoot, { recursive: true, force: true });
+      rmSync(cfgDir, { recursive: true, force: true });
+      rmSync(projDir, { recursive: true, force: true });
+    }
   });
 
   test("#443 doctor resolves 0 even when the stdout sink throws on every write", async () => {

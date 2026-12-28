@@ -8,6 +8,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -295,16 +296,20 @@ describe("#1065 LOCAL-PATHS resolves npm files globs/negations and fails closed 
   });
 
   test("unreadable shipped file fails closed instead of being silently skipped", () => {
+    // #1225: chmod-000 is still readable by root/CAP_DAC_OVERRIDE. A dangling
+    // symlink matched by a files glob is kept in scope as a shipped entry
+    // (walkDir treats broken symlinks as files) and readFileSync fails
+    // (ENOENT) for every uid, exercising the same fail-closed read branch.
     const run = runLintFixture(
-      { name: "x", version: "1.0.0", files: ["secret.txt"] },
+      { name: "x", version: "1.0.0", files: ["*.txt"] },
       (root) => {
-        const file = writeFixture(root, "secret.txt", `leak ${LOCAL_PATH}\n`);
-        chmodSync(file, 0o000);
+        symlinkSync("missing-secret-target", join(root, "secret.txt"));
       },
     );
     expect(run.status).toBe(1);
     expect(run.stderr).toContain("secret.txt");
     expect(run.stderr.toLowerCase()).toMatch(/read|unreadable|fail/);
+    expect(run.stderr).toContain("unreadable shipped file for LOCAL-PATHS leg (fail-closed)");
   });
 
   test("missing listed entries are still skipped before build", () => {
