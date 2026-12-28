@@ -22,10 +22,11 @@ Verified read-only against the installed host before writing these files:
 
 **OpenCode host format only (#1238):** these files are `.opencode/agents/*.md`
 OpenCode definitions. agy 1.6.4's separate workspace Markdown loader reads
-`.agents/agents/<name>/agent.md` (required `name`/`description` frontmatter;
-`tools` validated against its native registry; flat `.agents/agents/*.md`
-ignored; OpenCode `mode`/`permissions` accepted but silently ignored, leaving
-the default six tools) — see `docs/GROUND_TRUTH.md` §3. Do not copy these files
+**both** `.agents/agents/<name>/agent.md` (nested) and `.agents/agents/<name>.md`
+(flat); in both forms frontmatter `name` selects the agent id and requires
+`name`/`description`, while `tools` is validated against its native registry.
+OpenCode `mode`/`permissions` are accepted but silently ignored, leaving the
+default six tools — see `docs/GROUND_TRUTH.md` §3. Do not copy these files
 there expecting OpenCode semantics.
 
 Files here use YAML frontmatter plus body = system prompt. All five carry
