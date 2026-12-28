@@ -36,7 +36,7 @@ function runLintFixture(files: Record<string, string>): {
       mkdirSync(dirname(path), { recursive: true });
       writeFileSync(path, content);
     }
-    const result = spawnSync("node", [join(root, "scripts", "lint.mjs")], {
+    const result = spawnSync(process.execPath, [join(root, "scripts", "lint.mjs")], {
       cwd: root,
       encoding: "utf8",
       timeout: 15_000,
@@ -444,7 +444,7 @@ describe("build preserves string literals when normalizing builtin specifiers (#
       }
       writeFileSync(cliPath, original.replace(oldLine, newLine));
 
-      const build = spawnSync("node", ["scripts/build.mjs"], {
+      const build = spawnSync(process.execPath, ["scripts/build.mjs"], {
         cwd: temp,
         encoding: "utf8",
         timeout: 180_000,
@@ -625,7 +625,7 @@ function runPackagingGuardFixture(
       JSON.stringify([{ files: EXPECTED_PACKED_PATHS.map((path) => ({ path })) }]),
     );
     writeFileSync(join(root, "package.json"), JSON.stringify(packageJson, null, 2) + "\n");
-    const result = spawnSync("node", ["-e", script], {
+    const result = spawnSync(process.execPath, ["-e", script], {
       cwd: root,
       encoding: "utf8",
       env: { ...process.env, RUNNER_TEMP: root },

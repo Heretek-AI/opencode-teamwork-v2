@@ -42,7 +42,7 @@ function runLintFixture(setup: (root: string) => void): {
     copyFileSync(join(repoRoot, "scripts", "lint.mjs"), join(root, "scripts", "lint.mjs"));
     writeFileSync(join(root, "package.json"), JSON.stringify({ files: [] }));
     setup(root);
-    const result = spawnSync("node", [join(root, "scripts", "lint.mjs")], {
+    const result = spawnSync(process.execPath, [join(root, "scripts", "lint.mjs")], {
       cwd: root,
       encoding: "utf8",
       timeout: 15_000,
