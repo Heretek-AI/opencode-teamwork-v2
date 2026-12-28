@@ -959,7 +959,7 @@ function createSetupState(): PluginSetupState {
  * opencode.json(c), `OPENCODE_CONFIG`, project ancestor opencode.json(c) and
  * `.opencode/opencode.json(c)` (far->near, project overrides global), and
  * `OPENCODE_CONFIG_CONTENT`; JSONC + symlinks followed like CLI/host (#1202).
- * Absent configs default to 2.
+ * Last own experimental object wins (absent depth -> 2, #1169).
  *
  * Plugin-side spawn-depth accounting (#322/#557): `session.create` is
  * parentless (no parentID field in the proven shape), so the host depth
@@ -1009,20 +1009,20 @@ function stripJsoncSyntax(text: string): string {
   const noComments = input.replace(/"(?:\\.|[^"\\])*"|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g, (t) => (t.startsWith('"') ? t : " "));
   return noComments.replace(/"(?:\\.|[^"\\])*"|,(?=\s*[}\]])/g, (t) => (t.startsWith('"') ? t : ""));
 }
-function readSubagentDepthFromConfigText(content: string, sourceLabel: string): number | undefined {
+function readSubagentDepthFromConfigText(content: string, sourceLabel: string): { hasExperimental: boolean; depth: number | undefined } {
   let parsed: unknown;
   try { parsed = JSON.parse(stripJsoncSyntax(content)) as unknown; } catch { throw new Error(`invalid JSON in config ${boundedEcho(sourceLabel)}`); }
   if (!isRecord(parsed)) throw new Error(`config root is not an object: ${boundedEcho(sourceLabel)}`);
-  const experimental = parsed["experimental"];
-  if (experimental === undefined) return undefined;
+  const experimental = Object.hasOwn(parsed, "experimental") ? parsed["experimental"] : undefined;
+  if (experimental === undefined) return { hasExperimental: false, depth: undefined };
   if (!isRecord(experimental)) throw new Error(`config experimental is not an object: ${boundedEcho(sourceLabel)}`);
   const depth = experimental["subagent_depth"];
-  if (depth === undefined) return undefined;
+  if (depth === undefined) return { hasExperimental: true, depth: undefined };
   if (typeof depth !== "number" || !Number.isFinite(depth) || !Number.isInteger(depth) || depth < 0) throw new Error(`config experimental.subagent_depth is invalid: ${boundedEcho(depth)} in ${boundedEcho(sourceLabel)}`);
-  return depth;
+  return { hasExperimental: true, depth };
 }
 /** Read depth from one config file (#558): O_NONBLOCK fd + fstat guard; symlinks followed (#1202). */
-function readSubagentDepthFromConfig(filePath: string): number | undefined {
+function readSubagentDepthFromConfig(filePath: string): { hasExperimental: boolean; depth: number | undefined } | undefined {
   let fd: number;
   try { fd = openSync(filePath, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0)); } catch (error) {
     const code = configErrnoCode(error);
@@ -1068,9 +1068,9 @@ function collectSpawnDepthConfigPaths(projectDir: string): string[] {
 /** Resolve the effective host spawn-depth budget for a project (#558/#1169). */
 function resolveSubagentDepthBudget(projectDir: string): number {
   let depth: number | undefined;
-  for (const configPath of collectSpawnDepthConfigPaths(projectDir)) { const candidate = readSubagentDepthFromConfig(configPath); if (candidate !== undefined) depth = candidate; }
+  for (const configPath of collectSpawnDepthConfigPaths(projectDir)) { const doc = readSubagentDepthFromConfig(configPath); if (doc !== undefined && doc.hasExperimental) depth = doc.depth; }
   const inline = process.env["OPENCODE_CONFIG_CONTENT"];
-  if (typeof inline === "string" && inline.trim() !== "") { const candidate = readSubagentDepthFromConfigText(inline, "OPENCODE_CONFIG_CONTENT"); if (candidate !== undefined) depth = candidate; }
+  if (typeof inline === "string" && inline.trim() !== "") { const doc = readSubagentDepthFromConfigText(inline, "OPENCODE_CONFIG_CONTENT"); if (doc.hasExperimental) depth = doc.depth; }
   return depth ?? DEFAULT_HOST_SUBAGENT_DEPTH;
 }
 
