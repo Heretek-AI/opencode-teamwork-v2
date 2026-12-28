@@ -7840,7 +7840,7 @@ function applyPositiveShippedPatterns(positives, included, found) {
  */
 function applyNegativeShippedPatterns(negatives, included) {
   for (const pattern of negatives) {
-    for (const rel of [...included]) {
+    for (const rel of included) {
       if (shippedPatternMatches(pattern, rel)) included.delete(rel);
     }
   }

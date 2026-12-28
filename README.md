@@ -217,7 +217,9 @@ the 2026-12-27-r3 + re cycle remediation (Epic #1282; Audit Epics #1095
 and #1273), the gateway sandbox, and the 2026-12-28 cycle remediation
 ([PR #1325](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/1325),
 Epic #1324) shipped as `v1.3.0`; `v1.3.1` adds the npm OIDC
-trusted-publishing workflow. Keep Sonar's open cognitive-complexity
-
-follow-up [#650](https://github.com/Heretek-AI/opencode-teamwork-v2/issues/650)
-in the quality-debt queue.
+trusted-publishing workflow. The 2026-12-28 SonarCloud remediation
+cleared all 647 open project issues (security gate green;
+cognitive-complexity follow-up
+[#650](https://github.com/Heretek-AI/opencode-teamwork-v2/issues/650)
+paid down; 21 fleet-synced hook findings accepted pending
+Heretek-AI/.github#93).

@@ -850,3 +850,34 @@ header/history, `SECURITY.md` heading/provenance wording and
 `tests/unit/packaging.test.ts` version pins synced. npm-side trusted
 publisher confirmation and the tag push are the remaining release steps;
 verification is recorded in the PR.
+
+## SonarCloud remediation (2026-12-28)
+
+Remediated all 647 open SonarCloud issues on
+`Heretek-AI_opencode-teamwork-v2` (639 code smells + 8 vulnerabilities) and
+made the main Quality Gate green:
+
+- **Security / gate (#1329, #1331):** `contrib/agy-sandbox` path confinement
+  for scenario/log paths and upstream request paths (`sandbox_paths.resolve_within`,
+  `sanitize_upstream_path`), JSON response escaping + `nosniff`, removal of
+  reflected request path/model text from 404 bodies, checksum-pinned `ADD`
+  replacing `curl`, and Python/Docker smell cleanups. Two loopback-only
+  clear-text HTTP server findings (`python:S5332`) were marked false-positive
+  with written rationale (local sandbox harness bound to `127.0.0.1`; gateway
+  URL contract is HTTP).
+- **Shell / hooks (#1332):** `contrib/agy-sandbox/{dump,run,entrypoint}.sh`
+  converted to bash `[[ ]]`, default `case` branches, locals for positionals,
+  and merged nested `if`. The 21 findings in fleet-synced `.claude/hooks/*.sh`
+  were reported upstream as `Heretek-AI/.github#93` and accepted in
+  SonarCloud pending sync (not edited locally).
+- **Mechanical TS/JS smells (#1330):** 296 findings resolved across
+  `src/{plugin,core,cli}/index.ts`, `scripts/lint.mjs`, and
+  `scripts/build.mjs`.
+- **Cognitive complexity S3776 (#1333/#1334, #1335, #1336/#1337, #1338,
+  #1339):** all 223 TypeScript/JavaScript + 5 Python complexity findings
+  eliminated via in-file helper extraction (packaging contract preserved);
+  helper follow-up findings fixed in #1334/#1337 and the plugin refactor
+  follow-up; remaining 4 S7747 iterable-spread findings cleared in the
+  closeout PR.
+- **Final state:** 0 open SonarCloud issues on `main`, Quality Gate PASS,
+  `bun run check` (1976 pass / 0 fail) + CI + SonarCloud PR checks green.
