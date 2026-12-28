@@ -6697,7 +6697,7 @@ export function addMember(
     registry.members.push(record);
     return { value: cloneMember(record), changed: true };
   }, options);
-  return validated.sessionID === null ? mutate() : withProjectSessionBindingLock(dir, mutate);
+  return validated.sessionID === null ? mutate() : withProjectSessionBindingLock(projectDir as string, options, mutate);
 }
 
 function stableValueKey(value: unknown): string {
@@ -6807,7 +6807,7 @@ export function bindMemberSession(
     boundRole = options.role;
   }
   const now = resolveCreatedAt(options);
-  return withProjectSessionBindingLock(dir, () => mutateMembers(dir, (registry) => {
+  return withProjectSessionBindingLock(run.projectDir, options, () => mutateMembers(dir, (registry) => {
     const member = registry.members[requireMemberIndex(registry, name)] as MemberRecord;
     if (isReservedMemberName(member.name) && boundRole !== undefined && boundRole !== member.role) {
       // #969: the trusted coordinator record parses only as the exact
@@ -11908,12 +11908,16 @@ function assertAddressedBoardMentions(registry: MembersFile, mentions: readonly 
 /**
  * #1111: project-wide serialization for cross-run session binding. The
  * per-run board lock cannot serialize a check that scans sibling runs of the
- * same project, so bindMemberSession takes this project-store lock outside
+ * same project, so binding entry points take this lock (under the canonical
+ * write-key project store, shared across legacy/current generations) outside
  * the target run's registry lock. The dot-prefixed name is not a valid runId,
  * so listRunsDetailed and orphan sweeps ignore the lock path.
  */
-function withProjectSessionBindingLock<T>(runDir: string, operation: () => T): T {
-  const lockPath = join(dirname(runDir), ".session-binding.lock");
+function withProjectSessionBindingLock<T>(projectDir: string, options: StoreOptions | undefined, operation: () => T): T {
+  const base = canonicalIfExists(xdgDataHome(options));
+  const projectStore = join(base, "opencode", "teamwork", projectStoreKeys(projectDir)[0] ?? fail("io", "cannot derive project store key for the session-binding lock"));
+  ensureDirectoryWithin(base, projectStore);
+  const lockPath = join(projectStore, ".session-binding.lock");
   const noFollow = fsConstants.O_NOFOLLOW ?? 0;
   const lock = acquireBoardLock(lockPath, noFollow);
   try {
@@ -12723,7 +12727,7 @@ export function appendBoardMessageWithFirstTouchBinding(
     }
     return member;
   };
-  return withProjectSessionBindingLock(dir, () => {
+  return withProjectSessionBindingLock(run.projectDir, options, () => {
     validateBinding(loadMembers(dir, options));
     const message = appendBoardMessage(dir, input, options);
     const member = mutateMembers(dir, (registry) => {

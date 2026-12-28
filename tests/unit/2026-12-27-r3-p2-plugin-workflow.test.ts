@@ -897,9 +897,19 @@ describe("#1265 tokens_used refreshSnapshots is cancellation-aware", () => {
 describe("PR #1283 review: retained deadline checked after async model resolution", () => {
   test("background child past retained budget deadline does not create or prompt a session", async () => {
     const projectDir = freshProjectDir("review-deadline");
+    // Gate the model-resolution `get`: it signals when resolution begins
+    // and only returns once released, so the test controls exactly when
+    // resolution completes relative to the outer budget deadline instead
+    // of racing fixed sleeps against it.
+    let getStarted = false;
+    let releaseGet: () => void = () => undefined;
+    const getGate = new Promise<void>((resolve) => {
+      releaseGet = () => resolve();
+    });
     const captured = setupPlugin(projectDir, {
       get: async () => {
-        await sleep(150);
+        getStarted = true;
+        await getGate;
         return {
           outcome: "succeeded",
           model: { id: "m", providerID: "p" },
@@ -908,6 +918,7 @@ describe("PR #1283 review: retained deadline checked after async model resolutio
         };
       },
     });
+    let outerPromise: ReturnType<typeof runSpec> | undefined;
     try {
       const run = createRun(projectDir, { goal: "retained deadline" });
       const childSpec = {
@@ -941,19 +952,42 @@ describe("PR #1283 review: retained deadline checked after async model resolutio
           { return: { $var: "bg" } },
         ],
       };
-      const out = await runSpec(captured, outerSpec, { runId: run.runId });
+      outerPromise = runSpec(captured, outerSpec, { runId: run.runId });
+      // Release the gated lookup only after the outer budget scope has
+      // exited and its 50ms retained deadline has passed, but while the
+      // outer workflow is still in its post-budget sleep step (releasing
+      // after outer settlement would cancel the child instead). The
+      // child signals resolution start from inside the scope, so 75ms
+      // after that signal is past both scope exit (~10ms wait) and the
+      // 50ms deadline, and well before the outer 250ms sleep ends.
+      let getStartedAt = 0;
+      const released = await waitFor(() => {
+        if (getStarted && getStartedAt === 0) getStartedAt = Date.now();
+        return getStartedAt > 0 && Date.now() >= getStartedAt + 75;
+      }, 2000);
+      expect(released).toBe(true);
+      releaseGet();
+      const out = await outerPromise;
       const childPayload = JSON.parse(String(out["result"] ?? "{}")) as Record<string, unknown>;
       const childWorkflowId = String(childPayload["workflowId"] ?? "");
       expect(childWorkflowId).not.toBe("");
-      await sleep(250);
-      expect(captured.tracker.created).toEqual([]);
-      expect(captured.tracker.prompts).toEqual([]);
-      const childStatus = parseJsonResult(
+      let childStatus = parseJsonResult(
         await tool(captured, "workflow_status").execute({ workflowId: childWorkflowId }, coordCtx),
       );
+      const statusDeadline = Date.now() + 5000;
+      while (childStatus["status"] === "running" && Date.now() < statusDeadline) {
+        await sleep(5);
+        childStatus = parseJsonResult(
+          await tool(captured, "workflow_status").execute({ workflowId: childWorkflowId }, coordCtx),
+        );
+      }
+      expect(captured.tracker.created).toEqual([]);
+      expect(captured.tracker.prompts).toEqual([]);
       expect(childStatus["status"]).toBe("failed");
       expect(errorOf(childStatus)["name"]).toBe("BudgetExceeded");
     } finally {
+      releaseGet();
+      if (outerPromise !== undefined) void outerPromise.catch(() => undefined);
       captured.cleanup();
     }
   });

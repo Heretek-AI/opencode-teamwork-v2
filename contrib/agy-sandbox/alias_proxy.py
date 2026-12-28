@@ -84,8 +84,150 @@ class ProxyState:
         self.log_last_span: tuple[int, int] | None = None
         self._load_existing_log()
 
+    @property
+    def _replace_journal_path(self) -> str:
+        return f"{self.log_path}.replace-journal"
+
+    @staticmethod
+    def _sync_handle(handle: Any) -> None:
+        flush = getattr(handle, "flush", None)
+        if callable(flush):
+            flush()
+        fileno = getattr(handle, "fileno", None)
+        if callable(fileno):
+            try:
+                os.fsync(fileno())
+            except OSError:
+                pass
+
+    @staticmethod
+    def _fsync_directory(directory: str) -> None:
+        try:
+            fd = os.open(directory, os.O_RDONLY)
+        except OSError:
+            return
+        try:
+            try:
+                os.fsync(fd)
+            except OSError:
+                pass
+        finally:
+            os.close(fd)
+
+    def _discard_replace_journal(self) -> None:
+        try:
+            os.unlink(self._replace_journal_path)
+        except OSError:
+            return
+        self._fsync_directory(
+            os.path.dirname(os.path.abspath(self._replace_journal_path))
+        )
+
+    def _write_replace_journal(
+        self, seq: int, start: int, end: int, data: bytes
+    ) -> None:
+        header = (
+            json.dumps(
+                {"seq": seq, "start": start, "end": end, "length": len(data)},
+                separators=(",", ":"),
+            )
+            + "\n"
+        ).encode("utf-8")
+        with open(self._replace_journal_path, "wb") as handle:
+            handle.write(header)
+            handle.write(data)
+            self._sync_handle(handle)
+        self._fsync_directory(
+            os.path.dirname(os.path.abspath(self._replace_journal_path))
+        )
+
+    def _recover_replace_journal(self) -> None:
+        # A leftover journal means an in-place replacement was interrupted
+        # after the journal was synced but before it was discarded. The
+        # journal payload is the complete intended line, so re-applying it
+        # (truncate at the recorded span start, rewrite, sync) restores a
+        # whole record instead of a torn tail. A journal that does not
+        # parse, or whose span no longer bounds the log tail (later appends
+        # landed after it), is stale and discarded without touching the log.
+        try:
+            with open(self._replace_journal_path, "rb") as handle:
+                raw = handle.read()
+        except OSError:
+            return
+        header_line, sep, payload = raw.partition(b"\n")
+        start = end = length = -1
+        try:
+            meta = json.loads(header_line.decode("utf-8"))
+            if not isinstance(meta, dict) or not sep:
+                raise ValueError("bad replace journal")
+            for key in ("seq", "start", "end", "length"):
+                value = meta.get(key)
+                if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                    raise ValueError("bad replace journal field")
+            start = meta["start"]
+            end = meta["end"]
+            length = meta["length"]
+            if end < start or len(payload) != length:
+                raise ValueError("bad replace journal span")
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            self._discard_replace_journal()
+            return
+        try:
+            size = os.path.getsize(self.log_path)
+        except OSError:
+            self._discard_replace_journal()
+            return
+        if size < start or size > max(end, start + length):
+            self._discard_replace_journal()
+            return
+        with open(self.log_path, "r+b") as handle:
+            handle.seek(start)
+            handle.truncate(start)
+            handle.write(payload)
+            self._sync_handle(handle)
+        self._discard_replace_journal()
+
+    def _replace_last_line_locked(
+        self, seq: int, start: int, end: int, data: bytes
+    ) -> None:
+        # Bounded in-place replacement of the last line, made failure-safe:
+        # the replacement is journaled (and synced) before the log is
+        # touched; if the in-place write then fails, the original line
+        # bytes (captured first) are restored and the journal discarded,
+        # so the record saved by register_pending_log survives unless the
+        # replacement completes. If restoring also fails, the journal is
+        # kept so the next startup recovers a complete (new) record.
+        with open(self.log_path, "r+b") as handle:
+            handle.seek(start)
+            original = handle.read(end - start)
+        if len(original) != end - start:
+            raise OSError(f"log record at {start} changed before replacement")
+        self._write_replace_journal(seq, start, end, data)
+        try:
+            with open(self.log_path, "r+b") as handle:
+                handle.seek(start)
+                handle.truncate(start)
+                handle.write(data)
+                self._sync_handle(handle)
+        except BaseException:
+            restored = False
+            try:
+                with open(self.log_path, "r+b") as handle:
+                    handle.seek(start)
+                    handle.truncate(start)
+                    handle.write(original)
+                    self._sync_handle(handle)
+                restored = True
+            except BaseException:
+                restored = False
+            if restored:
+                self._discard_replace_journal()
+            raise
+        self._discard_replace_journal()
+
     def _load_existing_log(self) -> None:
         """Preserve history on workspace re-open and continue seq numbering."""
+        self._recover_replace_journal()
         try:
             with open(self.log_path, "rb") as handle:
                 for raw in handle:
@@ -187,10 +329,7 @@ class ProxyState:
                 size = -1
             if size == end:
                 data = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
-                with open(self.log_path, "r+b") as handle:
-                    handle.seek(start)
-                    handle.truncate()
-                    handle.write(data)
+                self._replace_last_line_locked(seq, start, end, data)
                 self.log_last_seq = seq
                 self.log_last_span = (start, start + len(data))
                 return
@@ -216,7 +355,13 @@ class ProxyState:
         with self.lock:
             target = self.pending_logs.pop(entry["seq"], None)
             if target is not None:
-                self._replace_entry_locked(target)
+                try:
+                    self._replace_entry_locked(target)
+                except BaseException:
+                    # Keep the pending record for a later retry/flush; the
+                    # on-disk original line is preserved by the replacement.
+                    self.pending_logs[target["seq"]] = target
+                    raise
 
     def flush_pending_logs(self) -> None:
         with self.lock:

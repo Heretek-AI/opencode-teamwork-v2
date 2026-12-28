@@ -426,21 +426,38 @@ safe_bundle_path() { # safe_bundle_path <rel>: redacted, single-line path safe f
   escape_path "$(sanitize_path "$1")"
 }
 
+bound_escaped_final_component() { # bound_escaped_final_component <escaped> <suffix>: cap the final component at the 255-byte filesystem limit, keeping <suffix> intact
+  python3 -c 'import os, sys
+s = sys.argv[1]
+suffix = sys.argv[2]
+parts = s.split("/")
+final = parts[-1]
+fb = os.fsencode(final)
+sb = os.fsencode(suffix) if suffix and fb.endswith(os.fsencode(suffix)) else b""
+if len(fb) > 255:
+    parts[-1] = os.fsdecode(fb[:255 - len(sb)] + sb)
+sys.stdout.buffer.write("/".join(parts).encode("utf-8", "surrogateescape"))' "$1" "$2"
+}
+
 # #1204: redaction in a path can collapse distinct source paths to one
 # destination (`sk-AAA.txt` vs `sk-BBB.txt` → `[REDACTED].txt`). Suffix a
 # short digest of the original path whenever redaction changed it so
 # destinations stay distinct without revealing the credential; unchanged
-# paths keep their historical mapping.
+# paths keep their historical mapping. The escaped final component is
+# bounded to 255 bytes with room reserved for that suffix, so a valid
+# near-limit workspace filename still copies instead of failing with
+# ENAMETOOLONG, and distinct source paths keep distinct destinations
+# through the preserved hash suffix.
 safe_workspace_bundle_path() { # safe_workspace_bundle_path <rel>
-  local rel="$1" sanitized="$1" hash=""
+  local rel="$1" sanitized="$1" hash="" suffix=""
   sanitized="$(sanitize_path "$rel")"
   if [ "$sanitized" != "$rel" ]; then
     hash="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.argv[1].encode("utf-8","surrogateescape")).hexdigest()[:12])' "$rel" 2>/dev/null || true)"
     if [ -n "$hash" ]; then
-      sanitized="${sanitized}.__h_${hash}"
+      suffix=".__h_${hash}"
     fi
   fi
-  escape_path "$sanitized"
+  bound_escaped_final_component "$(escape_path "${sanitized}${suffix}")" "$suffix"
 }
 
 relative_within() { # relative_within <child> <parent>: print relative path iff child is under parent

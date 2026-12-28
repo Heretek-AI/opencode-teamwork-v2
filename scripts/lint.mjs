@@ -3049,6 +3049,294 @@ function parseReferenceChain(original, masked, start, depth) {
 }
 
 /**
+ * End (exclusive) of the body following a parameter list closing at
+ * `closeParen`: past the matching `}` of a following `{` body (after an
+ * optional `: return-type`), or just past the closing paren for body-less
+ * signatures (overloads/abstract members).
+ * @param {string} masked
+ * @param {number} closeParen
+ * @returns {number}
+ */
+function bodyEndAfterParamList(masked, closeParen) {
+  let after = skipWhitespace(masked, closeParen + 1);
+  if (masked[after] === ":") {
+    const typeEnd = skipTypeAt(masked, after + 1);
+    if (typeEnd === -1) return closeParen + 1;
+    after = skipWhitespace(masked, typeEnd);
+  }
+  if (masked[after] === "{") {
+    const close = findMatching(masked, after, "{", "}");
+    return close === -1 ? masked.length : close + 1;
+  }
+  return closeParen + 1;
+}
+
+/**
+ * End (exclusive) of an arrow expression body starting at `start`: stops
+ * before a top-level `,`/`;` or a delimiter closing an outer group.
+ * @param {string} masked
+ * @param {number} start
+ * @returns {number}
+ */
+function arrowExpressionBodyEnd(masked, start) {
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  let i = start;
+  while (i < masked.length) {
+    const ch = masked[i] ?? "";
+    if (ch === "(") paren += 1;
+    else if (ch === ")") {
+      if (paren === 0) break;
+      paren -= 1;
+    } else if (ch === "[") bracket += 1;
+    else if (ch === "]") {
+      if (bracket === 0) break;
+      bracket -= 1;
+    } else if (ch === "{") brace += 1;
+    else if (ch === "}") {
+      if (brace === 0) break;
+      brace -= 1;
+    } else if ((ch === "," || ch === ";") && paren === 0 && bracket === 0 && brace === 0) break;
+    i += 1;
+  }
+  return i;
+}
+
+/**
+ * True when the parameter list `(open, close]` binds `require` (plain,
+ * rest or destructured parameter).
+ * @param {string} masked
+ * @param {number} open
+ * @param {number} close
+ * @returns {boolean}
+ */
+function paramListBindsRequire(masked, open, close) {
+  let found = false;
+  collectParamBindings(masked, open + 1, close, (name) => {
+    if (name === "require") found = true;
+  });
+  return found;
+}
+
+/**
+ * Range `[start, end)` of the innermost `{...}` enclosing `at`, or the
+ * whole file when there is none (top-level scope).
+ * @param {string} masked
+ * @param {number} at
+ * @returns {[number, number]}
+ */
+function innermostEnclosingBraceRange(masked, at) {
+  let i = at - 1;
+  while (i >= 0) {
+    const ch = masked[i] ?? "";
+    if (ch === ")" || ch === "]" || ch === "}") {
+      const openChar = ch === ")" ? "(" : ch === "]" ? "[" : "{";
+      const closeChar = ch === ")" ? ")" : ch === "]" ? "]" : "}";
+      const open = findMatchingBackward(masked, i, openChar, closeChar);
+      if (open < 0) break;
+      i = open - 1;
+      continue;
+    }
+    if (ch === "{") {
+      const close = findMatching(masked, i, "{", "}");
+      return [i, close === -1 ? masked.length : close + 1];
+    }
+    i -= 1;
+  }
+  return [0, masked.length];
+}
+
+/** @type {string | null} */
+let requireBindingScopesMasked = null;
+/** @type {Array<[number, number]>} */
+let requireBindingScopesCache = [];
+
+/**
+ * Scopes in `masked` where `require` is a locally bound name (function,
+ * arrow, method or catch parameter, or a variable/function/class
+ * declaration), as `[start, end)` ranges. Parameter scopes span their
+ * body; declaration scopes span their enclosing block (whole file at top
+ * level). Computed once per masked text and cached for reuse.
+ * @param {string} masked
+ * @returns {Array<[number, number]>}
+ */
+function collectRequireBindingScopes(masked) {
+  /** @type {Array<[number, number]>} */
+  const scopes = [];
+  // Function declarations/expressions: parameter lists and their bodies.
+  let from = 0;
+  for (;;) {
+    const at = masked.indexOf("function", from);
+    if (at === -1) break;
+    from = at + "function".length;
+    if (isIdChar(masked[at - 1]) || isIdChar(masked[at + "function".length])) continue;
+    let i = skipWhitespace(masked, at + "function".length);
+    if (masked[i] === "*") i = skipWhitespace(masked, i + 1);
+    if (isIdStart(masked[i])) {
+      let j = i + 1;
+      while (isIdChar(masked[j])) j += 1;
+      i = skipWhitespace(masked, j);
+    }
+    if (masked[i] !== "(") continue;
+    const close = findMatching(masked, i, "(", ")");
+    if (close === -1) continue;
+    if (paramListBindsRequire(masked, i, close)) scopes.push([i, bodyEndAfterParamList(masked, close)]);
+  }
+  // Arrow functions: parenthesized or single-identifier parameters.
+  from = 0;
+  for (;;) {
+    const at = masked.indexOf("=>", from);
+    if (at === -1) break;
+    from = at + 2;
+    const params = locateArrowParams(masked, at);
+    if (params === null) continue;
+    let binds = false;
+    let start = 0;
+    if (params.kind === "paren") {
+      start = params.open;
+      binds = paramListBindsRequire(masked, params.open, params.close);
+    } else {
+      start = params.start;
+      binds = params.name === "require";
+    }
+    if (!binds) continue;
+    const bodyStart = skipWhitespace(masked, at + 2);
+    let end = masked.length;
+    if (masked[bodyStart] === "{") {
+      const close = findMatching(masked, bodyStart, "{", "}");
+      end = close === -1 ? masked.length : close + 1;
+    } else {
+      end = arrowExpressionBodyEnd(masked, bodyStart);
+    }
+    scopes.push([start, end]);
+  }
+  // Method/constructor parameter lists `name(require) [: Return] { ... }`.
+  from = 0;
+  for (;;) {
+    const at = masked.indexOf("(", from);
+    if (at === -1) break;
+    from = at + 1;
+    const before = prevSignificantIndex(masked, at - 1);
+    if (before < 0 || !isIdChar(masked[before])) continue;
+    let wordStart = before;
+    while (wordStart > 0 && isIdChar(masked[wordStart - 1])) wordStart -= 1;
+    const word = masked.slice(wordStart, before + 1);
+    if (NON_METHOD_PAREN_WORDS.has(word)) continue;
+    const close = findMatching(masked, at, "(", ")");
+    if (close === -1) continue;
+    if (paramListBindsRequire(masked, at, close)) scopes.push([at, bodyEndAfterParamList(masked, close)]);
+  }
+  // Catch parameters: `catch (require) { ... }`.
+  from = 0;
+  for (;;) {
+    const at = masked.indexOf("catch", from);
+    if (at === -1) break;
+    from = at + "catch".length;
+    if (isIdChar(masked[at - 1]) || isIdChar(masked[at + "catch".length]) || masked[at - 1] === ".") continue;
+    const i = skipWhitespace(masked, at + "catch".length);
+    if (masked[i] !== "(") continue;
+    const close = findMatching(masked, i, "(", ")");
+    if (close === -1) continue;
+    if (paramListBindsRequire(masked, i, close)) scopes.push([i, bodyEndAfterParamList(masked, close)]);
+  }
+  // Variable declarations binding `require` (incl. destructuring).
+  for (const kw of ["const", "let", "var"]) {
+    let kwFrom = 0;
+    for (;;) {
+      const at = masked.indexOf(kw, kwFrom);
+      if (at === -1) break;
+      kwFrom = at + kw.length;
+      if (isIdChar(masked[at - 1]) || isIdChar(masked[at + kw.length]) || masked[at - 1] === ".") continue;
+      let cursor = skipWhitespace(masked, at + kw.length);
+      for (let declarator = 0; declarator < 128; declarator += 1) {
+        if (
+          !isIdStart(masked[cursor]) &&
+          masked[cursor] !== "{" &&
+          masked[cursor] !== "[" &&
+          !masked.startsWith("...", cursor)
+        ) {
+          break;
+        }
+        let binds = false;
+        const afterPattern = parseBindingPattern(masked, cursor, (name) => {
+          if (name === "require") binds = true;
+        }, 0);
+        if (binds) scopes.push(innermostEnclosingBraceRange(masked, at));
+        if (afterPattern <= cursor) break;
+        let next = skipWhitespace(masked, afterPattern);
+        if (masked[next] === "!" || masked[next] === "?") {
+          const afterModifier = skipWhitespace(masked, next + 1);
+          if (
+            masked[afterModifier] === ":" ||
+            masked[afterModifier] === "=" ||
+            masked[afterModifier] === "," ||
+            masked[afterModifier] === ";" ||
+            masked[afterModifier] === ")"
+          ) {
+            next = afterModifier;
+          }
+        }
+        if (masked[next] === ":") {
+          const typeEnd = skipTypeAt(masked, next + 1);
+          if (typeEnd === -1) break;
+          next = skipWhitespace(masked, typeEnd);
+        }
+        if (startsWithWord(masked, next, "of") || startsWithWord(masked, next, "in")) break;
+        if (masked[next] === "=" && masked[next + 1] !== ">" && masked[next + 1] !== "=") {
+          const sep = skipDeclaratorInitializer(masked, next + 1);
+          if (sep.kind === "comma") {
+            cursor = skipWhitespace(masked, sep.index + 1);
+            continue;
+          }
+          break;
+        }
+        if (masked[next] === ",") {
+          cursor = skipWhitespace(masked, next + 1);
+          continue;
+        }
+        break;
+      }
+    }
+  }
+  // Function/class/enum/namespace/module declarations named `require`.
+  for (const kw of ["function", "class", "enum", "namespace", "module"]) {
+    let kwFrom = 0;
+    for (;;) {
+      const at = masked.indexOf(kw, kwFrom);
+      if (at === -1) break;
+      kwFrom = at + kw.length;
+      if (isIdChar(masked[at - 1]) || isIdChar(masked[at + kw.length]) || masked[at - 1] === ".") continue;
+      let i = skipWhitespace(masked, at + kw.length);
+      if (kw === "function" && masked[i] === "*") i = skipWhitespace(masked, i + 1);
+      if (!isIdStart(masked[i])) continue;
+      let j = i + 1;
+      while (isIdChar(masked[j])) j += 1;
+      const name = masked.slice(i, j);
+      if (name === "require") {
+        scopes.push(innermostEnclosingBraceRange(masked, i));
+      }
+    }
+  }
+  return scopes;
+}
+
+/**
+ * True when the `require` at `at` is locally bound (a parameter or
+ * declaration in scope there) rather than the CommonJS loader.
+ * @param {string} masked
+ * @param {number} at
+ * @returns {boolean}
+ */
+function isLocallyBoundRequire(masked, at) {
+  if (requireBindingScopesMasked !== masked) {
+    requireBindingScopesCache = collectRequireBindingScopes(masked);
+    requireBindingScopesMasked = masked;
+  }
+  return requireBindingScopesCache.some(([start, end]) => at >= start && at < end);
+}
+
+/**
  * Parse a module namespace call at [start, limit): optional `await`, then
  * dynamic `import("spec")` or CommonJS `require("spec")`. Returns the
  * decoded specifier and the index just past the call's closing paren.
@@ -3074,7 +3362,9 @@ function parseModuleCallAt(original, masked, start, limit, depth = 0) {
     return { specifier: inner.specifier, end: close + 1 };
   }
   const isImport = startsWithWord(masked, i, "import");
-  const isRequire = !isImport && startsWithWord(masked, i, "require");
+  // A locally bound/shadowed `require` (parameter or declaration) is not
+  // the CommonJS loader, so its calls are not module imports.
+  const isRequire = !isImport && startsWithWord(masked, i, "require") && !isLocallyBoundRequire(masked, i);
   if (!isImport && !isRequire) return undefined;
   i = skipWhitespace(masked, i + (isImport ? "import".length : "require".length));
   if (i >= limit || masked[i] !== "(") return undefined;
@@ -4706,6 +4996,33 @@ function isTypeContextAt(masked, at, depth) {
 }
 
 /**
+ * True when `at` sits inside a computed class member name: walking the
+ * enclosing openers outward from `at` reaches a class body `{` (through
+ * grouping/call/array brackets) before any other brace. A mapped-type
+ * constraint (`{ [K in any]: 1 }`) reaches its type-literal `{` first and
+ * stays a type position; value expressions in computed names
+ * (`class C { ["k" in any ? "a" : "b"]() {} }`) stay value identifiers.
+ * @param {string} masked
+ * @param {number} at
+ * @returns {boolean}
+ */
+function isInsideComputedClassMemberName(masked, at) {
+  let seenBracket = false;
+  let opener = findEnclosingOpenerBackward(masked, at - 1);
+  let guard = 0;
+  while (opener !== null && guard < 64) {
+    guard += 1;
+    if (opener.ch === "[") {
+      seenBracket = true;
+    } else if (opener.ch === "{") {
+      return seenBracket && classifyBraceKind(masked, opener.index, 0) === "class";
+    }
+    opener = findEnclosingOpenerBackward(masked, opener.index - 1);
+  }
+  return false;
+}
+
+/**
  * Explicit `any` in a type position in masked text (#281): a standalone
  * `any` word whose previous non-whitespace token is a type introducer
  * (`:`, `<`, `(`, `|`, `&`, `[`, `?`) or one of the keywords
@@ -4798,8 +5115,10 @@ function hasExplicitAnyInMasked(masked) {
     }
     // Mapped-type key constraint `{ [K in any]: V }`: `in` is type-only
     // in a type context; value `in` operators (`k in any`, for-in) stay
-    // unflagged through isTypeContextAt.
-    if (prevWord === "in" && isTypeContextAt(masked, at, 0)) return true;
+    // unflagged through isTypeContextAt. Computed class member names are
+    // value expressions even though the class body classifies as a type
+    // context for isTypeContextAt, so they are excluded here.
+    if (prevWord === "in" && !isInsideComputedClassMemberName(masked, at) && isTypeContextAt(masked, at, 0)) return true;
     if (prevCh === "(") {
       // Call argument `f(any)` vs grouping/tuple `(any)`: a call's paren
       // follows an operand (identifier, `)`, `]`); anything else groups.
