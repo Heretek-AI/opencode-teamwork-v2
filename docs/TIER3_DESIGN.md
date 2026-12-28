@@ -131,15 +131,32 @@ Fields proven present and usable for binding: `sessionID` (execute ctx),
 | Q4c share semantics | **PROVEN from skill text** | Exact quotes in §2 below. |
 | Q4d common-dir key | **PROVEN** | In the same repo: main checkout `git rev-parse --git-common-dir` → `.git` (relative); linked worktree → `/tmp/tier3spike-…/.git` (absolute). Canonicalizing (resolve relative against that checkout's toplevel) yields one identical path for both ⇒ hash-of-common-dir keys main + all linked worktrees together. |
 
-**Workspace semantics (binding, 3B)** — grounded in the §2 quotes:
+**Workspace semantics (binding, 3B; with recorded #1260 branch divergence)**
+— grounded in the §2 quotes plus pinned agy 1.6.4 static fork-code evidence
+where they disagree:
 
 - `inherit` = the project directory as-is (readers/verifiers/default).
 - `share` = **own working copy sharing the repository** → `git worktree add`
   (new checkout dir + own branch, shared `.git` object store). Authors who
-  edit concurrently.
-- `branch` = **fully isolated clone** → `git clone` of the repo into the
-  member dir (own `.git`), per "branch is a fully isolated clone" /
-  "a new isolated clone, for agents that edit code in parallel".
+  edit concurrently; shipped `share` also seeds the parent working tree
+  (modified/staged/untracked via a temp index, #526).
+- `branch` = **fully isolated clone** → `git clone --no-local --no-hardlinks`
+  of the repo into the member dir (own `.git`), **shipped repo behavior**.
+  **Deliberate parity divergence (#1260, pinned agy 1.6.4 `043f28fe…`, static
+  RE):** the prompt/schema/skill text still says "branch is a fully isolated
+  clone" (`0x963a100` / `0x99c9bb2`), but agy 1.6.4's local-Git fork code
+  routes the `branch` action to the git-worktree backend with uncommitted-state
+  WIP seeding — `ForkSpecWorkspaces` @`0xcb030c0` loads literal `branch`
+  @`0x91df7fa` and calls `ForkWorkspaces` @`0xcaff6e0` / `ForkWorkspace`;
+  the default backend list puts `gitWorktreeBackend` first and its `Fork`
+  @`0xcafd720` calls `CreateGitWorktree` @`0xcb00e00`, which captures and
+  applies WIP (`CaptureUncommittedStateWithOptions`,
+  `CreateWorktreeFromBranchContext`, `applyUncommittedState`); changelog
+  @`0x9e9c91d` says the worktree now includes staged, unstaged and untracked
+  changes. The repo does **not** change workspace implementation: shipped
+  `branch` mode stays an isolated clone with a private `.git` and HEAD-only
+  content, **without parent WIP seeding**. Workaround: use `share` mode or
+  commit parent WIP first.
 
 Workspace dirs live at `<projectDir>/.teamwork-workspaces/<runId>/<member>/`
 (inside the repo so paths stay project-relative and `git status` shows them;
@@ -329,7 +346,7 @@ export function gitCommonDirFor(projectDir: string): string | null        // nul
 export function createMemberWorkspace(runDir, projectDir, memberName, mode: WorkspaceMode, options?): MemberWorkspace
   // inherit → {mode, path: projectDir}
   // share   → git worktree add -b teamwork/<runId>/<member> <wsDir> HEAD; fresh non-bare share seeds the parent working tree (modified/staged/untracked via temp GIT_INDEX_FILE + add -A/write-tree → read-tree -u --reset + reset -q, #526); records baseHead + dirtyAtAdd (git status --porcelain --untracked-files=all on projectDir)
-  // branch  → git clone --no-local --no-hardlinks <repo> <wsDir> (isolated object store, no alternates, #527) then checkout -b teamwork/<runId>/<member>
+  // branch  → git clone --no-local --no-hardlinks <repo> <wsDir> (isolated object store, no alternates, #527) then checkout -b teamwork/<runId>/<member>; shipped repo behavior, deliberate parity divergence from agy 1.6.4 fork code routing branch to git-worktree backend with WIP seeding while prompt/schema text still says isolated clone (repo branch stays without parent WIP seeding; workaround: share mode or commit parent WIP first, #1260)
 export function refreshMemberWorkspace(runDir, memberName, options?): MemberWorkspace  // commitsAhead = rev-list --count <baseHead>..HEAD (share/branch), dirty = status --porcelain --untracked-files=all non-empty; landed auto-set when clean and workspace HEAD is already an ancestor of project HEAD (#524)
 export function landMemberWorkspace(runDir, memberName, options?): { landed: boolean; commitsAhead: number }  // landed:= !dirty && (commitsAhead===0 || workspace.landed===true (explicit CLI land or merged-ancestry auto-land))
 export function markWorkspaceLanded(runDir, memberName, options?): MemberWorkspace  // CLI: opencode-teamwork land <runId> <member> [--project <dir>]

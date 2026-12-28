@@ -7933,7 +7933,7 @@ function replaceMemberWorkspace(
  *   project's porcelain state surveyed BEFORE the add.
  * - `branch`: `git clone --no-local --no-hardlinks <project> <wsDir>`
  *   (fully isolated object store, no alternates, #527), then
- *   `checkout -b teamwork/<runId>/<member>` inside the clone; same survey.
+ *   `checkout -b teamwork/<runId>/<member>` inside the clone; same survey. Deliberate parity divergence (#1260): pinned agy 1.6.4 fork code routes `branch` to the git-worktree backend with WIP seeding while its prompt/schema text still says isolated clone; repo `branch` intentionally stays an isolated clone without parent WIP seeding (workaround: use `share` mode or commit parent WIP first).
  *
  * The member must exist and be live; `projectDir` is canonicalized with
  * {@link canonicalProjectDir} semantics (missing dir fails `not_found`)
@@ -8362,7 +8362,7 @@ function createMemberWorkspaceInner(
     adoptedExisting = true;
   } else {
     // #527: full isolated local clone (no alternates, no hardlinks) so the
-    // workspace object store survives source reset/reflog-expire/gc.
+    // workspace object store survives source reset/reflog-expire/gc. Deliberate parity divergence (#1260): agy 1.6.4 fork code routes `branch` to the git-worktree backend with WIP seeding while its prompt/schema text still says isolated clone; repo `branch` stays an isolated clone without parent WIP seeding (workaround: use `share` mode or commit parent WIP first).
     const cloneResult = runGit(["clone", "--no-local", "--no-hardlinks", canonicalProject, wsDir]);
     if (!gitOk(cloneResult)) {
       cleanupPartialWorkspace(canonicalProject, wsDir, wsRootParent, member.name, mode, existedBefore, null);
