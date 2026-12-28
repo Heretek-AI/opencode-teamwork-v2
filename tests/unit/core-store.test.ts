@@ -6070,18 +6070,21 @@ describe("core-store P2 regressions", () => {
   });
 
   test(
-    "100 concurrent writers on a 400k-line board all acquire the lock and append (#572)",
+    "24 concurrent writers on a 400k-line board all acquire the lock and append within a short deadline (#572)",
     async () => {
       const { root, xdg, project } = makeTemp();
       const opts = { dataDir: xdg };
       const run = createRun(project, { runId: "starve", ...opts });
       const boardPath = join(run.runDir, "board.jsonl");
       const seededLines = 400_000;
-      const writerCount = 100;
+      const writerCount = 24;
+      const waitDeadlineMs = 750;
 
       // Seed a large valid board so whole-board validation under the board
-      // lock makes each writer hold the lock for ~O(board size) at base,
-      // starving later writers past the fixed 10s lock deadline.
+      // lock (the pre-#572 bug) would serialize ~24 * O(board size) and
+      // starve later writers past the shortened test deadline, while the
+      // fixed tail-only lock hold stays far below it. 24 processes keep CI
+      // contention bounded versus the old 100-process stress shape.
       // CodeQL js/file-system-race: ONE descriptor for the whole test —
       // seed through it, keep it open across the writers, verify through
       // it (absolute-position reads). No second name-based open of
@@ -6129,8 +6132,9 @@ describe("core-store P2 regressions", () => {
       writeFileSync(
         scriptPath,
         [
-          `import { appendBoardMessage } from ${JSON.stringify(corePath)};`,
+          `import { appendBoardMessage, setBoardLockWaitDeadlineForTest } from ${JSON.stringify(corePath)};`,
           "const [runDir, dataDir, id] = process.argv.slice(2);",
+          `setBoardLockWaitDeadlineForTest(${waitDeadlineMs});`,
           "try {",
           "  const message = appendBoardMessage(runDir, { from: 'coordinator', text: `w${id}` }, { dataDir });",
           "  console.log(`OK ${id} ${message.seq}`);",

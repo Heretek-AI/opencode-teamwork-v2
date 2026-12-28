@@ -4459,9 +4459,23 @@ function sweepStaleLockTrash(lockPath: string): void {
   }
 }
 
+let boardLockWaitDeadlineForTestMs: number | null = null;
+
+/**
+ * Test-only seam: shorten the board-lock acquisition deadline so the #572
+ * starvation regression test can prove non-starvation with a small writer
+ * pool instead of 100 contended OS processes. Pass null to restore 10s.
+ */
+export function setBoardLockWaitDeadlineForTest(ms: number | null): void {
+  if (ms !== null && (!Number.isFinite(ms) || ms <= 0)) {
+    throw new RangeError("board lock wait deadline must be a positive finite number of ms");
+  }
+  boardLockWaitDeadlineForTestMs = ms;
+}
+
 function acquireBoardLock(lockPath: string, noFollow: number): BoardLock {
   sweepStaleLockTrash(lockPath);
-  const lockDeadline = Date.now() + 10_000;
+  const lockDeadline = Date.now() + (boardLockWaitDeadlineForTestMs ?? 10_000);
   for (;;) {
     const token = boardLockToken();
     try {

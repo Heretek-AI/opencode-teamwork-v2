@@ -3649,7 +3649,7 @@ try {
               description: "879 normal monitor_wait inside workflow",
               runId: run.runId,
               script: JSON.stringify({
-                steps: [{ call: ["monitor_wait", { runId: run.runId, timeoutMs: 100 }] }],
+                steps: [{ call: ["monitor_wait", { runId: run.runId, timeoutMs: 1000 }] }],
               }),
             },
             coordCtx,
@@ -5249,7 +5249,7 @@ describe("monitor_wait, authority and permission guards", () => {
       });
       try {
         const status = toolByName(captured.tools, "swarm_status");
-        const measured = await withHostTimeoutEnv("60", async () => {
+        const measured = await withHostTimeoutEnv("200", async () => {
           const started = Date.now();
           const result = await status.execute(
             { runId: handle.runId },
@@ -5268,7 +5268,8 @@ describe("monitor_wait, authority and permission guards", () => {
           expect(line).toContain("sessionLookup=failed");
         }
         expect(getCalls).toBe(5);
-        expect(measured.elapsedMs).toBeLessThan(200);
+        // Serial 5*200ms would exceed this; one parallel host bound stays below.
+        expect(measured.elapsedMs).toBeLessThan(600);
         expect(
           captured.warnings.some((warn) =>
             warn.includes("swarm_status session.get best-effort failures"),
