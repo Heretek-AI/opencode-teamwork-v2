@@ -316,7 +316,21 @@ describe("2026-12-27-r3 P3 docs/agents (#1189/#1210/#1212/#1213/#1238/#1239/#124
     ]) {
       expect(loader, `GT §3 #1238 loader bullet omits ${token}`).toContain(token);
     }
-    expect(loader).toMatch(/flat[^.]*\.agents\/agents\/\*\.md[^.]*ignored/i);
+    // Wave-2 correction: both nested and flat workspace Markdown layouts load;
+    // flat .agents/agents/<name>.md must NOT be documented as ignored.
+    expect(loader).toContain(".agents/agents/<name>.md");
+    expect(loader).toMatch(
+      /both[^.]*nested `?\.agents\/agents\/<name>\/agent\.md`?[^.]*flat `?\.agents\/agents\/<name>\.md`?|nested `?\.agents\/agents\/<name>\/agent\.md`?[^.]*and flat `?\.agents\/agents\/<name>\.md`?/i,
+    );
+    expect(loader).toMatch(/flat[^\n]{0,160}\bloads?\b/i);
+    expect(loader).toContain("BODY_MARKER_FLAT_991");
+    expect(loader).toContain("flatprobe");
+    expect(loader).toContain("20261227T224937Z-12-qyHB3C");
+    expect(loader).toContain("20261227T225048Z-12-PJcNVd");
+    expect(loader).toContain("20261227T224839Z-12-C5aM47");
+    expect(loader).not.toContain("flat `.agents/agents/*.md` is ignored");
+    expect(loader).not.toMatch(/\.agents\/agents\/\*\.md[^.\n]{0,60}ignored/i);
+    expect(loader).not.toMatch(/flat[^.\n]{0,80}\bignored\b/i);
     expect(loader).toContain('yaml:"permissions');
     expect(loader).toMatch(/occurs 0 times/i);
     expect(loader).toMatch(/mode`\/`permissions`|`mode`\/`permissions`/);
@@ -333,6 +347,10 @@ describe("2026-12-27-r3 P3 docs/agents (#1189/#1210/#1212/#1213/#1238/#1239/#124
     expect(configPluginLine).toMatch(/config[- ]plugin/i);
     expect(configPluginLine).toMatch(/Markdown|below|#1238/);
     expect(AGENTS_README).toMatch(/\.agents\/agents\/<name>\/agent\.md/);
+    expect(AGENTS_README).toContain(".agents/agents/<name>.md");
+    expect(AGENTS_README).toMatch(/both[^.]*`?\.agents\/agents\/<name>\/agent\.md`?[^.]*`?\.agents\/agents\/<name>\.md`?/i);
+    expect(AGENTS_README).toMatch(/frontmatter `name` selects the agent id/i);
+    expect(AGENTS_README).not.toMatch(/flat[^.\n]{0,80}\bignored\b/i);
   });
 
   test("#1239 GT §4.1 wake rule states shipped structured kind:done [done] brief=#<N> completion, not unbound @coordinator form", () => {
