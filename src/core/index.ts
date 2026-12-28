@@ -4155,8 +4155,13 @@ interface OpenedMalformedLockSnapshot {
 /**
  * Open a malformed lock file and return its snapshot together with the
  * still-open fd. `O_NOFOLLOW|O_NONBLOCK` refuses symlinks without blocking
- * on FIFOs; the opened fd's `fstat` rejects non-regular/oversized files.
- * The caller owns the fd and must close it.
+ * on FIFOs; the opened fd's `fstat` rejects non-regular files. Oversized
+ * regular files (#1317) are malformed candidates identified by bounded
+ * identity only (dev/ino/size/mtime/ctime plus a 4096-byte bounded prefix
+ * read positionally) — never an unbounded read and never a token parse,
+ * so the ordinary malformed grace + stability double-observation in
+ * {@link reclaimMalformedLockByPath} governs them exactly like aged
+ * garbage at or below the cap. The caller owns the fd and must close it.
  */
 function openMalformedLockSnapshotNoFollow(lockPath: string): OpenedMalformedLockSnapshot | null {
   let fd: number;
@@ -4171,9 +4176,38 @@ function openMalformedLockSnapshotNoFollow(lockPath: string): OpenedMalformedLoc
   }
   try {
     const stats = fstatSync(fd);
-    if (!stats.isFile() || stats.size > 4096) {
+    if (!stats.isFile()) {
       closeSyncGuarded(fd);
       return null;
+    }
+    if (stats.size > 4096) {
+      // #1317: a legitimate token/tombstone is <100 bytes, so an oversized
+      // regular file can never be a live writer's token (including a
+      // dead-pid token padded past the cap). Snapshot only a bounded
+      // prefix; size/mtime/ctime in the snapshot pin the rest of identity
+      // across the stability recheck and the moved-file verification.
+      const prefix = Buffer.alloc(4096);
+      let read = 0;
+      while (read < prefix.length) {
+        const n = readSync(fd, prefix, read, prefix.length - read, read);
+        if (n <= 0) break;
+        read += n;
+      }
+      if (read !== prefix.length) {
+        closeSyncGuarded(fd);
+        return null;
+      }
+      return {
+        fd,
+        snapshot: {
+          content: prefix,
+          dev: stats.dev,
+          ino: stats.ino,
+          size: stats.size,
+          mtimeMs: stats.mtimeMs,
+          ctimeMs: stats.ctimeMs,
+        },
+      };
     }
     const content = readFileSync(fd);
     if (parseLockTokenPid(content.toString("utf8")) !== null) {
@@ -4200,8 +4234,9 @@ function openMalformedLockSnapshotNoFollow(lockPath: string): OpenedMalformedLoc
 
 /**
  * Snapshot of a malformed lock file (empty/garbage, no complete
- * `pid:hex` token), or null when missing, symlinked, non-regular,
- * unreadable, oversized, or carrying a valid token. A non-null snapshot
+ * `pid:hex` token; oversized regular files snapshot by bounded prefix
+ * identity per #1317), or null when missing, symlinked, non-regular,
+ * unreadable, or carrying a valid token. A non-null snapshot
  * is necessary (never sufficient) for malformed-lock reclaim.
  */
 function readMalformedLockSnapshot(lockPath: string): MalformedLockSnapshot | null {
@@ -7706,7 +7741,11 @@ function storedWorkspacePath(member: MemberRecord, runId: string, validatedRoot:
  * the root, otherwise single-segment patterns match basenames at any depth;
  * trailing `/` matches only ancestor directories (never the file itself);
  * non-dirOnly patterns matching an ancestor directory apply to descendants;
- * `*`/`?`/`[...]` use the bounded per-segment matcher.
+ * `*`/`?`/`[...]` use the bounded per-segment matcher. Backslash escapes
+ * (`\#`, `\!`, `\ `, `\*`, …) match the literal escaped character (#1318):
+ * the raw-line comment/negation checks below run before unescaping, so a
+ * leading `\#`/`\!` is a literal, and the glob tokenizer resolves `\x`
+ * to literal `x` exactly once.
  */
 function sparsePatternExcludes(cwd: string, path: string): boolean {
   // #669 CR: retained patterns are inert when sparse checkout is
@@ -8561,6 +8600,7 @@ function refreshMemberWorkspaceInner(
     // hidden by a detached/switched HEAD (share reaches the shared ref via the
     // linked common dir). Union baseHead..HEAD and baseHead..<branch>; failed probe -> io.
     // #1074: isolated branch clones also count all local branch/tag/stash refs.
+    // #1320: bounded HEAD/derived-branch reflog entries count too (below).
     const aheadRanges: string[] = [];
     if (isSharedWorkspace) {
       wsHeadSha = gitHeadSha(
@@ -8588,21 +8628,63 @@ function refreshMemberWorkspaceInner(
         extraBranchRefs.push(localRef);
       }
     }
-    const result = runGit([
-      "-C",
-      branchRepo,
-      "rev-list",
-      "--count",
-      ...aheadRanges,
+    const countAheadRanges = (): number => {
+      const countResult = runGit([
+        "-C",
+        branchRepo,
+        "rev-list",
+        "--count",
+        ...aheadRanges,
+      ]);
+      if (!gitOk(countResult)) {
+        return failGitIo(`cannot refresh workspace for member ${member.name}`, countResult);
+      }
+      const countText = gitFirstLine(countResult);
+      if (!/^[0-9]+$/.test(countText)) {
+        return fail("io", `cannot refresh workspace for member ${member.name}: invalid rev-list count: ${boundedEcho(countText)}`);
+      }
+      return Number(countText);
+    };
+    // Primary ranges count first so their failure surface (#1258 bad-object
+    // revision ranges) is preserved ahead of the reflog probe below.
+    commitsAhead = countAheadRanges();
+    // #1320: reflog-only sole-copy commits (detach-at-base + branch reset
+    // strands a commit in HEAD/derived-branch reflogs only) must count
+    // ahead-of-base and veto landed like extra local refs, in both modes.
+    // Candidates already accounted for by base/HEAD/branch-tip/landed pin,
+    // or still owned by a canonical project ref (#1248 identity), are
+    // skipped so normal merged/landed/checkout-tag flows do not regress.
+    const reflogShas = new Set<string>([
+      ...reflogEntryShas(wsDir, "HEAD", member.name),
+      ...(branchTipSha !== undefined
+        ? reflogEntryShas(branchRepo, `refs/heads/${derivedBranch}`, member.name)
+        : []),
     ]);
-    if (!gitOk(result)) {
-      return failGitIo(`cannot refresh workspace for member ${member.name}`, result);
+    if (reflogShas.size > 0) {
+      const settledHeadSha =
+        wsHeadSha ??
+        gitHeadSha(wsDir, `cannot read workspace HEAD to refresh workspace for member ${member.name}`);
+      wsHeadSha = settledHeadSha;
+      const baseHeadLower = baseHead.toLowerCase();
+      const accountedTips: string[] = [settledHeadSha];
+      if (branchTipSha !== undefined) accountedTips.push(branchTipSha);
+      const landedPin = member.workspace.landedHead?.toLowerCase();
+      if (landedPin !== undefined && GIT_SHA_PATTERN.test(landedPin)) accountedTips.push(landedPin);
+      let projectTips: string[] | undefined;
+      const rangesBeforeReflog = aheadRanges.length;
+      for (const sha of reflogShas) {
+        const action = `cannot check reflog containment to refresh workspace for member ${member.name}`;
+        if (shaIsAncestorInRepo(branchRepo, sha, baseHeadLower, action)) continue;
+        if (accountedTips.some((tip) => shaIsAncestorInRepo(branchRepo, sha, tip, action))) continue;
+        projectTips ??= projectRefTipShas(canonicalRunProject, member.name);
+        if (tipContainedInAnyProjectRef(canonicalRunProject, sha, projectTips, member.name)) continue;
+        aheadRanges.push(`${baseHead}..${sha}`);
+        if (!extraBranchRefs.some((entry) => entry.tipSha === sha)) {
+          extraBranchRefs.push({ ref: `reflog-${sha}`, tipSha: sha });
+        }
+      }
+      if (aheadRanges.length > rangesBeforeReflog) commitsAhead = countAheadRanges();
     }
-    const text = gitFirstLine(result);
-    if (!/^[0-9]+$/.test(text)) {
-      return fail("io", `cannot refresh workspace for member ${member.name}: invalid rev-list count: ${boundedEcho(text)}`);
-    }
-    commitsAhead = Number(text);
   } else {
     // #663 (P2): a path-present share/branch record without baseHead has
     // an unknown ahead-count — without baseHead there is nothing to count
@@ -9100,7 +9182,12 @@ function tokenizeGlobSegment(pattern: string): GlobToken[] {
   let index = 0;
   while (index < pattern.length) {
     const ch = pattern[index] as string;
-    if (ch === "*") {
+    if (ch === "\\" && index + 1 < pattern.length) {
+      // #1318 gitignore escape: `\x` matches literal x (covers \# \! `\ `
+      // \* \? \[ \\). A trailing lone backslash falls through as a literal.
+      tokens.push({ kind: "literal", value: pattern.charCodeAt(index + 1) });
+      index += 2;
+    } else if (ch === "*") {
       // Collapse consecutive stars within one segment.
       if (tokens.at(-1)?.kind !== "star") tokens.push({ kind: "star" });
       index += 1;
@@ -10510,8 +10597,11 @@ function stallWakes(
  * `working` watcher with no receipt update for longer than
  * `options.workingStaleMs` (default {@link DETECT_STALL_WORKING_STALE_MS})
  * relative to `now` is treated as hung instead of masking the stall
- * forever. Without a parseable `now`, behavior is exactly the pre-#344
- * scan (any `working` watcher masks). The report carries no timestamp.
+ * forever. An unparsable `updatedAt`, or one further than the stale
+ * window in the future, is likewise hung (#1321); near-future receipts
+ * within the window still read as working. Without a parseable `now`,
+ * behavior is exactly the pre-#344 scan (any `working` watcher masks).
+ * The report carries no timestamp.
  *
  * Stall ⇔ watchers non-empty ∧ every watcher is `waiting|stopped|error` ∧
  * the job is not finished, where live = `state !== "killed"`, watchers =
@@ -10602,7 +10692,12 @@ export function detectStall(
   const isHungWorking = (member: MemberRecord): boolean => {
     if (member.state !== "working" || !Number.isFinite(nowMs)) return false;
     const updatedMs = Date.parse(member.updatedAt);
-    return Number.isFinite(updatedMs) && nowMs - updatedMs > staleMs;
+    // #1321: an unparsable receipt is no receipt — hung, never masking.
+    // A receipt further than the stale window in the FUTURE (clock set
+    // forward at write time, then back) likewise cannot mask forever;
+    // near-future receipts within the window still read as working.
+    if (!Number.isFinite(updatedMs)) return true;
+    return nowMs - updatedMs > staleMs || updatedMs - nowMs > staleMs;
   };
   const hung = watchers.filter(isHungWorking);
   const working = watchers.find((member) => !STALLED_WATCHER_STATES.has(member.state) && !isHungWorking(member));
@@ -11492,11 +11587,23 @@ const RELEASED_LOCK_GRACE_MS = 50;
  * Reclaim a lock carrying a `released:<pid>:<32hex>` tombstone (#935)
  * after a brief grace window so normal owner close+unlink finishes without
  * contending renameSync storms, while avoiding the 1000ms malformed wait.
+ * A future mtime (#1316) takes the same grace in real time: the token is
+ * the release proof regardless of timestamp skew.
  */
 function reclaimReleasedLockByPath(lockPath: string): boolean {
   const captured = readReleasedLockSnapshot(lockPath);
   if (captured === null) return false;
-  if (Date.now() - captured.mtimeMs < RELEASED_LOCK_GRACE_MS) return false;
+  const nowMs = Date.now();
+  if (captured.mtimeMs <= nowMs) {
+    if (nowMs - captured.mtimeMs < RELEASED_LOCK_GRACE_MS) return false;
+  } else {
+    // #1316: a future mtime (clock skew / NTP step-back) must not wedge
+    // writers forever behind the age gate. The tombstone token itself is
+    // the release proof; apply the grace in real time instead, then let
+    // the identity re-verification below confirm the same tombstone is
+    // still the pathname's lock before moving it aside.
+    spinBoardLockWait(RELEASED_LOCK_GRACE_MS);
+  }
   const trashPath = `${lockPath}.stale-${process.pid}-${randomBytes(6).toString("hex")}`;
   // Re-verify immediately before moving: a reclaimer may have already
   // released this tombstone and a live successor acquired lockPath; never
@@ -11762,14 +11869,132 @@ function projectTagIdentities(projectDir: string, memberName: string): Map<strin
   return identities;
 }
 
+/** Whether `ancestorSha` is an ancestor of (or equal to) `descendantSha` in `repoDir`. */
+function shaIsAncestorInRepo(
+  repoDir: string,
+  ancestorSha: string,
+  descendantSha: string,
+  action: string,
+): boolean {
+  if (ancestorSha === descendantSha) return true;
+  const result = runGit(["-C", repoDir, "merge-base", "--is-ancestor", ancestorSha, descendantSha]);
+  if (result.spawnErrorCode !== undefined || result.signal !== null) {
+    return failGitIo(action, result);
+  }
+  return result.status === 0;
+}
+
 /**
- * Commit-ish local refs in an isolated branch clone (#1074/#1248): the
- * clone's object store is destroyed with the workspace directory, so any
- * member local branch, tag or stash ref may be the sole copy of member
- * commits. Untouched copies of project tags (same ref and tag object
- * identity in the canonical project) are excluded — the project still owns
- * them. Returns ref names and peeled commit tips (non-commit tags skipped);
- * probe failures fail closed.
+ * Peeled commit tips of the canonical project's heads/tags/remotes
+ * (#1319): a branch clone's `refs/remotes/origin/*` mirror project
+ * branches at clone time, so a remote-tracking tip the project still
+ * owns (equal to, or an ancestor of, a project ref tip) is a project
+ * copy, not member sole-copy work.
+ */
+function projectRefTipShas(projectDir: string, memberName: string): string[] {
+  const result = runGit([
+    "-C",
+    projectDir,
+    "for-each-ref",
+    "--format=%(refname)%09%(objectname)%09%(objecttype)%09%(*objectname)%09%(*objecttype)",
+    "refs/heads",
+    "refs/tags",
+    "refs/remotes",
+  ]);
+  if (!gitOk(result)) {
+    return failGitIo(
+      `cannot list project refs to compare branch workspace refs for member ${memberName}`,
+      result,
+    );
+  }
+  const tips = new Set<string>();
+  for (const entry of parseLocalRefListing(
+    result.stdout,
+    memberName,
+    "cannot list project refs to compare branch workspace refs",
+  )) {
+    tips.add(entry.tipSha);
+  }
+  return [...tips];
+}
+
+function tipContainedInAnyProjectRef(
+  projectDir: string,
+  tipSha: string,
+  projectTips: readonly string[],
+  memberName: string,
+): boolean {
+  if (projectTips.includes(tipSha)) return true;
+  for (const projectTip of projectTips) {
+    if (
+      shaIsAncestorInRepo(
+        projectDir,
+        tipSha,
+        projectTip,
+        `cannot check project ref containment for member ${memberName}`,
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const REFLOG_SCAN_LIMIT = 100;
+
+/**
+ * Bounded reflog entry shas for one ref (#1320): newest-first distinct
+ * commit shas from `git log -g` (argv arrays only, replace objects are
+ * disabled for every core spawn per #1076), capped at
+ * {@link REFLOG_SCAN_LIMIT} entries so legitimately abandoned pre-base
+ * history cannot wedge the land guard forever. A present ref with no
+ * reflog file yields no entries; probe failures fail closed.
+ */
+function reflogEntryShas(repoDir: string, refSpec: string, memberName: string): string[] {
+  const result = runGit([
+    "-C",
+    repoDir,
+    "log",
+    "-g",
+    "--format=%H",
+    "-n",
+    String(REFLOG_SCAN_LIMIT),
+    refSpec,
+  ]);
+  if (!gitOk(result)) {
+    return failGitIo(
+      `cannot list reflog entries for ${boundedEcho(refSpec)} to refresh workspace for member ${memberName}`,
+      result,
+    );
+  }
+  const seen = new Set<string>();
+  const shas: string[] = [];
+  for (const line of result.stdout.split("\n")) {
+    const sha = line.trim().toLowerCase();
+    if (sha === "") continue;
+    if (!GIT_SHA_PATTERN.test(sha)) {
+      return fail(
+        "io",
+        `cannot list reflog entries for ${boundedEcho(refSpec)} to refresh workspace for member ${memberName}: invalid reflog sha: ${boundedEcho(line)}`,
+      );
+    }
+    if (seen.has(sha)) continue;
+    seen.add(sha);
+    shas.push(sha);
+  }
+  return shas;
+}
+
+/**
+ * Commit-ish local refs in an isolated branch clone (#1074/#1248/#1319):
+ * the clone's object store is destroyed with the workspace directory, so
+ * any member local branch, tag, stash or remote-tracking (`refs/remotes/*`)
+ * ref may be the sole copy of member commits. Untouched copies of project
+ * tags (same ref and tag object identity in the canonical project) and
+ * untouched `origin/*` mirrors of project branches (tip equal to or an
+ * ancestor of a canonical project ref tip) are excluded — the project
+ * still owns them. Returns ref names and peeled commit tips (non-commit
+ * tags skipped); probe failures fail closed.
  */
 function branchCloneLocalRefs(
   wsDir: string,
@@ -11784,6 +12009,7 @@ function branchCloneLocalRefs(
     "refs/heads",
     "refs/tags",
     "refs/stash",
+    "refs/remotes",
   ]);
   if (!gitOk(result)) {
     return failGitIo(`cannot list local refs in workspace for member ${memberName}`, result);
@@ -11805,6 +12031,17 @@ function branchCloneLocalRefs(
       }
       refs.push({ ref: entry.ref, tipSha: entry.tipSha });
     }
+  }
+  // #1319: remote-tracking refs count only when the project no longer owns
+  // the tip (sole member commits reachable only via refs/remotes/* must
+  // count; untouched origin/* mirrors of project branches must not).
+  if (refs.some((entry) => entry.ref.startsWith("refs/remotes/"))) {
+    const projectTips = projectRefTipShas(projectDir, memberName);
+    refs = refs.filter(
+      (entry) =>
+        !entry.ref.startsWith("refs/remotes/") ||
+        !tipContainedInAnyProjectRef(projectDir, entry.tipSha, projectTips, memberName),
+    );
   }
   // #1257: nested linked worktrees inside the clone record their HEAD only in
   // `.git/worktrees/<id>/HEAD`; `git worktree list --porcelain` reports those
