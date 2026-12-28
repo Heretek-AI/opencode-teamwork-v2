@@ -392,7 +392,7 @@ describe("#1320 reflog-only sole-copy commits", () => {
         markWorkspaceLanded(rec.runDir, "w1", opts);
         expect(landMemberWorkspace(rec.runDir, "w1", opts).landed).toBe(true);
         // Amend the landed commit (rewrite subject), then re-check.
-        git(wsDir, ["commit", "-q", "--amend", "-m", "v1-amended"]);
+        git(wsDir, ["-c", "user.email=t@example.com", "-c", "user.name=T", "commit", "-q", "--amend", "-m", "v1-amended"]);
         const afterAmend = landMemberWorkspace(rec.runDir, "w1", opts);
         expect(afterAmend.landed).toBe(true);
         // A later unacknowledged sole-copy commit still vetoes.
