@@ -428,9 +428,23 @@ const GIT_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 const GIT_OPERATION_DEADLINE_MS = 30_000;
 
 let activeGitDeadlineMs: number | null = null;
+let gitOperationDeadlineForTestMs: number | null = null;
+
+/**
+ * Test-only seam: shorten the #432 compound git deadline so the
+ * overall-deadline regression test does not spend a real 30s waiting
+ * for a hanging fake git. Pass null to restore the production 30s budget.
+ * Reachable only from in-process code, never ambient env or project files.
+ */
+export function setGitOperationDeadlineForTest(ms: number | null): void {
+  if (ms !== null && (!Number.isFinite(ms) || ms <= 0)) {
+    throw new RangeError("git operation deadline must be a positive finite number of ms");
+  }
+  gitOperationDeadlineForTestMs = ms;
+}
 
 function withGitDeadline<T>(fn: () => T): T {
-  const deadlineMs = Date.now() + GIT_OPERATION_DEADLINE_MS;
+  const deadlineMs = Date.now() + (gitOperationDeadlineForTestMs ?? GIT_OPERATION_DEADLINE_MS);
   const previous = activeGitDeadlineMs;
   activeGitDeadlineMs = previous === null ? deadlineMs : Math.min(previous, deadlineMs);
   try {

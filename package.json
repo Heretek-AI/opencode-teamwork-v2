@@ -52,7 +52,7 @@
     "preinstall": "bun -e \"const{spawnSync}=require('node:child_process');const r=spawnSync(process.platform==='win32'?'bun.exe':'bun',['--version'],{encoding:'utf8'});const s=String(r.stdout||'').trim().slice(0,256);const m=/^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-((?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\\+([0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*))?$/.exec(s);const ok=!r.error&&r.status===0&&m!==null&&(Number(m[1])>1||(Number(m[1])===1&&(Number(m[2])>4||(Number(m[2])===4&&(Number(m[3])>4||(Number(m[3])===4&&m[4]===undefined))))));if(!ok){console.error('opencode-teamwork-v2 requires bun >=1.4.4 on PATH: its opencode-teamwork bin runs under a bun shebang and dies exit 127 on node-only machines. Install bun from https://bun.sh and retry.');process.exit(1)}\"",
     "prepare": "bun scripts/build.mjs",
     "prepack": "bun scripts/build.mjs",
-    "test:unit": "bun test tests/unit",
+    "test:unit": "bun test --parallel tests/unit",
     "test:e2e": "bun test tests/e2e",
     "check": "bun run typecheck && bun run lint && bun run test:unit && bun run build"
   },

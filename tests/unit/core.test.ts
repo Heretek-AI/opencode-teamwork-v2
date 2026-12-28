@@ -74,6 +74,7 @@ import {
   repairRun,
   removeMemberWorkspace,
   resolveRunDir,
+  setGitOperationDeadlineForTest,
   setGitPathForTest,
   setWorkflowTier,
   storeRootPath,
@@ -282,19 +283,35 @@ function writeFakeGit(root: string, body: string): string {
 }
 
 /** Run a bun child script collecting stdout; resolves {code, stdout, stderr}. */
-function runChild(scriptPath: string, args: string[], env: Record<string, string | undefined>): Promise<{ code: number | null; stdout: string; stderr: string }> {
+function runChild(
+  scriptPath: string,
+  args: string[],
+  env: Record<string, string | undefined>,
+  timeoutMs = 30_000,
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolveRun) => {
     const child = spawn(process.execPath, [scriptPath, ...args], { env, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
+    let settled = false;
+    const finish = (result: { code: number | null; stdout: string; stderr: string }): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolveRun(result);
+    };
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      finish({ code: null, stdout, stderr: `${stderr}\nCHILD TIMEOUT after ${timeoutMs}ms` });
+    }, timeoutMs);
     child.stdout?.on("data", (chunk: Buffer) => {
       stdout += String(chunk);
     });
     child.stderr?.on("data", (chunk: Buffer) => {
       stderr += String(chunk);
     });
-    child.once("error", (error) => resolveRun({ code: null, stdout, stderr: `${stderr}${String(error)}` }));
-    child.once("exit", (code) => resolveRun({ code, stdout, stderr }));
+    child.once("error", (error) => finish({ code: null, stdout, stderr: `${stderr}${String(error)}` }));
+    child.once("exit", (code) => finish({ code, stdout, stderr }));
   });
 }
 
@@ -4168,9 +4185,10 @@ describe("#432 compound ops carry an overall git deadline", () => {
       writeFileSync(
         scriptPath,
         [
-          `import { createMemberWorkspace, setGitPathForTest } from ${JSON.stringify(corePath)};`,
+          `import { createMemberWorkspace, setGitOperationDeadlineForTest, setGitPathForTest } from ${JSON.stringify(corePath)};`,
           "const [runDir, projectDir, dataDir, fakeGit] = process.argv.slice(2);",
           "setGitPathForTest(fakeGit);",
+          "setGitOperationDeadlineForTest(1000);",
           "try {",
           "  createMemberWorkspace(runDir, projectDir, 'alice', 'share', { dataDir });",
           "  console.log('CHILD_OK');",
@@ -4183,11 +4201,16 @@ describe("#432 compound ops carry an overall git deadline", () => {
         ].join("\n"),
       );
       const started = Date.now();
-      const result = await runChild(scriptPath, [run.runDir, project, xdg, join(fakeBin, "git")], scrubbedChildEnv());
+      const result = await runChild(
+        scriptPath,
+        [run.runDir, project, xdg, join(fakeBin, "git")],
+        scrubbedChildEnv(),
+        15_000,
+      );
       const elapsed = Date.now() - started;
       expect(result.stdout).toContain("CHILD_THROW io");
       expect(result.stdout).toContain("cannot create share workspace");
-      expect(elapsed).toBeLessThan(60_000);
+      expect(elapsed).toBeLessThan(10_000);
     },
     180_000,
   );
