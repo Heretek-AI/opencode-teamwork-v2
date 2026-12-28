@@ -38,7 +38,7 @@ from redaction import (
 )
 
 MODEL_PATH = re.compile(
-    r"^/v1beta/models/(?P<model>.+?):(?P<method>streamGenerateContent|generateContent|countTokens)(?:\?(?P<query>.*))?$"
+    r"^/v1beta/models/(?P<model>[^:/?#]+):(?P<method>streamGenerateContent|generateContent|countTokens)$"
 )
 REDACTED_HEADERS = {
     "authorization",
@@ -50,10 +50,30 @@ REDACTED_HEADERS = {
     "set-cookie",
 }
 
+
 def estimate_tokens(value: Any) -> int:
     if isinstance(value, str):
         return max(1, len(value) // 4)
     return max(1, len(json.dumps(value, ensure_ascii=False)) // 4)
+
+
+def validate_function_call(value: Any, where: str) -> None:
+    if not isinstance(value, dict):
+        raise ValueError(f"{where} must be an object")
+    name = value.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError(f"{where}.name must be a non-empty string")
+    if "args" in value and not isinstance(value["args"], dict):
+        raise ValueError(f"{where}.args must be an object")
+
+
+def validate_part(part: Any, where: str) -> None:
+    if not isinstance(part, dict):
+        raise ValueError(f"{where} must be an object")
+    if "text" in part and not isinstance(part["text"], str):
+        raise ValueError(f"{where}.text must be a string")
+    if "functionCall" in part:
+        validate_function_call(part["functionCall"], f"{where}.functionCall")
 
 
 def validate_response_entry(entry: Any, where: str) -> None:
@@ -64,10 +84,11 @@ def validate_response_entry(entry: Any, where: str) -> None:
         if not isinstance(parts, list):
             raise ValueError(f"{where}.parts must be a list")
         for index, part in enumerate(parts):
-            if not isinstance(part, dict):
-                raise ValueError(f"{where}.parts[{index}] must be an object")
-    if "functionCall" in entry and not isinstance(entry["functionCall"], dict):
-        raise ValueError(f"{where}.functionCall must be an object")
+            validate_part(part, f"{where}.parts[{index}]")
+    if "functionCall" in entry:
+        validate_function_call(entry["functionCall"], f"{where}.functionCall")
+    if "text" in entry and not isinstance(entry["text"], str):
+        raise ValueError(f"{where}.text must be a string")
 
 
 def load_scenario(path: str) -> dict[str, Any]:
@@ -98,17 +119,20 @@ def normalize_parts(entry: dict[str, Any], fallback_text: str) -> list[dict[str,
         raise ValueError("scenario response parts must be a list")
     if isinstance(entry.get("parts"), list):
         parts: list[dict[str, Any]] = []
-        for part in entry["parts"]:
-            if not isinstance(part, dict):
-                raise ValueError("scenario response part must be an object")
+        for index, part in enumerate(entry["parts"]):
+            validate_part(part, f"scenario response parts[{index}]")
             parts.append(part)
         if parts:
             return parts
-    function_call = entry.get("functionCall")
-    if isinstance(function_call, dict):
-        return [{"functionCall": function_call}]
+    if "functionCall" in entry:
+        validate_function_call(entry["functionCall"], "scenario response functionCall")
+        return [{"functionCall": entry["functionCall"]}]
+    if "text" in entry and not isinstance(entry["text"], str):
+        raise ValueError("scenario response text must be a string")
     text = entry.get("text", fallback_text)
-    return [{"text": str(text)}]
+    if not isinstance(text, str):
+        raise ValueError("scenario response text must be a string")
+    return [{"text": text}]
 
 
 def model_entry(model_id: str) -> dict[str, Any]:
@@ -238,8 +262,8 @@ class MockHandler(BaseHTTPRequestHandler):
             if route_path == "/v1beta/models":
                 self.send_json({"models": [model_entry(m) for m in models]})
                 return
-            requested = route_path[len("/v1beta/models/") :].strip("/")
-            if requested in models:
+            requested = route_path[len("/v1beta/models/") :]
+            if "/" not in requested and requested and requested in models:
                 self.send_json(model_entry(requested))
             else:
                 self.send_json(
@@ -285,10 +309,28 @@ class MockHandler(BaseHTTPRequestHandler):
         route_path = urllib.parse.urlsplit(self.path).path
         safe_path = redact_path_query(self.path)
         body = self.read_body()
-        match = MODEL_PATH.match(self.path)
+        match = MODEL_PATH.match(route_path)
         if match:
             model = match.group("model")
             method = match.group("method")
+            models = [str(m) for m in self.state.scenario.get("models", [])]
+            if model not in models:
+                self.append_log(
+                    {
+                        "ts": time.time(),
+                        "kind": "other",
+                        "method": "POST",
+                        "path": safe_path,
+                        "model": model,
+                        "headers": self.redacted_headers(),
+                        "body": body,
+                    }
+                )
+                self.send_json(
+                    {"error": {"code": 404, "message": f"unknown model {model}"}},
+                    404,
+                )
+                return
             if method == "countTokens":
                 self.append_log(
                     {

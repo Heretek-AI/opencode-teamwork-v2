@@ -46,7 +46,8 @@ options:
   --audit-traces DIR      host directory mounted at /audit/.audit-traces (default: <repo>/.audit-traces)
   --run-dir DIR           host run directory holding home/ and workspace/ (default: fresh mktemp)
   --interactive           run the agy TUI in the container (no trace-agy; dump.sh runs on exit)
-  --no-build              skip docker compose build
+  --no-build              skip docker compose build and require an existing local image
+                          (never builds or pulls implicitly)
   -- <agy args...>        arguments passed to agy (interactive) or through trace-agy.sh
                           (default in entrypoint: --model <id> --output-format stream-json
                            --print='/teamwork [skip-interview] Create hello.txt containing hello.')
@@ -160,6 +161,7 @@ WORKSPACE="$(cd "$WORKSPACE" && pwd -P)"
 AUDIT_TRACES="$(cd "$AUDIT_TRACES" && pwd -P)"
 
 export AGY_VERSION="${AGY_VERSION:-1.6.4}"
+export AGY_SHA256="${AGY_SHA256:-043f28fec0cb2dcf11e48e3789bef1c3588ed820a852bb0f02ddcd666132c9b9}"
 AGY_SANDBOX_UID="$(id -u)"
 AGY_SANDBOX_GID="$(id -g)"
 export AGY_SANDBOX_UID AGY_SANDBOX_GID
@@ -174,6 +176,13 @@ export AGY_SANDBOX_INTERACTIVE="$INTERACTIVE"
 
 SERVICE="sandbox"
 COMPOSE=(docker compose -f "$SCRIPT_DIR/compose.yaml")
+RUN_FLAGS=()
+if [ "$NO_BUILD" -eq 1 ]; then
+  # Drop the build section and forbid pulls so a missing local image fails
+  # instead of silently triggering a Compose build.
+  COMPOSE+=(-f "$SCRIPT_DIR/compose.nobuild.yaml")
+  RUN_FLAGS+=(--pull never)
+fi
 if [ "$BACKEND" = "magpie" ]; then
   SERVICE="sandbox-magpie"
   COMPOSE+=(--profile magpie)
@@ -197,15 +206,15 @@ set +e
 if [ "$INTERACTIVE" -eq 1 ]; then
   echo "agy-sandbox: interactive mode; run /teamwork inside the TUI (state lives in run_dir/home)"
   if [ "${#AGY_ARGS[@]}" -gt 0 ]; then
-    "${COMPOSE[@]}" run --rm --interactive "${RUN_ENV[@]}" "$SERVICE" "${AGY_ARGS[@]}"
+    "${COMPOSE[@]}" run --rm --interactive "${RUN_ENV[@]}" "${RUN_FLAGS[@]}" "$SERVICE" "${AGY_ARGS[@]}"
   else
-    "${COMPOSE[@]}" run --rm --interactive "${RUN_ENV[@]}" "$SERVICE"
+    "${COMPOSE[@]}" run --rm --interactive "${RUN_ENV[@]}" "${RUN_FLAGS[@]}" "$SERVICE"
   fi
 else
   if [ "${#AGY_ARGS[@]}" -gt 0 ]; then
-    "${COMPOSE[@]}" run --rm "${RUN_ENV[@]}" "$SERVICE" "${AGY_ARGS[@]}"
+    "${COMPOSE[@]}" run --rm "${RUN_ENV[@]}" "${RUN_FLAGS[@]}" "$SERVICE" "${AGY_ARGS[@]}"
   else
-    "${COMPOSE[@]}" run --rm "${RUN_ENV[@]}" "$SERVICE"
+    "${COMPOSE[@]}" run --rm "${RUN_ENV[@]}" "${RUN_FLAGS[@]}" "$SERVICE"
   fi
 fi
 rc=$?
