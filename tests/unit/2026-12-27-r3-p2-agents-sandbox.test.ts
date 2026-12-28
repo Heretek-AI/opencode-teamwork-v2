@@ -32,16 +32,21 @@ function runDumpWithUmask(args: string[], umask: string): {
   stdout: string;
   stderr: string;
 } {
-  const result = spawnSync(
-    "bash",
-    ["-c", `umask ${umask}; exec bash "$@"`, "bash", DUMP_SH, ...args],
-    { cwd: REPO_ROOT, encoding: "utf8", timeout: 20_000 },
-  );
-  return {
-    status: result.status,
-    stdout: result.stdout ?? "",
-    stderr: result.stderr ?? "",
-  };
+  const previousUmask = process.umask(Number.parseInt(umask, 8));
+  try {
+    const result = spawnSync("bash", [DUMP_SH, ...args], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+      timeout: 20_000,
+    });
+    return {
+      status: result.status,
+      stdout: result.stdout ?? "",
+      stderr: result.stderr ?? "",
+    };
+  } finally {
+    process.umask(previousUmask);
+  }
 }
 
 function modeOf(path: string): number {

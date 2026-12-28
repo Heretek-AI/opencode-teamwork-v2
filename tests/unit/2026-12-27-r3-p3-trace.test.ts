@@ -341,7 +341,7 @@ describe("trace-agy 2026-12-27 R3 P3 trace (#1242 workspace prune logging)", () 
       expect(existsSync(join(traces, ".audit-traces", "own.txt"))).toBe(false);
       for (const rel of [".git/config", "node_modules/pkg/index.js", ".audit-traces/own.txt"]) {
         expect(result.skippedLog, rel).toMatch(
-          new RegExp(`^workspace/${rel.replace(/[.]/g, "\\.")}\\tpruned(?:\\s|$)`, "m"),
+          new RegExp(`^workspace/${rel.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\tpruned(?:\\s|$)`, "m"),
         );
       }
       expect(result.skippedLog).toContain("# workspace skipped count: 3");

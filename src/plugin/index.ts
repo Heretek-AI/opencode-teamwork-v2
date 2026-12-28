@@ -8437,17 +8437,7 @@ function registerTools(
             }
             targets = [exactTarget];
           } else {
-            const prefix = `${targetName}-`;
-            const shards = allMembers
-              .filter((member) => {
-                if (!member.name.startsWith(prefix)) return false;
-                return /^[1-9]\d*$/.test(member.name.slice(prefix.length));
-              })
-              .sort((left, right) => {
-                const leftNum = Number(left.name.slice(prefix.length));
-                const rightNum = Number(right.name.slice(prefix.length));
-                return leftNum - rightNum;
-              });
+            const shards = findShardMembers(allMembers, targetName);
             if (shards.length === 0) {
               const missing = getMember(runDir, targetName);
               targets = [missing];
@@ -12359,7 +12349,6 @@ function verifierResolveScriptWrapper(args: string[]): VerifierShellResolution {
     if (arg === "--") {
       const rest = args.slice(index + 1);
       if (rest.length > 0) commandWords = rest;
-      index = args.length;
       break;
     }
     if (arg.startsWith("--") && arg.length > 2) {
@@ -16861,6 +16850,18 @@ function optionalString(input: Record<string, unknown>, field: string): string |
   if (value === undefined) return undefined;
   if (typeof value !== "string") throw new InputError(`${field} must be a string`);
   return value;
+}
+
+/** #1135: `${base}-<positive-int>` sharded group members sorted numerically. */
+function findShardMembers(allMembers: readonly MemberRecord[], baseName: string): MemberRecord[] {
+  const prefix = `${baseName}-`;
+  const shardNumber = (member: MemberRecord): string =>
+    member.name.startsWith(prefix) ? member.name.slice(prefix.length) : "";
+  return allMembers
+    .filter((member) => /^[1-9]\d*$/.test(shardNumber(member)))
+    .map((member) => ({ member, num: Number(shardNumber(member)) }))
+    .sort((left, right) => left.num - right.num)
+    .map((entry) => entry.member);
 }
 
 export default plugin;

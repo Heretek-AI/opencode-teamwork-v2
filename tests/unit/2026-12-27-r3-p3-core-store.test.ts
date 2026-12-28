@@ -610,7 +610,7 @@ describe("Wave P3 core-store remediation", () => {
   });
 
   test("#1161 assertContainedRunDir refuses a symlinked alias component between XDG base and tail", () => {
-    const { root, xdg, project } = makeFixture("1161");
+    const { xdg, project } = makeFixture("1161");
     const opts = { xdgDataHome: xdg };
     const run = core.createRun(project, { runId: "run-alias", ...opts });
     const key = core.projectKeyForProjectDir(project);
@@ -637,7 +637,6 @@ describe("Wave P3 core-store remediation", () => {
 
   test("#1272 createRun reads only own option properties", () => {
     const { xdg, project } = makeFixture("1272");
-    const proto = Object.prototype as unknown as Record<string, unknown>;
     const keys = ["goal", "runId", "now"] as const;
     const saved = new Map<string, PropertyDescriptor | undefined>();
     for (const key of keys) saved.set(key, Object.getOwnPropertyDescriptor(Object.prototype, key));

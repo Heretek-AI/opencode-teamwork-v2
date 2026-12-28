@@ -71,6 +71,19 @@ function runPython(
   };
 }
 
+function runBashScript(
+  root: string,
+  name: string,
+  script: string,
+  args: string[],
+  timeout = 30_000,
+): { status: number | null; stdout: string; stderr: string } {
+  const scriptPath = join(root, name);
+  writeFileSync(scriptPath, script, { mode: 0o700 });
+  const result = spawnSync("bash", [scriptPath, ...args], { encoding: "utf8", timeout });
+  return { status: result.status, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
+}
+
 function tarMembers(archive: string): string[] {
   const res = spawnSync("tar", ["-tzf", archive], { encoding: "utf8" });
   expect(res.status, res.stderr).toBe(0);
@@ -132,11 +145,16 @@ rc=$?
 set -e
 echo "dump_rc=$rc"
 `;
-    const res = spawnSync(
-      "bash",
-      ["-c", script, "bash", realPython, shimDir, DUMP_SH, runDir, tracesDir, out, victimTar, victimSha],
-      { encoding: "utf8", timeout: 30_000 },
-    );
+    const res = runBashScript(root, "run-1155.sh", script, [
+      realPython,
+      shimDir,
+      DUMP_SH,
+      runDir,
+      tracesDir,
+      out,
+      victimTar,
+      victimSha,
+    ]);
     expect(res.status, `${res.stdout}\n${res.stderr}`).toBe(0);
     expect(res.stdout.trim()).toBe("dump_rc=0");
     expect(readFileSync(victimTar, "utf8")).toBe("VICTIM_ORIGINAL_A\n");
@@ -179,11 +197,7 @@ wait "$pB"; rB=$?
 set -e
 echo "rcA=$rA rcB=$rB"
 `;
-    const res = spawnSync(
-      "bash",
-      ["-c", script, "bash", DUMP_SH, runA, runB, tracesDir, root],
-      { encoding: "utf8", timeout: 30_000 },
-    );
+    const res = runBashScript(root, "run-1206.sh", script, [DUMP_SH, runA, runB, tracesDir, root]);
     expect(res.status, `${res.stdout}\n${res.stderr}`).toBe(0);
     expect(res.stdout.trim()).toBe("rcA=0 rcB=0");
     const outA = readFileSync(join(root, "oA"), "utf8");

@@ -12111,22 +12111,20 @@ function copyProjectIndexForSeed(
     return fail("io", `cannot locate project index to snapshot working tree for member ${memberName}: empty path`);
   }
   const realIndex = isAbsolute(raw) ? raw : resolve(root, raw);
-  let stats;
-  try {
-    stats = lstatSync(realIndex);
-  } catch (error) {
-    const code = errorCode(error);
-    if (code === "ENOENT" || code === "ENOTDIR") return;
-    return fail("io", `cannot inspect project index for member ${memberName}: ${errorMessage(error)}`);
-  }
-  if (stats.isSymbolicLink() || !stats.isFile()) {
-    return fail("io", `project index is not a regular file for member ${memberName}: ${boundedEcho(realIndex)}`);
-  }
   const noFollow = fsConstants.O_NOFOLLOW ?? 0;
   let srcFd: number | undefined;
   let dstFd: number | undefined;
   try {
-    srcFd = openSync(realIndex, fsConstants.O_RDONLY | noFollow);
+    try {
+      srcFd = openSync(realIndex, fsConstants.O_RDONLY | noFollow);
+    } catch (error) {
+      const code = errorCode(error);
+      if (code === "ENOENT" || code === "ENOTDIR") return;
+      if (code === "ELOOP") {
+        return fail("io", `project index is not a regular file for member ${memberName}: ${boundedEcho(realIndex)}`);
+      }
+      return fail("io", `cannot open project index for member ${memberName}: ${errorMessage(error)}`);
+    }
     const srcStats = fstatSync(srcFd);
     if (!srcStats.isFile()) {
       return fail("io", `project index is not a regular file for member ${memberName}: ${boundedEcho(realIndex)}`);
@@ -12396,32 +12394,41 @@ function scanDirCopyLimits(dir: string, top: boolean): DirCopyStats {
 }
 
 function copyDirEntryNoFollow(sourcePath: string, destPath: string): void {
-  let stats;
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  let fd: number | undefined;
   try {
-    stats = lstatSync(sourcePath);
-  } catch (error) {
-    return fail("io", `cannot inspect workspace entry ${boundedEcho(sourcePath)}: ${errorMessage(error)}`);
-  }
-  if (stats.isSymbolicLink()) {
-    symlinkSync(readlinkSync(sourcePath), destPath);
-    return;
-  }
-  if (stats.isDirectory()) {
-    mkdirSync(destPath, { mode: stats.mode & 0o777 });
-    for (const name of readdirSync(sourcePath)) {
-      copyDirEntryNoFollow(join(sourcePath, name), join(destPath, name));
+    try {
+      fd = openSync(sourcePath, fsConstants.O_RDONLY | noFollow);
+    } catch (error) {
+      const code = errorCode(error);
+      if (code === "ELOOP") {
+        symlinkSync(readlinkSync(sourcePath), destPath);
+        return;
+      }
+      if (code === "EISDIR") {
+        mkdirSync(destPath, { mode: 0o755 });
+        for (const name of readdirSync(sourcePath)) {
+          copyDirEntryNoFollow(join(sourcePath, name), join(destPath, name));
+        }
+        return;
+      }
+      return fail("io", `cannot inspect workspace entry ${boundedEcho(sourcePath)}: ${errorMessage(error)}`);
     }
-    return;
-  }
-  if (!stats.isFile()) return;
-  const fd = openSync(sourcePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
-  try {
     const fstats = fstatSync(fd);
+    if (fstats.isDirectory()) {
+      closeSyncGuarded(fd);
+      fd = undefined;
+      mkdirSync(destPath, { mode: fstats.mode & 0o777 });
+      for (const name of readdirSync(sourcePath)) {
+        copyDirEntryNoFollow(join(sourcePath, name), join(destPath, name));
+      }
+      return;
+    }
     if (!fstats.isFile()) return;
     const out = openSync(
       destPath,
-      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0),
-      stats.mode & 0o777,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | noFollow,
+      fstats.mode & 0o777,
     );
     try {
       const buffer = Buffer.allocUnsafe(64 * 1024);
@@ -12433,8 +12440,11 @@ function copyDirEntryNoFollow(sourcePath: string, destPath: string): void {
     } finally {
       closeSyncGuarded(out);
     }
+  } catch (error) {
+    if (error instanceof RunError) throw error;
+    return fail("io", `cannot copy workspace entry ${boundedEcho(sourcePath)}: ${errorMessage(error)}`);
   } finally {
-    closeSyncGuarded(fd);
+    if (fd !== undefined) closeSyncGuarded(fd);
   }
 }
 
@@ -12469,6 +12479,46 @@ function createNonGitBranchCopy(
   chmodDirBestEffort(wsDir);
 }
 
+interface ComparedDirEntry {
+  kind: "symlink" | "directory" | "file" | "other" | "error";
+  fd?: number;
+  size?: number;
+  target?: string;
+}
+
+/** Open a directory entry without following symlinks; fstat classifies the opened fd. */
+function openComparedDirEntry(path: string): ComparedDirEntry {
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, fsConstants.O_RDONLY | noFollow);
+  } catch (error) {
+    const code = errorCode(error);
+    if (code === "ELOOP") {
+      try {
+        return { kind: "symlink", target: readlinkSync(path) };
+      } catch {
+        return { kind: "error" };
+      }
+    }
+    if (code === "EISDIR") return { kind: "directory" };
+    return { kind: "error" };
+  }
+  try {
+    const stats = fstatSync(fd);
+    if (stats.isDirectory()) {
+      closeSyncGuarded(fd);
+      return { kind: "directory" };
+    }
+    if (stats.isFile()) return { kind: "file", fd, size: stats.size };
+    closeSyncGuarded(fd);
+    return { kind: "other" };
+  } catch {
+    if (fd !== undefined) closeSyncGuarded(fd);
+    return { kind: "error" };
+  }
+}
+
 function compareDirContents(sourceDir: string, copyDir: string, top: boolean): boolean {
   const sourceNames = readdirSync(sourceDir)
     .filter((name) => !(top && (name === ".teamwork-workspaces" || name === DIR_COPY_MARKER)))
@@ -12482,44 +12532,27 @@ function compareDirContents(sourceDir: string, copyDir: string, top: boolean): b
     if (sourceName !== copyNames[index]) return true;
     const sourcePath = join(sourceDir, sourceName);
     const copyPath = join(copyDir, copyNames[index] as string);
-    let sourceStats;
-    let copyStats;
+    const sourceEntry = openComparedDirEntry(sourcePath);
+    const copyEntry = openComparedDirEntry(copyPath);
     try {
-      sourceStats = lstatSync(sourcePath);
-      copyStats = lstatSync(copyPath);
-    } catch {
-      return true;
-    }
-    if (sourceStats.isSymbolicLink() !== copyStats.isSymbolicLink()) return true;
-    if (sourceStats.isSymbolicLink()) {
-      let sourceTarget: string;
-      let copyTarget: string;
-      try {
-        sourceTarget = readlinkSync(sourcePath);
-        copyTarget = readlinkSync(copyPath);
-      } catch {
-        return true;
+      if (sourceEntry.kind === "error" || copyEntry.kind === "error") return true;
+      if (sourceEntry.kind !== copyEntry.kind) return true;
+      if (sourceEntry.kind === "symlink") {
+        if (sourceEntry.target !== copyEntry.target) return true;
+        continue;
       }
-      if (sourceTarget !== copyTarget) return true;
-      continue;
-    }
-    if (sourceStats.isDirectory() !== copyStats.isDirectory()) return true;
-    if (sourceStats.isDirectory()) {
-      if (compareDirContents(sourcePath, copyPath, false)) return true;
-      continue;
-    }
-    if (!sourceStats.isFile() || !copyStats.isFile()) continue;
-    if (sourceStats.size !== copyStats.size) return true;
-    let sourceFd: number | undefined;
-    let copyFd: number | undefined;
-    try {
-      sourceFd = openSync(sourcePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
-      copyFd = openSync(copyPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+      if (sourceEntry.kind === "directory") {
+        if (compareDirContents(sourcePath, copyPath, false)) return true;
+        continue;
+      }
+      if (sourceEntry.kind !== "file") continue;
+      if (sourceEntry.size !== copyEntry.size) return true;
+      if (sourceEntry.fd === undefined || copyEntry.fd === undefined) return true;
       const sourceBuffer = Buffer.allocUnsafe(64 * 1024);
       const copyBuffer = Buffer.allocUnsafe(64 * 1024);
       for (;;) {
-        const sourceBytes = readSync(sourceFd, sourceBuffer, 0, sourceBuffer.length, null);
-        const copyBytes = readSync(copyFd, copyBuffer, 0, copyBuffer.length, null);
+        const sourceBytes = readSync(sourceEntry.fd, sourceBuffer, 0, sourceBuffer.length, null);
+        const copyBytes = readSync(copyEntry.fd, copyBuffer, 0, copyBuffer.length, null);
         if (sourceBytes !== copyBytes) return true;
         if (sourceBytes <= 0) break;
         if (!sourceBuffer.subarray(0, sourceBytes).equals(copyBuffer.subarray(0, copyBytes))) return true;
@@ -12527,8 +12560,8 @@ function compareDirContents(sourceDir: string, copyDir: string, top: boolean): b
     } catch {
       return true;
     } finally {
-      if (sourceFd !== undefined) closeSyncGuarded(sourceFd);
-      if (copyFd !== undefined) closeSyncGuarded(copyFd);
+      if (sourceEntry.fd !== undefined) closeSyncGuarded(sourceEntry.fd);
+      if (copyEntry.fd !== undefined) closeSyncGuarded(copyEntry.fd);
     }
   }
   return false;

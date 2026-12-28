@@ -3300,7 +3300,7 @@ function destructuredPatternBindings(original, masked, open, close) {
     }
     /** @type {string | undefined} */
     let key;
-    let afterKey = i;
+    let afterKey;
     if (ch === "[") {
       const br = bracketString(original, masked, i);
       if (br === undefined) {

@@ -501,7 +501,6 @@ describe("#1186 tiers fail closed on corrupt/missing members.json", () => {
     const proj = join(root, "proj");
     const xdg = join(root, "xdg");
     for (const dir of [proj, xdg]) mkdirSync(dir, { recursive: true });
-    const opts = { xdgDataHome: xdg };
     const run = createRun(proj, { goal: "tiers gate", xdgDataHome: xdg });
     const env = { HOME: root, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: join(root, "cfg") };
     const runJsonPath = join(run.runDir, "run.json");
