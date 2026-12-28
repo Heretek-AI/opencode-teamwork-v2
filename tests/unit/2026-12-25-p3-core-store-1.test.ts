@@ -33,6 +33,7 @@ import {
   loadRun,
   markMemberKilled,
   messagesFor,
+  persistedJsonStringBytes,
   projectKeyForProjectDir,
   readBoard,
   repairBoard,
@@ -564,7 +565,7 @@ describe("P3 core-store-1 regressions", () => {
     expect(healed.members.some((member) => member.name === "alice")).toBe(false);
   });
 
-  test("#752 channel topic cap measures persisted JSON-escaped bytes on write and stored read", () => {
+  test("#752 channel topic cap measures persisted JSON-escaped bytes on write and raw UTF-8 legacy read tolerance (#1118)", () => {
     const { project, opts } = makeTemp();
     const run = createRun(project, { runId: "run-channel-topic-cap", ...opts });
     expectCode(
@@ -589,7 +590,19 @@ describe("P3 core-store-1 regressions", () => {
     };
     const ops = file.channels.find((channel) => channel.name === "ops");
     if (ops === undefined) throw new Error("ops channel missing from members.json");
-    ops.topic = '"'.repeat(513);
+    // #1118: legacy pre-#752 stored topics are bounded by raw UTF-8 bytes;
+    // escaped payloads whose raw length fits the cap remain readable.
+    const legacyTopic = '"'.repeat(513);
+    expect(Buffer.byteLength(legacyTopic, "utf8")).toBeLessThanOrEqual(MAX_CHANNEL_TOPIC_BYTES);
+    expect(persistedJsonStringBytes(legacyTopic)).toBeGreaterThan(MAX_CHANNEL_TOPIC_BYTES);
+    ops.topic = legacyTopic;
+    writeFileSync(membersPath, `${JSON.stringify(file, null, 2)}\n`);
+    expect(
+      loadMembers(run.runDir, opts).channels.find((channel) => channel.name === "ops")?.topic,
+    ).toBe(legacyTopic);
+
+    // Stored raw-oversized topics still fail closed and repair quarantines them.
+    ops.topic = '"'.repeat(MAX_CHANNEL_TOPIC_BYTES + 1);
     const corruptedBytes = Buffer.from(`${JSON.stringify(file, null, 2)}\n`, "utf8");
     writeFileSync(membersPath, corruptedBytes);
 
