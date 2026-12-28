@@ -53,15 +53,15 @@
 # symlinks anywhere in the gemini copy scopes are never copied and are
 # listed in skipped-files.log (reason=filter|symlink). Snapshot-only (size
 # manifest in state-snapshot/, never copied): conversation_summaries.db*
-# (live db; torn-copy risk), daemon/, log/, and ~/.gemini/config/. Newer
-# snapshot-only files are listed in skipped-files.log
-# (reason=snapshot-only), so the bound is visible in every bundle.
+# (live db; torn-copy risk), daemon/, log/, ~/.gemini/config/, and every other antigravity-cli
+# subdir outside copy scopes (mcp/, presence/, updater/, plugin_data/, plugin_cli_shims/,
+# knowledge/, media_cas/, cache/, builtin/, ...); newer files listed reason=snapshot-only (#1179).
 # Workspace copies newer than the marker (plus briefing/dispatch/handoff/
 # progress artifacts) are uniformly size-capped (<10M), binary-screened
 # (NUL/non-UTF-8 omitted) and text-redacted before entering the bundle —
 # including *.db/*.sqlite*/*.pb (no extension exemption); omissions are
 # logged workspace/<path> reason=size|binary (#629) and workspace symlinks
-# (never followed/copied) reason=symlink (#767). Workspace paths whose
+# (never followed/copied) reason=symlink (#767); pruned .git/, node_modules/, .audit-traces/ newer files reason=pruned (#1242). Workspace paths whose
 # top-level component collides with the attributed gemini trace namespaces
 # (gemini-brain/gemini-conversations/gemini-root/gemini-implicit/
 # gemini-annotations) or the workspace escape namespace itself are stored
@@ -73,7 +73,7 @@
 # ATTRIBUTION (#474): conversations/brain files are copied ONLY when
 # their conversation id was observed in this run — top-level
 # `conversation_id` fields in structured (standalone JSON-line)
-# stdout/stderr records (arbitrary model prose is never scanned), bare
+# stdout/stderr records (arbitrary model prose never scanned; explicit --output-format text/unknown not parsed #1159), bare
 # conversation-id argv tokens, and the
 # swarm registries (*\/.system_generated\/swarm\/*.json) under
 # already-attributed brain dirs (closure, so named workers are
@@ -82,8 +82,8 @@
 # exposes no conversation id (e.g. plain text output, meta commands)
 # therefore copies no conversations/brain — incomplete by design and
 # visible via skipped-files.log, never silently over-capturing.
-# stream.jsonl (#476) holds the NDJSON stdout iff the pre-prompt
-# --output-format flag (separated or attached form) requested
+# stream.jsonl (#476) holds the NDJSON stdout iff the effective (last-wins,
+# #1243) pre-prompt --output-format flag (separated or attached form) requested
 # stream-json; --input-format stream-json alone does not qualify.
 set -u
 # Evidence fields fed to write_command_json via env (#474/#476) are
@@ -426,6 +426,23 @@ safe_bundle_path() { # safe_bundle_path <rel>: redacted, single-line path safe f
   escape_path "$(sanitize_path "$1")"
 }
 
+relative_within() { # relative_within <child> <parent>: print relative path iff child is under parent
+  python3 - "$1" "$2" <<'PYEOF' 2>/dev/null || true
+import os, sys
+child = os.path.realpath(sys.argv[1])
+parent = os.path.realpath(sys.argv[2])
+try:
+    if os.path.commonpath([child, parent]) != parent:
+        sys.exit(0)
+except ValueError:
+    sys.exit(0)
+rel = os.path.relpath(child, parent)
+if rel in (".", "..") or rel.startswith(".." + os.sep) or os.path.isabs(rel):
+    sys.exit(0)
+print(rel)
+PYEOF
+}
+
 git_status_snapshot() { # git_status_snapshot: hardened read-only git status snapshot for untrusted workspace (#1145)
   python3 - "$WORKSPACE" <<'PYEOF' || echo "# not a git workspace"
 import os, subprocess, sys
@@ -519,10 +536,13 @@ note_sort_failure() { # note_sort_failure <site> <rc>: stage a sort-failure mark
 }
 
 snapshot() { # snapshot <dir> <outfile>   (manifest: size path; mtime churn excluded)
-  local dir="$1" out="$2" rc=0 entries=0 errfile="" stagefile=""
+  local dir="$1" out="$2" rc=0 entries=0 errfile="" stagefile="" bundle_rel=""
   local f_rc="" h_rc="" s_rc="" loop_only=0 loop_lines=0 line=""
   : >"$out"
   if [ -d "$dir" ]; then
+    # #1245: never snapshot the harness's own bundle when it lives inside a
+    # snapshotted scope (workspace == audited repo root).
+    bundle_rel="$(relative_within "${BUNDLE:-}" "$dir")"
     # Fail-closed (#661 P1): pipefail is scoped to this subshell so a
     # find/sort death (e.g. sort temp quota) surfaces in rc instead of
     # being masked, without changing the harness's other pipelines.
@@ -547,7 +567,11 @@ snapshot() { # snapshot <dir> <outfile>   (manifest: size path; mtime churn excl
     (
       set -o pipefail
       cd "$dir" || exit 1
-      LC_ALL=C timeout -k "$KILL_AFTER_SECS" -- "$SNAPSHOT_TIMEOUT_SECS" find . -follow \( -samefile /proc -o -samefile /sys -o -samefile /dev -o -samefile / \) -prune -printf '# PRUNED-VIRTUAL: %p\n' -o -type f -printf '%s %p\n' 2>"$errfile" | head -n "$((SNAPSHOT_MAX_ENTRIES + 1))" | sort -k2 >>"$out"
+      if [ -n "$bundle_rel" ]; then
+        LC_ALL=C timeout -k "$KILL_AFTER_SECS" -- "$SNAPSHOT_TIMEOUT_SECS" find . -follow \( -samefile /proc -o -samefile /sys -o -samefile /dev -o -samefile / \) -prune -printf '# PRUNED-VIRTUAL: %p\n' -o -path "./$bundle_rel" -prune -o -type f -printf '%s %p\n' 2>"$errfile" | head -n "$((SNAPSHOT_MAX_ENTRIES + 1))" | sort -k2 >>"$out"
+      else
+        LC_ALL=C timeout -k "$KILL_AFTER_SECS" -- "$SNAPSHOT_TIMEOUT_SECS" find . -follow \( -samefile /proc -o -samefile /sys -o -samefile /dev -o -samefile / \) -prune -printf '# PRUNED-VIRTUAL: %p\n' -o -type f -printf '%s %p\n' 2>"$errfile" | head -n "$((SNAPSHOT_MAX_ENTRIES + 1))" | sort -k2 >>"$out"
+      fi
       st=("${PIPESTATUS[@]}")
       printf '%s %s %s\n' "${st[0]:-1}" "${st[1]:-1}" "${st[2]:-1}" >"$stagefile"
       rc_stage=0
@@ -609,12 +633,28 @@ snapshot_hashed_swarm() { # snapshot_hashed_swarm <brain-dir> <outfile>
     # Fail-closed (#661 P3): pipefail scoped to this subshell, same
     # pattern as snapshot() — a find/sort death leaves an INCOMPLETE
     # marker inside the hashed manifest instead of a silent empty or
-    # prefix-truncated one that diffs falsely clean.
+    # prefix-truncated one that diffs falsely clean. Per-file sha256sum/stat
+    # failures (#1244) are also fail-closed: no blank-digest line is emitted
+    # and the pipeline exits non-zero so the scope cannot diff falsely clean.
     (
       set -o pipefail
-      cd "$brain" && find . -path '*/.system_generated/swarm/*' -type f -print0 2>/dev/null | sort -z | while IFS= read -r -d '' f; do
-        printf '%s %s %s\n' "$(sha256sum "$f" 2>/dev/null | awk '{print $1}')" "$(stat -c %s "$f" 2>/dev/null || echo '?')" "$f"
-      done >>"$out"
+      cd "$brain" || exit 1
+      find . -path '*/.system_generated/swarm/*' -type f -print0 2>/dev/null | sort -z | {
+        failed=0
+        while IFS= read -r -d '' f; do
+          hash="$(sha256sum "$f" 2>/dev/null | awk 'NR == 1 {print $1}')"
+          size="$(stat -c %s "$f" 2>/dev/null)"
+          case "$hash" in '' | *[!0-9a-f]*) hash="" ;; esac
+          case "$size" in '' | *[!0-9]*) size="" ;; esac
+          if [ "${#hash}" -ne 64 ] || [ -z "$size" ]; then
+            printf '# INCOMPLETE: swarm hash failed for %s\n' "$f"
+            failed=1
+            continue
+          fi
+          printf '%s %s %s\n' "$hash" "$size" "$f"
+        done
+        exit "$failed"
+      } >>"$out"
     ) || rc=$?
     if [ "$rc" -ne 0 ]; then
       printf '\n# INCOMPLETE: swarm hash pipeline failed rc=%s scope=%s\n' "$rc" "$brain" >>"$out" || true
@@ -1505,12 +1545,15 @@ while [ "$STREAM_I" -lt "${#AGY_ARGS[@]}" ]; do
     else
       OUTPUT_FORMAT_REQUESTED=""
     fi
-    [ "$OUTPUT_FORMAT_REQUESTED" = "stream-json" ] && WANT_STREAM=1
+    # #1243: duplicate --output-format is last-wins (agy honors the last
+    # value); the first stream-json occurrence must not stick when a later
+    # text/other value overrides it.
+    if [ "$OUTPUT_FORMAT_REQUESTED" = "stream-json" ]; then WANT_STREAM=1; else WANT_STREAM=0; fi
     STREAM_I=$((STREAM_I + 2))
     ;;
   --output-format=*)
     OUTPUT_FORMAT_REQUESTED="${STREAM_A#--output-format=}"
-    [ "$OUTPUT_FORMAT_REQUESTED" = "stream-json" ] && WANT_STREAM=1
+    if [ "$OUTPUT_FORMAT_REQUESTED" = "stream-json" ]; then WANT_STREAM=1; else WANT_STREAM=0; fi
     STREAM_I=$((STREAM_I + 1))
     ;;
   --model | --mode | --effort | --input-format | --print-timeout | --json-schema | --hub-port | --settings | --add-dir | --agent | --conversation | --resume | -r | --prompt | --prompt-interactive | -i | --log-file | --project | --app_data_dir | --gemini_dir | --release_base_url | --csrf_token | --host_bridge_url | --remote-control-name | --cdp_port | --local_chrome_user_data_dir)
@@ -1666,6 +1709,30 @@ capture_workspace_trace() { # capture_workspace_trace <src> <rel>
     rel="${f#./}"
     ws_skip_log "$rel" "symlink (workspace symlink; not followed/copied)"
   done
+# #1242: the workspace copy/symlink/final scans prune .git/, node_modules/
+# and .audit-traces/ by design. Enumerate newer files (and briefing/handoff
+# artifacts) in those pruned trees and log each omission reason=pruned so a
+# bundle cannot silently drop workspace payloads. The harness's own bundle
+# (#1245) is harness output, not workspace evidence, and is excluded here too.
+BUNDLE_REL_WS="$(relative_within "$BUNDLE" "$WORKSPACE")"
+if [ -n "$BUNDLE_REL_WS" ]; then
+  (cd "$WORKSPACE" && find . \( -type f -o -type l \) \
+    \( -path './.git/*' -o -path './node_modules/*' -o -path './.audit-traces/*' \) \
+    ! -path "./$BUNDLE_REL_WS" ! -path "./$BUNDLE_REL_WS/*" \
+    \( -newer "$MARKER" -o \( -iname 'BRIEFING.md' -o -iname 'DISPATCH.md' -o -iname 'handoff*.md' -o -iname 'progress.md' \) \) \
+    -print0 2>/dev/null) | while IFS= read -r -d '' f; do
+      rel="${f#./}"
+      ws_skip_log "$rel" "pruned (workspace scan excludes .git/, node_modules/ and .audit-traces/ by design)"
+    done
+else
+  (cd "$WORKSPACE" && find . \( -type f -o -type l \) \
+    \( -path './.git/*' -o -path './node_modules/*' -o -path './.audit-traces/*' \) \
+    \( -newer "$MARKER" -o \( -iname 'BRIEFING.md' -o -iname 'DISPATCH.md' -o -iname 'handoff*.md' -o -iname 'progress.md' \) \) \
+    -print0 2>/dev/null) | while IFS= read -r -d '' f; do
+      rel="${f#./}"
+      ws_skip_log "$rel" "pruned (workspace scan excludes .git/, node_modules/ and .audit-traces/ by design)"
+    done
+fi
 GEM_CONV="$HOME/.gemini/antigravity-cli/conversations"
 GEM_BRAIN="$HOME/.gemini/antigravity-cli/brain"
 GEM_ROOT="$HOME/.gemini/antigravity-cli"
@@ -1677,9 +1744,17 @@ GEM_CONFIG="$HOME/.gemini/config"
 # (members.json names every worker conversation_id). Foreign concurrent
 # conversations on the shared ~/.gemini are never copied; the skipped
 # pass below logs them reason=unattributed.
+# #1159: in explicit --output-format text (or any unknown format agy treats
+# as text) stdout is model prose and stderr is not a structured stream; a
+# standalone JSON object line there must not attribute a conversation.
+# stream-json/json (and legacy absent format) keep structured-line parsing.
 OBSERVED_IDS_FILE="$RAW_DIR/observed-conversation-ids.txt"
 : >"$OBSERVED_IDS_FILE"
-extract_conversation_ids "$RAW_DIR/stdout.raw" "$RAW_DIR/stderr.raw" >>"$OBSERVED_IDS_FILE" || true
+case "${OUTPUT_FORMAT_REQUESTED:-}" in
+'' | stream-json | json)
+  extract_conversation_ids "$RAW_DIR/stdout.raw" "$RAW_DIR/stderr.raw" >>"$OBSERVED_IDS_FILE" || true
+  ;;
+esac
 python3 - "${AGY_ARGS[@]}" >>"$OBSERVED_IDS_FILE" <<'PYEOF' || true
 import re, sys
 uuid_pat = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
@@ -1870,15 +1945,15 @@ if [ -d "$GEM_ROOT" ]; then
 fi
 # skipped-files.log: every file newer than the start marker (or briefing/
 # handoff artifact) in a copy or snapshot scope that was NOT copied, with
-# path + reason (size/binary/symlink/filter/unattributed/snapshot-only/
+# path + reason (size/binary/symlink/pruned/filter/unattributed/snapshot-only/
 # copy-missing), so the bundle itself proves when the capture is incomplete.
 # This file is covered by MANIFEST.sha256 (written after it), unlike a
 # silently incomplete agent-traces/ whose MANIFEST would merely verify as
 # all-OK.
 {
   echo "# trace-agy skipped-files log for $TEAM_ID/$RUN_ID"
-  echo "# scope: workspace files newer than the start marker plus briefing/dispatch/handoff/progress artifacts, and files newer than the start marker under brain/, conversations/, root/, implicit/, annotations/ that were not copied into agent-traces/, plus snapshot-only scopes (root conversation_summaries.db*, daemon/, log/, config/)"
-  echo "# format: <path><TAB><reason>  workspace/<path> entries use reason=size (>=10M; omitted unredacted) | binary (NUL/non-UTF-8; omitted, never text-decoded) | symlink (workspace symlink; not followed/copied, #767) | copy-missing; gemini-scope entries use reason=size (at/above the exact 10,485,760-byte / <10 MiB copy cap) | filter (extension not in copy allowlist) | symlink (gemini symlink; not followed/copied, #1031) | unattributed (conversation id not observed in this run, #474) | snapshot-only (size-manifested in state-snapshot/, never copied by design, #470) | copy-missing (final completeness pass)"
+  echo "# scope: workspace files newer than the start marker plus briefing/dispatch/handoff/progress artifacts, and files newer than the start marker under brain/, conversations/, root/, implicit/, annotations/ that were not copied into agent-traces/, plus snapshot-only scopes (root conversation_summaries.db*, all non-copy antigravity-cli subdirectories outside brain/conversations/implicit/annotations, and config/)"
+  echo "# format: <path><TAB><reason>  workspace/<path> entries use reason=size (>=10M; omitted unredacted) | binary (NUL/non-UTF-8; omitted, never text-decoded) | symlink (workspace symlink; not followed/copied, #767) | pruned (intentional .git/, node_modules/, .audit-traces/ exclusion, #1242) | copy-missing; gemini-scope entries use reason=size (at/above the exact 10,485,760-byte / <10 MiB copy cap) | filter (extension not in copy allowlist) | symlink (gemini symlink; not followed/copied, #1031) | unattributed (conversation id not observed in this run, #474) | snapshot-only (size-manifested in state-snapshot/, never copied by design, #470/#1179) | copy-missing (final completeness pass)"
 } >"$BUNDLE/skipped-files.log"
 SKIP_TMP="$RAW_DIR/skipped.tmp"
 : >"$SKIP_TMP"
@@ -1956,17 +2031,26 @@ done
 # proves they changed) but never copied — live conversation_summaries
 # db (torn-copy risk), churning daemon/log state, and ~/.gemini/config
 # (may hold credential-shaped config; paths+sizes only, no content).
+# #1179: the whole antigravity-cli root is snapshotted, so every direct
+# subdirectory outside the copy scopes (brain/conversations/implicit/
+# annotations) is snapshot-only too (mcp/, presence/, updater/, plugin_data/,
+# plugin_cli_shims/, knowledge/, media_cas/, cache/, builtin/, ...). Newer
+# files there must be logged reason=snapshot-only, not silently omitted.
 for dbpat in conversation_summaries.db conversation_summaries.db-shm conversation_summaries.db-wal; do
   [ -f "$GEM_ROOT/$dbpat" ] || continue
   [ "$GEM_ROOT/$dbpat" -nt "$MARKER" ] || continue
   printf 'root/%s\tsnapshot-only\n' "$dbpat" >>"$SKIP_TMP"
 done
-for scope in daemon log; do
-  [ -d "$GEM_ROOT/$scope" ] || continue
-  find "$GEM_ROOT/$scope" -type f -newer "$MARKER" -print0 2>/dev/null | while IFS= read -r -d '' f; do
-    printf '%s/%s\tsnapshot-only\n' "$scope" "${f#"$GEM_ROOT/$scope"/}" >>"$SKIP_TMP"
-  done
-done
+if [ -d "$GEM_ROOT" ]; then
+  find "$GEM_ROOT" -mindepth 1 -maxdepth 1 -type d \
+    ! -name conversations ! -name brain ! -name implicit ! -name annotations -print0 2>/dev/null |
+    while IFS= read -r -d '' d; do
+      scope="${d#"$GEM_ROOT"/}"
+      find "$d" \( -type f -o -type l \) -newer "$MARKER" -print0 2>/dev/null | while IFS= read -r -d '' f; do
+        printf '%s/%s\tsnapshot-only\n' "$scope" "${f#"$d"/}" >>"$SKIP_TMP"
+      done
+    done
+fi
 if [ -d "$GEM_CONFIG" ]; then
   find "$GEM_CONFIG" -type f -newer "$MARKER" -print0 2>/dev/null | while IFS= read -r -d '' f; do
     printf 'config/%s\tsnapshot-only\n' "${f#"$GEM_CONFIG"/}" >>"$SKIP_TMP"
