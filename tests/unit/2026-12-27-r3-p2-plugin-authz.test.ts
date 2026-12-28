@@ -208,6 +208,12 @@ function projectConfig(projectDir: string, relativePath: string, content: string
   writeFileSync(target, content, "utf8");
 }
 
+function globalConfig(content: string): void {
+  const globalDir = join(process.env["XDG_CONFIG_HOME"] as string, "opencode");
+  mkdirSync(globalDir, { recursive: true });
+  writeFileSync(join(globalDir, "opencode.json"), content, "utf8");
+}
+
 describe("#1169 spawn-depth config source discovery and JSONC", () => {
   test("project .opencode/opencode.json depth 1 is honored", async () => {
     const project = freshProject("cfg-dotopencode");
@@ -330,12 +336,7 @@ describe("#1169 spawn-depth config source discovery and JSONC", () => {
 
   test("precedence: .opencode config overrides root direct and global configs", async () => {
     const project = freshProject("cfg-precedence");
-    mkdirSync(join(process.env["XDG_CONFIG_HOME"] as string, "opencode"), { recursive: true });
-    writeFileSync(
-      join(process.env["XDG_CONFIG_HOME"] as string, "opencode", "opencode.json"),
-      JSON.stringify({ experimental: { subagent_depth: 5 } }),
-      "utf8",
-    );
+    globalConfig(JSON.stringify({ experimental: { subagent_depth: 5 } }));
     projectConfig(project, "opencode.json", JSON.stringify({ experimental: { subagent_depth: 3 } }));
     projectConfig(
       project,
@@ -345,6 +346,51 @@ describe("#1169 spawn-depth config source discovery and JSONC", () => {
     const outcome = await budgetViaChain(project);
     expect(outcome.budget).toBe(1);
     expect(outcome.creates).toBe(1);
+  });
+
+  test("host precedence: project experimental without subagent_depth discards global depth 1 (default 2)", async () => {
+    const project = freshProject("cfg-exp-only-1");
+    globalConfig(JSON.stringify({ experimental: { subagent_depth: 1 } }));
+    projectConfig(project, "opencode.json", JSON.stringify({ experimental: { todo: true } }));
+    const outcome = await budgetViaChain(project);
+    expect(outcome.budget).toBe(2);
+    expect(outcome.creates).toBe(2);
+  });
+
+  test("host precedence: project experimental without subagent_depth discards global depth 5 (default 2)", async () => {
+    const project = freshProject("cfg-exp-only-5");
+    globalConfig(JSON.stringify({ experimental: { subagent_depth: 5 } }));
+    projectConfig(project, "opencode.json", JSON.stringify({ experimental: { todo: true } }));
+    const outcome = await budgetViaChain(project);
+    expect(outcome.budget).toBe(2);
+    expect(outcome.creates).toBe(2);
+  });
+
+  test("no experimental object anywhere defaults to 2", async () => {
+    const project = freshProject("cfg-no-experimental");
+    globalConfig(JSON.stringify({ model: "provider/model" }));
+    projectConfig(project, "opencode.json", JSON.stringify({ theme: "dark" }));
+    const outcome = await budgetViaChain(project);
+    expect(outcome.budget).toBe(2);
+    expect(outcome.creates).toBe(2);
+  });
+
+  test("project depth overrides global depth", async () => {
+    const project = freshProject("cfg-project-over-global");
+    globalConfig(JSON.stringify({ experimental: { subagent_depth: 1 } }));
+    projectConfig(project, "opencode.json", JSON.stringify({ experimental: { subagent_depth: 3 } }));
+    const outcome = await budgetViaChain(project);
+    expect(outcome.budget).toBe(3);
+    expect(outcome.creates).toBe(3);
+  });
+
+  test("OPENCODE_CONFIG_CONTENT experimental-only overrides project depth back to 2", async () => {
+    const project = freshProject("cfg-content-exp-only");
+    projectConfig(project, "opencode.json", JSON.stringify({ experimental: { subagent_depth: 4 } }));
+    process.env["OPENCODE_CONFIG_CONTENT"] = JSON.stringify({ experimental: { todo: true } });
+    const outcome = await budgetViaChain(project);
+    expect(outcome.budget).toBe(2);
+    expect(outcome.creates).toBe(2);
   });
 });
 
