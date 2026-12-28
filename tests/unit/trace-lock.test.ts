@@ -379,7 +379,9 @@ describe("trace harness timeout validation and kill-after", () => {
   }, 30_000);
 
   test("TERM-ignoring agy is killed shortly after --timeout via --kill-after escalation", () => {
-    const stubBody = ['trap "" TERM', "sleep 8", "exit 0"].join("\n");
+    // Longer than spawnSync's 15s timeout so a missing SIGKILL escalation
+    // fails visibly; the elapsed bound stays tolerant of contended CI CPUs.
+    const stubBody = ['trap "" TERM', "sleep 30", "exit 0"].join("\n");
     withTraceFixture(stubBody, (fixture) => {
       const started = Date.now();
       const outcome = runHarness(fixture, {
@@ -392,7 +394,7 @@ describe("trace harness timeout validation and kill-after", () => {
       expect([124, 137]).toContain(outcome.status ?? -1);
       expect(outcome.spawned).toBe(true);
       expect(String(requireCommand(fixture, outcome).exit_code)).toBe(String(outcome.status));
-      expect(elapsed).toBeLessThan(4_000);
+      expect(elapsed).toBeLessThan(10_000);
       expectManifestStrict(outcome.bundle);
     });
   }, 30_000);

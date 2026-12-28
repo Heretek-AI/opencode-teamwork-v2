@@ -2662,13 +2662,13 @@ describe("workflow cancellation, budgets, background scope and call_tool guards"
       try {
         const run = createRun(projDir, { goal: "bg budget" });
         const childSpec = {
-          steps: [{ sleep: 100 }, agentStep("late")],
+          steps: [{ sleep: 900 }, agentStep("late")],
         };
         const outerSpec = {
           steps: [
             {
               budget: {
-                limits: { max_seconds: 0.05 },
+                limits: { max_seconds: 0.6 },
                 steps: [
                   {
                     bindings: {
@@ -2688,7 +2688,7 @@ describe("workflow cancellation, budgets, background scope and call_tool guards"
                 ],
               },
             },
-            { sleep: 150 },
+            { sleep: 1100 },
             { return: { $var: "bg" } },
           ],
         };
@@ -2696,9 +2696,10 @@ describe("workflow cancellation, budgets, background scope and call_tool guards"
         const childPayload = JSON.parse(String(out["result"] ?? "{}")) as Record<string, unknown>;
         const childWorkflowId = String(childPayload["workflowId"] ?? "");
         expect(childWorkflowId).not.toBe("");
-        // The 150ms outer sleep keeps the parent alive past the child's 100ms
-        // sleep, so a buggy background child would already have woken and
-        // created its session by the time the outer workflow returns.
+        // The outer sleep keeps the parent alive past the child's sleep, so a
+        // buggy background child would already have woken and created its
+        // session by the time the outer workflow returns (wide margins keep
+        // wall-clock budgets stable on contended CI runners).
         let childStatus = parseJsonResult(
           await tool(captured, "workflow_status").execute({ workflowId: childWorkflowId }, coordCtx),
         );
@@ -2932,7 +2933,7 @@ describe("workflow cancellation, budgets, background scope and call_tool guards"
 
   describe("#1264 host fan-out latency is not multiplicative", () => {
     test("workflow_status cancel:true interrupts N hung sessions in parallel within one host bound", async () => {
-      await withHostTimeoutEnv("60", async () => {
+      await withHostTimeoutEnv("300", async () => {
         const projDir = freshProjectDir("1264-cancel");
         const captured = setupPlugin(projDir, {
           interrupt: async () => {
@@ -2962,7 +2963,8 @@ describe("workflow cancellation, budgets, background scope and call_tool guards"
           const elapsed = Date.now() - started;
           expect(cancelPayload["status"]).toBe("cancelled");
           expect(cancelPayload["cancelled"]).toBe(true);
-          expect(elapsed).toBeLessThan(200);
+          // N=4 serial would be >=4*300ms=1200ms; parallel is one 300ms bound.
+          expect(elapsed).toBeLessThan(700);
         } finally {
           captured.cleanup();
         }
@@ -2970,7 +2972,7 @@ describe("workflow cancellation, budgets, background scope and call_tool guards"
     });
 
     test("settle cleanup removes N sessions with hung remove in parallel within one host bound", async () => {
-      await withHostTimeoutEnv("60", async () => {
+      await withHostTimeoutEnv("300", async () => {
         const projDir = freshProjectDir("1264-remove");
         const captured = setupPlugin(projDir, {
           remove: async () => {
@@ -2988,7 +2990,8 @@ describe("workflow cancellation, budgets, background scope and call_tool guards"
           const elapsed = Date.now() - started;
           expect(out["status"]).toBe("completed");
           expect(captured.tracker.created).toHaveLength(n);
-          expect(elapsed).toBeLessThan(200);
+          // N=4 serial would be >=4*300ms=1200ms; parallel is one 300ms bound.
+          expect(elapsed).toBeLessThan(700);
         } finally {
           captured.cleanup();
         }
@@ -2996,7 +2999,7 @@ describe("workflow cancellation, budgets, background scope and call_tool guards"
     });
 
     test("swarm_kill waits for a subtree in parallel within one kill-wait bound", async () => {
-      await withEnvVar("TEAMWORK_KILL_WAIT_TIMEOUT_MS", "60", async () => {
+      await withEnvVar("TEAMWORK_KILL_WAIT_TIMEOUT_MS", "300", async () => {
         const projDir = freshProjectDir("1264-kill");
         const captured = setupPlugin(projDir, {
           wait: async () => {
@@ -3023,7 +3026,8 @@ describe("workflow cancellation, budgets, background scope and call_tool guards"
           const elapsed = Date.now() - started;
           expect(out["outcome"]).toBe("killed");
           expect(out["descendants"]).toEqual(["beta", "gamma", "delta"]);
-          expect(elapsed).toBeLessThan(200);
+          // Three serial waits would be >=3*300ms=900ms; parallel is one bound.
+          expect(elapsed).toBeLessThan(700);
         } finally {
           captured.cleanup();
         }
