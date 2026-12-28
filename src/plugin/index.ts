@@ -954,11 +954,12 @@ function createSetupState(): PluginSetupState {
 
 /**
  * Host `subagent_depth` budget is config-gated (#558, GROUND_TRUTH §9):
- * resolved per spawn call from global (`$XDG_CONFIG_HOME/opencode/
- * opencode.json`, blank/relative fallback ~/.config) and project
- * (`<project>/opencode.json`) config files, project-present overriding
- * global-present and absent configs defaulting to the v2.6.6 runtime
- * default 2.
+ * resolved per spawn call from host config sources (#1169): global dir
+ * (`OPENCODE_CONFIG_DIR` else `$XDG_CONFIG_HOME/opencode` / ~/.config),
+ * opencode.json(c), `OPENCODE_CONFIG`, project ancestor opencode.json(c) and
+ * `.opencode/opencode.json(c)` (far->near, project overrides global), and
+ * `OPENCODE_CONFIG_CONTENT`; JSONC + symlinks followed like CLI/host (#1202).
+ * Absent configs default to 2.
  *
  * Plugin-side spawn-depth accounting (#322/#557): `session.create` is
  * parentless (no parentID field in the proven shape), so the host depth
@@ -973,108 +974,104 @@ function createSetupState(): PluginSetupState {
  * to a live member, not pending removal) are pruned (#657 P3).
  */
 const DEFAULT_HOST_SUBAGENT_DEPTH = 2;
-
 function spawnDepthOfSession(setupState: PluginSetupState, sessionID: string | null): number {
   return sessionID === null ? 0 : (setupState.workflowSessionDepths.get(sessionID) ?? 0);
 }
-
 function configErrnoCode(error: unknown): string | undefined {
   try {
-    if (typeof error === "object" && error !== null && "code" in error) {
-      const code = (error as { code?: unknown }).code;
-      return typeof code === "string" ? code : undefined;
-    }
-  } catch {
-    return undefined;
-  }
-  return undefined;
+    if (typeof error !== "object" || error === null || !("code" in error)) return undefined;
+    const code = (error as { code?: unknown }).code;
+    return typeof code === "string" ? code : undefined;
+  } catch { return undefined; }
 }
-
-function globalOpencodeConfigPath(): string {
-  // #328 parity with CLI: empty/blank or relative XDG_CONFIG_HOME falls
-  // back to ~/.config (never resolves against cwd). #1048: a relative
-  // ambient HOME cannot name an absolute ~/.config, so fail closed instead
-  // of resolving against cwd.
+function envPathValue(name: string): string | null {
+  const raw = process.env[name];
+  return typeof raw === "string" && raw.trim() !== "" ? raw.trim() : null;
+}
+function resolvedEnvPath(name: string, projectDir: string): string | null {
+  const value = envPathValue(name);
+  return value === null ? null : isAbsolute(value) ? value : resolvePath(projectDir, value);
+}
+function globalOpencodeConfigDir(projectDir: string): string {
+  // #1169: OPENCODE_CONFIG_DIR replaces global dir; blank/relative XDG_CONFIG_HOME -> ~/.config (#328); relative HOME fails closed (#1048).
+  const configured = resolvedEnvPath("OPENCODE_CONFIG_DIR", projectDir);
+  if (configured !== null) return configured;
   const raw = process.env["XDG_CONFIG_HOME"];
   const trimmed = typeof raw === "string" ? raw.trim() : "";
-  if (trimmed !== "" && isAbsolute(trimmed)) {
-    return join(trimmed, "opencode", "opencode.json");
-  }
+  if (trimmed !== "" && isAbsolute(trimmed)) return join(trimmed, "opencode");
   const hostHome = homedir();
-  if (!isAbsolute(hostHome)) {
-    throw new Error("HOME must be an absolute path (a relative HOME must never resolve against cwd)");
-  }
-  return join(hostHome, ".config", "opencode", "opencode.json");
+  if (!isAbsolute(hostHome)) throw new Error("HOME must be an absolute path (a relative HOME must never resolve against cwd)");
+  return join(hostHome, ".config", "opencode");
 }
-
-/**
- * Read `experimental.subagent_depth` from one config file (#558): single
- * O_NOFOLLOW|O_NONBLOCK open + fstat regular-file guard; absent path
- * (ENOENT/ENOTDIR) returns undefined, corrupt/non-object/symlink/non-regular/
- * read errors throw so callers fail closed. Returns undefined when present
- * config omits the field (absent configs inherit/default).
- */
-function readSubagentDepthFromConfig(filePath: string): number | undefined {
-  let fd: number;
-  try {
-    fd = openSync(
-      filePath,
-      fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
-    );
-  } catch (error) {
-    const code = configErrnoCode(error);
-    if (code === "ENOENT" || code === "ENOTDIR") return undefined;
-    if (code === "ELOOP") throw new Error(`refusing symlinked config ${boundedEcho(filePath)}`);
-    throw new Error(`cannot open config ${boundedEcho(filePath)}: ${detailText(error)}`);
-  }
-  let content: string | undefined;
-  let failure: string | undefined;
-  try {
-    const stats = fstatSync(fd);
-    if (!stats.isFile()) {
-      failure = `config is not a regular file: ${boundedEcho(filePath)}`;
-    } else {
-      content = readFileSync(fd, "utf8");
-    }
-  } catch (error) {
-    failure = `cannot read config ${boundedEcho(filePath)}: ${detailText(error)}`;
-  }
-  try {
-    closeSync(fd);
-  } catch (error) {
-    if (failure === undefined) failure = `cannot close config ${boundedEcho(filePath)}: ${detailText(error)}`;
-  }
-  if (failure !== undefined) throw new Error(failure);
-  if (content === undefined) throw new Error(`config could not be read: ${boundedEcho(filePath)}`);
+/** Strip JSONC comments/trailing commas (#1169); strings preserved. */
+function stripJsoncSyntax(text: string): string {
+  const input = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  const noComments = input.replace(/"(?:\\.|[^"\\])*"|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g, (t) => (t.startsWith('"') ? t : " "));
+  return noComments.replace(/"(?:\\.|[^"\\])*"|,(?=\s*[}\]])/g, (t) => (t.startsWith('"') ? t : ""));
+}
+function readSubagentDepthFromConfigText(content: string, sourceLabel: string): number | undefined {
   let parsed: unknown;
-  try {
-    parsed = JSON.parse(content) as unknown;
-  } catch {
-    throw new Error(`invalid JSON in config ${boundedEcho(filePath)}`);
-  }
-  if (!isRecord(parsed)) throw new Error(`config root is not an object: ${boundedEcho(filePath)}`);
+  try { parsed = JSON.parse(stripJsoncSyntax(content)) as unknown; } catch { throw new Error(`invalid JSON in config ${boundedEcho(sourceLabel)}`); }
+  if (!isRecord(parsed)) throw new Error(`config root is not an object: ${boundedEcho(sourceLabel)}`);
   const experimental = parsed["experimental"];
   if (experimental === undefined) return undefined;
-  if (!isRecord(experimental)) {
-    throw new Error(`config experimental is not an object: ${boundedEcho(filePath)}`);
-  }
+  if (!isRecord(experimental)) throw new Error(`config experimental is not an object: ${boundedEcho(sourceLabel)}`);
   const depth = experimental["subagent_depth"];
   if (depth === undefined) return undefined;
-  if (typeof depth !== "number" || !Number.isFinite(depth) || !Number.isInteger(depth) || depth < 0) {
-    throw new Error(
-      `config experimental.subagent_depth is invalid: ${boundedEcho(depth)} in ${boundedEcho(filePath)}`,
-    );
-  }
+  if (typeof depth !== "number" || !Number.isFinite(depth) || !Number.isInteger(depth) || depth < 0) throw new Error(`config experimental.subagent_depth is invalid: ${boundedEcho(depth)} in ${boundedEcho(sourceLabel)}`);
   return depth;
 }
-
-/** Resolve the effective host spawn-depth budget for a project (#558). */
+/** Read depth from one config file (#558): O_NONBLOCK fd + fstat guard; symlinks followed (#1202). */
+function readSubagentDepthFromConfig(filePath: string): number | undefined {
+  let fd: number;
+  try { fd = openSync(filePath, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0)); } catch (error) {
+    const code = configErrnoCode(error);
+    if (code === "ENOENT" || code === "ENOTDIR") return undefined;
+    throw new Error(`cannot open config ${boundedEcho(filePath)}: ${detailText(error)}`);
+  }
+  let content: string | undefined; let failure: string | undefined;
+  try {
+    const stats = fstatSync(fd);
+    if (!stats.isFile()) failure = `config is not a regular file: ${boundedEcho(filePath)}`;
+    else content = readFileSync(fd, "utf8");
+  } catch (error) { failure = `cannot read config ${boundedEcho(filePath)}: ${detailText(error)}`; }
+  try { closeSync(fd); } catch (error) { if (failure === undefined) failure = `cannot close config ${boundedEcho(filePath)}: ${detailText(error)}`; }
+  if (failure !== undefined) throw new Error(failure);
+  if (content === undefined) throw new Error(`config could not be read: ${boundedEcho(filePath)}`);
+  return readSubagentDepthFromConfigText(content, filePath);
+}
+/** Ancestor directories of the project, nearest first, matching host discovery (#1169). */
+function projectConfigSearchDirs(projectDir: string): string[] {
+  const dirs: string[] = [];
+  let current = resolvePath(projectDir);
+  while (!dirs.includes(current)) {
+    dirs.push(current);
+    const parent = resolvePath(current, "..");
+    if (parent === current) break;
+    current = parent;
+  }
+  return dirs;
+}
+/** Ordered host-valid config sources (#1169): global dir, OPENCODE_CONFIG, project direct files then .opencode files (far->near). */
+function collectSpawnDepthConfigPaths(projectDir: string): string[] {
+  const paths: string[] = [];
+  const push = (configPath: string): void => { if (!paths.some((existing) => normalize(existing) === normalize(configPath))) paths.push(configPath); };
+  const globalDir = globalOpencodeConfigDir(projectDir);
+  for (const name of ["opencode.json", "opencode.jsonc"]) push(join(globalDir, name));
+  const explicit = resolvedEnvPath("OPENCODE_CONFIG", projectDir);
+  if (explicit !== null) push(explicit);
+  const dirs = projectConfigSearchDirs(projectDir).reverse().filter((dir) => normalize(dir) !== normalize(globalDir));
+  for (const dir of dirs) for (const name of ["opencode.json", "opencode.jsonc"]) push(join(dir, name));
+  for (const dir of dirs) for (const name of ["opencode.json", "opencode.jsonc"]) push(join(dir, ".opencode", name));
+  return paths;
+}
+/** Resolve the effective host spawn-depth budget for a project (#558/#1169). */
 function resolveSubagentDepthBudget(projectDir: string): number {
-  const globalDepth = readSubagentDepthFromConfig(globalOpencodeConfigPath());
-  const projectDepth = readSubagentDepthFromConfig(join(projectDir, "opencode.json"));
-  if (projectDepth !== undefined) return projectDepth;
-  if (globalDepth !== undefined) return globalDepth;
-  return DEFAULT_HOST_SUBAGENT_DEPTH;
+  let depth: number | undefined;
+  for (const configPath of collectSpawnDepthConfigPaths(projectDir)) { const candidate = readSubagentDepthFromConfig(configPath); if (candidate !== undefined) depth = candidate; }
+  const inline = process.env["OPENCODE_CONFIG_CONTENT"];
+  if (typeof inline === "string" && inline.trim() !== "") { const candidate = readSubagentDepthFromConfigText(inline, "OPENCODE_CONFIG_CONTENT"); if (candidate !== undefined) depth = candidate; }
+  return depth ?? DEFAULT_HOST_SUBAGENT_DEPTH;
 }
 
 /**
@@ -4879,6 +4876,9 @@ function parseAgentOpts(raw: unknown): AgentOpts {
   return out;
 }
 
+// #1147 standing-role spawn authorization: exact role/shard types require coordinator authority.
+function isStandingRoleAgentType(agentType: string): boolean { const lowered = agentType.trim().toLowerCase(); return STANDING_ROLE_AGENTS.has(lowered) || /^(coordinator|monitor|verifier|narrator)-\d+$/.test(lowered); }
+function workflowCallerIsCoordinator(rt: WorkflowRuntime): boolean { if (isCoordinatorAgent(rt.callCtx)) return true; if (rt.callerSessionID === null) return false; try { const bound = rt.runDir !== undefined ? effectiveBoundMember(rt.setupState, rt.runDir, rt.callCtx, resolveCwd(rt.hostCtx)) : boundMemberInAnyRun(resolveCwd(rt.hostCtx), rt.callerSessionID); return bound !== null && bound.name === "coordinator"; } catch (error) { throw new WorkflowError(`standing-role caller binding lookup failed: ${detailText(error)}`); } }
 /** Normalize a host `tool.call`/registry result to plain text (defensive). */
 function toolResultText(raw: unknown): string {
   if (typeof raw === "string") return raw;
@@ -5028,7 +5028,10 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       );
     }
     const schema: Record<string, unknown> = schemaParsed;
+    const requestedType = opts.typeName ?? opts.role;
+    const agentName = requestedType === undefined || requestedType === "self" ? (rt.callerAgent ?? "general") : requestedType;
     const reuseSession = opts.sessionID !== undefined;
+    if (!reuseSession && isStandingRoleAgentType(agentName) && !workflowCallerIsCoordinator(rt)) throw new WorkflowError(`agent type ${boundedEcho(agentName)} denied: standing role session; only the coordinator may spawn standing-role sessions (caller agent ${boundedEcho(rt.callerAgent ?? "general")})`);
     // Deadline/token discipline applies to reused sessions too; only the
     // creation cap is skipped for them (reuse creates nothing).
     await checkBudgets(rt, record, "start", { skipAgentCap: true });
@@ -5057,9 +5060,6 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       }
       slotReservation = reservation;
     }
-    const requestedType = opts.typeName ?? opts.role;
-    const agentName =
-      requestedType === undefined || requestedType === "self" ? (rt.callerAgent ?? "general") : requestedType;
 
     let sessionID: string;
     try {
@@ -6334,7 +6334,7 @@ function valueHintsShell(value: string): boolean {
 }
 
 function isSpawnTool(toolName: string): boolean {
-  return agentTokens(toolName).some((token) => SPAWN_TOKENS.has(token));
+  return agentTokens(toolName).some((token, index, tokens) => SPAWN_TOKENS.has(token) || token === "automation" || (token === "opencode" && tokens[index + 1] === "session"));
 }
 
 function isViewWriteTool(toolName: string): boolean {
