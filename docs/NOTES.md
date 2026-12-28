@@ -837,14 +837,15 @@ Cut from `main` at `ce1897d` (PR #1326 merge) on branch `release/1.3.1`:
 `publishConfig.access: "public"` added; `.github/workflows/publish.yml`
 restored for the greenfield Bun tree — tag-triggered (`v*`), npm Trusted
 Publishing via GitHub Actions OIDC (no token; automatic provenance),
-`id-token: write` isolated to the publish job, verify job runs
-`scripts/check-release.mjs --require-clean` + `bun run check`, builds the
+`id-token: write` isolated to the publish job, verify job checks a clean
+worktree + runs `scripts/check-release.mjs` + `bun run check`, builds the
 tarball from a clean worktree, and the publish job verifies sha256,
 tarball identity/file set and tag provenance inline before
-`npm publish <tarball> --registry=https://registry.npmjs.org --tag latest
---access public`. `scripts/check-release.mjs` guards version semver,
-repository URL, `publishConfig` (only `access: public`), dated CHANGELOG
-entry and tag/version match. `CHANGELOG.md`, README current-release
+`npm publish <tarball> --registry=https://registry.npmjs.org --tag
+latest|next --access public` (prerelease versions publish under `next`).
+`scripts/check-release.mjs` guards version semver (including no leading
+zeros in numeric identifiers), repository URL, `publishConfig` (only
+`access: public`), dated CHANGELOG entry and tag/version match. `CHANGELOG.md`, README current-release
 header/history, `SECURITY.md` heading/provenance wording and
 `tests/unit/packaging.test.ts` version pins synced. npm-side trusted
 publisher confirmation and the tag push are the remaining release steps;

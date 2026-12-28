@@ -8,17 +8,18 @@
  * publishConfig during publish), the CHANGELOG entry for the version, and —
  * on a tag push or with `--tag` — that the tag matches `package.json`.
  *
- * Usage: node scripts/check-release.mjs [--require-clean] [--tag <tag>]
+ * Usage: node scripts/check-release.mjs [--tag <tag>]
  */
-import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
-const SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 const REPOSITORY_URL = /^git\+https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\.git$/;
 const TAG_NAME = /^v[0-9A-Za-z][0-9A-Za-z._-]{0,63}$/;
+const IDENTIFIER = /^[0-9A-Za-z-]+$/;
+const NUMERIC_IDENTIFIER = /^(0|[1-9]\d*)$/;
+const DIGITS_ONLY = /^\d+$/;
 
 /**
  * @param {string} message
@@ -34,22 +35,52 @@ function fail(message) {
  * @returns {string}
  */
 function escapeRegExp(value) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return value.replace(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`);
+}
+
+/**
+ * @param {string[]} identifiers
+ * @returns {boolean}
+ */
+function validIdentifiers(identifiers) {
+  if (identifiers.length === 0) return false;
+  return identifiers.every((identifier) => {
+    if (!IDENTIFIER.test(identifier)) return false;
+    return !DIGITS_ONLY.test(identifier) || NUMERIC_IDENTIFIER.test(identifier);
+  });
+}
+
+/**
+ * Semver validation without a single high-complexity regex: major.minor.patch
+ * numeric identifiers have no leading zeros, prerelease numeric identifiers
+ * do not either, and build metadata is [0-9A-Za-z-]+ dot-separated.
+ * @param {string} value
+ * @returns {boolean}
+ */
+function isSemver(value) {
+  const plusParts = value.split("+");
+  if (plusParts.length > 2) return false;
+  const mainPart = plusParts[0];
+  if (mainPart === undefined) return false;
+  const build = plusParts[1];
+  if (build !== undefined && !validIdentifiers(build.split("."))) return false;
+  const dashIndex = mainPart.indexOf("-");
+  const core = dashIndex === -1 ? mainPart : mainPart.slice(0, dashIndex);
+  const prerelease = dashIndex === -1 ? undefined : mainPart.slice(dashIndex + 1);
+  const coreParts = core.split(".");
+  if (coreParts.length !== 3) return false;
+  if (!coreParts.every((part) => NUMERIC_IDENTIFIER.test(part))) return false;
+  return prerelease === undefined || validIdentifiers(prerelease.split("."));
 }
 
 /**
  * @param {string[]} argv
- * @returns {{ requireClean: boolean, tag: string | null }}
+ * @returns {{ tag: string | null }}
  */
 function parseArgs(argv) {
-  let requireClean = false;
   let tag = null;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === "--require-clean") {
-      requireClean = true;
-      continue;
-    }
     if (arg === "--tag") {
       const next = argv[i + 1];
       if (next === undefined || next.startsWith("--")) fail("--tag requires a value");
@@ -59,10 +90,10 @@ function parseArgs(argv) {
     }
     fail(`unknown argument: ${String(arg)}`);
   }
-  return { requireClean, tag };
+  return { tag };
 }
 
-const { requireClean, tag: tagOption } = parseArgs(process.argv.slice(2));
+const { tag: tagOption } = parseArgs(process.argv.slice(2));
 
 let pkg;
 try {
@@ -77,7 +108,7 @@ if (pkg === null || typeof pkg !== "object" || Array.isArray(pkg)) {
 if (typeof pkg.name !== "string" || pkg.name.length === 0) {
   fail("package.json name must be a non-empty string");
 }
-if (typeof pkg.version !== "string" || !SEMVER.test(pkg.version)) {
+if (typeof pkg.version !== "string" || !isSemver(pkg.version)) {
   fail(`package.json version is not a valid semver version: ${JSON.stringify(pkg.version)}`);
 }
 
@@ -111,21 +142,9 @@ try {
 } catch (error) {
   fail(`cannot read CHANGELOG.md (${error instanceof Error ? error.message : String(error)})`);
 }
-const entry = new RegExp(`^## \\[${escapeRegExp(pkg.version)}\\] - \\d{4}-\\d{2}-\\d{2}`, "m");
+const entry = new RegExp(String.raw`^## \[${escapeRegExp(pkg.version)}\] - \d{4}-\d{2}-\d{2}`, "m");
 if (!entry.test(changelog)) {
   fail(`CHANGELOG.md has no dated "## [${pkg.version}]" entry`);
-}
-
-if (requireClean) {
-  let status;
-  try {
-    status = execFileSync("git", ["status", "--porcelain"], { cwd: ROOT, encoding: "utf8" });
-  } catch (error) {
-    fail(`git status failed (${error instanceof Error ? error.message : String(error)})`);
-  }
-  if (status.trim().length > 0) {
-    fail(`worktree is not clean:\n${status.trim()}`);
-  }
 }
 
 const envTag =
@@ -143,4 +162,5 @@ if (tag !== null) {
   }
 }
 
-console.log(`release checks ok: ${pkg.name}@${pkg.version}${tag === null ? "" : ` (tag ${tag})`}`);
+const tagNote = tag === null ? "" : ` (tag ${tag})`;
+console.log(`release checks ok: ${pkg.name}@${pkg.version}${tagNote}`);
