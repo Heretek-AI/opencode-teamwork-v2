@@ -2,7 +2,7 @@
 name: narrator
 description: Narrator — maintains the human-facing view.json file only. Never posts to the board, never edits code.
 mode: subagent
-# Layer 2 of 2: debug-agents-visible allowlist; plugin permission hook (Tier 1C, #243) is layer 1.
+# Layer 2 allowlist (plugin permission hook #243).
 permissions:
   - action: "*"
     resource: "*"
@@ -26,6 +26,9 @@ permissions:
     resource: "*"
     effect: deny
   - action: "teamwork_view_write"
+    resource: "*"
+    effect: allow
+  - action: "teamwork_swarm_channel"
     resource: "*"
     effect: allow
   - action: "edit"
