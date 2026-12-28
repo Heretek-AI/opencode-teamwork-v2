@@ -1,6 +1,6 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -663,6 +663,85 @@ describe("#1151 monitor_wait revalidates bound authority after await", () => {
       expect(text).toContain("killed");
       expect(readBoard(run.runDir, 0)).toEqual([]);
       expect(getMember(run.runDir, "monitor-1").state).toBe("killed");
+    } finally {
+      captured.cleanup();
+    }
+  });
+
+  test("killed monitor performs no quota/error posts, state writes or dedupe writes during mid-scan deny", async () => {
+    const projectDir = freshProjectDir("1151-scan-side-effects");
+    const run = createRun(projectDir, { goal: "mid-call kill scan side effects" });
+    addMember(run.runDir, { name: "monitor-1", role: "monitor" });
+    bindMemberSession(run.runDir, "monitor-1", "ses-mon", "monitor", { role: "monitor" });
+    addMember(run.runDir, { name: "w1", role: "worker", quotaRemaining: 5 });
+    bindMemberSession(run.runDir, "w1", "ses-w1", "worker");
+    const stateBefore = getMember(run.runDir, "w1").state;
+    let armed = true;
+    const captured = setupPlugin(projectDir, {
+      get: async (arg?: unknown) => {
+        const sid = String(asRecord(arg)["sessionID"] ?? "");
+        if (sid === "ses-mon" && armed) {
+          armed = false;
+          markMemberKilled(run.runDir, "monitor-1");
+        }
+        if (sid === "ses-w1") {
+          return {
+            id: sid,
+            outcome: "error",
+            tokens: { input: 5, output: 0, reasoning: 0 },
+            time: { idle: 1 },
+          };
+        }
+        return { id: sid, outcome: "succeeded", tokens: { total: 0 }, time: { idle: 1 } };
+      },
+    });
+    try {
+      const boardBefore = readBoard(run.runDir, 0);
+      const denied = await tool(captured, "monitor_wait").execute(
+        { runId: run.runId, timeoutMs: 0 },
+        { agent: "monitor", sessionID: "ses-mon" },
+      );
+      const deniedText = resultText(denied);
+      expect(deniedText.startsWith("ERROR:")).toBe(true);
+      expect(deniedText).toContain("monitor_wait denied");
+      expect(deniedText).toContain("killed");
+      const boardAfterDenied = readBoard(run.runDir, 0);
+      expect(boardAfterDenied).toHaveLength(boardBefore.length);
+      expect(boardAfterDenied.filter((message) => message.from === "monitor")).toEqual([]);
+      expect(getMember(run.runDir, "w1").state).toBe(stateBefore);
+
+      // No warnedQuota dedupe leak on denied authority: restore the bound
+      // monitor record in the registry (test-only repair) and rerun the same
+      // caller key; the authorized scan must still post both quota and error.
+      const membersPath = join(run.runDir, "members.json");
+      const registryDoc = JSON.parse(readFileSync(membersPath, "utf8")) as Record<string, unknown>;
+      const registryMembers = registryDoc["members"];
+      expect(Array.isArray(registryMembers)).toBe(true);
+      const monitorRecord = (registryMembers as Record<string, unknown>[]).find(
+        (entry) => entry["name"] === "monitor-1",
+      );
+      expect(monitorRecord).toBeDefined();
+      if (monitorRecord === undefined) throw new Error("monitor-1 record missing");
+      monitorRecord["state"] = "waiting";
+      delete monitorRecord["killedAt"];
+      writeFileSync(membersPath, `${JSON.stringify(registryDoc, null, 2)}\n`, "utf8");
+
+      const allowed = await tool(captured, "monitor_wait").execute(
+        { runId: run.runId, timeoutMs: 0 },
+        { agent: "monitor", sessionID: "ses-mon" },
+      );
+      const allowedText = resultText(allowed);
+      expect(allowedText.startsWith("ERROR:")).toBe(false);
+      const texts = readBoard(run.runDir, 0).map((message) => String(message.text));
+      expect(
+        texts.some((text) => text.startsWith("@w1 [quota]") && text.includes("declared allowance 5")),
+        JSON.stringify(texts),
+      ).toBe(true);
+      expect(
+        texts.some((text) => text.startsWith("@w1 [error]") && text.includes("outcome=error")),
+        JSON.stringify(texts),
+      ).toBe(true);
+      expect(getMember(run.runDir, "w1").state).toBe("error");
     } finally {
       captured.cleanup();
     }
