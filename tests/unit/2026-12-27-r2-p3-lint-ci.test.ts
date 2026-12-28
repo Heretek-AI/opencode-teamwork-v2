@@ -52,7 +52,7 @@ function runLintFixture(
     copyFileSync(join(REPO_ROOT, "scripts", "lint.mjs"), join(root, "scripts", "lint.mjs"));
     writeFileSync(join(root, "package.json"), JSON.stringify(packageJson));
     setup(root);
-    const result = spawnSync("node", [join(root, "scripts", "lint.mjs")], {
+    const result = spawnSync(process.execPath, [join(root, "scripts", "lint.mjs")], {
       cwd: root,
       encoding: "utf8",
       timeout: 15_000,
@@ -85,7 +85,20 @@ function runPreinstallWithVersion(version: string): RunResult {
     const binDir = join(dir, "bin");
     mkdirSync(binDir);
     const fakeBun = join(binDir, "bun");
-    writeFileSync(fakeBun, `#!/bin/sh\nprintf '%s\\n' ${JSON.stringify(version)}\n`);
+    // The preinstall guard runs the semver check under Bun itself
+    // (`bun -e ...`, #1198); answer only `--version` with the fixture
+    // version and delegate every other invocation to the real Bun binary.
+    const realBun = process.execPath;
+    writeFileSync(
+      fakeBun,
+      `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  printf '%s\\n' ${JSON.stringify(version)}
+  exit 0
+fi
+exec ${JSON.stringify(realBun)} "$@"
+`,
+    );
     chmodSync(fakeBun, 0o755);
     const result = spawnSync("sh", ["-c", script], {
       env: {

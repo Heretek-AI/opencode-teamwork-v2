@@ -7,9 +7,11 @@ name: Host drift probe
 # checksum together from the release asset digest / SHA256SUMS. Runs on
 # schedule + manual dispatch only — never on PRs.
 #
-# Trust model: the probe job runs untrusted latest-host code, so it holds
-# `contents: read` only. A separate report job (needs: probe) downloads
-# the diagnostics artifact and opens/updates ONE deduplicated issue.
+# Trust model: the probe job executes the pinned, sha256-verified upstream
+# OpenCode v2.6.7 release binary (third-party code, not a floating latest
+# host), so it holds `contents: read` only. A separate report job
+# (needs: probe) downloads the diagnostics artifact and opens/updates ONE
+# deduplicated issue.
 #
 # Outcome taxonomy (diagnostics.txt `outcome:`):
 # - `ok`     — install, prep, smoke, and unit check all passed.

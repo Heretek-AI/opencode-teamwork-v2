@@ -11,6 +11,7 @@ import {
   readdirSync,
   readFileSync,
   readSync,
+  realpathSync,
   rmSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -44,6 +45,30 @@ interface CapturedRun {
   status: number | null;
   stdout: string;
   stderr: string;
+}
+
+function npmArgv(args: readonly string[]): readonly string[] {
+  // Run npm's JS CLI under the current Bun runtime when the npm shim on
+  // PATH resolves to a JavaScript entrypoint, so the packaging checks do
+  // not require an undeclared Node on PATH (#1198).
+  const delimiter = process.platform === "win32" ? ";" : ":";
+  const names = process.platform === "win32" ? ["npm.cmd", "npm"] : ["npm"];
+  for (const dir of (process.env.PATH ?? "").split(delimiter)) {
+    if (dir === "") continue;
+    for (const name of names) {
+      const candidate = join(dir, name);
+      if (!existsSync(candidate)) continue;
+      try {
+        const target = realpathSync(candidate);
+        if (target.endsWith(".js") || target.endsWith(".cjs") || target.endsWith(".mjs")) {
+          return [process.execPath, target, ...args];
+        }
+      } catch {
+        continue;
+      }
+    }
+  }
+  return ["npm", ...args];
 }
 
 function runCaptured(
@@ -403,7 +428,7 @@ describe("shipped dist entries load standalone (#394)", () => {
     const unpackDir = join(scratch, "unpacked");
     mkdirSync(packDir, { recursive: true });
     mkdirSync(unpackDir, { recursive: true });
-    const pack = runCaptured(["npm", "pack", "--pack-destination", packDir]);
+    const pack = runCaptured(npmArgv(["pack", "--pack-destination", packDir]));
     expectRunOk(pack, "npm pack");
     const tarballName = readdirSync(packDir).find((entry) => entry.endsWith(".tgz"));
     if (!tarballName) throw new Error(`npm pack produced no tarball in ${packDir}; stdout:\n${pack.stdout}`);
@@ -444,8 +469,8 @@ describe("shipped dist entries load standalone (#394)", () => {
   // stream and breaks JSON.parse ("Bundled 2 modules..." before `[`).
   // Build progress must stay on stderr, leaving stdout empty.
   test("#505: scripts/build.mjs keeps stdout empty and routes build progress to stderr", () => {
-    const build = runCaptured(["node", "scripts/build.mjs"], { cwd: REPO_ROOT });
-    expectRunOk(build, "node scripts/build.mjs (#505)");
+    const build = runCaptured([process.execPath, "scripts/build.mjs"], { cwd: REPO_ROOT });
+    expectRunOk(build, "bun scripts/build.mjs (#505)");
     expect(build.stdout).toBe("");
     expect(build.stderr).toContain("Bundled");
     expect(build.stderr).toContain("build: ok");
@@ -455,7 +480,7 @@ describe("shipped dist entries load standalone (#394)", () => {
   // must see pure JSON on stdout, the exact 21-file tarball set, every
   // runtime dependency field empty/absent, and the pinned devDependencies.
   test("#505: npm pack --dry-run --json emits pure JSON with the exact 21-file set, empty runtime dependency fields and pinned devDependencies", () => {
-    const pack = runCaptured(["npm", "pack", "--dry-run", "--json"], { cwd: REPO_ROOT });
+    const pack = runCaptured(npmArgv(["pack", "--dry-run", "--json"]), { cwd: REPO_ROOT });
     expectRunOk(pack, "npm pack --dry-run --json (#505)");
     const parsed = JSON.parse(pack.stdout) as Array<{ files?: Array<{ path: string }> }>;
     expect(Array.isArray(parsed)).toBe(true);

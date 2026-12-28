@@ -99,7 +99,7 @@ describe("lint CLI aliased focused/skipped gate (#666)", () => {
         mkdirSync(dirname(path), { recursive: true });
         writeFileSync(path, content);
       }
-      const result = spawnSync("node", [join(root, "scripts", "lint.mjs")], {
+      const result = spawnSync(process.execPath, [join(root, "scripts", "lint.mjs")], {
         cwd: root,
         encoding: "utf8",
       });
