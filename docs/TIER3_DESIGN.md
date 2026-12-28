@@ -236,11 +236,16 @@ provider quota:
   `working` — a working member keeps the monitor ticking, #603). Coordinator
   `@monitor resume` after restart = `session.prompt` to the bound monitor
   session (Q5a) — the agy restart-resume rule ports directly.
-- Stall definition (agy-correct, fixes #187's inversion): stall ⇔ every live
-  member **except monitor-role members** — coordinator included — is
-  `waiting|stopped|error`, and the job is not finished. (`swarm_monitor`
-  SKILL: "every live member except you, the coordinator included, is
-  `waiting` or `stopped`".)
+- Stall definition (agy-correct base, fixes #187's inversion; shipped-repo
+  extensions marked #1134/#1237): agy `swarm_monitor` SKILL says the swarm is
+  stalled when every live member **except you** — coordinator included — is
+  `waiting` or `stopped`, and the job is not finished; "If anyone is
+  `working`, it is not a stall." The shipped repo detector is broader than
+  agy: watchers exclude monitor-role members **and** `monitor`/`monitor-N`
+  names (any role; coordinator included), `error` is a repo watcher state,
+  and a `working` watcher with stale registry receipts older than 600000 ms
+  (10 minutes) is classed `hung` (stalled cause `hung`) (#344/#868/#884) —
+  shipped-repo behavior, **not agy monitor behavior**.
 
 ## 2. agy skill quotes relied on (read-only, exact lines)
 
@@ -264,7 +269,7 @@ From `…/builtin/skills/run-workflow/SKILL.md`:
 
 From `…/builtin/skills/swarm_monitor/SKILL.md`:
 
-- L55–57 (stall): "The swarm is stalled when every live member except you, the coordinator included, is `waiting` or `stopped`, and the job is not finished. If anyone is `working`, it is not a stall."
+- L55–57 (stall; agy base rule only — the shipped repo adds #344/#868/#884/#1237 `error`/`hung`/monitor-name extensions above, not agy behavior): "The swarm is stalled when every live member except you, the coordinator included, is `waiting` or `stopped`, and the job is not finished. If anyone is `working`, it is not a stall."
 - L90–93 (re-alert): "Do not alert about the same stall twice in a row. Post again only if something changed … or if 3 more ticks have passed … After 3 alerts about one stall with no response, stop alerting about it."
 - L97–108 (dormant): "Stop the timer when there is nothing left to watch: The coordinator posted `[done] …`. No live member is left but you and the narrator. Nobody is `working`, and the board head has not moved … for 5 ticks in a row …"
 
@@ -483,8 +488,8 @@ export function detectStall(input: StallContext, options?: { now?: string }): St
 export function nextMonitorAlert(input: { report: StallReport; ticksSinceAlert: number; alertsForStall: number; changed: boolean }): { alert: boolean; reason: string }
 ```
 
-`detectStall` rules (agy swarm_monitor): live = `state !== "killed"`;
-watchers = monitor-role members excluded; stalled ⇔ watchers non-empty ∧
+`detectStall` rules (agy swarm_monitor base + shipped-repo extensions #344/#1134/#1237): live = `state !== "killed"`;
+watchers = monitor-role members and `monitor`/`monitor-N` names (any role; coordinator included) excluded; stalled ⇔ watchers non-empty ∧
 every watcher `waiting|stopped|error` ∧ `doneSeq === null` (or head moved
 after it — a post-`[done]` head means new work, re-evaluate). Cause
 classification by board scan: newest posts addressed to nobody (no mention
