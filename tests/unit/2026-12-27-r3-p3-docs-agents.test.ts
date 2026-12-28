@@ -417,9 +417,9 @@ describe("2026-12-27-r3 P3 docs/agents (#1235/#1236 prompts + budget)", () => {
     expect(coordinator).not.toContain("(coordinator-only; cancels runaways)");
     expect(coordinator).toContain("optional `cancel:true`");
     expect(coordinator).toMatch(
-      /coordinator or workflow-owning session|coordinator or the workflow-owning session/i,
+      /coordinator\/workflow-owner unless bound to a non-coordinator member/i,
     );
-    expect(coordinator).toMatch(/workflow-owning session/i);
+    expect(coordinator).toMatch(/bound to a non-coordinator member/i);
   });
 
   test("#1236 monitor/verifier/narrator parameter blocks declare optional channel for every board tool they transcribe", () => {

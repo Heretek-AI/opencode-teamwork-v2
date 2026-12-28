@@ -150,7 +150,7 @@ failure interrupts siblings); `pipeline` is sequential. `budget` limits
 try/catch: step failure fails the workflow. Failures return
 `{status:"failed", error}` JSON — read `status`. Poll
 `teamwork_workflow_status` — required `workflowId`, optional `cancel:true`
-(coordinator or workflow-owning session; cancels runaways) — for background
+(coordinator/workflow-owner unless bound to a non-coordinator member; cancels runaways) — for background
 runs; records are process-local. Wrap fan-outs in `budget` steps — else
 unbounded bills.
 

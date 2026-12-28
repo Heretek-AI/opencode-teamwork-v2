@@ -221,12 +221,12 @@ if [ "$STAGE_OUTSIDE" -eq 1 ]; then
 else
   TAR_ARGS=(-czf - -C "$META_DIR")
 fi
+TAR_ARGS+=(--anchored)
 if [ "${#TAR_EXCLUDES[@]}" -gt 0 ]; then
   TAR_ARGS+=(--no-wildcards)
 fi
 if [ "$INCLUDE_CACHES" -eq 0 ]; then
   TAR_ARGS+=(
-    --anchored
     --exclude=home/.cache
     --exclude=home/.local
     --exclude=home/.npm

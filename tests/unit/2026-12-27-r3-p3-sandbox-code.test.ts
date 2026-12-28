@@ -301,6 +301,39 @@ describe("#1217 dump.sh excludes previous output and digest from archived worksp
     expect(members).not.toContain("workspace/dump.tar.gz.sha256");
     expect(existsSync(`${out}.sha256`)).toBe(true);
   });
+
+  test("--include-caches anchors output exclusions and keeps nested same-name files", () => {
+    const root = makeTemp("dump1217-anchored");
+    const runDir = join(root, "run");
+    const tracesDir = join(root, "traces");
+    mkdirSync(join(runDir, "home"), { recursive: true });
+    mkdirSync(join(runDir, "workspace", "sub", "workspace"), { recursive: true });
+    writeFileSync(join(runDir, "home", "a.txt"), "home\n");
+    writeFileSync(join(runDir, "workspace", "w.txt"), "work\n");
+    writeFileSync(join(runDir, "workspace", "sub", "workspace", "dump.tar.gz"), "nested\n");
+    const out = join(runDir, "workspace", "dump.tar.gz");
+    const res = spawnSync(
+      "bash",
+      [
+        DUMP_SH,
+        "--run-dir",
+        runDir,
+        "--team-id",
+        "team-08",
+        "--audit-traces",
+        tracesDir,
+        "--output",
+        out,
+        "--include-caches",
+      ],
+      { encoding: "utf8", timeout: 20_000 },
+    );
+    expect(res.status, `${res.stdout}\n${res.stderr}`).toBe(0);
+    const members = tarMembers(out);
+    expect(members).toContain("workspace/w.txt");
+    expect(members).toContain("workspace/sub/workspace/dump.tar.gz");
+    expect(members).not.toContain("workspace/dump.tar.gz");
+  });
 });
 
 describe("#1211 compose build args and --no-build behavior", () => {

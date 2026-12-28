@@ -921,3 +921,24 @@ describe("#1267 guard: already fixed by P2 #1128 channel validation before side 
     expect(core.readBoard(run.runDir, 0)).toEqual([]);
   });
 });
+
+describe("PR #1283 review: case-insensitive model selector ambiguity", () => {
+  test("duplicate case-insensitive display names are rejected as ambiguous", async () => {
+    const projectDir = freshProjectDir("selector-ambiguity");
+    const harness = setupPlugin(projectDir, {
+      models: [
+        { id: "a", providerID: "p", displayName: "Fast" },
+        { id: "b", providerID: "p", displayName: "FAST" },
+      ],
+    });
+    const run = core.createRun(projectDir, { goal: "ambiguity" });
+    const result = await addMemberViaTool(harness, run.runDir, run.runId, {
+      name: "alpha",
+      brief: "work",
+      model: "fast",
+    });
+    expect(textOf(result).startsWith("ERROR:")).toBe(true);
+    expect(textOf(result)).toContain("ambiguous");
+    expect(harness.tracker.created).toEqual([]);
+  });
+});

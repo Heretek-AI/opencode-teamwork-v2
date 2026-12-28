@@ -97,7 +97,7 @@ if [ "$1" = "--version" ]; then
   printf '%s\\n' ${JSON.stringify(version)}
   exit 0
 fi
-exec ${JSON.stringify(realBun)} "$@"
+exec "$TEAMWORK_REAL_BUN" "$@"
 `,
     );
     chmodSync(fakeBun, 0o755);
@@ -105,6 +105,7 @@ exec ${JSON.stringify(realBun)} "$@"
       env: {
         ...process.env,
         PATH: `${binDir}${process.platform === "win32" ? ";" : ":"}${process.env.PATH ?? ""}`,
+        TEAMWORK_REAL_BUN: realBun,
       },
       encoding: "utf8",
     });

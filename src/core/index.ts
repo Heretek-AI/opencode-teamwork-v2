@@ -2997,7 +2997,7 @@ function removeOwnedCreateDir(
     }
   }
   if (ownership.markerToken !== null && !ownership.markerRemoved) {
-    removeOwnedMarkerIfToken(runDir, ownership.markerToken);
+    try { removeOwnedMarkerIfToken(runDir, ownership.markerToken); } catch (cleanupError) { if (!pathExistsLstat(join(runDir, "run.json"))) throw cleanupError; }
   }
   return false;
 }
@@ -3641,7 +3641,7 @@ function normalizeChannelForCompare(raw: string): string {
  */
 export function mentionsFromText(text: string): string[] {
   const out: string[] = [];
-  for (const match of text.matchAll(/(?:^|[^\p{L}\p{Decimal_Number}._%+\-@])@+([\p{L}\p{Decimal_Number}][\p{L}\p{Decimal_Number}_-]*)(?![\p{L}\p{Decimal_Number}_-])(?!\.[\p{L}])/gu)) {
+  for (const match of text.replace(/`[^`\n]*`/g, " ").matchAll(/(?:^|[^\p{L}\p{Decimal_Number}._%+\-@])@+([\p{L}\p{Decimal_Number}][\p{L}\p{Decimal_Number}_-]*)(?![\p{L}\p{Decimal_Number}_-])(?!\.[\p{L}])/gu)) {
     const name = match[1];
     if (name === undefined) continue;
     const normalized = trimHyphensEnd(name.toLowerCase()); // #656: @alice- → alice
@@ -3659,7 +3659,7 @@ export function mentionsFromText(text: string): string[] {
  */
 export function channelsFromText(text: string): string[] {
   const out: string[] = [];
-  for (const match of text.matchAll(/(?:^|[^\p{L}\p{Decimal_Number}._%+\-@])@+#([\p{L}\p{Decimal_Number}][\p{L}\p{Decimal_Number}_-]*)(?![\p{L}\p{Decimal_Number}_-])(?!\.[\p{L}])/gu)) {
+  for (const match of text.replace(/`[^`\n]*`/g, " ").matchAll(/(?:^|[^\p{L}\p{Decimal_Number}._%+\-@])@+#([\p{L}\p{Decimal_Number}][\p{L}\p{Decimal_Number}_-]*)(?![\p{L}\p{Decimal_Number}_-])(?!\.[\p{L}])/gu)) {
     const name = match[1];
     if (name === undefined) continue;
     const normalized = name.toLowerCase();
@@ -7982,7 +7982,7 @@ export function createMemberWorkspace(
 function isCrashOrphanBranchClone(
   canonicalProject: string,
   wsDir: string,
-  memberName: string,
+  memberName: string, requireDeletionSafety = false,
 ): boolean {
   const inside = runGit(["-C", wsDir, "rev-parse", "--is-inside-work-tree"]);
   if (inside.spawnErrorCode !== undefined || inside.signal !== null) {
@@ -8031,7 +8031,7 @@ function isCrashOrphanBranchClone(
     throw error;
   }
   if (wsCommonDir !== ownGitDir) return false;
-  return branchCloneObjectsContainedInProject(canonicalProject, wsDir, memberName);
+  return requireDeletionSafety ? branchCloneObjectsContainedInProject(canonicalProject, wsDir, memberName) : branchCloneRootInProject(canonicalProject, wsDir, memberName);
 }
 
 /**
@@ -8685,7 +8685,7 @@ export function markWorkspaceLanded(
   // tip instead — marking while HEAD is detached at baseHead must not launder
   // sole-copy branch commits, and refresh revalidates against that same tip.
   let landedHead: string | undefined;
-  if (refreshed.mode !== "inherit" && refreshed.path !== undefined) {
+  if (refreshed.mode !== "inherit" && refreshed.path !== undefined && !(refreshed.mode === "branch" && pathExistsLstat(join(refreshed.path, DIR_COPY_MARKER)))) {
     if (refreshed.branch !== undefined) {
       // #1078: share-mode branch refs live in the shared canonical project
       // repository; probe there rather than inside the workspace dir.
@@ -8813,7 +8813,7 @@ function removeMemberWorkspaceInner(
         // #1082: pathless recovery deletes only a directory that
         // independently re-verifies as a crash-orphaned isolated clone;
         // arbitrary user data at the expected path is refused untouched.
-        if (!isCrashOrphanBranchClone(canonicalProject, expectedWs, member.name)) {
+        if (!isCrashOrphanBranchClone(canonicalProject, expectedWs, member.name, true)) {
           return fail(
             "invalid_input",
             `workspace path exists and is not a crash-orphaned clone for member ${member.name}: ${boundedEcho(expectedWs)}`,
@@ -11867,9 +11867,7 @@ function assertAddressedBoardChannels(registry: MembersFile, channels: readonly 
 }
 
 function isShardMemberFor(mention: string, memberName: string): boolean {
-  const prefix = `${mention}-`;
-  if (!memberName.startsWith(prefix)) return false;
-  return /^[0-9]+$/.test(memberName.slice(prefix.length));
+  return memberName.startsWith(`${mention}-`);
 }
 
 /**
@@ -11882,9 +11880,9 @@ function isShardMemberFor(mention: string, memberName: string): boolean {
 function assertAddressedBoardMentions(registry: MembersFile, mentions: readonly string[]): void {
   for (const mention of mentions) {
     if (mention === "all") continue;
-    const exact = registry.members.find((member) => member.name === mention);
-    const matching =
-      exact !== undefined ? [exact] : registry.members.filter((member) => isShardMemberFor(mention, member.name));
+    const matching = registry.members.filter(
+      (member) => member.name === mention || isShardMemberFor(mention, member.name),
+    );
     if (matching.length === 0) {
       // System board authors (coordinator/monitor) may be absent from legacy
       // records (#370) or shells; keep them addressable when no record
@@ -11993,7 +11991,8 @@ function runAfterLinkCallback(afterLink: () => void, tmpPath: string): void {
         `${errorMessage(error)}; cleanup of published temp ${tmpPath} failed: ${errorMessage(cleanupError)}`,
       );
     }
-    throw error;
+    if (error instanceof RunError) throw new RunError(error.code, error.message, true);
+    throw new RunError("io", errorMessage(error), true);
   }
 }
 
@@ -12419,6 +12418,7 @@ function copyDirEntryNoFollow(sourcePath: string, destPath: string): void {
       closeSyncGuarded(fd);
       fd = undefined;
       mkdirSync(destPath, { mode: fstats.mode & 0o777 });
+      chmodSync(destPath, fstats.mode & 0o777);
       for (const name of readdirSync(sourcePath)) {
         copyDirEntryNoFollow(join(sourcePath, name), join(destPath, name));
       }
@@ -12431,6 +12431,7 @@ function copyDirEntryNoFollow(sourcePath: string, destPath: string): void {
       fstats.mode & 0o777,
     );
     try {
+      fchmodSync(out, fstats.mode & 0o777);
       const buffer = Buffer.allocUnsafe(64 * 1024);
       for (;;) {
         const bytes = readSync(fd, buffer, 0, buffer.length, null);
@@ -12483,6 +12484,7 @@ interface ComparedDirEntry {
   kind: "symlink" | "directory" | "file" | "other" | "error";
   fd?: number;
   size?: number;
+  mode?: number;
   target?: string;
 }
 
@@ -12508,9 +12510,9 @@ function openComparedDirEntry(path: string): ComparedDirEntry {
     const stats = fstatSync(fd);
     if (stats.isDirectory()) {
       closeSyncGuarded(fd);
-      return { kind: "directory" };
+      return { kind: "directory", mode: stats.mode & 0o777 };
     }
-    if (stats.isFile()) return { kind: "file", fd, size: stats.size };
+    if (stats.isFile()) return { kind: "file", fd, size: stats.size, mode: stats.mode & 0o777 };
     closeSyncGuarded(fd);
     return { kind: "other" };
   } catch {
@@ -12542,11 +12544,12 @@ function compareDirContents(sourceDir: string, copyDir: string, top: boolean): b
         continue;
       }
       if (sourceEntry.kind === "directory") {
+        if (sourceEntry.mode !== copyEntry.mode) return true;
         if (compareDirContents(sourcePath, copyPath, false)) return true;
         continue;
       }
       if (sourceEntry.kind !== "file") continue;
-      if (sourceEntry.size !== copyEntry.size) return true;
+      if (sourceEntry.mode !== copyEntry.mode || sourceEntry.size !== copyEntry.size) return true;
       if (sourceEntry.fd === undefined || copyEntry.fd === undefined) return true;
       const sourceBuffer = Buffer.allocUnsafe(64 * 1024);
       const copyBuffer = Buffer.allocUnsafe(64 * 1024);
@@ -12630,4 +12633,110 @@ function createNonGitBranchWorkspaceRecord(
     cleanupPartialWorkspace(canonicalProject, wsDir, wsRootParent, memberName, mode, existedBefore, null);
     throw error;
   }
+}
+
+/**
+ * #1255 adoption leg: a genuine clone may hold dirty WIP or workspace-only
+ * commits, so adoption checks shared project ancestry (root commits exist in
+ * the project) instead of the stricter clean/object-containment deletion
+ * guard used by pathless removal.
+ */
+function branchCloneRootInProject(
+  canonicalProject: string,
+  wsDir: string,
+  memberName: string,
+): boolean {
+  const head = runGit(["-C", wsDir, "rev-parse", "--verify", "--quiet", "HEAD"]);
+  if (head.spawnErrorCode !== undefined || head.signal !== null) {
+    return failGitIo(`cannot read existing workspace HEAD for member ${memberName}`, head);
+  }
+  if (!gitOk(head)) return true;
+  const roots = runGit(["-C", wsDir, "rev-list", "--max-parents=0", "--max-count=64", "HEAD"]);
+  if (roots.spawnErrorCode !== undefined || roots.signal !== null) {
+    return failGitIo(`cannot read existing workspace roots for member ${memberName}`, roots);
+  }
+  if (!gitOk(roots)) return false;
+  const shas = roots.stdout.split("\n").map((line) => line.trim()).filter((line) => line !== "");
+  if (shas.length === 0) return true;
+  if (!shas.every((sha) => GIT_SHA_PATTERN.test(sha))) return false;
+  const check = runGit(
+    ["-C", canonicalProject, "cat-file", "--batch-check"],
+    undefined,
+    undefined,
+    `${shas.join("\n")}\n`,
+  );
+  if (check.spawnErrorCode !== undefined || check.signal !== null) {
+    return failGitIo(`cannot verify workspace clone ancestry for member ${memberName}`, check);
+  }
+  if (!gitOk(check)) return false;
+  const lines = check.stdout.split("\n").filter((line) => line !== "");
+  return lines.length === shas.length && lines.every((line) => !line.endsWith(" missing"));
+}
+
+export interface FirstTouchBindingInput {
+  member: string;
+  sessionID: string;
+  agent?: string | null | undefined;
+}
+
+/**
+ * #1270/#1283 review: atomically validate first-touch session binding, append
+ * the board message, and persist the binding under the project session-binding
+ * lock. Concurrent sessions for the same unbound member serialize here so the
+ * loser fails before appending; a failing append (e.g. corrupt board) leaves
+ * the registry untouched.
+ */
+export function appendBoardMessageWithFirstTouchBinding(
+  runDir: string,
+  input: BoardMessageInput,
+  binding: FirstTouchBindingInput,
+  options?: StoreOptions,
+): { message: BoardMessage; member: MemberRecord } {
+  const dir = assertContainedRunDir(runDir, options);
+  const run = loadRun(dir, options);
+  const memberName = requireRegistryMemberName(binding.member, "member");
+  const boundSessionID = requireRegistryString(binding.sessionID, "sessionID").trim();
+  if (boundSessionID === "") return failInvalidMember("sessionID must be non-empty");
+  let boundAgent: string | null | undefined;
+  if (binding.agent !== undefined) {
+    boundAgent = binding.agent === null ? null : requireRegistryString(binding.agent, "agent");
+  }
+  const now = resolveCreatedAt(options);
+  const validateBinding = (registry: MembersFile): MemberRecord => {
+    const member = registry.members.find((entry) => entry.name === memberName);
+    if (member === undefined) return failInvalidMember(`member not found: ${memberName}`);
+    if (member.state === "killed") return failInvalidMember(`cannot bind a killed member: ${memberName}`);
+    const sameSession = member.sessionID !== null && member.sessionID.trim() === boundSessionID;
+    if (member.sessionID !== null && !sameSession) {
+      return failInvalidMember(`member ${memberName} is already bound to a different session`);
+    }
+    if (member.sessionID === null) {
+      const takenInRun = registry.members.some(
+        (other) =>
+          other.name !== memberName &&
+          other.sessionID !== null &&
+          other.sessionID.trim() === boundSessionID,
+      );
+      if (takenInRun || sessionBoundInOtherRun(run.projectDir, dir, boundSessionID, options)) {
+        return failInvalidMember(`session ${boundSessionID} is already bound to another member`);
+      }
+    }
+    return member;
+  };
+  return withProjectSessionBindingLock(dir, () => {
+    validateBinding(loadMembers(dir, options));
+    const message = appendBoardMessage(dir, input, options);
+    const member = mutateMembers(dir, (registry) => {
+      const current = validateBinding(registry);
+      const sameSession = current.sessionID !== null && current.sessionID.trim() === boundSessionID;
+      if (sameSession && (boundAgent === undefined || boundAgent === current.agent)) {
+        return { value: cloneMember(current), changed: false };
+      }
+      current.sessionID = boundSessionID;
+      if (boundAgent !== undefined) current.agent = boundAgent;
+      current.updatedAt = now;
+      return { value: cloneMember(current), changed: true };
+    }, options);
+    return { message, member };
+  });
 }

@@ -2030,7 +2030,7 @@ function resolveStatusMember(name: string, known: ReadonlySet<string>): string {
 
 function resolveStatusMention(name: string, text: string, known: ReadonlySet<string>): string {
   if (name === "") return name;
-  if (name.endsWith("-") && known.has(name)) return name;
+  if (known.has(name)) return name;
   const base = trimTrailingHyphens(name);
   const candidates = new Set<string>();
   for (const token of exactMentionTokensFromText(text)) {

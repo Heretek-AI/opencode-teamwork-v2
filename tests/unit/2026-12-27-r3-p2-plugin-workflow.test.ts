@@ -893,3 +893,68 @@ describe("#1265 tokens_used refreshSnapshots is cancellation-aware", () => {
     }
   });
 });
+
+describe("PR #1283 review: retained deadline checked after async model resolution", () => {
+  test("background child past retained budget deadline does not create or prompt a session", async () => {
+    const projectDir = freshProjectDir("review-deadline");
+    const captured = setupPlugin(projectDir, {
+      get: async () => {
+        await sleep(150);
+        return {
+          outcome: "succeeded",
+          model: { id: "m", providerID: "p" },
+          tokens: { input: 0, output: 0, reasoning: 0 },
+          time: { busy: false, idle: true },
+        };
+      },
+    });
+    try {
+      const run = createRun(projectDir, { goal: "retained deadline" });
+      const childSpec = {
+        steps: [{ agent: { prompt: "late", schema: { type: "string" } } }],
+      };
+      const outerSpec = {
+        steps: [
+          {
+            budget: {
+              limits: { max_seconds: 0.05 },
+              steps: [
+                {
+                  bindings: {
+                    bg: {
+                      $call: [
+                        "workflow_run",
+                        {
+                          description: "bg inherit model",
+                          runId: run.runId,
+                          waitMsBeforeAsync: 10,
+                          script: JSON.stringify(childSpec),
+                        },
+                      ],
+                    },
+                  },
+                },
+              ],
+            },
+          },
+          { sleep: 250 },
+          { return: { $var: "bg" } },
+        ],
+      };
+      const out = await runSpec(captured, outerSpec, { runId: run.runId });
+      const childPayload = JSON.parse(String(out["result"] ?? "{}")) as Record<string, unknown>;
+      const childWorkflowId = String(childPayload["workflowId"] ?? "");
+      expect(childWorkflowId).not.toBe("");
+      await sleep(250);
+      expect(captured.tracker.created).toEqual([]);
+      expect(captured.tracker.prompts).toEqual([]);
+      const childStatus = parseJsonResult(
+        await tool(captured, "workflow_status").execute({ workflowId: childWorkflowId }, coordCtx),
+      );
+      expect(childStatus["status"]).toBe("failed");
+      expect(errorOf(childStatus)["name"]).toBe("BudgetExceeded");
+    } finally {
+      captured.cleanup();
+    }
+  });
+});

@@ -80,32 +80,88 @@ class ProxyState:
         self.lock = threading.Lock()
         self.seq = 0
         self.pending_logs: dict[int, dict[str, Any]] = {}
-        self.log_records: dict[int, dict[str, Any]] = {}
+        self.log_last_seq: int | None = None
+        self.log_last_span: tuple[int, int] | None = None
+        self._load_existing_log()
+
+    def _load_existing_log(self) -> None:
+        """Preserve history on workspace re-open and continue seq numbering."""
+        try:
+            with open(self.log_path, "rb") as handle:
+                for raw in handle:
+                    try:
+                        entry = json.loads(raw.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        continue
+                    if not isinstance(entry, dict):
+                        continue
+                    seq = entry.get("seq")
+                    if (
+                        isinstance(seq, int)
+                        and not isinstance(seq, bool)
+                        and seq > self.seq
+                    ):
+                        self.seq = seq
+        except FileNotFoundError:
+            return
 
     def next_seq(self) -> int:
         with self.lock:
             self.seq += 1
             return self.seq
 
-    def _write_line_locked(self, entry: dict[str, Any]) -> None:
-        line = json.dumps(entry, ensure_ascii=False) + "\n"
-        with open(self.log_path, "a", encoding="utf-8") as handle:
-            handle.write(line)
+    def _append_entry_locked(self, entry: dict[str, Any]) -> None:
+        data = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
+        try:
+            start = os.path.getsize(self.log_path)
+        except OSError:
+            start = 0
+        with open(self.log_path, "ab") as handle:
+            handle.write(data)
+        seq = entry.get("seq")
+        if isinstance(seq, int) and not isinstance(seq, bool):
+            self.log_last_seq = seq
+            self.log_last_span = (start, start + len(data))
 
-    def rewrite_log_locked(self) -> None:
-        if not self.log_records:
-            return
-        data = "".join(
-            json.dumps(entry, ensure_ascii=False) + "\n"
-            for entry in self.log_records.values()
-        )
+    def _rewrite_entries_locked(self, updates: dict[int, dict[str, Any]]) -> None:
         directory = os.path.dirname(os.path.abspath(self.log_path)) or "."
         fd, tmp_path = tempfile.mkstemp(
             prefix=f".{os.path.basename(self.log_path)}.tmp.", dir=directory
         )
+        seen: set[int] = set()
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(data)
+            with os.fdopen(fd, "wb") as out:
+                try:
+                    inp = open(self.log_path, "rb")
+                except FileNotFoundError:
+                    inp = None
+                if inp is not None:
+                    with inp:
+                        for raw in inp:
+                            seq: Any = None
+                            try:
+                                parsed = json.loads(raw.decode("utf-8"))
+                                if isinstance(parsed, dict):
+                                    seq = parsed.get("seq")
+                            except (UnicodeDecodeError, json.JSONDecodeError):
+                                pass
+                            if (
+                                isinstance(seq, int)
+                                and not isinstance(seq, bool)
+                                and seq in updates
+                            ):
+                                raw = (
+                                    json.dumps(updates[seq], ensure_ascii=False) + "\n"
+                                ).encode("utf-8")
+                                seen.add(seq)
+                            out.write(raw)
+                for seq, entry in updates.items():
+                    if seq not in seen:
+                        out.write(
+                            (json.dumps(entry, ensure_ascii=False) + "\n").encode(
+                                "utf-8"
+                            )
+                        )
             os.replace(tmp_path, self.log_path)
         except BaseException:
             try:
@@ -113,6 +169,32 @@ class ProxyState:
             except OSError:
                 pass
             raise
+        self.log_last_seq = None
+        self.log_last_span = None
+
+    def _replace_entry_locked(self, entry: dict[str, Any]) -> None:
+        seq = entry.get("seq")
+        if not isinstance(seq, int) or isinstance(seq, bool):
+            self._append_entry_locked(entry)
+            return
+        # Fast path: the record is the last line (normal sequential case):
+        # rewrite only that line in place, O(record), not O(history).
+        if self.log_last_seq == seq and self.log_last_span is not None:
+            start, end = self.log_last_span
+            try:
+                size = os.path.getsize(self.log_path)
+            except OSError:
+                size = -1
+            if size == end:
+                data = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
+                with open(self.log_path, "r+b") as handle:
+                    handle.seek(start)
+                    handle.truncate()
+                    handle.write(data)
+                self.log_last_seq = seq
+                self.log_last_span = (start, start + len(data))
+                return
+        self._rewrite_entries_locked({seq: entry})
 
     def register_pending_log(self, entry: dict[str, Any]) -> None:
         # Persist the request record immediately so an in-flight request (for
@@ -120,14 +202,11 @@ class ProxyState:
         # sealed after an agy timeout) is already present in the JSONL log.
         with self.lock:
             self.pending_logs[entry["seq"]] = entry
-            self.log_records[entry["seq"]] = entry
-            self._write_line_locked(entry)
+            self._append_entry_locked(entry)
 
     def update_pending_log(self, entry: dict[str, Any], **fields: Any) -> None:
         with self.lock:
             target = self.pending_logs.get(entry["seq"])
-            if target is None:
-                target = self.log_records.get(entry["seq"])
             if target is not None:
                 target.update(fields)
             if entry is not target:
@@ -135,26 +214,20 @@ class ProxyState:
 
     def finish_pending_log(self, entry: dict[str, Any]) -> None:
         with self.lock:
-            pending = self.pending_logs.pop(entry["seq"], None)
-            target = (
-                pending if pending is not None else self.log_records.get(entry["seq"])
-            )
+            target = self.pending_logs.pop(entry["seq"], None)
             if target is not None:
-                self.log_records[entry["seq"]] = target
-                self.rewrite_log_locked()
+                self._replace_entry_locked(target)
 
     def flush_pending_logs(self) -> None:
         with self.lock:
             if not self.pending_logs:
                 return
+            updates = dict(self.pending_logs)
             self.pending_logs.clear()
-            self.rewrite_log_locked()
+            self._rewrite_entries_locked(updates)
 
     def append_log_locked(self, entry: dict[str, Any]) -> None:
-        seq = entry.get("seq")
-        if isinstance(seq, int) and seq not in self.log_records:
-            self.log_records[seq] = entry
-        self._write_line_locked(entry)
+        self._replace_entry_locked(entry)
 
 
 class ProxyHandler(BaseHTTPRequestHandler):

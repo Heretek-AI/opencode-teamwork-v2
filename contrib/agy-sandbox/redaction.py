@@ -35,14 +35,30 @@ def redact_path_query(path: str) -> str:
     parsed = urllib.parse.urlsplit(path)
     if not parsed.query:
         return path
-    # Split legacy semicolon-delimited parameters the same way as '&' so
-    # credential values in `?alt=json;key=SECRET` cannot bypass redaction.
-    normalized_query = parsed.query.replace(";", "&")
-    pairs = urllib.parse.parse_qsl(normalized_query, keep_blank_values=True)
-    redacted = [
-        (k, "[REDACTED]" if is_redacted_query_param(k) else v) for k, v in pairs
-    ]
-    query = urllib.parse.urlencode(redacted, safe="[]")
+    pairs: list[tuple[str, str]] = []
+    for segment in parsed.query.split("&"):
+        if not segment:
+            continue
+        parts = segment.split(";")
+        credential_index = None
+        for index, part in enumerate(parts):
+            key = part.partition("=")[0]
+            if is_redacted_query_param(urllib.parse.unquote_plus(key)):
+                credential_index = index
+                break
+        if credential_index is not None:
+            # Legacy semicolon-delimited credential params are ambiguous: the
+            # suffix may be part of the secret (`?password=alpha;suffix`), so
+            # conservatively keep only the prefix through the credential.
+            parts = parts[: credential_index + 1]
+        for index, part in enumerate(parts):
+            for key, value in urllib.parse.parse_qsl(part, keep_blank_values=True):
+                force_redact = (
+                    credential_index is not None and index == credential_index
+                )
+                redacted = force_redact or is_redacted_query_param(key)
+                pairs.append((key, "[REDACTED]" if redacted else value))
+    query = urllib.parse.urlencode(pairs, safe="[]")
     return urllib.parse.urlunsplit(
         (parsed.scheme, parsed.netloc, parsed.path, query, parsed.fragment)
     )

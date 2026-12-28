@@ -653,3 +653,22 @@ describe("#1167 verifier shell guard models command-position brace expansion", (
     });
   });
 });
+
+describe("PR #1283 review: bounded printf evaluation", () => {
+  test("huge widths and precisions return promptly without allocating the formatted output", () => {
+    withPermission((handler) => {
+      const commands = [
+        "printf -v x '%1000000000s' a",
+        "printf -v x '%.1000000000s' a",
+        "printf -v x '%1000000000.1000000000d' 1",
+      ];
+      for (const command of commands) {
+        const started = Date.now();
+        const effect = shellEffect(handler, command);
+        expect(["allow", "deny"]).toContain(effect);
+        expect(Date.now() - started).toBeLessThan(1000);
+      }
+      expect(shellEffect(handler, "printf -v x '%s' hello")).toBe("allow");
+    });
+  });
+});

@@ -305,8 +305,8 @@ patterns = [
     # keep the value on indented continuation lines; scrub the whole block
     # before the single-line colon rules can consume only the marker.
     (r'''(?im)^((?P<yamlindent>[ \t]*)[^\r\n]*?(?<![A-Za-z0-9_-])(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|key|auth|sig)[ \t]*:[ \t]*)[|>][-+0-9]*[ \t]*(?:\r?\n(?:(?=[ \t]*\r?$)|(?P=yamlindent)[ \t]+[^\r\n]*))*''', r'\1[REDACTED]'),
-    (r'(?i)\"([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|key|auth|sig))\"(\s*:\s*\")(?!Bearer\s)(?:[^\"\\]|\\[\s\S])*\"', r'"\1"\2[REDACTED]"'),
-    (r"(?i)'([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|key|auth|sig))'(\s*:\s*')(?!Bearer\s)(?:[^'\\]|\\[\s\S])*'", r"'\1'\2[REDACTED]'"),
+    (r'(?i)\"([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|key|auth|sig))\"(\s*:\s*\")(?:[^\"\\]|\\[\s\S])*\"', r'"\1"\2[REDACTED]"'),
+    (r"(?i)'([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|key|auth|sig))'(\s*:\s*')(?:[^'\\]|\\[\s\S])*'", r"'\1'\2[REDACTED]'"),
     (r'(?i)(\\+)"([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|key|auth|sig))(\\+)"(\s*:\s*)(\\+)"(?:[^"\\]|\\[\s\S])*?(\\+)"(?=\s*(?:[,}\]]|\.\.\.|\||$))', r'\1"\2\3"\4\5"[REDACTED]\6"'),
     (r'(?i)(\\+)"([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|key|auth|sig))(\\+)"(\s*:\s*)(\\+)"(?:[^"\\]|\\(?!")[\s\S])*?(?="(?:\.\.\.|\s*[,\]]))', r'\1"\2\3"\4\5"[REDACTED]'),
     # #966: JSON/escaped-JSON credential arrays and objects (all credential
@@ -340,8 +340,8 @@ patterns = [
     # untouched. Keep this block identical in all three synced pattern lists.
     (r'''(?i)\b((?:[A-Za-z0-9_]*(?:SECRET_ACCESS_KEY|SECRET_KEY|API_KEY|ACCESS_KEY_ID|ACCESS_KEY|PRIVATE_KEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|PASSWORD|PASSWD|CREDENTIALS|AUTHORIZATION|COOKIE|TOKEN|SECRET|_KEY|_AUTH|_SIG)|KEY|AUTH|SIG))(\s*=\s*)(?![ \t]*\[REDACTED\])(?:\\?\"(?:[^\"\\]|\\[\s\S])*\\?\"|\\?'(?:[^'\\]|\\[\s\S])*\\?'|(?:\\[\s\S]|[^\s\",}\]])+(?:\"(?![ \t]*(?:[,:}\]]|\r?\n|$))[^\n]*)?)''', r'\1\2[REDACTED]'),
     (r'''(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|key|auth|sig))\b(\s*[:=]\s*)(?!(?:\[REDACTED\]|\\*[\"']))[^\s\"',}]+''', r'\1\2[REDACTED]'),
-    (r'(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|key|auth|sig))\b(\s*[:=]\s*\")(?!Bearer\s)(?:[^\"\\]|\\[\s\S])*\"', r'\1\2[REDACTED]"'),
-    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|key|auth|sig))\b(\s*[:=]\s*')(?!Bearer\s)(?:[^'\\]|\\[\s\S])*'", r"\1\2[REDACTED]'"),
+    (r'(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|key|auth|sig))\b(\s*[:=]\s*\")(?:[^\"\\]|\\[\s\S])*\"', r'\1\2[REDACTED]"'),
+    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|key|auth|sig))\b(\s*[:=]\s*')(?:[^'\\]|\\[\s\S])*'", r"\1\2[REDACTED]'"),
     (r'(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+', r'Bearer [REDACTED]'),
     (r'sk-[A-Za-z0-9_\-]{8,}', r'[REDACTED]'),
     (r'(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}', r'[REDACTED]'),
@@ -424,6 +424,23 @@ escape_path() { # escape_path <text>: one-line escaped path (backslash/tab/newli
 
 safe_bundle_path() { # safe_bundle_path <rel>: redacted, single-line path safe for bundle metadata
   escape_path "$(sanitize_path "$1")"
+}
+
+# #1204: redaction in a path can collapse distinct source paths to one
+# destination (`sk-AAA.txt` vs `sk-BBB.txt` → `[REDACTED].txt`). Suffix a
+# short digest of the original path whenever redaction changed it so
+# destinations stay distinct without revealing the credential; unchanged
+# paths keep their historical mapping.
+safe_workspace_bundle_path() { # safe_workspace_bundle_path <rel>
+  local rel="$1" sanitized="$1" hash=""
+  sanitized="$(sanitize_path "$rel")"
+  if [ "$sanitized" != "$rel" ]; then
+    hash="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.argv[1].encode("utf-8","surrogateescape")).hexdigest()[:12])' "$rel" 2>/dev/null || true)"
+    if [ -n "$hash" ]; then
+      sanitized="${sanitized}.__h_${hash}"
+    fi
+  fi
+  escape_path "$sanitized"
 }
 
 relative_within() { # relative_within <child> <parent>: print relative path iff child is under parent
@@ -642,7 +659,7 @@ snapshot_hashed_swarm() { # snapshot_hashed_swarm <brain-dir> <outfile>
       find . -path '*/.system_generated/swarm/*' -type f -print0 2>/dev/null | sort -z | {
         failed=0
         while IFS= read -r -d '' f; do
-          hash="$(sha256sum "$f" 2>/dev/null | awk 'NR == 1 {print $1}')"
+          hash="$(sha256sum -- "$f" 2>/dev/null | awk 'NR == 1 { print substr($1, 1, 1) == "\\" ? substr($1, 2) : $1 }')"
           size="$(stat -c %s "$f" 2>/dev/null)"
           case "$hash" in '' | *[!0-9a-f]*) hash="" ;; esac
           case "$size" in '' | *[!0-9]*) size="" ;; esac
@@ -812,8 +829,8 @@ _argv_patterns = [
     # keep the value on indented continuation lines; scrub the whole block
     # before the single-line colon rules can consume only the marker.
     (r'''(?im)^((?P<yamlindent>[ \t]*)[^\r\n]*?(?<![A-Za-z0-9_-])(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|key|auth|sig)[ \t]*:[ \t]*)[|>][-+0-9]*[ \t]*(?:\r?\n(?:(?=[ \t]*\r?$)|(?P=yamlindent)[ \t]+[^\r\n]*))*''', r'\1[REDACTED]'),
-    (r'(?i)\"([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|key|auth|sig))\"(\s*:\s*\")(?!Bearer\s)(?:[^\"\\]|\\[\s\S])*\"', r'"\1"\2[REDACTED]"'),
-    (r"(?i)'([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|key|auth|sig))'(\s*:\s*')(?!Bearer\s)(?:[^'\\]|\\[\s\S])*'", r"'\1'\2[REDACTED]'"),
+    (r'(?i)\"([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|key|auth|sig))\"(\s*:\s*\")(?:[^\"\\]|\\[\s\S])*\"', r'"\1"\2[REDACTED]"'),
+    (r"(?i)'([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|key|auth|sig))'(\s*:\s*')(?:[^'\\]|\\[\s\S])*'", r"'\1'\2[REDACTED]'"),
     (r'(?i)(\\+)"([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|key|auth|sig))(\\+)"(\s*:\s*)(\\+)"(?:[^"\\]|\\[\s\S])*?(\\+)"(?=\s*(?:[,}\]]|\.\.\.|\||$))', r'\1"\2\3"\4\5"[REDACTED]\6"'),
     (r'(?i)(\\+)"([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|key|auth|sig))(\\+)"(\s*:\s*)(\\+)"(?:[^"\\]|\\(?!")[\s\S])*?(?="(?:\.\.\.|\s*[,\]]))', r'\1"\2\3"\4\5"[REDACTED]'),
     # #966: JSON/escaped-JSON credential arrays and objects (all credential
@@ -847,8 +864,8 @@ _argv_patterns = [
     # untouched. Keep this block identical in all three synced pattern lists.
     (r'''(?i)\b((?:[A-Za-z0-9_]*(?:SECRET_ACCESS_KEY|SECRET_KEY|API_KEY|ACCESS_KEY_ID|ACCESS_KEY|PRIVATE_KEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|PASSWORD|PASSWD|CREDENTIALS|AUTHORIZATION|COOKIE|TOKEN|SECRET|_KEY|_AUTH|_SIG)|KEY|AUTH|SIG))(\s*=\s*)(?![ \t]*\[REDACTED\])(?:\\?\"(?:[^\"\\]|\\[\s\S])*\\?\"|\\?'(?:[^'\\]|\\[\s\S])*\\?'|(?:\\[\s\S]|[^\s\",}\]])+(?:\"(?![ \t]*(?:[,:}\]]|\r?\n|$))[^\n]*)?)''', r'\1\2[REDACTED]'),
     (r'''(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|key|auth|sig))\b(\s*[:=]\s*)(?!(?:\[REDACTED\]|\\*[\"']))[^\s\"',}]+''', r'\1\2[REDACTED]'),
-    (r'(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|key|auth|sig))\b(\s*[:=]\s*\")(?!Bearer\s)(?:[^\"\\]|\\[\s\S])*\"', r'\1\2[REDACTED]"'),
-    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|key|auth|sig))\b(\s*[:=]\s*')(?!Bearer\s)(?:[^'\\]|\\[\s\S])*'", r"\1\2[REDACTED]'"),
+    (r'(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|key|auth|sig))\b(\s*[:=]\s*\")(?:[^\"\\]|\\[\s\S])*\"', r'\1\2[REDACTED]"'),
+    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|key|auth|sig))\b(\s*[:=]\s*')(?:[^'\\]|\\[\s\S])*'", r"\1\2[REDACTED]'"),
     (r'(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+', r'Bearer [REDACTED]'),
     (r'sk-[A-Za-z0-9_\-]{8,}', r'[REDACTED]'),
     (r'(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}', r'[REDACTED]'),
@@ -1245,8 +1262,8 @@ _redact_patterns = [
     # keep the value on indented continuation lines; scrub the whole block
     # before the single-line colon rules can consume only the marker.
     (r'''(?im)^((?P<yamlindent>[ \t]*)[^\r\n]*?(?<![A-Za-z0-9_-])(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|key|auth|sig)[ \t]*:[ \t]*)[|>][-+0-9]*[ \t]*(?:\r?\n(?:(?=[ \t]*\r?$)|(?P=yamlindent)[ \t]+[^\r\n]*))*''', r'\1[REDACTED]'),
-    (r'(?i)\"([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|key|auth|sig))\"(\s*:\s*\")(?!Bearer\s)(?:[^\"\\]|\\[\s\S])*\"', r'"\1"\2[REDACTED]"'),
-    (r"(?i)'([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|key|auth|sig))'(\s*:\s*')(?!Bearer\s)(?:[^'\\]|\\[\s\S])*'", r"'\1'\2[REDACTED]'"),
+    (r'(?i)\"([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|key|auth|sig))\"(\s*:\s*\")(?:[^\"\\]|\\[\s\S])*\"', r'"\1"\2[REDACTED]"'),
+    (r"(?i)'([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|key|auth|sig))'(\s*:\s*')(?:[^'\\]|\\[\s\S])*'", r"'\1'\2[REDACTED]'"),
     (r'(?i)(\\+)"([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|key|auth|sig))(\\+)"(\s*:\s*)(\\+)"(?:[^"\\]|\\[\s\S])*?(\\+)"(?=\s*(?:[,}\]]|\.\.\.|\||$))', r'\1"\2\3"\4\5"[REDACTED]\6"'),
     (r'(?i)(\\+)"([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|key|auth|sig))(\\+)"(\s*:\s*)(\\+)"(?:[^"\\]|\\(?!")[\s\S])*?(?="(?:\.\.\.|\s*[,\]]))', r'\1"\2\3"\4\5"[REDACTED]'),
     # #966: JSON/escaped-JSON credential arrays and objects (all credential
@@ -1280,8 +1297,8 @@ _redact_patterns = [
     # untouched. Keep this block identical in all three synced pattern lists.
     (r'''(?i)\b((?:[A-Za-z0-9_]*(?:SECRET_ACCESS_KEY|SECRET_KEY|API_KEY|ACCESS_KEY_ID|ACCESS_KEY|PRIVATE_KEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|PASSWORD|PASSWD|CREDENTIALS|AUTHORIZATION|COOKIE|TOKEN|SECRET|_KEY|_AUTH|_SIG)|KEY|AUTH|SIG))(\s*=\s*)(?![ \t]*\[REDACTED\])(?:\\?\"(?:[^\"\\]|\\[\s\S])*\\?\"|\\?'(?:[^'\\]|\\[\s\S])*\\?'|(?:\\[\s\S]|[^\s\",}\]])+(?:\"(?![ \t]*(?:[,:}\]]|\r?\n|$))[^\n]*)?)''', r'\1\2[REDACTED]'),
     (r'''(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|key|auth|sig))\b(\s*[:=]\s*)(?!(?:\[REDACTED\]|\\*[\"']))[^\s\"',}]+''', r'\1\2[REDACTED]'),
-    (r'(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|key|auth|sig))\b(\s*[:=]\s*\")(?!Bearer\s)(?:[^\"\\]|\\[\s\S])*\"', r'\1\2[REDACTED]"'),
-    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|key|auth|sig))\b(\s*[:=]\s*')(?!Bearer\s)(?:[^'\\]|\\[\s\S])*'", r"\1\2[REDACTED]'"),
+    (r'(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|key|auth|sig))\b(\s*[:=]\s*\")(?:[^\"\\]|\\[\s\S])*\"', r'\1\2[REDACTED]"'),
+    (r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|key|auth|sig))\b(\s*[:=]\s*')(?:[^'\\]|\\[\s\S])*'", r"\1\2[REDACTED]'"),
     (r'(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+', r'Bearer [REDACTED]'),
     (r'sk-[A-Za-z0-9_\-]{8,}', r'[REDACTED]'),
     (r'(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}', r'[REDACTED]'),
@@ -1623,7 +1640,7 @@ WORKSPACE_SKIPPED_TMP="$RAW_DIR/workspace-skipped.tmp"
 : >"$WORKSPACE_SKIPPED_TMP"
 ws_skip_log() { # ws_skip_log <rel> <reason detail>
   local rel="$1" detail="$2" safe_rel line
-  safe_rel="$(safe_bundle_path "$rel")"
+  safe_rel="$(safe_workspace_bundle_path "$rel")"
   line="$(printf 'workspace/%s\t%s' "$safe_rel" "$detail")"
   if ! grep -Fqx -- "$line" "$WORKSPACE_SKIPPED_TMP" 2>/dev/null; then
     printf '%s\n' "$line" >>"$WORKSPACE_SKIPPED_TMP"
@@ -1664,7 +1681,7 @@ workspace_trace_dst() { # workspace_trace_dst <rel>: print bundle-relative desti
 
 capture_workspace_trace() { # capture_workspace_trace <src> <rel>
   local src="$1" rel="$2" safe_rel dst fsize text_rc
-  safe_rel="$(safe_bundle_path "$rel")"
+  safe_rel="$(safe_workspace_bundle_path "$rel")"
   dst="$BUNDLE/$(workspace_trace_dst "$safe_rel")"
   fsize="$(stat -c %s "$src" 2>/dev/null || echo 0)"
   if [ "$fsize" -ge 10485760 ]; then
@@ -2150,7 +2167,7 @@ fi
   \( -newer "$MARKER" -o \( -iname 'BRIEFING.md' -o -iname 'DISPATCH.md' -o -iname 'handoff*.md' -o -iname 'progress.md' \) \) \
   -print0 2>/dev/null) | while IFS= read -r -d '' f; do
     rel="${f#./}"
-    safe_rel="$(safe_bundle_path "$rel")"
+    safe_rel="$(safe_workspace_bundle_path "$rel")"
     dst="$BUNDLE/$(workspace_trace_dst "$safe_rel")"
     if [ -f "$dst" ] && { [ ! -s "$WORKSPACE/$rel" ] || [ -s "$dst" ]; }; then
       continue

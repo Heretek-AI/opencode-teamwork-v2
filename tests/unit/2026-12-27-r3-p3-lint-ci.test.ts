@@ -526,3 +526,27 @@ describe("#1201 host-drift trust-model comment matches pinned sha256-verified pr
     );
   });
 });
+
+describe("PR #1283 review fixes for focused/skipped bracket and module parsing", () => {
+  test("leading comments do not defeat the bracket expression bound", () => {
+    expect(
+      hasFocusedOrSkippedTest(`test[/*${"x".repeat(520)}*/"only"]("x", () => {});`),
+    ).toBe(true);
+  });
+
+  test("grouped dynamic import after await preserves test namespace identity", () => {
+    expect(
+      hasFocusedOrSkippedTest(
+        'const bt = await (import("bun:test")); const o = bt.test.only; o("focused", () => {});',
+      ),
+    ).toBe(true);
+  });
+
+  test("a wrapper call result around grouped import is not a test module receiver", () => {
+    expect(
+      hasFocusedOrSkippedTest(
+        'function wrap(_ns: unknown) { return { test: { only: false } }; } const enabled = wrap(await import("bun:test")).test.only;',
+      ),
+    ).toBe(false);
+  });
+});

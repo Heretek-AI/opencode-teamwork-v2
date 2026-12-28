@@ -482,3 +482,59 @@ describe("trace-agy 2026-12-27 R3 P3 trace (#1245 self-bundle exclusion)", () =>
     );
   }, 30_000);
 });
+
+// CodeRabbit #1283 review fixes: quoted bearer credential values must be
+// fully redacted (including `Bearer ...` values), checksum parsing must
+// handle GNU sha256sum escaped filenames, and redacted workspace paths must
+// remain collision-safe.
+describe("trace-agy PR #1283 review fixes", () => {
+  test("quoted credential value starting with Bearer is fully redacted", () => {
+    const stubBody = `printf '{"password":"Bearer SUPERSECRET123"}\\n' > leak.txt`;
+    withFixture(stubBody, {}, (fixture) => {
+      const result = runHarness(fixture, ["--model", LOCKED_MODEL, "--print=ping"]);
+      expect(result.status).toBe(0);
+      const content = readIfExists(join(result.bundle, "agent-traces", "leak.txt"));
+      expect(content).not.toContain("SUPERSECRET123");
+      expect(content).toContain('"password":"[REDACTED]"');
+      expectManifestStrict(result.bundle);
+    });
+  }, 30_000);
+
+  test("escaped checksum filename still hashes without INCOMPLETE", () => {
+    const uuid = "00000000-0000-4000-8000-000000000001";
+    const stubBody = [
+      `mkdir -p "$HOME/.gemini/antigravity-cli/brain/${uuid}/.system_generated/swarm"`,
+      `printf '{"members":[]}\\n' > "$HOME/.gemini/antigravity-cli/brain/${uuid}/.system_generated/swarm/back\\\\slash.json"`,
+      "true",
+    ].join("\n");
+    withFixture(stubBody, {}, (fixture) => {
+      const result = runHarness(fixture, ["--model", LOCKED_MODEL, "--print=ping"]);
+      expect(result.status).toBe(0);
+      const after = readIfExists(
+        join(result.bundle, "state-snapshot", "after-brain-swarm-sha256.txt"),
+      );
+      expect(after).toMatch(/^[0-9a-f]{64} \d+ \./m);
+      expect(after).not.toContain("# INCOMPLETE:");
+      expectManifestStrict(result.bundle);
+    });
+  }, 30_000);
+
+  test("distinct credential-shaped workspace filenames keep distinct bundle destinations", () => {
+    const stubBody = [
+      "printf 'first-payload\\n' > sk-AAAAAAAAAA.txt",
+      "printf 'second-payload\\n' > sk-BBBBBBBBBB.txt",
+    ].join("\n");
+    withFixture(stubBody, {}, (fixture) => {
+      const result = runHarness(fixture, ["--model", LOCKED_MODEL, "--print=ping"]);
+      expect(result.status).toBe(0);
+      const traces = join(result.bundle, "agent-traces");
+      const files = readdirSync(traces).filter((name) => name.includes("REDACTED"));
+      expect(files.length).toBeGreaterThanOrEqual(2);
+      const payloads = files.map((name) => readIfExists(join(traces, name)));
+      expect(payloads.some((content) => content.includes("first-payload"))).toBe(true);
+      expect(payloads.some((content) => content.includes("second-payload"))).toBe(true);
+      expect(result.skippedLog).toContain("# final copy-missing count: 0");
+      expectManifestStrict(result.bundle);
+    });
+  }, 30_000);
+});

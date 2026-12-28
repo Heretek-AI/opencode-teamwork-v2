@@ -628,8 +628,9 @@ function readIdentifierAt(text, start) {
  */
 function bracketString(original, masked, at) {
   if (masked[at] !== "[") return undefined;
-  const limit = Math.min(masked.length, at + MAX_BRACKET_STRING * 8);
-  const parsed = parseConstantStringExpression(original, masked, at + 1, limit, 0);
+  const contentStart = skipWhitespace(masked, at + 1);
+  const limit = Math.min(masked.length, contentStart + MAX_BRACKET_STRING * 8);
+  const parsed = parseConstantStringExpression(original, masked, contentStart, limit, 0);
   if (parsed === undefined) return undefined;
   const k = skipWhitespace(masked, parsed.end);
   if (masked[k] !== "]") return undefined;
@@ -3057,12 +3058,20 @@ function parseReferenceChain(original, masked, start, depth) {
  * @param {number} limit
  * @returns {{ specifier: string, end: number } | undefined}
  */
-function parseModuleCallAt(original, masked, start, limit) {
+function parseModuleCallAt(original, masked, start, limit, depth = 0) {
+  if (depth > 32) return undefined;
   let i = skipWhitespace(masked, start);
   if (i >= limit) return undefined;
   if (startsWithWord(masked, i, "await")) {
     i = skipWhitespace(masked, i + "await".length);
     if (i >= limit) return undefined;
+  }
+  if (masked[i] === "(") {
+    const close = findMatching(masked, i, "(", ")");
+    if (close === -1 || close >= limit) return undefined;
+    const inner = parseModuleCallAt(original, masked, i + 1, close, depth + 1);
+    if (inner === undefined || inner.end !== close) return undefined;
+    return { specifier: inner.specifier, end: close + 1 };
   }
   const isImport = startsWithWord(masked, i, "import");
   const isRequire = !isImport && startsWithWord(masked, i, "require");
@@ -3649,18 +3658,6 @@ function testishReceiverAt(original, masked, accessPos, testish) {
       // the char before the matching `(` can end a call/expression.
       const open = findMatchingBackward(masked, at, "(", ")");
       if (open < 0) return undefined;
-      // #1194: a grouped dynamic import / require expression is a module
-      // namespace receiver, e.g. `(await import("bun:test")).test.only`.
-      const mod = parseModuleExpressionChain(original, masked, open, at + 1, 0);
-      if (mod !== undefined) {
-        if (!isTestModuleSpecifier(mod.specifier)) return undefined;
-        const combined = [...mod.segments, ...segments];
-        const first = combined[0];
-        if (first !== undefined && first !== null && TEST_RECEIVER_WORDS.has(first)) {
-          return { start: open };
-        }
-        return undefined;
-      }
       const beforeOpenAt = prevNonWhitespaceIndex(masked, open);
       if (beforeOpenAt >= 0) {
         const beforeOpen = masked[beforeOpenAt] ?? "";
@@ -3687,6 +3684,18 @@ function testishReceiverAt(original, masked, accessPos, testish) {
         ) {
           return undefined;
         }
+      }
+      // #1194: a grouped dynamic import / require expression is a module
+      // namespace receiver, e.g. `(await import("bun:test")).test.only`.
+      const mod = parseModuleExpressionChain(original, masked, open, at + 1, 0);
+      if (mod !== undefined) {
+        if (!isTestModuleSpecifier(mod.specifier)) return undefined;
+        const combined = [...mod.segments, ...segments];
+        const first = combined[0];
+        if (first !== undefined && first !== null && TEST_RECEIVER_WORDS.has(first)) {
+          return { start: open };
+        }
+        return undefined;
       }
       pos = at;
       continue;

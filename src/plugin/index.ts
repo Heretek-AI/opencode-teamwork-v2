@@ -154,7 +154,7 @@ import {
   VIEW_SEVERITIES,
   VIEW_STATES,
   addMember,
-  appendBoardMessage,
+  appendBoardMessage, appendBoardMessageWithFirstTouchBinding,
   assertModelAvailable,
   archiveChannel,
   bindMemberSession,
@@ -4263,7 +4263,7 @@ async function cleanupWorkflowInner(rt: WorkflowRuntime, record: WorkflowRecord)
             return { sessionID, kind: "already-removed" as const };
           }
           const outcome = await removeWorkflowSessionOnce(rt, removeFn, sessionID);
-          if (outcome.ok) return { sessionID, kind: "removed" as const };
+          if (outcome.ok) { markWorkflowSessionRemoved(rt, record, sessionID); return { sessionID, kind: "removed" as const }; }
           return { sessionID, kind: "failed" as const, reason: outcome.reason };
         }),
       );
@@ -4271,7 +4271,7 @@ async function cleanupWorkflowInner(rt: WorkflowRuntime, record: WorkflowRecord)
         if (outcome.kind === "already-removed") {
           record.pendingSessionRemovals.delete(outcome.sessionID);
         } else if (outcome.kind === "removed") {
-          markWorkflowSessionRemoved(rt, record, outcome.sessionID);
+          // confirmed removals were published in the per-session success path.
           setWorkflowDepthActiveBestEffort(rt.setupLocationDir, outcome.sessionID, false);
         } else {
           reportWorkflowFailure(rt.hostCtx, record, `cleanup remove ${outcome.sessionID} failed: ${outcome.reason}`);
@@ -4828,10 +4828,10 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       trackWorkflowSession(record, sessionID, false);
     } else {
       const modelRef = await resolveTier(rt, opts.model);
-      assertBudgetScopeActive();
+      assertBudgetScopeActive(); assertBudgetDeadlineNotExceeded();
       assertNotCancelled(record);
       const resolved = await resolveWorkspace(opts, agentName);
-      assertBudgetScopeActive();
+      assertBudgetScopeActive(); assertBudgetDeadlineNotExceeded();
       assertNotCancelled(record);
       const createFn = wfSessionFn(rt, "create", async (created) => {
         const lateID = createdSessionID(created);
@@ -4937,7 +4937,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
 
     markWorkflowSessionInFlight(record, sessionID);
     try {
-      assertBudgetScopeActive();
+      assertBudgetScopeActive(); assertBudgetDeadlineNotExceeded();
       assertNotCancelled(record);
       const promptFn = wfSessionFn(rt, "prompt");
       const promptText = `${promptArg}\nReply with ONLY a JSON value conforming to this JSON Schema:\n${JSON.stringify(schema)}`;
@@ -6614,13 +6614,16 @@ function registerTools(
         // end-to-end (author rules above apply unchanged — identity and
         // first-touch binding preflight run before either append). Both
         // message and done forms carry the resolved home channel.
-        const message = appendBoardMessage(
-          runDir,
-          kind === "done"
-            ? doneMessage(text, from, resolvedHomeChannel)
-            : { from, text, channel: resolvedHomeChannel },
-        );
-        commitFirstTouchBindingPlan(setupState, runDir, bindingPlan);
+        const boardInput = kind === "done" ? doneMessage(text, from, resolvedHomeChannel) : { from, text, channel: resolvedHomeChannel };
+        let message: BoardMessage;
+        if (bindingPlan.action === "bind" || bindingPlan.action === "refresh") {
+          const atomic = appendBoardMessageWithFirstTouchBinding(runDir, boardInput, { member: from, sessionID: bindingPlan.sessionID ?? "", agent: bindingPlan.agent });
+          message = atomic.message;
+          registerBoundSessionID(setupState, atomic.member.sessionID ?? "", atomic.member.name);
+        } else {
+          message = appendBoardMessage(runDir, boardInput);
+          commitFirstTouchBindingPlan(setupState, runDir, bindingPlan);
+        }
         // Best-effort author receipt: the post already landed, so a
         // registry write failure never fails it (board is truth).
         const postReceiptFailures: string[] = [];
@@ -12795,23 +12798,28 @@ function verifierParsePrintfInteger(raw: string): bigint | null {
   return sign * BigInt(body);
 }
 
+const VERIFIER_PRINTF_OUTPUT_MAX = 65536;
+
 function verifierApplyPrintfNumericPlan(
   digits: string,
   negative: boolean,
   prefix: string,
   spec: VerifierPrintfSpec,
-): string {
+): string | null {
   let adjustedDigits = digits;
   if (spec.precision !== null) {
     if (spec.precision === 0 && adjustedDigits === "0") adjustedDigits = "";
     else if (adjustedDigits.length < spec.precision) {
+      if (spec.precision - adjustedDigits.length > VERIFIER_PRINTF_OUTPUT_MAX) return null;
       adjustedDigits = "0".repeat(spec.precision - adjustedDigits.length) + adjustedDigits;
     }
   }
   const sign = negative ? "-" : spec.plus ? "+" : spec.space ? " " : "";
   const combined = sign + prefix + adjustedDigits;
+  if (combined.length > VERIFIER_PRINTF_OUTPUT_MAX) return null;
   if (spec.width === null || combined.length >= spec.width) return combined;
   const padding = spec.width - combined.length;
+  if (padding > VERIFIER_PRINTF_OUTPUT_MAX) return null;
   if (spec.leftAlign) return combined + " ".repeat(padding);
   if (spec.zeroPad && spec.precision === null) {
     return sign + prefix + "0".repeat(padding) + adjustedDigits;
@@ -12819,11 +12827,13 @@ function verifierApplyPrintfNumericPlan(
   return " ".repeat(padding) + combined;
 }
 
-function verifierApplyPrintfTextPlan(text: string, spec: VerifierPrintfSpec): string {
+function verifierApplyPrintfTextPlan(text: string, spec: VerifierPrintfSpec): string | null {
   let adjusted = text;
   if (spec.precision !== null) adjusted = adjusted.slice(0, spec.precision);
+  if (adjusted.length > VERIFIER_PRINTF_OUTPUT_MAX) return null;
   if (spec.width === null || adjusted.length >= spec.width) return adjusted;
   const padding = spec.width - adjusted.length;
+  if (padding > VERIFIER_PRINTF_OUTPUT_MAX) return null;
   return spec.leftAlign ? adjusted + " ".repeat(padding) : " ".repeat(padding) + adjusted;
 }
 
@@ -12868,6 +12878,7 @@ function verifierFormatPrintfConversion(
 }
 
 function verifierPrintfFormatOutput(format: string, args: string[]): string | null {
+  if (format.length > VERIFIER_PRINTF_OUTPUT_MAX * 2) return null;
   let out = "";
   let argIndex = 0;
   let conversionSeen = false;
@@ -12905,10 +12916,12 @@ function verifierPrintfFormatOutput(format: string, args: string[]): string | nu
         }
         const formatted = verifierFormatPrintfConversion(conversion, value, spec);
         if (formatted === null) return null;
+        if (out.length + formatted.length > VERIFIER_PRINTF_OUTPUT_MAX) return null;
         out += formatted;
         index = position + 1;
         continue;
       }
+      if (out.length >= VERIFIER_PRINTF_OUTPUT_MAX) return null;
       out += ch;
       index += 1;
     }
@@ -16575,8 +16588,8 @@ async function resolveModelSelector(
     providerID: string;
   }
   const matches: SelectorMatch[] = [];
+  const ciMatches: SelectorMatch[] = [];
   const seen = new Set<string>();
-  let lowerMatch: SelectorMatch | null = null;
   const selectorLower = selector.toLowerCase();
   for (const entry of entries) {
     if (!isRecord(entry)) continue;
@@ -16602,12 +16615,14 @@ async function resolveModelSelector(
     if (exact) {
       seen.add(key);
       matches.push({ id, providerID });
-    } else if (ci && lowerMatch === null) {
+    } else if (ci) {
       seen.add(key);
-      lowerMatch = { id, providerID };
+      if (!ciMatches.some((entry) => entry.id === id && entry.providerID === providerID)) {
+        ciMatches.push({ id, providerID });
+      }
     }
   }
-  const chosen = matches.length > 0 ? matches : lowerMatch === null ? [] : [lowerMatch];
+  const chosen = matches.length > 0 ? matches : ciMatches;
   if (chosen.length === 0) {
     throw new InputError(
       `${field} selector "${boundedEcho(selector)}" is not a model listed by ctx.model.list`,
@@ -16850,6 +16865,16 @@ function optionalString(input: Record<string, unknown>, field: string): string |
   if (value === undefined) return undefined;
   if (typeof value !== "string") throw new InputError(`${field} must be a string`);
   return value;
+}
+
+function assertBudgetDeadlineNotExceeded(): void {
+  const now = Date.now();
+  for (const scope of activeBudgetScopes()) {
+    if (scope.deadlineMs !== undefined && now > scope.deadlineMs) {
+      notifyActiveParallelScopeCancelled();
+      throw new BudgetExceeded("workflow budget exceeded: max_seconds deadline exceeded");
+    }
+  }
 }
 
 /** #1135: `${base}-<positive-int>` sharded group members sorted numerically. */

@@ -524,7 +524,7 @@ describe("trace-agy 2026-12-25 P3 (731) redaction leaks", () => {
           ["OPENAI_API_", "KEY=[REDACTED]"].join(""),
         );
       }
-      expect(result.stdoutLog).toContain("Bearer [REDACTED]");
+      expect(result.stdoutLog).toContain('"auth":"[REDACTED]"');
       expectManifestStrict(result.bundle);
     });
   }, 30_000);
