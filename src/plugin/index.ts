@@ -1361,26 +1361,21 @@ function monitorSignature(members: readonly MemberRecord[], headSeq: number): st
 }
 
 /**
- * Per-slice quota/error scan (see the section comment). Posts land via
- * core `appendBoardMessage` as `monitor`; the monitor's own posts are
- * excluded from `detectStall` evidence, so they never churn the stall
- * summary they report on.
+ * Per-slice quota/error scan (see the section comment). Posts land via core
+ * `appendBoardMessage` as `monitor`; the monitor's own posts are excluded
+ * from `detectStall` evidence, so they never churn the reported stall summary.
  *
  * #560: per-member `session.get` calls run in parallel, each bounded by
- * `scanBudgetMs` (the remaining `monitor_wait` call budget, or the short
- * immediate-slice grace for `timeoutMs=0`) and the host-call timeout, so
- * one hung member cannot multiply the call budget by N. Warnings are
- * posted in member order after all gets settle; failures are collected and
- * surfaced via `reportBestEffortFailures`.
+ * `scanBudgetMs` and the host-call timeout, so one hung member cannot multiply
+ * the call budget by N. Warnings post in member order after all gets settle;
+ * failures are collected and surfaced via `reportBestEffortFailures`.
  *
- * #565: the scan is abort-aware — an aborted call stops before starting
- * host reads and again before posting any scan result, so a cancelled
- * monitor tick never mutates the board.
- *
- * #739: the scan is also done-aware — if a coordinator `[done]` lands at the
- * board head while the parallel `session.get` calls are awaited, no quota or
- * error notice is posted and no member error state is written, so monitor's
- * own post can never move the head past `doneSeq` and break dormant(done).
+ * #565/#739: the scan is abort- and done-aware — an aborted call stops before
+ * host reads and posting; a coordinator `[done]` landing at the board head
+ * during the awaited gets suppresses all quota/error posts and error-state
+ * writes so monitor's own post never moves the head past `doneSeq`.
+ * #1151: assertAuthority() runs after every await and before each monitor
+ * board post or membership state write, so denials throw before mutation.
  */
 async function monitorQuotaScan(
   ctx: unknown,
@@ -1390,6 +1385,7 @@ async function monitorQuotaScan(
   members: readonly MemberRecord[],
   headSeq: number,
   scanBudgetMs: number,
+  assertAuthority: () => void,
 ): Promise<void> {
   if (monitorCallAborted(callCtx)) return;
   const getTimeoutMs = Math.min(scanBudgetMs, hostCallTimeoutMs("get"));
@@ -1434,6 +1430,7 @@ async function monitorQuotaScan(
     }),
   );
   if (monitorCallAborted(callCtx)) return;
+  assertAuthority();
   // #739: the awaited scan reads may have raced a coordinator [done] landing
   // at the board head. Stop before any notice post or member error-state
   // update (surface collected get failures), so the monitor never pushes the
@@ -1466,6 +1463,7 @@ async function monitorQuotaScan(
     if (mustWarnQuota && quotaKey !== null && declared !== undefined && !state.warnedQuota.has(quotaKey)) {
       const spent = tokenSnapshotOf(isRecord(rawGet) ? safeGet(rawGet, "tokens") : undefined).total;
       if (spent >= declared) {
+        assertAuthority();
         try {
           appendBoardMessage(runDir, {
             from: "monitor",
@@ -1481,6 +1479,7 @@ async function monitorQuotaScan(
     if (mustWarnError && !state.warnedQuota.has(errorKey)) {
       const outcome = parseSessionGet(rawGet).outcome;
       if (outcome !== null && outcome.toLowerCase().includes("error")) {
+        assertAuthority();
         try {
           appendBoardMessage(runDir, {
             from: "monitor",
@@ -1492,6 +1491,7 @@ async function monitorQuotaScan(
           // registry failure is recorded and retried next slice via the
           // un-warned key only when the whole block did not land — here
           // the board post landed, so a failed write is logged, not fatal.
+          assertAuthority();
           try {
             updateMember(runDir, member.name, { state: "error" });
           } catch (updateError) {
@@ -9036,7 +9036,7 @@ function registerTools(
           const scanBudgetMs =
             timeoutMs === 0 ? MONITOR_IMMEDIATE_SCAN_GRACE_MS : callDeadline - Date.now();
           if (scanBudgetMs > 0) {
-            await monitorQuotaScan(ctx, callCtx, runDir, state, members, headSeq, scanBudgetMs);
+            await monitorQuotaScan(ctx, callCtx, runDir, state, members, headSeq, scanBudgetMs, assertMonitorAuthority);
           }
           // #565/#879: abort or workflow cancellation may have flipped while
           // the quota scan awaited host calls — return aborted before
