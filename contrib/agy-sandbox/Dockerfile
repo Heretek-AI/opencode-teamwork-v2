@@ -23,8 +23,12 @@ RUN apt-get update \
         tar \
     && rm -rf /var/lib/apt/lists/*
 
-RUN curl -fsSL "https://github.com/google-antigravity/antigravity-cli/releases/download/${AGY_VERSION}/agy_cli_linux_x64.tar.gz" -o /tmp/agy.tar.gz \
-    && mkdir -p /tmp/agy-extract \
+# Tarball digest for the default pinned AGY_VERSION=1.6.4 release asset.
+ADD --checksum=sha256:67034c90fbd89a50bf474a1031c2aef8a4af9233ee9bab085a103636cd417ff0 \
+    "https://github.com/google-antigravity/antigravity-cli/releases/download/${AGY_VERSION}/agy_cli_linux_x64.tar.gz" \
+    /tmp/agy.tar.gz
+
+RUN mkdir -p /tmp/agy-extract \
     && tar -xzf /tmp/agy.tar.gz -C /tmp/agy-extract \
     && AGY_FILE="$(find /tmp/agy-extract -type f \( -name agy -o -name antigravity \) -perm /111 | head -n 1)" \
     && test -n "$AGY_FILE" \
@@ -33,7 +37,7 @@ RUN curl -fsSL "https://github.com/google-antigravity/antigravity-cli/releases/d
     && rm -rf /tmp/agy.tar.gz /tmp/agy-extract \
     && test "$(sha256sum /usr/local/bin/agy | awk '{print $1}')" = "${AGY_SHA256}"
 
-COPY mock_gateway.py alias_proxy.py redaction.py entrypoint.sh /opt/agy-sandbox/
+COPY mock_gateway.py alias_proxy.py redaction.py sandbox_paths.py entrypoint.sh /opt/agy-sandbox/
 COPY scenarios /opt/agy-sandbox/scenarios
 
 RUN (id -u ubuntu >/dev/null 2>&1 && userdel -r ubuntu || true) \

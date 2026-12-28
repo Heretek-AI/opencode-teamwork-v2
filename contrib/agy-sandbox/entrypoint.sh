@@ -117,9 +117,12 @@ PYEOF
   return 1
 }
 
+export AGY_SANDBOX_SCENARIO_ROOT="${AGY_SANDBOX_SCENARIO_ROOT:-/opt/agy-sandbox/scenarios}"
+export AGY_SANDBOX_LOG_ROOT="$WORKSPACE/.agy-sandbox"
+
 if [ "$BACKEND" = "mock" ]; then
   unset MAGPIE_KEY
-  scenario="${AGY_SANDBOX_SCENARIO:-/sandbox/scenario.json}"
+  scenario="${AGY_SANDBOX_SCENARIO:-/opt/agy-sandbox/scenarios/scenario.json}"
   if [ ! -f "$scenario" ]; then
     scenario="/opt/agy-sandbox/scenarios/teamwork-smoke.json"
   fi

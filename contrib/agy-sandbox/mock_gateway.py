@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import signal
 import sys
@@ -36,9 +37,20 @@ from redaction import (
     redact_log_line,
     redact_path_query,
 )
+from sandbox_paths import resolve_within
 
 MODEL_PATH = re.compile(
     r"^/v1beta/models/(?P<model>[^:/?#]+):(?P<method>streamGenerateContent|generateContent|countTokens)$"
+)
+SCENARIO_ROOT_ENV = "AGY_SANDBOX_SCENARIO_ROOT"
+DEFAULT_SCENARIO_ROOT = "/opt/agy-sandbox/scenarios"
+SSE_DATA_PREFIX = "data: "
+_JSON_ESCAPES = (
+    ("&", "\\u0026"),
+    ("<", "\\u003c"),
+    (">", "\\u003e"),
+    ("\u2028", "\\u2028"),
+    ("\u2029", "\\u2029"),
 )
 REDACTED_HEADERS = {
     "authorization",
@@ -91,8 +103,20 @@ def validate_response_entry(entry: Any, where: str) -> None:
         raise ValueError(f"{where}.text must be a string")
 
 
-def load_scenario(path: str) -> dict[str, Any]:
-    with open(path, encoding="utf-8") as handle:
+def encode_json(payload: Any) -> bytes:
+    text = json.dumps(payload, ensure_ascii=False)
+    for char, escaped in _JSON_ESCAPES:
+        text = text.replace(char, escaped)
+    return text.encode("utf-8")
+
+
+def load_scenario(path: str, scenario_root: str | None = None) -> dict[str, Any]:
+    root = (
+        scenario_root
+        if scenario_root is not None
+        else os.environ.get(SCENARIO_ROOT_ENV, DEFAULT_SCENARIO_ROOT)
+    )
+    with open(resolve_within(path, root, "scenario path"), encoding="utf-8") as handle:
         scenario = json.load(handle)
     if not isinstance(scenario, dict):
         raise ValueError("scenario must be a JSON object")
@@ -196,9 +220,8 @@ class MockHandler(BaseHTTPRequestHandler):
 
     def append_log(self, entry: dict[str, Any]) -> None:
         line = json.dumps(entry, ensure_ascii=False) + "\n"
-        with self.state.lock:
-            with open(self.log_path, "a", encoding="utf-8") as handle:
-                handle.write(line)
+        with self.state.lock, open(self.log_path, "a", encoding="utf-8") as handle:
+            handle.write(line)
 
     def read_body(self) -> Any:
         try:
@@ -214,9 +237,10 @@ class MockHandler(BaseHTTPRequestHandler):
             return {"_raw": raw.decode("utf-8", "replace")}
 
     def send_json(self, payload: Any, status: int = 200) -> None:
-        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        data = encode_json(payload)
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -230,7 +254,7 @@ class MockHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def write_event(
-        self, payload: Any, prefix: str = "data: ", suffix: str = "\r\n\r\n"
+        self, payload: Any, prefix: str = SSE_DATA_PREFIX, suffix: str = "\r\n\r\n"
     ) -> None:
         self.wfile.write(
             (prefix + json.dumps(payload, ensure_ascii=False) + suffix).encode("utf-8")
@@ -474,25 +498,27 @@ class MockHandler(BaseHTTPRequestHandler):
             }
         )
 
-    def handle_openai_inference(self, body: Any) -> None:
-        index, entry = self.state.next_response()
-        parts = normalize_parts(entry, f"Mock response {index}.")
+    @staticmethod
+    def _openai_options(body: Any) -> tuple[str, bool]:
         model = "mock"
         stream = False
         if isinstance(body, dict):
             model = str(body.get("model") or model)
             stream = bool(body.get("stream"))
-        finish_reason = str(entry.get("finishReason", "STOP")).lower()
-        tool_calls = []
-        texts = []
-        for i, part in enumerate(parts):
+        return model, stream
+
+    @staticmethod
+    def _openai_parts(parts: list[Any], index: int) -> tuple[list[dict[str, Any]], str]:
+        tool_calls: list[dict[str, Any]] = []
+        texts: list[str] = []
+        for part_index, part in enumerate(parts):
             if not isinstance(part, dict):
                 continue
             if "functionCall" in part and isinstance(part["functionCall"], dict):
                 call = part["functionCall"]
                 tool_calls.append(
                     {
-                        "id": f"call_mock_{index}_{i}",
+                        "id": f"call_mock_{index}_{part_index}",
                         "type": "function",
                         "function": {
                             "name": call.get("name", ""),
@@ -504,18 +530,106 @@ class MockHandler(BaseHTTPRequestHandler):
                 )
             elif "text" in part:
                 texts.append(str(part["text"]))
-        text = "".join(texts)
+        return tool_calls, "".join(texts)
+
+    @staticmethod
+    def _openai_finish_reason(
+        entry: dict[str, Any], tool_calls: list[dict[str, Any]]
+    ) -> str:
+        finish_reason = str(entry.get("finishReason", "STOP")).lower()
         if tool_calls:
-            finish_reason = "tool_calls"
-        elif finish_reason not in {"stop", "length", "content_filter"}:
-            finish_reason = "stop"
+            return "tool_calls"
+        if finish_reason not in {"stop", "length", "content_filter"}:
+            return "stop"
+        return finish_reason
+
+    @staticmethod
+    def _openai_usage(body: Any, text: str) -> dict[str, int]:
         prompt_tokens = estimate_tokens(body)
         completion_tokens = max(1, estimate_tokens(text))
-        usage = {
+        return {
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "total_tokens": prompt_tokens + completion_tokens,
         }
+
+    def _send_openai_completion(
+        self,
+        index: int,
+        model: str,
+        created: int,
+        text: str,
+        tool_calls: list[dict[str, Any]],
+        finish_reason: str,
+        usage: dict[str, int],
+    ) -> None:
+        message: dict[str, Any] = {"role": "assistant", "content": text}
+        if tool_calls:
+            message["tool_calls"] = tool_calls
+        self.send_json(
+            {
+                "id": f"chatcmpl-mock-{index}",
+                "object": "chat.completion",
+                "created": created,
+                "model": model,
+                "choices": [
+                    {"index": 0, "message": message, "finish_reason": finish_reason}
+                ],
+                "usage": usage,
+            }
+        )
+
+    def _send_openai_stream(
+        self,
+        index: int,
+        model: str,
+        created: int,
+        text: str,
+        tool_calls: list[dict[str, Any]],
+        finish_reason: str,
+        usage: dict[str, int],
+    ) -> None:
+        self.send_sse_headers()
+        delta: dict[str, Any] = {"role": "assistant"}
+        if text:
+            delta["content"] = text
+        if tool_calls:
+            delta["tool_calls"] = [
+                {"index": i, **call} for i, call in enumerate(tool_calls)
+            ]
+        self.write_event(
+            {
+                "id": f"chatcmpl-mock-{index}",
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model,
+                "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+            },
+            prefix=SSE_DATA_PREFIX,
+            suffix="\n\n",
+        )
+        self.write_event(
+            {
+                "id": f"chatcmpl-mock-{index}",
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model,
+                "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+                "usage": usage,
+            },
+            prefix=SSE_DATA_PREFIX,
+            suffix="\n\n",
+        )
+        self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
+
+    def handle_openai_inference(self, body: Any) -> None:
+        index, entry = self.state.next_response()
+        parts = normalize_parts(entry, f"Mock response {index}.")
+        model, stream = self._openai_options(body)
+        tool_calls, text = self._openai_parts(parts, index)
+        finish_reason = self._openai_finish_reason(entry, tool_calls)
+        usage = self._openai_usage(body, text)
         response_kind = "functionCall" if tool_calls else "text"
         self.append_log(
             {
@@ -533,56 +647,14 @@ class MockHandler(BaseHTTPRequestHandler):
             }
         )
         created = int(time.time())
-        if not stream:
-            message: dict[str, Any] = {"role": "assistant", "content": text}
-            if tool_calls:
-                message["tool_calls"] = tool_calls
-            self.send_json(
-                {
-                    "id": f"chatcmpl-mock-{index}",
-                    "object": "chat.completion",
-                    "created": created,
-                    "model": model,
-                    "choices": [
-                        {"index": 0, "message": message, "finish_reason": finish_reason}
-                    ],
-                    "usage": usage,
-                }
+        if stream:
+            self._send_openai_stream(
+                index, model, created, text, tool_calls, finish_reason, usage
             )
-            return
-        self.send_sse_headers()
-        delta: dict[str, Any] = {"role": "assistant"}
-        if text:
-            delta["content"] = text
-        if tool_calls:
-            delta["tool_calls"] = [
-                {"index": i, **call} for i, call in enumerate(tool_calls)
-            ]
-        self.write_event(
-            {
-                "id": f"chatcmpl-mock-{index}",
-                "object": "chat.completion.chunk",
-                "created": created,
-                "model": model,
-                "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
-            },
-            prefix="data: ",
-            suffix="\n\n",
-        )
-        self.write_event(
-            {
-                "id": f"chatcmpl-mock-{index}",
-                "object": "chat.completion.chunk",
-                "created": created,
-                "model": model,
-                "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
-                "usage": usage,
-            },
-            prefix="data: ",
-            suffix="\n\n",
-        )
-        self.wfile.write(b"data: [DONE]\n\n")
-        self.wfile.flush()
+        else:
+            self._send_openai_completion(
+                index, model, created, text, tool_calls, finish_reason, usage
+            )
 
 
 class MockServer(ThreadingHTTPServer):

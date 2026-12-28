@@ -329,6 +329,7 @@ bad_cases = {
 }
 results = {}
 with tempfile.TemporaryDirectory() as td:
+    os.environ["AGY_SANDBOX_SCENARIO_ROOT"] = td
     for name, payload in bad_cases.items():
         path = os.path.join(td, name + ".json")
         with open(path, "w", encoding="utf-8") as fh:
@@ -1892,6 +1893,7 @@ with open(err_path, "w+", encoding="utf-8") as err:
             "--log", os.path.join(td, "mock.jsonl"), "--scenario", sc,
         ],
         stdout=subprocess.PIPE, stderr=err, text=True,
+        env={**os.environ, "AGY_SANDBOX_SCENARIO_ROOT": td},
     )
     port = int(p.stdout.readline().split()[1])
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
@@ -2066,6 +2068,7 @@ threading.Thread(target=u.serve_forever, kwargs={"poll_interval": 0.01}, daemon=
 try:
     with tempfile.TemporaryDirectory() as td:
         env = {k: v for k, v in os.environ.items() if k != "AGY_SANDBOX_MAGPIE_KEY"}
+        env["AGY_SANDBOX_LOG_ROOT"] = td
         p = subprocess.Popen(
             [
                 sys.executable, "-u", os.path.join(sandbox, "alias_proxy.py"),
@@ -2914,5 +2917,197 @@ describe("sandbox container files and smoke scenario contract", () => {
     expect(scenario.models).toContain("gemini-4-neon");
     expect(scenario.responses[0]?.parts?.[0]?.functionCall?.name).toBe("invoke_subagent");
     expect(scenario.responses[0]?.parts?.[0]?.functionCall?.args?.TypeName).toBe("teamwork");
+  });
+});
+
+describe("sandbox path confinement and response hardening", () => {
+  test("load_scenario rejects traversal, outside paths, and symlink escapes", () => {
+    const py = `
+import json, os, sys, tempfile
+sys.path.insert(0, os.environ["SANDBOX_DIR"])
+import mock_gateway
+
+with tempfile.TemporaryDirectory() as td:
+    root = os.path.join(td, "allowed")
+    outside = os.path.join(td, "outside")
+    os.makedirs(root)
+    os.makedirs(outside)
+    payload = {"models": ["gemini-4-neon"], "responses": [{"text": "ok"}]}
+    good = os.path.join(root, "good.json")
+    bad = os.path.join(outside, "bad.json")
+    json.dump(payload, open(good, "w", encoding="utf-8"))
+    json.dump(payload, open(bad, "w", encoding="utf-8"))
+    link = os.path.join(root, "link.json")
+    os.symlink(bad, link)
+    results = {}
+    cases = {
+        "inside": good,
+        "outside": bad,
+        "symlink": link,
+        "dotdot": os.path.join(root, "..", "outside", "bad.json"),
+    }
+    for name, path in cases.items():
+        try:
+            mock_gateway.load_scenario(path, root)
+            results[name] = "accepted"
+        except ValueError as exc:
+            results[name] = "ValueError: " + str(exc)
+    print(json.dumps(results))
+`;
+    const res = runPython(py);
+    expect(res.status, res.stderr).toBe(0);
+    const data = JSON.parse(res.stdout) as Record<string, string>;
+    expect(data.inside).toBe("accepted");
+    for (const name of ["outside", "symlink", "dotdot"]) {
+      expect(data[name], name).toMatch(/^ValueError: scenario path .* outside allowed directory/);
+    }
+  });
+
+  test("ProxyState log path confinement rejects outside and symlink escapes", () => {
+    const py = `
+import json, os, sys, tempfile
+sys.path.insert(0, os.environ["SANDBOX_DIR"])
+import alias_proxy
+
+with tempfile.TemporaryDirectory() as td:
+    root = os.path.join(td, "logs")
+    outside = os.path.join(td, "outside")
+    os.makedirs(root)
+    os.makedirs(outside)
+    inner = os.path.join(root, "proxy.jsonl")
+    outer = os.path.join(outside, "proxy.jsonl")
+    link = os.path.join(root, "link.jsonl")
+    os.symlink(outer, link)
+    results = {}
+    for name, path in {
+        "inside": inner,
+        "outside": outer,
+        "symlink": link,
+        "dotdot": os.path.join(root, "..", "outside", "proxy.jsonl"),
+    }.items():
+        try:
+            alias_proxy.ProxyState("http://127.0.0.1:1", {}, "k", path, log_root=root)
+            results[name] = "accepted"
+        except ValueError as exc:
+            results[name] = "ValueError: " + str(exc)
+    print(json.dumps(results))
+`;
+    const res = runPython(py);
+    expect(res.status, res.stderr).toBe(0);
+    const data = JSON.parse(res.stdout) as Record<string, string>;
+    expect(data.inside).toBe("accepted");
+    for (const name of ["outside", "symlink", "dotdot"]) {
+      expect(data[name], name).toMatch(/^ValueError: log path .* outside allowed directory/);
+    }
+  });
+
+  test("sanitize_upstream_path rejects traversal and proxy returns 400 without forwarding", () => {
+    const py = `
+import http.client, http.server, json, os, sys, tempfile, threading
+sys.path.insert(0, os.environ["SANDBOX_DIR"])
+import alias_proxy
+
+seen = []
+class Upstream(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def do_GET(self):
+        seen.append(self.path)
+        body = b'{}'
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+u = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+threading.Thread(target=u.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+with tempfile.TemporaryDirectory() as td:
+    ps = alias_proxy.ProxyState(f"http://127.0.0.1:{u.server_address[1]}", {}, "k", os.path.join(td, "p.jsonl"))
+    p = alias_proxy.ProxyServer(("127.0.0.1", 0), alias_proxy.ProxyHandler, ps)
+    threading.Thread(target=p.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+    try:
+        c = http.client.HTTPConnection("127.0.0.1", p.server_address[1], timeout=5)
+        c.request("GET", "/v1beta/models/gemini-4-neon:generateContent/..%2f..%2fsecret?alt=json")
+        r = c.getresponse()
+        status = r.status
+        body = r.read().decode("utf-8")
+        c.close()
+        good = alias_proxy.sanitize_upstream_path("/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse&key=a%20b")
+    finally:
+        p.shutdown()
+        p.server_close()
+        u.shutdown()
+        u.server_close()
+    bad_results = []
+    for bad in ["/v1beta/models/../secret", "/v1beta/models/%2e%2e/secret", "/..", "relative"]:
+        try:
+            alias_proxy.sanitize_upstream_path(bad)
+            bad_results.append("accepted")
+        except ValueError:
+            bad_results.append("rejected")
+    print(json.dumps({
+        "status": status,
+        "body": body,
+        "bad_results": bad_results,
+        "good": good,
+        "seen": seen,
+    }))
+`;
+    const res = runPython(py);
+    expect(res.status, res.stderr).toBe(0);
+    const data = JSON.parse(res.stdout) as {
+      status: number;
+      body: string;
+      bad_results: string[];
+      good: string;
+      seen: string[];
+    };
+    expect(data.status).toBe(400);
+    expect(JSON.parse(data.body).error.code).toBe(400);
+    expect(data.bad_results).toEqual(["rejected", "rejected", "rejected", "rejected"]);
+    expect(data.good).toBe("/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse&key=a%20b");
+    expect(data.seen).toEqual([]);
+  });
+
+  test("mock JSON responses escape HTML-sensitive characters and send nosniff", () => {
+    const py = `
+import http.client, json, os, sys, tempfile, threading
+sys.path.insert(0, os.environ["SANDBOX_DIR"])
+import mock_gateway
+
+payload = {"x": "</script><b>&\\u2028\\u2029"}
+encoded = mock_gateway.encode_json(payload)
+decoded = json.loads(encoded.decode("utf-8"))
+raw_text = encoded.decode("utf-8")
+assert decoded == payload
+assert "<" not in raw_text and ">" not in raw_text and "&" not in raw_text
+assert "\\\\u003c" in raw_text and "\\\\u003e" in raw_text and "\\\\u0026" in raw_text
+
+with tempfile.TemporaryDirectory() as td:
+    log = os.path.join(td, "m.jsonl")
+    st = mock_gateway.ScenarioState({"models": ["m1"], "responses": [{"text": "ok"}]})
+    srv = mock_gateway.MockServer(("127.0.0.1", 0), mock_gateway.MockHandler, st, log)
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+    try:
+        c = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=5)
+        c.request("GET", "/healthz")
+        r = c.getresponse()
+        nosniff = r.getheader("X-Content-Type-Options")
+        body = json.loads(r.read().decode("utf-8"))
+        c.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    print(json.dumps({"nosniff": nosniff, "ok": body.get("ok"), "decoded": decoded}))
+`;
+    const res = runPython(py);
+    expect(res.status, res.stderr).toBe(0);
+    const data = JSON.parse(res.stdout) as {
+      nosniff: string | null;
+      ok: boolean;
+      decoded: { x: string };
+    };
+    expect(data.nosniff).toBe("nosniff");
+    expect(data.ok).toBe(true);
+    expect(data.decoded.x).toBe("</script><b>&\u2028\u2029");
   });
 });
