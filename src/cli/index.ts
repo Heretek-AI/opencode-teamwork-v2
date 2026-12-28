@@ -382,20 +382,23 @@ function withCleanupLeakedPath(result: VersionProbeResult, leaked: string | unde
   return leaked === undefined ? result : { ...result, cleanupLeakedPath: leaked };
 }
 
-/** Normalize a legacy string probe / thrown-probe outcome into the discriminated shape. */
-export function normalizeProbeResult(raw: unknown): VersionProbeResult {
-  if (typeof raw === "object" && raw !== null && "status" in raw) {
-    const rec = raw as Record<string, unknown>;
-    // #1312: preserve the additive leaked-path signal through normalization.
-    const leaked =
-      typeof rec["cleanupLeakedPath"] === "string" && rec["cleanupLeakedPath"] !== ""
-        ? rec["cleanupLeakedPath"]
-        : undefined;
-    if (rec["status"] === "ok" && typeof rec["version"] === "string") {
-      return withCleanupLeakedPath({ status: "ok", version: rec["version"] }, leaked);
-    }
-    if (rec["status"] === "not_found") return withCleanupLeakedPath({ status: "not_found" }, leaked);
-    if (rec["status"] === "failed") {
+/** #1312: preserve the additive leaked-path signal through normalization. */
+function leakedPathFromRecord(rec: Record<string, unknown>): string | undefined {
+  const leaked = rec["cleanupLeakedPath"];
+  return typeof leaked === "string" && leaked !== "" ? leaked : undefined;
+}
+
+function normalizeRecordProbe(rec: Record<string, unknown>): VersionProbeResult {
+  const leaked = leakedPathFromRecord(rec);
+  switch (rec["status"]) {
+    case "ok":
+      if (typeof rec["version"] === "string") {
+        return withCleanupLeakedPath({ status: "ok", version: rec["version"] }, leaked);
+      }
+      break;
+    case "not_found":
+      return withCleanupLeakedPath({ status: "not_found" }, leaked);
+    case "failed":
       return withCleanupLeakedPath(
         {
           status: "failed",
@@ -404,24 +407,36 @@ export function normalizeProbeResult(raw: unknown): VersionProbeResult {
         },
         leaked,
       );
-    }
-    if (rec["status"] === "timeout") return withCleanupLeakedPath({ status: "timeout" }, leaked);
-    if (rec["status"] === "signal" && typeof rec["signal"] === "string") {
-      return withCleanupLeakedPath({ status: "signal", signal: rec["signal"] }, leaked);
-    }
-    if (rec["status"] === "unparsed") {
+    case "timeout":
+      return withCleanupLeakedPath({ status: "timeout" }, leaked);
+    case "signal":
+      if (typeof rec["signal"] === "string") {
+        return withCleanupLeakedPath({ status: "signal", signal: rec["signal"] }, leaked);
+      }
+      break;
+    case "unparsed":
       return withCleanupLeakedPath(
         { status: "unparsed", output: typeof rec["output"] === "string" ? rec["output"] : "" },
         leaked,
       );
-    }
-    return withCleanupLeakedPath({ status: "unparsed", output: "" }, leaked);
+    default:
+      break;
   }
-  if (typeof raw === "string") {
-    const line = firstLine(raw);
-    if (line === "" || line === "not found") return { status: "not_found" };
-    return isVersionLine(line) ? { status: "ok", version: line } : { status: "unparsed", output: line };
+  return withCleanupLeakedPath({ status: "unparsed", output: "" }, leaked);
+}
+
+function normalizeStringProbe(raw: string): VersionProbeResult {
+  const line = firstLine(raw);
+  if (line === "" || line === "not found") return { status: "not_found" };
+  return isVersionLine(line) ? { status: "ok", version: line } : { status: "unparsed", output: line };
+}
+
+/** Normalize a legacy string probe / thrown-probe outcome into the discriminated shape. */
+export function normalizeProbeResult(raw: unknown): VersionProbeResult {
+  if (typeof raw === "object" && raw !== null && "status" in raw) {
+    return normalizeRecordProbe(raw as Record<string, unknown>);
   }
+  if (typeof raw === "string") return normalizeStringProbe(raw);
   return { status: "unparsed", output: "" };
 }
 
@@ -458,15 +473,14 @@ function probeCleanupLeakedPaths(info: DoctorInfo): string[] {
   return paths;
 }
 
-export function doctorLines(info: DoctorInfo): string[] {
-  let gitLines: string[] = [];
-  if (info.gitProbe !== undefined) gitLines = [probeDisplayLine(info.gitProbe, "git")];
-  else if (info.git !== undefined) gitLines = [`git: ${boundedEcho(info.git)}`];
+function doctorGitLines(info: DoctorInfo): string[] {
+  if (info.gitProbe !== undefined) return [probeDisplayLine(info.gitProbe, "git")];
+  if (info.git !== undefined) return [`git: ${boundedEcho(info.git)}`];
+  return [];
+}
+
+function doctorConfigHeaderLines(info: DoctorInfo): string[] {
   const lines = [
-    info.opencodeProbe !== undefined ? probeDisplayLine(info.opencodeProbe) : `opencode: ${boundedEcho(info.opencode)}`,
-    `bun: ${boundedEcho(info.bun)}`,
-    ...doctorNodeLines(info),
-    ...gitLines,
     `config: ${escapeControlChars(info.configPath)} (${info.configFound ? "found" : "not found"})`,
   ];
   if (info.projectConfigPath !== undefined) {
@@ -474,128 +488,179 @@ export function doctorLines(info: DoctorInfo): string[] {
       `project config: ${escapeControlChars(info.projectConfigPath)} (${info.projectConfigFound === true ? "found" : "not found"})`,
     );
   }
+  return lines;
+}
+
+function doctorConfigErrorLines(info: DoctorInfo): string[] {
+  const lines: string[] = [];
+  if (info.configError !== null && info.configError !== undefined) {
+    lines.push(`config error: ${safeConfigErrorText(info.configError)}`);
+  }
+  if (info.projectConfigError !== null && info.projectConfigError !== undefined) {
+    lines.push(`project config error: ${safeConfigErrorText(info.projectConfigError)}`);
+  }
   lines.push(
-    ...(info.configError !== null && info.configError !== undefined
-      ? [`config error: ${safeConfigErrorText(info.configError)}`]
-      : []),
-    ...(info.projectConfigError !== null && info.projectConfigError !== undefined
-      ? [`project config error: ${safeConfigErrorText(info.projectConfigError)}`]
-      : []),
     `experimental.todo: ${String(info.experimental.todo)}`,
     `experimental.subagent_depth: ${String(info.experimental.subagentDepth)}`,
   );
-  const searched = info.pluginLocations !== undefined && info.pluginLocations.length > 0 ? info.pluginLocations : undefined;
+  return lines;
+}
+
+function doctorSearchedLocations(info: DoctorInfo): readonly string[] | undefined {
+  return info.pluginLocations !== undefined && info.pluginLocations.length > 0 ? info.pluginLocations : undefined;
+}
+
+function doctorPluginPathLine(info: DoctorInfo, pluginPath: string): string {
+  if (info.pluginFound === true) return `plugin: ${escapeControlChars(pluginPath)} (found)`;
+  if (info.pluginInvalidReason !== undefined) {
+    return `plugin: ${escapeControlChars(pluginPath)} (invalid: ${safeBoundedEcho(info.pluginInvalidReason)})`;
+  }
+  return `plugin: ${escapeControlChars(pluginPath)} (not found)`;
+}
+
+function doctorPluginLines(info: DoctorInfo): string[] {
+  const lines: string[] = [];
+  const searched = doctorSearchedLocations(info);
   if (info.pluginPath !== undefined) {
-    if (info.pluginFound === true) {
-      lines.push(`plugin: ${escapeControlChars(info.pluginPath)} (found)`);
-    } else if (info.pluginInvalidReason !== undefined) {
-      lines.push(
-        `plugin: ${escapeControlChars(info.pluginPath)} (invalid: ${safeBoundedEcho(info.pluginInvalidReason)})`,
-      );
-    } else {
-      lines.push(`plugin: ${escapeControlChars(info.pluginPath)} (not found)`);
-    }
+    lines.push(doctorPluginPathLine(info, info.pluginPath));
   } else if (searched !== undefined) {
     lines.push("plugin: none found in the searched locations");
   }
   if (searched !== undefined) {
     lines.push(`plugin searched: ${escapeControlChars(searched.join("; "))}`);
   }
-  if (info.storePath !== undefined || (info.storeError !== null && info.storeError !== undefined) || info.storeWritable !== undefined) {
-    lines.push(
-      `store: ${info.storePath !== undefined ? safeBoundedEcho(info.storePath) : "(unavailable)"} (${info.storeWritable === true ? "writable" : "not writable"})`,
-    );
-  }
-  // doctor never fails the process (§11: diagnostics only); problems are WARN lines.
-  if (info.cwdError !== null && info.cwdError !== undefined && info.cwdError !== "") {
-    lines.push(
-      `WARN: cannot determine current working directory: ${safeBoundedEcho(info.cwdError)} (project config and plugin checks degraded; doctor still exits 0)`,
-    );
-  }
+  return lines;
+}
+
+function doctorStoreLine(info: DoctorInfo): string[] {
+  const hasStore =
+    info.storePath !== undefined ||
+    (info.storeError !== null && info.storeError !== undefined) ||
+    info.storeWritable !== undefined;
+  if (!hasStore) return [];
+  const storeText = info.storePath !== undefined ? safeBoundedEcho(info.storePath) : "(unavailable)";
+  const writableText = info.storeWritable === true ? "writable" : "not writable";
+  return [`store: ${storeText} (${writableText})`];
+}
+
+function doctorCwdWarnLines(info: DoctorInfo): string[] {
+  if (info.cwdError === null || info.cwdError === undefined || info.cwdError === "") return [];
+  return [
+    `WARN: cannot determine current working directory: ${safeBoundedEcho(info.cwdError)} (project config and plugin checks degraded; doctor still exits 0)`,
+  ];
+}
+
+function doctorOpencodeWarnLines(info: DoctorInfo): string[] {
   const probe = info.opencodeProbe;
-  if (probe !== undefined) {
-    if (probe.status === "not_found") {
-      lines.push("WARN: opencode not found on PATH (install OpenCode; doctor still exits 0)");
-    } else if (probe.status === "failed") {
-      lines.push(
+  if (probe === undefined) {
+    return info.opencode === "not found"
+      ? ["WARN: opencode not found on PATH (install OpenCode; doctor still exits 0)"]
+      : [];
+  }
+  switch (probe.status) {
+    case "not_found":
+      return ["WARN: opencode not found on PATH (install OpenCode; doctor still exits 0)"];
+    case "failed":
+      return [
         `WARN: opencode --version failed (exit ${probe.exitCode ?? "unknown"}${probeStderrSuffix(probe)}; binary present but not reporting a version; doctor still exits 0)`,
-      );
-    } else if (probe.status === "timeout") {
-      lines.push("WARN: opencode --version timed out (binary present but hung; doctor still exits 0)");
-    } else if (probe.status === "signal") {
-      lines.push(`WARN: opencode --version terminated by signal ${safeBoundedEcho(probe.signal)} (doctor still exits 0)`);
-    } else if (probe.status === "unparsed") {
-      lines.push(
+      ];
+    case "timeout":
+      return ["WARN: opencode --version timed out (binary present but hung; doctor still exits 0)"];
+    case "signal":
+      return [
+        `WARN: opencode --version terminated by signal ${safeBoundedEcho(probe.signal)} (doctor still exits 0)`,
+      ];
+    case "unparsed":
+      return [
         `WARN: opencode --version output is not a recognizable version: ${probe.output !== "" ? safeBoundedEcho(probe.output) : "(empty)"} (doctor still exits 0)`,
-      );
-    }
-  } else if (info.opencode === "not found") {
-    lines.push("WARN: opencode not found on PATH (install OpenCode; doctor still exits 0)");
+      ];
+    case "ok":
+      return [];
   }
-  lines.push(...doctorNodeWarnLines(info));
-  // #1312: a probe whose supervisor temp dir could not be removed leaks it
-  // for good; name the path so the operator can remove it manually.
-  for (const leaked of probeCleanupLeakedPaths(info)) {
-    lines.push(
-      `WARN: version probe temporary directory cleanup failed; leaked path: ${safeBoundedEcho(leaked)} (remove it manually; doctor still exits 0)`,
-    );
-  }
-  // #354: name a host that is not the verified v2.6.7 baseline, and a missing/too-old bun (engines floor).
+}
+
+function doctorOpencodeBaselineWarnLines(info: DoctorInfo): string[] {
+  const probe = info.opencodeProbe;
   let opencodeVersionText: string | undefined;
   if (probe?.status === "ok") opencodeVersionText = probe.version;
   else if (probe === undefined && info.opencode !== "not found") opencodeVersionText = info.opencode;
-  if (opencodeVersionText !== undefined) {
-    const parsedVersion = parseVersionToken(opencodeVersionText);
-    const baselineVersion = parseVersionToken(VERIFIED_OPENCODE_VERSION);
-    // #861: a prerelease/build suffix is not the stable verified baseline.
-    const matchesBaseline =
-      parsedVersion !== null &&
-      baselineVersion !== null &&
-      parsedVersion.suffix === baselineVersion.suffix &&
-      parsedVersion.triple.join(".") === baselineVersion.triple.join(".");
-    if (!matchesBaseline) {
-      lines.push(
-        `WARN: opencode version ${safeBoundedEcho(opencodeVersionText)} does not match the verified v${VERIFIED_OPENCODE_VERSION} baseline (host contract unverified for this version; doctor still exits 0)`,
-      );
-    }
-  }
+  if (opencodeVersionText === undefined) return [];
+  const parsedVersion = parseVersionToken(opencodeVersionText);
+  const baselineVersion = parseVersionToken(VERIFIED_OPENCODE_VERSION);
+  // #861: a prerelease/build suffix is not the stable verified baseline.
+  const matchesBaseline =
+    parsedVersion !== null &&
+    baselineVersion !== null &&
+    parsedVersion.suffix === baselineVersion.suffix &&
+    parsedVersion.triple.join(".") === baselineVersion.triple.join(".");
+  if (matchesBaseline) return [];
+  return [
+    `WARN: opencode version ${safeBoundedEcho(opencodeVersionText)} does not match the verified v${VERIFIED_OPENCODE_VERSION} baseline (host contract unverified for this version; doctor still exits 0)`,
+  ];
+}
+
+function doctorLeakWarnLines(info: DoctorInfo): string[] {
+  // #1312: a probe whose supervisor temp dir could not be removed leaks it
+  // for good; name the path so the operator can remove it manually.
+  return probeCleanupLeakedPaths(info).map(
+    (leaked) =>
+      `WARN: version probe temporary directory cleanup failed; leaked path: ${safeBoundedEcho(leaked)} (remove it manually; doctor still exits 0)`,
+  );
+}
+
+function doctorBunWarnLines(info: DoctorInfo): string[] {
+  // #354: name a missing/too-old bun (engines floor).
   if (info.bun === "not found" || info.bun.trim() === "") {
-    lines.push(`WARN: bun not found (requires bun >=${MINIMUM_BUN_VERSION} per package engines; doctor still exits 0)`);
-  } else if (!isVersionAtLeast(info.bun, [1, 4, 4])) {
-    lines.push(
+    return [`WARN: bun not found (requires bun >=${MINIMUM_BUN_VERSION} per package engines; doctor still exits 0)`];
+  }
+  if (!isVersionAtLeast(info.bun, [1, 4, 4])) {
+    return [
       `WARN: bun version ${safeBoundedEcho(info.bun)} is below the required >=${MINIMUM_BUN_VERSION} (package.json engines floor; doctor still exits 0)`,
-    );
+    ];
   }
-  // #447: git + store breakage are primary failure modes for pin/workspaces
-  // and the run store — surface them instead of masking behind exit 0.
+  return [];
+}
+
+function doctorGitWarnLines(info: DoctorInfo): string[] {
+  // #447: git breakage is a primary failure mode for pin/workspaces.
   const gitProbe = info.gitProbe;
-  if (gitProbe !== undefined) {
-    if (gitProbe.status === "not_found") {
-      lines.push("WARN: git not found on PATH (install git; doctor still exits 0)");
-    } else if (gitProbe.status === "failed") {
-      lines.push(
+  if (gitProbe === undefined) {
+    return info.git === "not found"
+      ? ["WARN: git not found on PATH (install git; doctor still exits 0)"]
+      : [];
+  }
+  switch (gitProbe.status) {
+    case "not_found":
+      return ["WARN: git not found on PATH (install git; doctor still exits 0)"];
+    case "failed":
+      return [
         `WARN: git --version failed (exit ${gitProbe.exitCode ?? "unknown"}${probeStderrSuffix(gitProbe)}; doctor still exits 0)`,
-      );
-    } else if (gitProbe.status === "timeout") {
-      lines.push("WARN: git --version timed out (doctor still exits 0)");
-    } else if (gitProbe.status === "signal") {
-      lines.push(`WARN: git --version terminated by signal ${safeBoundedEcho(gitProbe.signal)} (doctor still exits 0)`);
-    } else if (gitProbe.status === "unparsed") {
-      lines.push(
+      ];
+    case "timeout":
+      return ["WARN: git --version timed out (doctor still exits 0)"];
+    case "signal":
+      return [`WARN: git --version terminated by signal ${safeBoundedEcho(gitProbe.signal)} (doctor still exits 0)`];
+    case "unparsed":
+      return [
         `WARN: git --version output is not a recognizable version: ${gitProbe.output !== "" ? safeBoundedEcho(gitProbe.output) : "(empty)"} (doctor still exits 0)`,
-      );
-    }
-  } else if (info.git === "not found") {
-    lines.push("WARN: git not found on PATH (install git; doctor still exits 0)");
+      ];
+    case "ok":
+      return [];
   }
-  if (info.storeWritable === false) {
-    const storeText = info.storePath !== undefined ? ` at ${safeBoundedEcho(info.storePath)}` : "";
-    const reasonText =
-      info.storeError !== null && info.storeError !== undefined && info.storeError !== ""
-        ? `: ${safeBoundedEcho(info.storeError)}`
-        : "";
-    lines.push(`WARN: store${storeText} is not writable${reasonText} (doctor still exits 0)`);
-  }
+}
+
+function doctorStoreWarnLines(info: DoctorInfo): string[] {
+  if (info.storeWritable !== false) return [];
+  const storeText = info.storePath !== undefined ? ` at ${safeBoundedEcho(info.storePath)}` : "";
+  const reasonText =
+    info.storeError !== null && info.storeError !== undefined && info.storeError !== ""
+      ? `: ${safeBoundedEcho(info.storeError)}`
+      : "";
+  return [`WARN: store${storeText} is not writable${reasonText} (doctor still exits 0)`];
+}
+
+function doctorConfigWarnLines(info: DoctorInfo): string[] {
+  const lines: string[] = [];
   if (info.configError !== null && info.configError !== undefined) {
     lines.push(
       `WARN: opencode config error at ${escapeControlChars(info.configPath)}: ${safeConfigErrorText(info.configError)} (doctor still exits 0)`,
@@ -606,42 +671,75 @@ export function doctorLines(info: DoctorInfo): string[] {
       `WARN: project opencode config error at ${escapeControlChars(info.projectConfigPath)}: ${safeConfigErrorText(info.projectConfigError)} (doctor still exits 0)`,
     );
   }
-  const anyConfigFound = info.configFound || info.projectConfigFound === true;
-  if (!anyConfigFound) {
+  if (!(info.configFound || info.projectConfigFound === true)) {
     const where =
       info.projectConfigPath !== undefined
         ? ` (searched ${escapeControlChars(info.configPath)} and ${escapeControlChars(info.projectConfigPath)})`
         : "";
     lines.push(`WARN: opencode config not found${where} (experimental values unknown; doctor still exits 0)`);
-  } else {
-    if (info.experimental.todo !== true) {
-      lines.push(
-        `WARN: experimental.todo is ${String(info.experimental.todo)} (expected true per README setup; doctor still exits 0)`,
-      );
-    }
-    if (info.experimental.subagentDepth !== 2) {
-      lines.push(
-        `WARN: experimental.subagent_depth is ${String(info.experimental.subagentDepth)} (expected 2 per README setup; doctor still exits 0)`,
-      );
-    }
+    return lines;
   }
-  let invalidCandidates: readonly InvalidPluginCandidate[] = [];
+  if (info.experimental.todo !== true) {
+    lines.push(
+      `WARN: experimental.todo is ${String(info.experimental.todo)} (expected true per README setup; doctor still exits 0)`,
+    );
+  }
+  if (info.experimental.subagentDepth !== 2) {
+    lines.push(
+      `WARN: experimental.subagent_depth is ${String(info.experimental.subagentDepth)} (expected 2 per README setup; doctor still exits 0)`,
+    );
+  }
+  return lines;
+}
+
+function doctorInvalidCandidates(info: DoctorInfo): readonly InvalidPluginCandidate[] {
   if (info.pluginInvalidCandidates !== undefined && info.pluginInvalidCandidates.length > 0) {
-    invalidCandidates = info.pluginInvalidCandidates;
-  } else if (info.pluginInvalidReason !== undefined && info.pluginPath !== undefined) {
-    invalidCandidates = [{ path: info.pluginPath, reason: info.pluginInvalidReason }];
+    return info.pluginInvalidCandidates;
   }
+  if (info.pluginInvalidReason !== undefined && info.pluginPath !== undefined) {
+    return [{ path: info.pluginPath, reason: info.pluginInvalidReason }];
+  }
+  return [];
+}
+
+function doctorPluginWarnLines(info: DoctorInfo): string[] {
+  const invalidCandidates = doctorInvalidCandidates(info);
   if (invalidCandidates.length > 0) {
-    for (const candidate of invalidCandidates) {
-      lines.push(
+    return invalidCandidates.map(
+      (candidate) =>
         `WARN: plugin at ${escapeControlChars(candidate.path)} is invalid: ${safeBoundedEcho(candidate.reason)} (doctor still exits 0)`,
-      );
-    }
-  } else if ((info.pluginPath !== undefined || searched !== undefined) && info.pluginFound !== true) {
+    );
+  }
+  const searched = doctorSearchedLocations(info);
+  if ((info.pluginPath !== undefined || searched !== undefined) && info.pluginFound !== true) {
     const searchedSuffix =
       searched !== undefined ? ` (searched: ${escapeControlChars(searched.join("; "))})` : "";
-    lines.push(`WARN: plugin entry not found${searchedSuffix} (doctor still exits 0)`);
+    return [`WARN: plugin entry not found${searchedSuffix} (doctor still exits 0)`];
   }
+  return [];
+}
+
+export function doctorLines(info: DoctorInfo): string[] {
+  const lines = [
+    info.opencodeProbe !== undefined ? probeDisplayLine(info.opencodeProbe) : `opencode: ${boundedEcho(info.opencode)}`,
+    `bun: ${boundedEcho(info.bun)}`,
+    ...doctorNodeLines(info),
+    ...doctorGitLines(info),
+    ...doctorConfigHeaderLines(info),
+    ...doctorConfigErrorLines(info),
+    ...doctorPluginLines(info),
+    ...doctorStoreLine(info),
+    ...doctorCwdWarnLines(info),
+    ...doctorOpencodeWarnLines(info),
+    ...doctorNodeWarnLines(info),
+    ...doctorLeakWarnLines(info),
+    ...doctorOpencodeBaselineWarnLines(info),
+    ...doctorBunWarnLines(info),
+    ...doctorGitWarnLines(info),
+    ...doctorStoreWarnLines(info),
+    ...doctorConfigWarnLines(info),
+    ...doctorPluginWarnLines(info),
+  ];
   return lines.map((line) => escapeControlChars(line));
 }
 
@@ -875,24 +973,64 @@ function probeViaSupervisor(
   return cleanupLeakedPath === undefined ? { result: outcome } : { result: outcome, cleanupLeakedPath };
 }
 
-export function defaultVersionProbe(
-  command: string,
-  args: readonly string[],
-  timeoutMs = 5000,
-): VersionProbeResult {
+function resolveProbeTarget(command: string): string | null {
   // #347: never spawn by bare PATH name. An absolute path is explicit
   // (caller-chosen, trusted by construction); a bare name resolves only
   // through core's trusted-dir discipline (#342) — a PATH-shadow trojan
   // is skipped, never executed, and cannot forge a healthy verdict.
   // Slash-relative names (e.g. `./tool`) resolve to null -> not_found.
-  let target: string;
-  if (isAbsolute(command)) {
-    target = command;
-  } else {
-    const resolved = resolveTrustedExecutable(command);
-    if (resolved === null) return { status: "not_found" };
-    target = resolved;
+  if (isAbsolute(command)) return command;
+  return resolveTrustedExecutable(command);
+}
+
+function runDirectProbe(
+  target: string,
+  args: readonly string[],
+  timeoutMs: number,
+): VersionProbeResult {
+  const result = spawnSync(target, [...args], {
+    timeout: timeoutMs,
+    maxBuffer: PROBE_MAX_BUFFER_BYTES,
+    killSignal: "SIGKILL",
+    encoding: "utf8",
+  });
+  const errCode = (result.error as NodeJS.ErrnoException | undefined)?.code;
+  // Order matters: a timed-out probe also carries a kill signal, and so
+  // does a buffer-overflow kill — both must win over the signal branch.
+  if (errCode === "ETIMEDOUT") return { status: "timeout" };
+  if (errCode === "ENOENT") return { status: "not_found" };
+  if (errCode === "ENOBUFS") {
+    return { status: "failed", exitCode: null, stderrFirstLine: "output exceeded buffer limit (ENOBUFS)" };
   }
+  if (result.signal !== null && result.signal !== undefined) {
+    return { status: "signal", signal: result.signal };
+  }
+  if (result.error !== undefined) {
+    return { status: "failed", exitCode: null, stderrFirstLine: firstLine(String(result.error.message)) };
+  }
+  if (result.status !== 0) {
+    return {
+      status: "failed",
+      exitCode: result.status,
+      stderrFirstLine: firstLine(typeof result.stderr === "string" ? result.stderr : ""),
+    };
+  }
+  const line = firstLine(typeof result.stdout === "string" ? result.stdout : "");
+  return isVersionLine(line) ? { status: "ok", version: line } : { status: "unparsed", output: line };
+}
+
+function caughtProbeFailure(message: string): VersionProbeResult {
+  if (message.includes("ENOENT")) return { status: "not_found" };
+  return { status: "failed", exitCode: null, stderrFirstLine: firstLine(message) };
+}
+
+export function defaultVersionProbe(
+  command: string,
+  args: readonly string[],
+  timeoutMs = 5000,
+): VersionProbeResult {
+  const target = resolveProbeTarget(command);
+  if (target === null) return { status: "not_found" };
   // #1312: a supervisor temp dir leaked on the supervised path stays named
   // on whichever result (supervised or direct fallback) is returned.
   let cleanupLeakedPath: string | undefined;
@@ -905,40 +1043,10 @@ export function defaultVersionProbe(
     const supervised = probeViaSupervisor(target, args, timeoutMs);
     cleanupLeakedPath = supervised.cleanupLeakedPath;
     if (supervised.result !== null) return finish(supervised.result);
-    const result = spawnSync(target, [...args], {
-      timeout: timeoutMs,
-      maxBuffer: PROBE_MAX_BUFFER_BYTES,
-      killSignal: "SIGKILL",
-      encoding: "utf8",
-    });
-    const errCode = (result.error as NodeJS.ErrnoException | undefined)?.code;
-    // Order matters: a timed-out probe also carries a kill signal, and so
-    // does a buffer-overflow kill — both must win over the signal branch.
-    if (errCode === "ETIMEDOUT") return finish({ status: "timeout" });
-    if (errCode === "ENOENT") return finish({ status: "not_found" });
-    if (errCode === "ENOBUFS") {
-      return finish({ status: "failed", exitCode: null, stderrFirstLine: "output exceeded buffer limit (ENOBUFS)" });
-    }
-    if (result.signal !== null && result.signal !== undefined) {
-      return finish({ status: "signal", signal: result.signal });
-    }
-    if (result.error !== undefined) {
-      return finish({ status: "failed", exitCode: null, stderrFirstLine: firstLine(String(result.error.message)) });
-    }
-    if (result.status !== 0) {
-      return finish({
-        status: "failed",
-        exitCode: result.status,
-        stderrFirstLine: firstLine(typeof result.stderr === "string" ? result.stderr : ""),
-      });
-    }
-    const line = firstLine(typeof result.stdout === "string" ? result.stdout : "");
-    return finish(isVersionLine(line) ? { status: "ok", version: line } : { status: "unparsed", output: line });
+    return finish(runDirectProbe(target, args, timeoutMs));
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    return message.includes("ENOENT")
-      ? finish({ status: "not_found" })
-      : finish({ status: "failed", exitCode: null, stderrFirstLine: firstLine(message) });
+    return finish(caughtProbeFailure(message));
   }
 }
 
@@ -1085,43 +1193,310 @@ export interface CoreSeam {
   loadPlan?: (runDir: string, input: RunDirInput) => unknown;
 }
 
-async function loadCore(io: CliIO): Promise<CoreSeam> {
-  if (io.core !== undefined) {
-    const injected = io.core as Record<string, unknown>;
-    const missing = ["createRun", "listRuns", "readBoard"].filter((n) => typeof injected[n] !== "function");
-    if (missing.length > 0) {
-      throw new Error(`core seam (injected): ${missing.join(", ")} not a function`);
+type StoreOptions = { xdgDataHome?: string };
+
+type CoreCreateRunFn = (projectDir: string, options?: StoreOptions & { goal?: string }) => unknown;
+type CoreListRunsFn = (projectDir: string, options?: StoreOptions) => unknown;
+type CoreReadBoardFn = (runDir: string, sinceSeq?: number, options?: StoreOptions) => unknown;
+type CoreResolveRunDirFn = (projectDir: string, runId: string, options?: StoreOptions) => string;
+type CoreListRunsDetailedFn = (projectDir: string, options?: StoreOptions) => unknown;
+type CoreBoardLockStatusFn = (runDir: string, options?: StoreOptions) => unknown;
+type CoreListMembersFn = (runDir: string, options?: StoreOptions) => unknown;
+type CoreGetMemberFn = (runDir: string, name: string, options?: StoreOptions) => unknown;
+type CoreUpdateMemberFn = (
+  runDir: string,
+  name: string,
+  patch: { lastPostSeq?: number; state?: string },
+  options?: StoreOptions,
+) => unknown;
+type CoreMemberNameFn = (runDir: string, name: string, options?: StoreOptions) => unknown;
+type CoreLoadRunFn = (runDir: string, options?: StoreOptions) => unknown;
+type CoreDetectStallFn = (
+  input: {
+    members: unknown[];
+    board: unknown[];
+    doneSeq: number | null;
+    channels?: readonly { name: string; archived?: boolean }[];
+  },
+  options?: StoreOptions & { now?: string },
+) => unknown;
+type CoreSetWorkflowTierFn = (
+  runDir: string,
+  tier: string,
+  ref: TierModelRef | null,
+  options?: StoreOptions,
+) => unknown;
+type CoreAppendBoardMessageFn = (
+  runDir: string,
+  message: { from: string; text: string; channel?: string },
+  options?: StoreOptions,
+) => unknown;
+type CoreAddMemberFn = (
+  runDir: string,
+  member: Record<string, unknown>,
+  options?: StoreOptions,
+) => unknown;
+type CoreRemoveAddedMemberFn = (runDir: string, expected: unknown, options?: StoreOptions) => unknown;
+type CoreLoadArtifactFn = (runDir: string, options?: StoreOptions) => unknown;
+
+function moduleFunction<T>(mod: Record<string, unknown>, name: string): T | undefined {
+  const value = mod[name];
+  return typeof value === "function" ? (value as T) : undefined;
+}
+
+function storeOptsForEnv(env: EnvMap): StoreOptions {
+  const xdg = env["XDG_DATA_HOME"];
+  // #990/#1048: the `~/.local/share` fallback follows injected env.HOME;
+  // a relative ambient HOME fails closed in core.
+  const fallbackXdg = storeFallbackXdg(env);
+  return {
+    xdgDataHome: typeof xdg === "string" && xdg.trim() !== "" ? xdg : fallbackXdg,
+  };
+}
+
+function enrichRuns(rawRuns: unknown, readBoardFn: CoreReadBoardFn, opts: StoreOptions): unknown {
+  if (!Array.isArray(rawRuns)) return rawRuns;
+  // Team 1 RunHandle has no message count; enrich for `status` via readBoard length.
+  return rawRuns.map((handle) => {
+    const rec = asRecord(handle);
+    const runDir = rec === null ? undefined : pickString(rec, ["runDir", "path", "dir"]);
+    let messageCount: number | undefined;
+    if (runDir !== undefined) {
+      try {
+        const messages = readBoardFn(runDir, 0, opts);
+        messageCount = Array.isArray(messages) ? messages.length : undefined;
+      } catch {
+        // Per-run isolation: an unreadable board degrades its own count only.
+        messageCount = undefined;
+      }
     }
-    const passThrough = <K extends keyof CoreSeam>(key: K): Partial<CoreSeam> =>
-      typeof injected[key] === "function" ? ({ [key]: injected[key] } as Partial<CoreSeam>) : {};
-    return {
-      createRun: injected["createRun"] as CoreSeam["createRun"],
-      listRuns: injected["listRuns"] as CoreSeam["listRuns"],
-      ...(typeof injected["listRunsDetailed"] === "function"
-        ? { listRunsDetailed: injected["listRunsDetailed"] as NonNullable<CoreSeam["listRunsDetailed"]> }
-        : {}),
-      ...(typeof injected["boardLockStatus"] === "function"
-        ? { boardLockStatus: injected["boardLockStatus"] as NonNullable<CoreSeam["boardLockStatus"]> }
-        : {}),
-      ...passThrough("resolveRunDir"),
-      ...passThrough("listMembers"),
-      ...passThrough("loadMembers"),
-      ...passThrough("getMember"),
-      ...passThrough("updateMember"),
-      ...passThrough("landMemberWorkspace"),
-      ...passThrough("markWorkspaceLanded"),
-      ...passThrough("markMemberKilled"),
-      ...passThrough("loadRun"),
-      ...passThrough("detectStall"),
-      ...passThrough("setWorkflowTier"),
-      ...passThrough("appendBoardMessage"),
-      ...passThrough("addMember"),
-      ...passThrough("removeAddedMember"),
-      ...passThrough("loadView"),
-      ...passThrough("loadPlan"),
-      readBoard: injected["readBoard"] as CoreSeam["readBoard"],
+    return rec === null ? { messageCount } : { ...rec, messageCount };
+  });
+}
+
+function coreFromInjected(injected: Record<string, unknown>): CoreSeam {
+  const missing = ["createRun", "listRuns", "readBoard"].filter((n) => typeof injected[n] !== "function");
+  if (missing.length > 0) {
+    throw new Error(`core seam (injected): ${missing.join(", ")} not a function`);
+  }
+  const passThrough = <K extends keyof CoreSeam>(key: K): Partial<CoreSeam> =>
+    typeof injected[key] === "function" ? ({ [key]: injected[key] } as Partial<CoreSeam>) : {};
+  return {
+    createRun: injected["createRun"] as CoreSeam["createRun"],
+    listRuns: injected["listRuns"] as CoreSeam["listRuns"],
+    ...(typeof injected["listRunsDetailed"] === "function"
+      ? { listRunsDetailed: injected["listRunsDetailed"] as NonNullable<CoreSeam["listRunsDetailed"]> }
+      : {}),
+    ...(typeof injected["boardLockStatus"] === "function"
+      ? { boardLockStatus: injected["boardLockStatus"] as NonNullable<CoreSeam["boardLockStatus"]> }
+      : {}),
+    ...passThrough("resolveRunDir"),
+    ...passThrough("listMembers"),
+    ...passThrough("loadMembers"),
+    ...passThrough("getMember"),
+    ...passThrough("updateMember"),
+    ...passThrough("landMemberWorkspace"),
+    ...passThrough("markWorkspaceLanded"),
+    ...passThrough("markMemberKilled"),
+    ...passThrough("loadRun"),
+    ...passThrough("detectStall"),
+    ...passThrough("setWorkflowTier"),
+    ...passThrough("appendBoardMessage"),
+    ...passThrough("addMember"),
+    ...passThrough("removeAddedMember"),
+    ...passThrough("loadView"),
+    ...passThrough("loadPlan"),
+    readBoard: injected["readBoard"] as CoreSeam["readBoard"],
+  };
+}
+
+interface DefaultCoreFns {
+  createRun: CoreCreateRunFn;
+  listRuns: CoreListRunsFn;
+  readBoard: CoreReadBoardFn;
+  resolveRunDir: CoreResolveRunDirFn;
+  listRunsDetailed: CoreListRunsDetailedFn | undefined;
+  boardLockStatus: CoreBoardLockStatusFn | undefined;
+  listMembers: CoreListMembersFn | undefined;
+  loadMembers: CoreListMembersFn | undefined;
+  getMember: CoreGetMemberFn | undefined;
+  updateMember: CoreUpdateMemberFn | undefined;
+  landMemberWorkspace: CoreMemberNameFn | undefined;
+  markWorkspaceLanded: CoreMemberNameFn | undefined;
+  markMemberKilled: CoreMemberNameFn | undefined;
+  loadRun: CoreLoadRunFn | undefined;
+  detectStall: CoreDetectStallFn | undefined;
+  setWorkflowTier: CoreSetWorkflowTierFn | undefined;
+  appendBoardMessage: CoreAppendBoardMessageFn | undefined;
+  addMember: CoreAddMemberFn | undefined;
+  removeAddedMember: CoreRemoveAddedMemberFn | undefined;
+  loadView: CoreLoadArtifactFn | undefined;
+  loadPlan: CoreLoadArtifactFn | undefined;
+}
+
+function resolveDefaultCoreFns(mod: Record<string, unknown>): DefaultCoreFns {
+  const listMembers = moduleFunction<CoreListMembersFn>(mod, "listMembers");
+  return {
+    createRun: mod["createRun"] as CoreCreateRunFn,
+    listRuns: mod["listRuns"] as CoreListRunsFn,
+    readBoard: mod["readBoard"] as CoreReadBoardFn,
+    resolveRunDir: mod["resolveRunDir"] as CoreResolveRunDirFn,
+    listRunsDetailed: moduleFunction<CoreListRunsDetailedFn>(mod, "listRunsDetailed"),
+    boardLockStatus: moduleFunction<CoreBoardLockStatusFn>(mod, "boardLockStatus"),
+    listMembers: listMembers ?? moduleFunction<CoreListMembersFn>(mod, "loadMembers"),
+    loadMembers: moduleFunction<CoreListMembersFn>(mod, "loadMembers"),
+    getMember: moduleFunction<CoreGetMemberFn>(mod, "getMember"),
+    updateMember: moduleFunction<CoreUpdateMemberFn>(mod, "updateMember"),
+    landMemberWorkspace: moduleFunction<CoreMemberNameFn>(mod, "landMemberWorkspace"),
+    markWorkspaceLanded: moduleFunction<CoreMemberNameFn>(mod, "markWorkspaceLanded"),
+    markMemberKilled: moduleFunction<CoreMemberNameFn>(mod, "markMemberKilled"),
+    loadRun: moduleFunction<CoreLoadRunFn>(mod, "loadRun"),
+    detectStall: moduleFunction<CoreDetectStallFn>(mod, "detectStall"),
+    setWorkflowTier: moduleFunction<CoreSetWorkflowTierFn>(mod, "setWorkflowTier"),
+    appendBoardMessage: moduleFunction<CoreAppendBoardMessageFn>(mod, "appendBoardMessage"),
+    addMember: moduleFunction<CoreAddMemberFn>(mod, "addMember"),
+    removeAddedMember: moduleFunction<CoreRemoveAddedMemberFn>(mod, "removeAddedMember"),
+    loadView: moduleFunction<CoreLoadArtifactFn>(mod, "loadView"),
+    loadPlan: moduleFunction<CoreLoadArtifactFn>(mod, "loadPlan"),
+  };
+}
+
+type RequiredCoreOps = Pick<CoreSeam, "createRun" | "listRuns" | "readBoard" | "resolveRunDir">;
+type OptionalCoreOps = Partial<Omit<CoreSeam, keyof RequiredCoreOps>>;
+
+function buildDefaultCoreFront(fns: DefaultCoreFns): RequiredCoreOps & OptionalCoreOps {
+  const ops: RequiredCoreOps & OptionalCoreOps = {
+    createRun: (input) => fns.createRun(input.projectDir, { goal: input.goal, ...storeOptsForEnv(input.env) }),
+    listRuns: (input) => {
+      const opts = storeOptsForEnv(input.env);
+      return enrichRuns(fns.listRuns(input.projectDir, opts), fns.readBoard, opts);
+    },
+    readBoard: (runId, input) =>
+      fns.readBoard(
+        fns.resolveRunDir(input.projectDir, runId, storeOptsForEnv(input.env)),
+        input.since ?? 0,
+        storeOptsForEnv(input.env),
+      ),
+    resolveRunDir: (input) => fns.resolveRunDir(input.projectDir, input.runId, storeOptsForEnv(input.env)),
+  };
+  // Tier 1A contract (listRunsDetailed/boardLockStatus): wired when the core
+  // module provides them; absent pre-integration, status uses the legacy path.
+  if (fns.listRunsDetailed !== undefined) {
+    const listRunsDetailedT = fns.listRunsDetailed;
+    ops.listRunsDetailed = (input: ListRunsInput) => {
+      const opts = storeOptsForEnv(input.env);
+      const raw = listRunsDetailedT(input.projectDir, opts);
+      const detailed = asRecord(raw);
+      if (detailed === null) return raw;
+      return { ...detailed, runs: enrichRuns(detailed["runs"], fns.readBoard, opts) };
     };
   }
+  if (fns.boardLockStatus !== undefined) {
+    const boardLockStatusT = fns.boardLockStatus;
+    ops.boardLockStatus = (runDir: string, input: { projectDir: string; env: EnvMap }) =>
+      boardLockStatusT(runDir, storeOptsForEnv(input.env));
+  }
+  // Tier 3E member/run ops: wired when the core provides them. `detectStall`
+  // and `setWorkflowTier` are Tier 3E-A contracts (§3.5) — absent until that
+  // subagent integrates, so their CLI commands fail closed (runtime ERROR,
+  // exit 1) while every other command keeps working.
+  if (fns.listMembers !== undefined) {
+    const listMembersT = fns.listMembers;
+    ops.listMembers = (runDir: string, input: RunDirInput) => listMembersT(runDir, storeOptsForEnv(input.env));
+  }
+  if (fns.loadMembers !== undefined) {
+    const loadMembersT = fns.loadMembers;
+    ops.loadMembers = (runDir: string, input: RunDirInput) => loadMembersT(runDir, storeOptsForEnv(input.env));
+  }
+  if (fns.getMember !== undefined) {
+    const getMemberT = fns.getMember;
+    ops.getMember = (runDir: string, name: string, input: RunDirInput) =>
+      getMemberT(runDir, name, storeOptsForEnv(input.env));
+  }
+  if (fns.updateMember !== undefined) {
+    const updateMemberT = fns.updateMember;
+    ops.updateMember = (
+      runDir: string,
+      name: string,
+      patch: { lastPostSeq?: number; state?: string },
+      input: RunDirInput,
+    ) => updateMemberT(runDir, name, patch, storeOptsForEnv(input.env));
+  }
+  if (fns.landMemberWorkspace !== undefined) {
+    const landMemberWorkspaceT = fns.landMemberWorkspace;
+    ops.landMemberWorkspace = (runDir: string, name: string, input: RunDirInput) =>
+      landMemberWorkspaceT(runDir, name, storeOptsForEnv(input.env));
+  }
+  if (fns.markWorkspaceLanded !== undefined) {
+    const markWorkspaceLandedT = fns.markWorkspaceLanded;
+    ops.markWorkspaceLanded = (runDir: string, name: string, input: RunDirInput) =>
+      markWorkspaceLandedT(runDir, name, storeOptsForEnv(input.env));
+  }
+  if (fns.markMemberKilled !== undefined) {
+    const markMemberKilledT = fns.markMemberKilled;
+    ops.markMemberKilled = (runDir: string, name: string, input: RunDirInput) =>
+      markMemberKilledT(runDir, name, storeOptsForEnv(input.env));
+  }
+  if (fns.loadRun !== undefined) {
+    const loadRunT = fns.loadRun;
+    ops.loadRun = (runDir: string, input: RunDirInput) => loadRunT(runDir, storeOptsForEnv(input.env));
+  }
+  return ops;
+}
+
+function buildDefaultCoreTail(fns: DefaultCoreFns): OptionalCoreOps {
+  const ops: OptionalCoreOps = {};
+  if (fns.detectStall !== undefined) {
+    const detectStallT = fns.detectStall;
+    // #344: pass now so aged-working (hung) members stall here too.
+    ops.detectStall = (input) => detectStallT(input, { now: new Date().toISOString() });
+  }
+  if (fns.setWorkflowTier !== undefined) {
+    const setWorkflowTierT = fns.setWorkflowTier;
+    ops.setWorkflowTier = (runDir: string, tier: string, ref: TierModelRef | null, input: RunDirInput) =>
+      setWorkflowTierT(runDir, tier, ref, storeOptsForEnv(input.env));
+  }
+  if (fns.appendBoardMessage !== undefined) {
+    const appendBoardMessageT = fns.appendBoardMessage;
+    ops.appendBoardMessage = (
+      runDir: string,
+      message: { from: string; text: string; channel?: string },
+      input: RunDirInput,
+    ) => appendBoardMessageT(runDir, message, storeOptsForEnv(input.env));
+  }
+  if (fns.addMember !== undefined) {
+    const addMemberT = fns.addMember;
+    ops.addMember = (
+      runDir: string,
+      member: {
+        name: string;
+        role?: string;
+        parentMember?: string | null;
+        workspace?: { mode: string };
+        model?: TierModelRef;
+      },
+      input: RunDirInput,
+    ) => addMemberT(runDir, member as unknown as Record<string, unknown>, storeOptsForEnv(input.env));
+  }
+  if (fns.removeAddedMember !== undefined) {
+    const removeAddedMemberT = fns.removeAddedMember;
+    ops.removeAddedMember = (runDir: string, expected: unknown, input: RunDirInput) =>
+      removeAddedMemberT(runDir, expected, storeOptsForEnv(input.env));
+  }
+  // #448 stored-artifact validators (status corruption surface).
+  if (fns.loadView !== undefined) {
+    const loadViewT = fns.loadView;
+    ops.loadView = (runDir: string, input: RunDirInput) => loadViewT(runDir, storeOptsForEnv(input.env));
+  }
+  if (fns.loadPlan !== undefined) {
+    const loadPlanT = fns.loadPlan;
+    ops.loadPlan = (runDir: string, input: RunDirInput) => loadPlanT(runDir, storeOptsForEnv(input.env));
+  }
+  return ops;
+}
+
+async function loadCore(io: CliIO): Promise<CoreSeam> {
+  if (io.core !== undefined) return coreFromInjected(io.core as Record<string, unknown>);
   // Default: adapt Team 1's real signatures (see header) into CoreSeam.
   const mod = (await import("../core/index.js")) as unknown as Record<string, unknown>;
   const missing = ["createRun", "listRuns", "readBoard", "resolveRunDir"].filter(
@@ -1132,278 +1507,10 @@ async function loadCore(io: CliIO): Promise<CoreSeam> {
       `core seam: ${missing.join(", ")} not available from ../core/index.js (Team 1 pending integration)`,
     );
   }
-  type StoreOptions = { xdgDataHome?: string };
-  const storeOpts = (env: EnvMap): StoreOptions => {
-    const xdg = env["XDG_DATA_HOME"];
-    // #990/#1048: the `~/.local/share` fallback follows injected env.HOME;
-    // a relative ambient HOME fails closed in core.
-    const fallbackXdg = storeFallbackXdg(env);
-    return {
-      xdgDataHome: typeof xdg === "string" && xdg.trim() !== "" ? xdg : fallbackXdg,
-    };
-  };
-  const createRunT = mod["createRun"] as (
-    projectDir: string,
-    options?: StoreOptions & { goal?: string },
-  ) => unknown;
-  const listRunsT = mod["listRuns"] as (projectDir: string, options?: StoreOptions) => unknown;
-  const readBoardT = mod["readBoard"] as (runDir: string, sinceSeq?: number, options?: StoreOptions) => unknown;
-  const resolveRunDirT = mod["resolveRunDir"] as (
-    projectDir: string,
-    runId: string,
-    options?: StoreOptions,
-  ) => string;
-  // Tier 1A contract (listRunsDetailed/boardLockStatus): wired when the core
-  // module provides them; absent pre-integration, status uses the legacy path.
-  const listRunsDetailedT =
-    typeof mod["listRunsDetailed"] === "function"
-      ? (mod["listRunsDetailed"] as (projectDir: string, options?: StoreOptions) => unknown)
-      : undefined;
-  const boardLockStatusT =
-    typeof mod["boardLockStatus"] === "function"
-      ? (mod["boardLockStatus"] as (runDir: string, options?: StoreOptions) => unknown)
-      : undefined;
-  // Tier 3E member/run ops: wired when the core provides them. `detectStall`
-  // and `setWorkflowTier` are Tier 3E-A contracts (§3.5) — absent until that
-  // subagent integrates, so their CLI commands fail closed (runtime ERROR,
-  // exit 1) while every other command keeps working. Signatures are the
-  // binding §3.5 ones: detectStall({members, board, doneSeq}, options?) and
-  // setWorkflowTier(runDir, tier, ref|null, options?).
-  let listMembersT: ((runDir: string, options?: StoreOptions) => unknown) | undefined;
-  if (typeof mod["listMembers"] === "function") {
-    listMembersT = mod["listMembers"] as (runDir: string, options?: StoreOptions) => unknown;
-  } else if (typeof mod["loadMembers"] === "function") {
-    listMembersT = mod["loadMembers"] as (runDir: string, options?: StoreOptions) => unknown;
-  }
-  const loadMembersT =
-    typeof mod["loadMembers"] === "function"
-      ? (mod["loadMembers"] as (runDir: string, options?: StoreOptions) => unknown)
-      : undefined;
-  const getMemberT =
-    typeof mod["getMember"] === "function"
-      ? (mod["getMember"] as (runDir: string, name: string, options?: StoreOptions) => unknown)
-      : undefined;
-  const updateMemberT =
-    typeof mod["updateMember"] === "function"
-      ? (mod["updateMember"] as (
-          runDir: string,
-          name: string,
-          patch: { lastPostSeq?: number; state?: string },
-          options?: StoreOptions,
-        ) => unknown)
-      : undefined;
-  const landMemberWorkspaceT =
-    typeof mod["landMemberWorkspace"] === "function"
-      ? (mod["landMemberWorkspace"] as (runDir: string, name: string, options?: StoreOptions) => unknown)
-      : undefined;
-  const markWorkspaceLandedT =
-    typeof mod["markWorkspaceLanded"] === "function"
-      ? (mod["markWorkspaceLanded"] as (runDir: string, name: string, options?: StoreOptions) => unknown)
-      : undefined;
-  const markMemberKilledT =
-    typeof mod["markMemberKilled"] === "function"
-      ? (mod["markMemberKilled"] as (runDir: string, name: string, options?: StoreOptions) => unknown)
-      : undefined;
-  const loadRunT =
-    typeof mod["loadRun"] === "function"
-      ? (mod["loadRun"] as (runDir: string, options?: StoreOptions) => unknown)
-      : undefined;
-  const detectStallT =
-    typeof mod["detectStall"] === "function"
-      ? (mod["detectStall"] as (
-          input: {
-            members: unknown[];
-            board: unknown[];
-            doneSeq: number | null;
-            channels?: readonly { name: string; archived?: boolean }[];
-          },
-          options?: StoreOptions & { now?: string },
-        ) => unknown)
-      : undefined;
-  const setWorkflowTierT =
-    typeof mod["setWorkflowTier"] === "function"
-      ? (mod["setWorkflowTier"] as (
-          runDir: string,
-          tier: string,
-          ref: TierModelRef | null,
-          options?: StoreOptions,
-        ) => unknown)
-      : undefined;
-  // #350 post/wake/add ops (runDir-based core signatures).
-  const appendBoardMessageT =
-    typeof mod["appendBoardMessage"] === "function"
-      ? (mod["appendBoardMessage"] as (
-          runDir: string,
-          message: { from: string; text: string; channel?: string },
-          options?: StoreOptions,
-        ) => unknown)
-      : undefined;
-  const addMemberT =
-    typeof mod["addMember"] === "function"
-      ? (mod["addMember"] as (runDir: string, member: Record<string, unknown>, options?: StoreOptions) => unknown)
-      : undefined;
-  const removeAddedMemberT =
-    typeof mod["removeAddedMember"] === "function"
-      ? (mod["removeAddedMember"] as (
-          runDir: string,
-          expected: unknown,
-          options?: StoreOptions,
-        ) => unknown)
-      : undefined;
-  // #448 stored-artifact validators (status corruption surface).
-  const loadViewT =
-    typeof mod["loadView"] === "function"
-      ? (mod["loadView"] as (runDir: string, options?: StoreOptions) => unknown)
-      : undefined;
-  const loadPlanT =
-    typeof mod["loadPlan"] === "function"
-      ? (mod["loadPlan"] as (runDir: string, options?: StoreOptions) => unknown)
-      : undefined;
-  const enrichRuns = (rawRuns: unknown, opts: StoreOptions): unknown => {
-    if (!Array.isArray(rawRuns)) return rawRuns;
-    // Team 1 RunHandle has no message count; enrich for `status` via readBoard length.
-    return rawRuns.map((handle) => {
-      const rec = asRecord(handle);
-      const runDir = rec === null ? undefined : pickString(rec, ["runDir", "path", "dir"]);
-      let messageCount: number | undefined;
-      if (runDir !== undefined) {
-        try {
-          const messages = readBoardT(runDir, 0, opts);
-          messageCount = Array.isArray(messages) ? messages.length : undefined;
-        } catch {
-          // Per-run isolation: an unreadable board degrades its own count only.
-          messageCount = undefined;
-        }
-      }
-      return rec === null ? { messageCount } : { ...rec, messageCount };
-    });
-  };
+  const fns = resolveDefaultCoreFns(mod);
   return {
-    createRun: (input) => createRunT(input.projectDir, { goal: input.goal, ...storeOpts(input.env) }),
-    ...(listRunsDetailedT !== undefined
-      ? {
-          listRunsDetailed: (input: ListRunsInput) => {
-            const opts = storeOpts(input.env);
-            const raw = listRunsDetailedT(input.projectDir, opts);
-            const detailed = asRecord(raw);
-            if (detailed === null) return raw;
-            return { ...detailed, runs: enrichRuns(detailed["runs"], opts) };
-          },
-        }
-      : {}),
-    ...(boardLockStatusT !== undefined
-      ? {
-          boardLockStatus: (runDir: string, input: { projectDir: string; env: EnvMap }) =>
-            boardLockStatusT(runDir, storeOpts(input.env)),
-        }
-      : {}),
-    listRuns: (input) => {
-      const opts = storeOpts(input.env);
-      return enrichRuns(listRunsT(input.projectDir, opts), opts);
-    },
-    readBoard: (runId, input) =>
-      readBoardT(
-        resolveRunDirT(input.projectDir, runId, storeOpts(input.env)),
-        input.since ?? 0,
-        storeOpts(input.env),
-      ),
-    resolveRunDir: (input) => resolveRunDirT(input.projectDir, input.runId, storeOpts(input.env)),
-    ...(listMembersT !== undefined
-      ? { listMembers: (runDir: string, input: RunDirInput) => listMembersT(runDir, storeOpts(input.env)) }
-      : {}),
-    ...(loadMembersT !== undefined
-      ? { loadMembers: (runDir: string, input: RunDirInput) => loadMembersT(runDir, storeOpts(input.env)) }
-      : {}),
-    ...(getMemberT !== undefined
-      ? {
-          getMember: (runDir: string, name: string, input: RunDirInput) =>
-            getMemberT(runDir, name, storeOpts(input.env)),
-        }
-      : {}),
-    ...(updateMemberT !== undefined
-      ? {
-          updateMember: (
-            runDir: string,
-            name: string,
-            patch: { lastPostSeq?: number; state?: string },
-            input: RunDirInput,
-          ) => updateMemberT(runDir, name, patch, storeOpts(input.env)),
-        }
-      : {}),
-    ...(landMemberWorkspaceT !== undefined
-      ? {
-          landMemberWorkspace: (runDir: string, name: string, input: RunDirInput) =>
-            landMemberWorkspaceT(runDir, name, storeOpts(input.env)),
-        }
-      : {}),
-    ...(markWorkspaceLandedT !== undefined
-      ? {
-          markWorkspaceLanded: (runDir: string, name: string, input: RunDirInput) =>
-            markWorkspaceLandedT(runDir, name, storeOpts(input.env)),
-        }
-      : {}),
-    ...(markMemberKilledT !== undefined
-      ? {
-          markMemberKilled: (runDir: string, name: string, input: RunDirInput) =>
-            markMemberKilledT(runDir, name, storeOpts(input.env)),
-        }
-      : {}),
-    ...(loadRunT !== undefined
-      ? { loadRun: (runDir: string, input: RunDirInput) => loadRunT(runDir, storeOpts(input.env)) }
-      : {}),
-    ...(detectStallT !== undefined
-      ? {
-          // #344: pass now so aged-working (hung) members stall here too.
-          detectStall: (input: {
-            members: unknown[];
-            board: unknown[];
-            doneSeq: number | null;
-            channels?: readonly { name: string; archived?: boolean }[];
-          }) => detectStallT(input, { now: new Date().toISOString() }),
-        }
-      : {}),
-    ...(setWorkflowTierT !== undefined
-      ? {
-          setWorkflowTier: (runDir: string, tier: string, ref: TierModelRef | null, input: RunDirInput) =>
-            setWorkflowTierT(runDir, tier, ref, storeOpts(input.env)),
-        }
-      : {}),
-    ...(appendBoardMessageT !== undefined
-      ? {
-          appendBoardMessage: (
-            runDir: string,
-            message: { from: string; text: string; channel?: string },
-            input: RunDirInput,
-          ) => appendBoardMessageT(runDir, message, storeOpts(input.env)),
-        }
-      : {}),
-    ...(addMemberT !== undefined
-      ? {
-          addMember: (
-            runDir: string,
-            member: {
-              name: string;
-              role?: string;
-              parentMember?: string | null;
-              workspace?: { mode: string };
-              model?: TierModelRef;
-            },
-            input: RunDirInput,
-          ) => addMemberT(runDir, member as unknown as Record<string, unknown>, storeOpts(input.env)),
-        }
-      : {}),
-    ...(removeAddedMemberT !== undefined
-      ? {
-          removeAddedMember: (runDir: string, expected: unknown, input: RunDirInput) =>
-            removeAddedMemberT(runDir, expected, storeOpts(input.env)),
-        }
-      : {}),
-    ...(loadViewT !== undefined
-      ? { loadView: (runDir: string, input: RunDirInput) => loadViewT(runDir, storeOpts(input.env)) }
-      : {}),
-    ...(loadPlanT !== undefined
-      ? { loadPlan: (runDir: string, input: RunDirInput) => loadPlanT(runDir, storeOpts(input.env)) }
-      : {}),
+    ...buildDefaultCoreFront(fns),
+    ...buildDefaultCoreTail(fns),
   };
 }
 
@@ -1451,9 +1558,62 @@ function errorMessageOf(error: unknown): string {
   return escaped.length > 512 ? `${escaped.slice(0, 511)}…` : escaped;
 }
 
+function unknownExperimental(): ExperimentalConfig {
+  return { todo: "unknown", subagentDepth: "unknown" };
+}
+
+function absentConfigRead(): ConfigRead {
+  return { found: false, error: null, experimental: unknownExperimental(), present: {} };
+}
+
+function configErrorRead(message: string): ConfigRead {
+  return { found: true, error: message, experimental: unknownExperimental(), present: {} };
+}
+
+function configExceptionRead(error: unknown): ConfigRead {
+  return configErrorRead(errorMessageOf(error));
+}
+
+function classifyParsedConfig(parsed: unknown): ConfigRead {
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return configErrorRead("config root is not an object");
+  }
+  const present = parseExperimentalPresent(parsed);
+  return {
+    found: true,
+    error: null,
+    experimental: {
+      todo: Object.hasOwn(present, "todo") && present.todo !== undefined ? present.todo : "unknown",
+      subagentDepth:
+        Object.hasOwn(present, "subagentDepth") && present.subagentDepth !== undefined
+          ? present.subagentDepth
+          : "unknown",
+    },
+    present,
+  };
+}
+
+function readConfigContent(fd: number): ConfigRead {
+  try {
+    const fdStats = fstatSync(fd);
+    if (fdStats.isDirectory()) return configErrorRead("config path is a directory");
+    if (!fdStats.isFile()) return configErrorRead("config path is not a regular file");
+    // #386: never propagate the raw parser message — V8/Bun JSON errors
+    // quote the offending input token, which must not echo into doctor
+    // output (routinely pasted into issues/logs).
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(readFileSync(fd, "utf8"));
+    } catch {
+      return configErrorRead("invalid JSON");
+    }
+    return classifyParsedConfig(parsed);
+  } catch (error) {
+    return configExceptionRead(error);
+  }
+}
+
 function readConfigFile(path: string): ConfigRead {
-  const unknown: ExperimentalConfig = { todo: "unknown", subagentDepth: "unknown" };
-  const absent: ConfigRead = { found: false, error: null, experimental: unknown, present: {} };
   // Single open, fd-pinned read (CodeQL js/file-system-race): the directory
   // check runs on fstat of the opened fd and the content is read from that
   // same fd — never a stat-by-path followed by a read-by-path.
@@ -1464,59 +1624,14 @@ function readConfigFile(path: string): ConfigRead {
     fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0));
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || code === "ENOTDIR") return absent;
-    return { found: true, error: errorMessageOf(error), experimental: unknown, present: {} };
+    if (code === "ENOENT" || code === "ENOTDIR") return absentConfigRead();
+    return configExceptionRead(error);
   }
-  let result: ConfigRead;
-  try {
-    const fdStats = fstatSync(fd);
-    if (fdStats.isDirectory()) {
-      result = { found: true, error: "config path is a directory", experimental: unknown, present: {} };
-    } else if (!fdStats.isFile()) {
-      result = { found: true, error: "config path is not a regular file", experimental: unknown, present: {} };
-    } else {
-      // #386: never propagate the raw parser message — V8/Bun JSON errors
-      // quote the offending input token, which must not echo into doctor
-      // output (routinely pasted into issues/logs). Inner catch only: read
-      // errors from the fd still surface via the outer catch below.
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(readFileSync(fd, "utf8"));
-      } catch {
-        result = { found: true, error: "invalid JSON", experimental: unknown, present: {} };
-        try {
-          closeSync(fd);
-        } catch (closeError) {
-          if (result.error === null) {
-            result = { found: true, error: errorMessageOf(closeError), experimental: unknown, present: {} };
-          }
-        }
-        return result;
-      }
-      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-        result = { found: true, error: "config root is not an object", experimental: unknown, present: {} };
-      } else {
-        const present = parseExperimentalPresent(parsed);
-        result = {
-          found: true,
-          error: null,
-          experimental: {
-            todo: Object.hasOwn(present, "todo") && present.todo !== undefined ? present.todo : "unknown",
-            subagentDepth: Object.hasOwn(present, "subagentDepth") && present.subagentDepth !== undefined ? present.subagentDepth : "unknown",
-          },
-          present,
-        };
-      }
-    }
-  } catch (error) {
-    result = { found: true, error: errorMessageOf(error), experimental: unknown, present: {} };
-  }
+  let result = readConfigContent(fd);
   try {
     closeSync(fd);
   } catch (closeError) {
-    if (result.error === null) {
-      result = { found: true, error: errorMessageOf(closeError), experimental: unknown, present: {} };
-    }
+    if (result.error === null) result = configExceptionRead(closeError);
   }
   return result;
 }
@@ -1552,55 +1667,70 @@ function pluginSyntaxError(path: string, code: string): string | null {
   }
 }
 
-function checkPluginCandidate(path: string): PluginCheck {
-  // #851: single O_NOFOLLOW|O_NONBLOCK open, fstat on that fd, bounded read
-  // from the same fd (CodeQL js/file-system-race; #379 FIFO guard).
+// #851: single O_NOFOLLOW|O_NONBLOCK open, fstat on that fd, bounded read
+// from the same fd (CodeQL js/file-system-race; #379 FIFO guard).
+function openPluginCandidateFd(path: string): { fd: number } | { check: PluginCheck } {
   const noFollow = fsConstants.O_NOFOLLOW ?? 0;
-  let fd: number;
   try {
-    fd = openSync(path, fsConstants.O_RDONLY | noFollow | (fsConstants.O_NONBLOCK ?? 0));
+    return { fd: openSync(path, fsConstants.O_RDONLY | noFollow | (fsConstants.O_NONBLOCK ?? 0)) };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || code === "ENOTDIR") return { state: "missing", path };
-    if (code === "ELOOP") return { state: "invalid", path, reason: "is a symbolic link, not a regular file" };
-    return { state: "invalid", path, reason: errorMessageOf(error) };
+    if (code === "ENOENT" || code === "ENOTDIR") return { check: { state: "missing", path } };
+    if (code === "ELOOP") {
+      return { check: { state: "invalid", path, reason: "is a symbolic link, not a regular file" } };
+    }
+    return { check: { state: "invalid", path, reason: errorMessageOf(error) } };
   }
-  let result: PluginCheck;
+}
+
+// #1024: bounded read from the same fd. fstat size can change before the
+// read; read at most cap+1 bytes and fail closed as too large if the file
+// grew past the cap concurrently (never read to EOF).
+function readPluginCandidateContent(fd: number): { content: string } | { reason: string } {
+  const buffer = Buffer.allocUnsafe(PLUGIN_CANDIDATE_MAX_BYTES + 1);
+  let total = 0;
+  for (;;) {
+    const remaining = buffer.length - total;
+    if (remaining <= 0) break;
+    const bytesRead = readSync(fd, buffer, total, remaining, total);
+    if (bytesRead <= 0) break;
+    total += bytesRead;
+  }
+  if (total === 0) return { reason: "empty file" };
+  if (total > PLUGIN_CANDIDATE_MAX_BYTES) {
+    return { reason: `file too large (max ${PLUGIN_CANDIDATE_MAX_BYTES} bytes)` };
+  }
+  return { content: buffer.toString("utf8", 0, total) };
+}
+
+function checkPluginFd(path: string, fd: number): PluginCheck {
   try {
     const stat = fstatSync(fd);
-    if (stat.isDirectory()) result = { state: "invalid", path, reason: "is a directory, not a file" };
-    else if (!stat.isFile()) result = { state: "invalid", path, reason: "is not a regular file" };
-    else if (stat.size === 0) result = { state: "invalid", path, reason: "empty file" };
-    else if (stat.size > PLUGIN_CANDIDATE_MAX_BYTES) result = { state: "invalid", path, reason: `file too large (max ${PLUGIN_CANDIDATE_MAX_BYTES} bytes)` };
-    else {
-      // #1024: bounded read from the same fd. fstat size can change before
-      // the read; read at most cap+1 bytes and fail closed as too large if
-      // the file grew past the cap concurrently (never read to EOF).
-      const buffer = Buffer.allocUnsafe(PLUGIN_CANDIDATE_MAX_BYTES + 1);
-      let total = 0;
-      for (;;) {
-        const remaining = buffer.length - total;
-        if (remaining <= 0) break;
-        const bytesRead = readSync(fd, buffer, total, remaining, total);
-        if (bytesRead <= 0) break;
-        total += bytesRead;
-      }
-      if (total === 0) { result = { state: "invalid", path, reason: "empty file" }; } else if (total > PLUGIN_CANDIDATE_MAX_BYTES) {
-        result = { state: "invalid", path, reason: `file too large (max ${PLUGIN_CANDIDATE_MAX_BYTES} bytes)` };
-      } else {
-        const syntaxError = pluginSyntaxError(path, buffer.toString("utf8", 0, total));
-        result = syntaxError === null ? { state: "ok", path } : { state: "invalid", path, reason: syntaxError };
-      }
+    if (stat.isDirectory()) return { state: "invalid", path, reason: "is a directory, not a file" };
+    if (!stat.isFile()) return { state: "invalid", path, reason: "is not a regular file" };
+    if (stat.size === 0) return { state: "invalid", path, reason: "empty file" };
+    if (stat.size > PLUGIN_CANDIDATE_MAX_BYTES) {
+      return { state: "invalid", path, reason: `file too large (max ${PLUGIN_CANDIDATE_MAX_BYTES} bytes)` };
     }
+    const read = readPluginCandidateContent(fd);
+    if ("reason" in read) return { state: "invalid", path, reason: read.reason };
+    const syntaxError = pluginSyntaxError(path, read.content);
+    if (syntaxError === null) return { state: "ok", path };
+    return { state: "invalid", path, reason: syntaxError };
   } catch (error) {
-    result = { state: "invalid", path, reason: errorMessageOf(error) };
+    return { state: "invalid", path, reason: errorMessageOf(error) };
   }
-  const closeError = closeFdReporting(fd);
-  if (closeError !== undefined) {
-    const base = result.state === "invalid" ? `${result.reason}; close failed: ${closeError}` : `close failed: ${closeError}`;
-    return { state: "invalid", path, reason: base };
-  }
-  return result;
+}
+
+function checkPluginCandidate(path: string): PluginCheck {
+  const opened = openPluginCandidateFd(path);
+  if ("check" in opened) return opened.check;
+  const result = checkPluginFd(path, opened.fd);
+  const closeError = closeFdReporting(opened.fd);
+  if (closeError === undefined) return result;
+  const base =
+    result.state === "invalid" ? `${result.reason}; close failed: ${closeError}` : `close failed: ${closeError}`;
+  return { state: "invalid", path, reason: base };
 }
 
 /**
@@ -1628,6 +1758,67 @@ interface StoreProbe {
  * verdict), then check write+execute access on the root or its nearest
  * existing ancestor — without creating anything (doctor is read-only).
  */
+type StoreComponentCheck =
+  | { kind: "ok"; path: string }
+  | { kind: "missing"; message: string }
+  | { kind: "error"; message: string };
+
+function checkStoreComponent(component: string): StoreComponentCheck {
+  let stats;
+  try {
+    stats = lstatSync(component);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return { kind: "missing", message: errorMessageOf(error) };
+    }
+    return { kind: "error", message: errorMessageOf(error) };
+  }
+  if (stats.isSymbolicLink()) {
+    return { kind: "error", message: `refusing symlinked path component: ${component}` };
+  }
+  if (!stats.isDirectory()) {
+    return { kind: "error", message: `store path component is not a directory: ${component}` };
+  }
+  return { kind: "ok", path: component };
+}
+
+function probeExistingStoreComponents(
+  components: readonly string[],
+): { existing: string | undefined; error?: string } {
+  let existing: string | undefined;
+  for (const component of components) {
+    const checked = checkStoreComponent(component);
+    if (checked.kind === "missing") return { existing };
+    if (checked.kind === "error") return { existing: undefined, error: checked.message };
+    existing = checked.path;
+  }
+  return { existing };
+}
+
+function findExistingStoreAncestor(start: string): { path: string } | { error: string } {
+  // Base missing: climb to the nearest existing canonical ancestor (a
+  // normal missing directory under a writable ancestor stays allowed).
+  let candidate = start;
+  for (;;) {
+    const checked = checkStoreComponent(candidate);
+    if (checked.kind === "ok") return { path: checked.path };
+    if (checked.kind === "error") return { error: checked.message };
+    const parent = dirname(candidate);
+    if (parent === candidate) return { error: checked.message };
+    candidate = parent;
+  }
+}
+
+function probeStoreAccess(storePath: string, existing: string): StoreProbe {
+  try {
+    accessSync(existing, fsConstants.W_OK | fsConstants.X_OK);
+    return { storePath, storeWritable: true, storeError: null };
+  } catch (error) {
+    return { storePath, storeWritable: false, storeError: errorMessageOf(error) };
+  }
+}
+
 function probeStoreWritable(env: EnvMap): StoreProbe {
   let storePath: string;
   try {
@@ -1644,180 +1835,126 @@ function probeStoreWritable(env: EnvMap): StoreProbe {
   // under its canonical parent. Mirror core's fail-closed lstat walk (#540):
   // symlinks at base/opencode/teamwork are refused, never followed.
   const base = dirname(dirname(storePath));
-  const components = [base, join(base, "opencode"), storePath];
-  let existing: string | undefined;
-  for (const component of components) {
-    let stats;
-    try {
-      stats = lstatSync(component);
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === "ENOENT" || code === "ENOTDIR") break;
-      return { storePath, storeWritable: false, storeError: errorMessageOf(error) };
-    }
-    if (stats.isSymbolicLink()) {
-      return {
-        storePath,
-        storeWritable: false,
-        storeError: `refusing symlinked path component: ${component}`,
-      };
-    }
-    if (!stats.isDirectory()) {
-      return {
-        storePath,
-        storeWritable: false,
-        storeError: `store path component is not a directory: ${component}`,
-      };
-    }
-    existing = component;
-  }
+  const direct = probeExistingStoreComponents([base, join(base, "opencode"), storePath]);
+  if (direct.error !== undefined) return { storePath, storeWritable: false, storeError: direct.error };
+  let existing = direct.existing;
   if (existing === undefined) {
-    // Base missing: climb to the nearest existing canonical ancestor (a
-    // normal missing directory under a writable ancestor stays allowed).
-    let candidate = dirname(base);
-    for (;;) {
-      let stats;
-      try {
-        stats = lstatSync(candidate);
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code === "ENOENT" || code === "ENOTDIR") {
-          const parent = dirname(candidate);
-          if (parent === candidate) {
-            return { storePath, storeWritable: false, storeError: errorMessageOf(error) };
-          }
-          candidate = parent;
-          continue;
-        }
-        return { storePath, storeWritable: false, storeError: errorMessageOf(error) };
-      }
-      if (stats.isSymbolicLink()) {
-        return {
-          storePath,
-          storeWritable: false,
-          storeError: `refusing symlinked path component: ${candidate}`,
-        };
-      }
-      if (!stats.isDirectory()) {
-        return {
-          storePath,
-          storeWritable: false,
-          storeError: `store path component is not a directory: ${candidate}`,
-        };
-      }
-      existing = candidate;
-      break;
-    }
+    const ancestor = findExistingStoreAncestor(dirname(base));
+    if ("error" in ancestor) return { storePath, storeWritable: false, storeError: ancestor.error };
+    existing = ancestor.path;
   }
+  return probeStoreAccess(storePath, existing);
+}
+
+function resolveDoctorConfigPath(
+  io: CliIO,
+  env: EnvMap,
+): { configPath: string; configPathError: string | null } {
+  if (io.configPath !== undefined) return { configPath: io.configPath, configPathError: null };
   try {
-    accessSync(existing, fsConstants.W_OK | fsConstants.X_OK);
-    return { storePath, storeWritable: true, storeError: null };
+    return { configPath: opencodeConfigPath(env), configPathError: null };
   } catch (error) {
-    return { storePath, storeWritable: false, storeError: errorMessageOf(error) };
+    return { configPath: "(unresolved)", configPathError: errorMessageOf(error) };
   }
 }
 
-export function collectDoctorInfo(io: CliIO = {}): DoctorInfo {
-  const env = io.env ?? process.env;
-  let configPath: string;
-  let configPathError: string | null = null;
-  if (io.configPath !== undefined) {
-    configPath = io.configPath;
-  } else {
-    try {
-      configPath = opencodeConfigPath(env);
-    } catch (error) {
-      configPath = "(unresolved)";
-      configPathError = errorMessageOf(error);
-    }
-  }
-  const cwdResolved = io.projectDir !== undefined ? { cwd: io.projectDir, cwdError: undefined } : safeCwd();
-  const cwdError = io.cwdError ?? cwdResolved.cwdError ?? null;
-  const projectDir = cwdResolved.cwd;
+function readProjectConfig(projectConfigPath: string | undefined): ConfigRead {
+  return projectConfigPath !== undefined ? readConfigFile(projectConfigPath) : absentConfigRead();
+}
 
-  const unknownExperimental: ExperimentalConfig = { todo: "unknown", subagentDepth: "unknown" };
-  const globalConfig: ConfigRead =
-    configPathError !== null
-      ? { found: false, error: configPathError, experimental: unknownExperimental, present: {} }
-      : readConfigFile(configPath);
-  const projectConfigPath =
-    io.projectConfigPath ?? (projectDir !== undefined ? join(projectDir, "opencode.json") : undefined);
-  const projectConfig =
-    projectConfigPath !== undefined
-      ? readConfigFile(projectConfigPath)
-      : {
-          found: false,
-          error: null,
-          experimental: { todo: "unknown", subagentDepth: "unknown" } as ExperimentalConfig,
-          present: {} as ExperimentalPresent,
-        };
+function applyProjectExperimental(experimental: ExperimentalConfig, present: ExperimentalPresent): void {
+  if (Object.hasOwn(present, "todo") && present.todo !== undefined) experimental.todo = present.todo;
+  if (Object.hasOwn(present, "subagentDepth") && present.subagentDepth !== undefined) {
+    experimental.subagentDepth = present.subagentDepth;
+  }
+}
+
+function mergeExperimentalConfig(globalPresent: ExperimentalPresent, projectConfig: ConfigRead): ExperimentalConfig {
   // OpenCode merges project over global per-field: overlay only fields the
   // project config explicitly supplies (explicit `false` preserved), so a
   // partial or `{}` project config inherits the global values instead of
   // resetting them to "unknown". A corrupt/absent project config leaves the
   // global values in place (still WARNs via projectConfigError below).
   const experimental: ExperimentalConfig = {
-    todo: Object.hasOwn(globalConfig.present, "todo") && globalConfig.present.todo !== undefined ? globalConfig.present.todo : "unknown",
-    subagentDepth: Object.hasOwn(globalConfig.present, "subagentDepth") && globalConfig.present.subagentDepth !== undefined ? globalConfig.present.subagentDepth : "unknown",
+    todo:
+      Object.hasOwn(globalPresent, "todo") && globalPresent.todo !== undefined
+        ? globalPresent.todo
+        : "unknown",
+    subagentDepth:
+      Object.hasOwn(globalPresent, "subagentDepth") && globalPresent.subagentDepth !== undefined
+        ? globalPresent.subagentDepth
+        : "unknown",
   };
   if (projectConfig.found && projectConfig.error === null) {
-    if (Object.hasOwn(projectConfig.present, "todo") && projectConfig.present.todo !== undefined) experimental.todo = projectConfig.present.todo;
-    if (Object.hasOwn(projectConfig.present, "subagentDepth") && projectConfig.present.subagentDepth !== undefined) {
-      experimental.subagentDepth = projectConfig.present.subagentDepth;
-    }
+    applyProjectExperimental(experimental, projectConfig.present);
   }
+  return experimental;
+}
 
-  const probeFn = io.probeVersion ?? defaultVersionProbe;
+function runDoctorProbe(
+  name: string,
+  io: CliIO,
+  env: EnvMap,
+  probeFn: (command: string, args: readonly string[]) => VersionProbeResult | string,
+): VersionProbeResult {
   // #387: the default (real-spawn) path resolves bare names to absolute
   // paths against the doctor env first; an injected probeVersion is a
   // test seam (no spawn) and keeps receiving the bare command name.
-  const runProbe = (name: string): VersionProbeResult => {
-    const binary = io.probeVersion !== undefined ? name : resolveExecutableOnPath(name, env);
-    if (binary === null) return { status: "not_found" };
-    try {
-      return normalizeProbeResult(probeFn(binary, ["--version"]));
-    } catch (error) {
-      const message = errorMessageOf(error);
-      return message.includes("ENOENT")
-        ? { status: "not_found" }
-        : { status: "failed", exitCode: null, stderrFirstLine: firstLine(message) };
-    }
-  };
-  const opencodeProbe = runProbe("opencode");
-  const gitProbe = runProbe("git"); const nodeProbe = io.nodeVersion === undefined ? runProbe("node") : undefined;
-  let opencode: string;
-  if (opencodeProbe.status === "ok") opencode = opencodeProbe.version;
-  else if (opencodeProbe.status === "not_found") opencode = "not found";
-  else opencode = probeDisplayLine(opencodeProbe).slice("opencode: ".length);
-  let git: string;
-  if (gitProbe.status === "ok") git = gitProbe.version;
-  else if (gitProbe.status === "not_found") git = "not found";
-  else git = probeDisplayLine(gitProbe, "git").slice("git: ".length);
-  const store = probeStoreWritable(env);
+  const binary = io.probeVersion !== undefined ? name : resolveExecutableOnPath(name, env);
+  if (binary === null) return { status: "not_found" };
+  try {
+    return normalizeProbeResult(probeFn(binary, ["--version"]));
+  } catch (error) {
+    const message = errorMessageOf(error);
+    return message.includes("ENOENT")
+      ? { status: "not_found" }
+      : { status: "failed", exitCode: null, stderrFirstLine: firstLine(message) };
+  }
+}
 
+function probeDisplayValue(probe: VersionProbeResult, label: string): string {
+  if (probe.status === "ok") return probe.version;
+  if (probe.status === "not_found") return "not found";
+  return probeDisplayLine(probe, label).slice(`${label}: `.length);
+}
+
+function doctorPluginLocations(
+  io: CliIO,
+  projectDir: string | undefined,
+  configPath: string,
+  configPathError: string | null,
+): string[] {
   // Plugin locations (#142/#349/#299): the installed locations from README
   // setup — <project>/.opencode/plugins/teamwork.js AND the host-valid
   // directory form <...>/plugins/teamwork/index.js (GROUND_TRUTH §9
   // discovery), then the same pair under the global config plugins dir —
   // not the package's own source tree. An explicitly injected pluginPath
   // replaces the search list (test seam, legacy behavior).
-  const pluginLocations: string[] =
-    io.pluginPath !== undefined
-      ? [io.pluginPath]
-      : [
-          ...(projectDir !== undefined
-            ? [
-                join(projectDir, ".opencode", "plugins", "teamwork.js"),
-                join(projectDir, ".opencode", "plugins", "teamwork", "index.js"),
-              ]
-            : []),
-          ...(configPathError === null
-            ? [
-                join(dirname(configPath), "plugins", "teamwork.js"),
-                join(dirname(configPath), "plugins", "teamwork", "index.js"),
-              ]
-            : []),
-        ];
+  if (io.pluginPath !== undefined) return [io.pluginPath];
+  const locations: string[] = [];
+  if (projectDir !== undefined) {
+    locations.push(
+      join(projectDir, ".opencode", "plugins", "teamwork.js"),
+      join(projectDir, ".opencode", "plugins", "teamwork", "index.js"),
+    );
+  }
+  if (configPathError === null) {
+    locations.push(
+      join(dirname(configPath), "plugins", "teamwork.js"),
+      join(dirname(configPath), "plugins", "teamwork", "index.js"),
+    );
+  }
+  return locations;
+}
+
+interface PluginScan {
+  pluginPath: string | undefined;
+  pluginFound: boolean;
+  pluginInvalidReason: string | undefined;
+  pluginInvalidCandidates: InvalidPluginCandidate[];
+}
+
+function scanPluginLocations(pluginLocations: readonly string[]): PluginScan {
   // #541: scan ALL plugin candidates (never break at the first valid one)
   // so a syntax-broken project/global candidate is surfaced even when
   // another candidate is found; the first valid candidate stays `plugin:`.
@@ -1841,6 +1978,41 @@ export function collectDoctorInfo(io: CliIO = {}): DoctorInfo {
     pluginPath = firstInvalid.path;
     pluginInvalidReason = firstInvalid.reason;
   }
+  return { pluginPath, pluginFound, pluginInvalidReason, pluginInvalidCandidates };
+}
+
+function nodeDisplayValue(io: CliIO, nodeProbe: VersionProbeResult | undefined): string {
+  if (io.nodeVersion !== undefined) return io.nodeVersion;
+  if (nodeProbe === undefined) return process.version;
+  return probeDisplayLine(nodeProbe, "node").slice("node: ".length);
+}
+
+export function collectDoctorInfo(io: CliIO = {}): DoctorInfo {
+  const env = io.env ?? process.env;
+  const { configPath, configPathError } = resolveDoctorConfigPath(io, env);
+  const cwdResolved = io.projectDir !== undefined ? { cwd: io.projectDir, cwdError: undefined } : safeCwd();
+  const cwdError = io.cwdError ?? cwdResolved.cwdError ?? null;
+  const projectDir = cwdResolved.cwd;
+
+  const globalConfig: ConfigRead =
+    configPathError !== null
+      ? { found: false, error: configPathError, experimental: unknownExperimental(), present: {} }
+      : readConfigFile(configPath);
+  const projectConfigPath =
+    io.projectConfigPath ?? (projectDir !== undefined ? join(projectDir, "opencode.json") : undefined);
+  const projectConfig = readProjectConfig(projectConfigPath);
+  const experimental = mergeExperimentalConfig(globalConfig.present, projectConfig);
+
+  const probeFn = io.probeVersion ?? defaultVersionProbe;
+  const opencodeProbe = runDoctorProbe("opencode", io, env, probeFn);
+  const gitProbe = runDoctorProbe("git", io, env, probeFn);
+  const nodeProbe = io.nodeVersion === undefined ? runDoctorProbe("node", io, env, probeFn) : undefined;
+  const opencode = probeDisplayValue(opencodeProbe, "opencode");
+  const git = probeDisplayValue(gitProbe, "git");
+  const store = probeStoreWritable(env);
+
+  const pluginLocations = doctorPluginLocations(io, projectDir, configPath, configPathError);
+  const scan = scanPluginLocations(pluginLocations);
 
   return {
     opencode,
@@ -1851,7 +2023,9 @@ export function collectDoctorInfo(io: CliIO = {}): DoctorInfo {
     storeWritable: store.storeWritable,
     storeError: store.storeError,
     bun: io.bunVersion ?? bunVersion(),
-    node: io.nodeVersion ?? (nodeProbe === undefined ? process.version : probeDisplayLine(nodeProbe, "node").slice("node: ".length)), nodeProbe, nodeCompat: process.version,
+    node: nodeDisplayValue(io, nodeProbe),
+    nodeProbe,
+    nodeCompat: process.version,
     configPath,
     configFound: globalConfig.found,
     configError: globalConfig.error,
@@ -1864,9 +2038,11 @@ export function collectDoctorInfo(io: CliIO = {}): DoctorInfo {
       : {}),
     experimental,
     pluginLocations,
-    pluginInvalidCandidates,
-    ...(pluginPath !== undefined ? { pluginPath, pluginFound } : { pluginFound: false }),
-    ...(pluginInvalidReason !== undefined ? { pluginInvalidReason } : {}),
+    pluginInvalidCandidates: scan.pluginInvalidCandidates,
+    ...(scan.pluginPath !== undefined
+      ? { pluginPath: scan.pluginPath, pluginFound: scan.pluginFound }
+      : { pluginFound: false }),
+    ...(scan.pluginInvalidReason !== undefined ? { pluginInvalidReason: scan.pluginInvalidReason } : {}),
     cwdError,
   };
 }
@@ -1950,28 +2126,40 @@ export function normalizeBoardLockStatus(raw: unknown, runDir: string): BoardLoc
   };
 }
 
+function summaryListOf(raw: unknown): unknown[] {
+  if (Array.isArray(raw)) return raw;
+  const rec = asRecord(raw);
+  if (rec === null) return [];
+  const list = rec["runs"] ?? rec["entries"] ?? [];
+  return Array.isArray(list) ? list : [];
+}
+
+function summaryCreatedAt(rec: Record<string, unknown>): string {
+  return (
+    pickString(rec, ["createdAt", "created_at", "created", "startedAt"]) ??
+    (typeof rec["createdAt"] === "number" ? new Date(rec["createdAt"] as number).toISOString() : undefined) ??
+    "unknown"
+  );
+}
+
+function summaryMessageCount(rec: Record<string, unknown>): number | "unknown" {
+  const direct = rec["messageCount"] ?? rec["message_count"] ?? rec["count"];
+  if (typeof direct === "number") return direct;
+  if (Array.isArray(rec["messages"])) return (rec["messages"] as unknown[]).length;
+  if (typeof rec["messages"] === "number") return rec["messages"];
+  return "unknown";
+}
+
 export function normalizeRunSummaries(raw: unknown): RunSummary[] {
-  const list: unknown[] = Array.isArray(raw)
-    ? raw
-    : (asRecord(raw)?.["runs"] as unknown[] | undefined) ??
-      (asRecord(raw)?.["entries"] as unknown[] | undefined) ??
-      [];
-  if (!Array.isArray(list)) return [];
+  const list = summaryListOf(raw);
   const out: RunSummary[] = [];
   for (const entry of list) {
     const rec = asRecord(entry);
     if (rec === null) continue;
     const runId = pickString(rec, ["runId", "id", "run_id", "name"]);
     if (runId === undefined) continue;
-    const createdAt =
-      pickString(rec, ["createdAt", "created_at", "created", "startedAt"]) ??
-      (typeof rec["createdAt"] === "number" ? new Date(rec["createdAt"] as number).toISOString() : undefined) ??
-      "unknown";
-    let messageCount: number | "unknown" = "unknown";
-    const direct = rec["messageCount"] ?? rec["message_count"] ?? rec["count"];
-    if (typeof direct === "number") messageCount = direct;
-    else if (Array.isArray(rec["messages"])) messageCount = (rec["messages"] as unknown[]).length;
-    else if (typeof rec["messages"] === "number") messageCount = rec["messages"];
+    const createdAt = summaryCreatedAt(rec);
+    const messageCount = summaryMessageCount(rec);
     const runDir = pickString(rec, ["runDir", "path", "dir"]);
     const title = pickString(rec, ["title"]);
     out.push({
@@ -2043,15 +2231,111 @@ function doneBriefBinding(text: string): number | "malformed" | undefined {
  * briefs wake shards but are not tracked here). Board records carry no
  * liveness signal (monitor observation limit), so none is invented here.
  */
-export function incompleteMembers(messages: readonly BoardMessage[]): string[] {
-  const briefSeq = new Map<string, number>();
-  const knownMembers = collectExactMemberNames(messages);
+function collectMessageAuthors(messages: readonly BoardMessage[]): Set<string> {
   // #1310/#23: genuine poster identities, distinct from hint-only text tokens.
   const authorNames = new Set<string>();
   for (const message of messages) {
     const author = statusMemberName(message.from);
     if (author !== "") authorNames.add(author);
   }
+  return authorNames;
+}
+
+function recordTokenBrief(
+  message: BoardMessage,
+  token: string,
+  knownMembers: ReadonlySet<string>,
+  authorNames: ReadonlySet<string>,
+  briefSeq: Map<string, number>,
+): string | undefined {
+  if (token === "" || token === "all" || token === "coordinator" || !knownMembers.has(token)) return undefined;
+  const base = trimTrailingHyphens(token);
+  const recipient = authorNames.has(token) || !authorNames.has(base) ? token : base;
+  briefSeq.set(recipient, Math.max(briefSeq.get(recipient) ?? -1, message.seq));
+  return base;
+}
+
+function recordMentionBrief(
+  message: BoardMessage,
+  mention: string,
+  coveredBases: ReadonlySet<string>,
+  knownMembers: ReadonlySet<string>,
+  authorNames: ReadonlySet<string>,
+  briefSeq: Map<string, number>,
+): void {
+  const raw = statusMemberName(mention);
+  if (coveredBases.has(trimTrailingHyphens(raw))) return;
+  const name = resolveStatusMention(raw, message.text, knownMembers, authorNames);
+  if (name !== "" && name !== "all" && name !== "coordinator") {
+    briefSeq.set(name, Math.max(briefSeq.get(name) ?? -1, message.seq));
+  }
+}
+
+function recordCoordinatorBriefs(
+  message: BoardMessage,
+  knownMembers: ReadonlySet<string>,
+  authorNames: ReadonlySet<string>,
+  briefSeq: Map<string, number>,
+): void {
+  // CR: brief each distinct exact @token for its own recipient — core
+  // collapses `@alice @alice-` into one stored mention, so resolving
+  // per stored mention alone would lose the prefix member's brief.
+  // Yield rule (#23): a token-only candidate that never posted yields
+  // to an exact-name author of the trimmed base (`@alice-` briefs
+  // `alice` when only `alice` exists); poster tokens stay exact
+  // (#1310) and unposted tokens with no exact-name author are the
+  // identity themselves (#1185).
+  const coveredBases = new Set<string>();
+  for (const token of exactMentionTokensFromText(message.text)) {
+    const base = recordTokenBrief(message, token, knownMembers, authorNames, briefSeq);
+    if (base !== undefined) coveredBases.add(base);
+  }
+  for (const mention of message.mentions) {
+    recordMentionBrief(message, mention, coveredBases, knownMembers, authorNames, briefSeq);
+  }
+}
+
+function recordCompletion(
+  message: BoardMessage,
+  author: string,
+  unboundDoneSeq: Map<string, number>,
+  boundDone: Map<string, Set<number>>,
+): void {
+  if (!isDonePost(message.text)) return;
+  const binding = doneBriefBinding(message.text);
+  if (binding === undefined) {
+    unboundDoneSeq.set(author, Math.max(unboundDoneSeq.get(author) ?? -1, message.seq));
+    return;
+  }
+  if (typeof binding === "number" && message.seq > binding) {
+    // Bindings posted before their referenced brief never count
+    // (CodeRabbit #118); only record post-brief bindings.
+    const set = boundDone.get(author) ?? new Set<number>();
+    set.add(binding);
+    boundDone.set(author, set);
+  }
+  // Early bound posts (seq <= binding) and malformed bindings are not
+  // recorded: they satisfy no brief and never feed the legacy path.
+}
+
+function briefDoneSatisfied(
+  name: string,
+  seq: number,
+  boundDone: ReadonlyMap<string, Set<number>>,
+  unboundDoneSeq: ReadonlyMap<string, number>,
+): boolean {
+  if (boundDone.get(name)?.has(seq)) return true;
+  // Legacy unbounded completion: sequence order only, tracked
+  // separately from bound completions so stale bindings never mask a
+  // valid post-re-brief legacy completion (CodeRabbit #118). Bound
+  // completions naming other briefs do not satisfy this brief either.
+  return (unboundDoneSeq.get(name) ?? -1) >= seq;
+}
+
+export function incompleteMembers(messages: readonly BoardMessage[]): string[] {
+  const briefSeq = new Map<string, number>();
+  const knownMembers = collectExactMemberNames(messages);
+  const authorNames = collectMessageAuthors(messages);
   // Latest UNBOUND (legacy) completion per author. Bound completions are
   // tracked separately so stale bindings never mask a legacy completion.
   const unboundDoneSeq = new Map<string, number>();
@@ -2059,55 +2343,12 @@ export function incompleteMembers(messages: readonly BoardMessage[]): string[] {
   for (const message of messages) {
     const author = resolveStatusMember(statusMemberName(message.from), knownMembers);
     if (author === "coordinator") {
-      // CR: brief each distinct exact @token for its own recipient — core
-      // collapses `@alice @alice-` into one stored mention, so resolving
-      // per stored mention alone would lose the prefix member's brief.
-      // Yield rule (#23): a token-only candidate that never posted yields
-      // to an exact-name author of the trimmed base (`@alice-` briefs
-      // `alice` when only `alice` exists); poster tokens stay exact
-      // (#1310) and unposted tokens with no exact-name author are the
-      // identity themselves (#1185).
-      const coveredBases = new Set<string>();
-      for (const token of exactMentionTokensFromText(message.text)) {
-        if (token === "" || token === "all" || token === "coordinator" || !knownMembers.has(token)) continue;
-        const base = trimTrailingHyphens(token);
-        const recipient = authorNames.has(token) || !authorNames.has(base) ? token : base;
-        briefSeq.set(recipient, Math.max(briefSeq.get(recipient) ?? -1, message.seq));
-        coveredBases.add(base);
-      }
-      for (const mention of message.mentions) {
-        const raw = statusMemberName(mention);
-        if (coveredBases.has(trimTrailingHyphens(raw))) continue;
-        const name = resolveStatusMention(raw, message.text, knownMembers, authorNames);
-        if (name !== "" && name !== "all" && name !== "coordinator") {
-          briefSeq.set(name, Math.max(briefSeq.get(name) ?? -1, message.seq));
-        }
-      }
+      recordCoordinatorBriefs(message, knownMembers, authorNames, briefSeq);
     }
-    if (isDonePost(message.text)) {
-      const binding = doneBriefBinding(message.text);
-      if (binding === undefined) {
-        unboundDoneSeq.set(author, Math.max(unboundDoneSeq.get(author) ?? -1, message.seq));
-      } else if (typeof binding === "number" && message.seq > binding) {
-        // Bindings posted before their referenced brief never count
-        // (CodeRabbit #118); only record post-brief bindings.
-        const set = boundDone.get(author) ?? new Set<number>();
-        set.add(binding);
-        boundDone.set(author, set);
-      }
-      // Early bound posts (seq <= binding) and malformed bindings are not
-      // recorded: they satisfy no brief and never feed the legacy path.
-    }
+    recordCompletion(message, author, unboundDoneSeq, boundDone);
   }
   return [...briefSeq.entries()]
-    .filter(([name, seq]) => {
-      if (boundDone.get(name)?.has(seq)) return false;
-      // Legacy unbounded completion: sequence order only, tracked
-      // separately from bound completions so stale bindings never mask a
-      // valid post-re-brief legacy completion (CodeRabbit #118). Bound
-      // completions naming other briefs do not satisfy this brief either.
-      return (unboundDoneSeq.get(name) ?? -1) < seq;
-    })
+    .filter(([name, seq]) => !briefDoneSatisfied(name, seq, boundDone, unboundDoneSeq))
     .map(([name]) => name)
     .sort((a, b) => a.localeCompare(b));
 }
@@ -2613,6 +2854,26 @@ const TIERS_VALUE_FLAGS: ReadonlySet<string> = new Set(["--clear"]);
  * flags; `--project` immediately after one is left in `rest` for the
  * command parser's flag-like value refusal.
  */
+type ProjectValueParse =
+  | { ok: true; value: string; consumedNext: boolean }
+  | { ok: false; error: string };
+
+function parseProjectFlagValue(
+  arg: string,
+  next: string | undefined,
+): ProjectValueParse {
+  const error = "--project requires a non-empty directory value (a flag-like token is not a value)";
+  if (arg === "--project") {
+    if (next === undefined || next.trim().length === 0 || isSpacedFlagLikeValue(next)) {
+      return { ok: false, error };
+    }
+    return { ok: true, value: next, consumedNext: true };
+  }
+  const value = arg.slice("--project=".length);
+  if (value.trim().length === 0 || isInlineFlagLikeValue(value)) return { ok: false, error };
+  return { ok: true, value, consumedNext: false };
+}
+
 function takeProjectFlag(
   args: string[],
   valueFlags: ReadonlySet<string> = NO_VALUE_FLAGS,
@@ -2628,35 +2889,17 @@ function takeProjectFlag(
     }
     const previousToken = i > 0 ? args[i - 1] : undefined;
     const followsValueFlag = previousToken !== undefined && valueFlags.has(previousToken);
-    if (!followsValueFlag && (arg === "--project" || arg.startsWith("--project="))) {
-      if (seen) return { projectDir, rest, error: "--project given more than once" };
-      seen = true;
-      let value: string | undefined;
-      if (arg === "--project") {
-        const next = args[i + 1];
-        if (next === undefined || next.trim().length === 0 || isSpacedFlagLikeValue(next)) {
-          return {
-            projectDir,
-            rest,
-            error: "--project requires a non-empty directory value (a flag-like token is not a value)",
-          };
-        }
-        value = next;
-        i += 1;
-      } else {
-        value = arg.slice("--project=".length);
-        if (value.trim().length === 0 || isInlineFlagLikeValue(value)) {
-          return {
-            projectDir,
-            rest,
-            error: "--project requires a non-empty directory value (a flag-like token is not a value)",
-          };
-        }
-      }
-      projectDir = value;
-    } else {
+    const isProjectFlag = !followsValueFlag && (arg === "--project" || arg.startsWith("--project="));
+    if (!isProjectFlag) {
       rest.push(arg);
+      continue;
     }
+    if (seen) return { projectDir, rest, error: "--project given more than once" };
+    seen = true;
+    const parsed = parseProjectFlagValue(arg, args[i + 1]);
+    if (!parsed.ok) return { projectDir, rest, error: parsed.error };
+    projectDir = parsed.value;
+    if (parsed.consumedNext) i += 1;
   }
   return { projectDir, rest, error: undefined };
 }
@@ -2805,6 +3048,167 @@ function boardPresence(runDir: string): "present" | "missing" | "unreadable" {
   }
 }
 
+async function fetchRunListing(
+  core: CoreSeam,
+  projectDir: string,
+  env: EnvMap,
+): Promise<{ summaries: RunSummary[]; corrupt: CorruptRunSummary[] }> {
+  // Prefer the Tier 1A detailed listing (valid runs + corrupt entries);
+  // fall back to the legacy listRuns seam when the core predates it.
+  if (typeof core.listRunsDetailed === "function") {
+    const detailed = normalizeDetailedRuns(await core.listRunsDetailed({ projectDir, env }));
+    return { summaries: detailed.runs, corrupt: detailed.corrupt };
+  }
+  return { summaries: normalizeRunSummaries(await core.listRuns({ projectDir, env })), corrupt: [] };
+}
+
+interface RunBoardView {
+  unhealthy: boolean;
+  messageText: string;
+  incompleteText: string;
+  headText: string;
+}
+
+async function boardViewForRun(
+  core: CoreSeam,
+  s: RunSummary,
+  projectDir: string,
+  env: EnvMap,
+  io: ResolvedIO,
+): Promise<RunBoardView> {
+  // Per-run isolation: one bad run (missing/unreadable board, broken lock
+  // check, symlink debris) must not abort status for the remaining runs.
+  let incompleteText = "unknown";
+  let headText = "-";
+  let messageText: string = String(s.messageCount);
+  if (s.runDir !== undefined && boardPresence(s.runDir) === "missing") {
+    // createRun initializes board.jsonl before run.json, so a missing board
+    // is store damage, never an empty board (#160): unknown, not 0.
+    messageText = "missing";
+    io.stderr(`WARN: board.jsonl missing for ${s.runId} (${join(s.runDir, "board.jsonl")} not found)`);
+    return { unhealthy: true, messageText, incompleteText, headText };
+  }
+  try {
+    const board = normalizeBoardMessages(await core.readBoard(s.runId, { projectDir, env }));
+    const incomplete = incompleteMembers(board);
+    incompleteText = incomplete.length === 0 ? "none" : incomplete.join(",");
+    headText = String(board.at(-1)?.seq ?? 0);
+    if (s.messageCount === "unknown") messageText = String(board.length);
+    return { unhealthy: false, messageText, incompleteText, headText };
+  } catch (error) {
+    io.stderr(`ERROR: cannot read board for ${s.runId}: ${errorMessageOf(error)}`);
+    return { unhealthy: true, messageText: "unknown", incompleteText, headText };
+  }
+}
+
+function runStatusLine(s: RunSummary, view: RunBoardView): string {
+  const openBoard = s.runDir !== undefined ? join(s.runDir, "board.jsonl") : "-";
+  return `${s.runId} createdAt=${s.createdAt} messages=${view.messageText} incomplete=${view.incompleteText} title=${s.title ?? "-"} head=${view.headText} open_board=${openBoard}`;
+}
+
+// Tier 3E-B (#214/#191): member sublines under each run line, in file
+// order, only when members exist. A seam without listMembers (legacy
+// injected fakes) prints none (compat); a corrupt members.json WARNs
+// and counts toward unhealthy exit 1 like a corrupt board.
+async function printStatusMembers(
+  core: CoreSeam,
+  s: RunSummary,
+  projectDir: string,
+  env: EnvMap,
+  io: ResolvedIO,
+): Promise<boolean> {
+  if (s.runDir === undefined || typeof core.listMembers !== "function") return false;
+  try {
+    const members = normalizeMemberRecords(await core.listMembers(s.runDir, { projectDir, env }));
+    for (const member of members) io.stdout(memberStatusLine(member));
+    return false;
+  } catch (error) {
+    io.stderr(`WARN: members.json corrupt or unreadable for ${s.runId}: ${errorMessageOf(error)}`);
+    return true;
+  }
+}
+
+// #448: stored artifacts validate when present (absent = legitimate
+// pre-write state). A corrupt view/plan WARNs and counts unhealthy
+// like a corrupt board/members — never a silent healthy status.
+async function checkStoredArtifact(
+  s: RunSummary,
+  projectDir: string,
+  env: EnvMap,
+  io: ResolvedIO,
+  load: ((runDir: string, input: RunDirInput) => unknown) | undefined,
+  label: string,
+): Promise<boolean> {
+  if (s.runDir === undefined || load === undefined) return false;
+  try {
+    await load(s.runDir, { projectDir, env });
+    return false;
+  } catch (error) {
+    io.stderr(`WARN: ${label} corrupt or unreadable for ${s.runId}: ${errorMessageOf(error)}`);
+    return true;
+  }
+}
+
+function reportBoardLockWarning(
+  io: ResolvedIO,
+  runId: string,
+  lock: BoardLockStatus,
+  state: "stale" | "unknown",
+): void {
+  const hint =
+    state === "stale"
+      ? "recovery: confirm no live writer holds this run, then remove the stale lock file (status/doctor never delete it)"
+      : "recovery: confirm no live writer holds this run, then remove the malformed/empty lock file (status/doctor never delete it)";
+  io.stdout(
+    escapeControlChars(
+      `${runId} board lock ${state}: ${lock.lockPath} ownerPid=${lock.ownerPid ?? "unknown"} — ${hint}`,
+    ),
+  );
+  io.stderr(`WARN: ${state} board lock for ${runId} at ${lock.lockPath} — ${hint}`);
+}
+
+async function checkRunBoardLock(
+  core: CoreSeam,
+  s: RunSummary,
+  projectDir: string,
+  env: EnvMap,
+  io: ResolvedIO,
+): Promise<boolean> {
+  if (s.runDir === undefined || typeof core.boardLockStatus !== "function") return false;
+  try {
+    const lock = normalizeBoardLockStatus(
+      await core.boardLockStatus(s.runDir, { projectDir, env }),
+      s.runDir,
+    );
+    if (lock.state === "stale" || lock.state === "unknown") {
+      reportBoardLockWarning(io, s.runId, lock, lock.state);
+      return true;
+    }
+    return false;
+  } catch (error) {
+    // #439: an unverified lock check is unhealthy, exactly like the
+    // stale/unknown branches above — never report healthy on a WARN.
+    io.stderr(`WARN: cannot check board lock for ${s.runId}: ${errorMessageOf(error)}`);
+    return true;
+  }
+}
+
+async function reportRunStatus(
+  core: CoreSeam,
+  s: RunSummary,
+  projectDir: string,
+  env: EnvMap,
+  io: ResolvedIO,
+): Promise<boolean> {
+  const view = await boardViewForRun(core, s, projectDir, env, io);
+  io.stdout(escapeControlChars(runStatusLine(s, view)));
+  const membersBad = await printStatusMembers(core, s, projectDir, env, io);
+  const viewBad = await checkStoredArtifact(s, projectDir, env, io, core.loadView, "view.json");
+  const planBad = await checkStoredArtifact(s, projectDir, env, io, core.loadPlan, "plan.json");
+  const lockBad = await checkRunBoardLock(core, s, projectDir, env, io);
+  return view.unhealthy || membersBad || viewBad || planBad || lockBad;
+}
+
 async function runStatus(args: string[], io: ResolvedIO): Promise<number> {
   const { projectDir: flagProject, rest, error: flagError } = takeProjectFlag(args);
   if (flagError !== undefined) return flagErrorExit(io, flagError);
@@ -2814,17 +3218,7 @@ async function runStatus(args: string[], io: ResolvedIO): Promise<number> {
   const projectDir = effectiveProjectDir(io, flagProject);
   if (projectDir === undefined) return 1;
   const core = await loadCore(io.raw);
-  // Prefer the Tier 1A detailed listing (valid runs + corrupt entries);
-  // fall back to the legacy listRuns seam when the core predates it.
-  let summaries: RunSummary[];
-  let corrupt: CorruptRunSummary[] = [];
-  if (typeof core.listRunsDetailed === "function") {
-    const detailed = normalizeDetailedRuns(await core.listRunsDetailed({ projectDir, env: io.env }));
-    summaries = detailed.runs;
-    corrupt = detailed.corrupt;
-  } else {
-    summaries = normalizeRunSummaries(await core.listRuns({ projectDir, env: io.env }));
-  }
+  const { summaries, corrupt } = await fetchRunListing(core, projectDir, io.env);
   if (summaries.length === 0 && corrupt.length === 0) {
     io.stdout("no runs");
     return 0;
@@ -2836,109 +3230,11 @@ async function runStatus(args: string[], io: ResolvedIO): Promise<number> {
   for (const c of corrupt) {
     unhealthy = true;
     io.stdout(
-      escapeControlChars(
-        `${c.runId} corrupt code=${c.code} error=${c.error} runDir=${c.runDir}`,
-      ),
+      escapeControlChars(`${c.runId} corrupt code=${c.code} error=${c.error} runDir=${c.runDir}`),
     );
   }
   for (const s of summaries) {
-    // Per-run isolation: one bad run (missing/unreadable board, broken lock
-    // check, symlink debris) must not abort status for the remaining runs.
-    let incompleteText = "unknown";
-    let headText = "-";
-    let messageText: string = String(s.messageCount);
-    if (s.runDir !== undefined && boardPresence(s.runDir) === "missing") {
-      // createRun initializes board.jsonl before run.json, so a missing board
-      // is store damage, never an empty board (#160): unknown, not 0.
-      unhealthy = true;
-      messageText = "missing";
-      io.stderr(`WARN: board.jsonl missing for ${s.runId} (${join(s.runDir, "board.jsonl")} not found)`);
-    } else {
-      try {
-        const board = normalizeBoardMessages(
-          await core.readBoard(s.runId, { projectDir, env: io.env }),
-        );
-        const incomplete = incompleteMembers(board);
-        incompleteText = incomplete.length === 0 ? "none" : incomplete.join(",");
-        headText = String(board.length > 0 ? (board.at(-1)?.seq ?? 0) : 0);
-        if (s.messageCount === "unknown") messageText = String(board.length);
-      } catch (error) {
-        unhealthy = true;
-        messageText = "unknown";
-        io.stderr(`ERROR: cannot read board for ${s.runId}: ${errorMessageOf(error)}`);
-      }
-    }
-    io.stdout(
-      escapeControlChars(
-        `${s.runId} createdAt=${s.createdAt} messages=${messageText} incomplete=${incompleteText} title=${s.title ?? "-"} head=${headText} open_board=${s.runDir !== undefined ? join(s.runDir, "board.jsonl") : "-"}`,
-      ),
-    );
-    // Tier 3E-B (#214/#191): member sublines under each run line, in file
-    // order, only when members exist. A seam without listMembers (legacy
-    // injected fakes) prints none (compat); a corrupt members.json WARNs
-    // and counts toward unhealthy exit 1 like a corrupt board.
-    if (s.runDir !== undefined && typeof core.listMembers === "function") {
-      try {
-        const members = normalizeMemberRecords(
-          await core.listMembers(s.runDir, { projectDir, env: io.env }),
-        );
-        for (const member of members) io.stdout(memberStatusLine(member));
-      } catch (error) {
-        unhealthy = true;
-        io.stderr(`WARN: members.json corrupt or unreadable for ${s.runId}: ${errorMessageOf(error)}`);
-      }
-    }
-    // #448: stored artifacts validate when present (absent = legitimate
-    // pre-write state). A corrupt view/plan WARNs and counts unhealthy
-    // like a corrupt board/members — never a silent healthy status.
-    const checkStoredArtifact = async (
-      load: ((runDir: string, input: RunDirInput) => unknown) | undefined,
-      label: string,
-    ): Promise<void> => {
-      if (s.runDir === undefined || load === undefined) return;
-      try {
-        await load(s.runDir, { projectDir, env: io.env });
-      } catch (error) {
-        unhealthy = true;
-        io.stderr(`WARN: ${label} corrupt or unreadable for ${s.runId}: ${errorMessageOf(error)}`);
-      }
-    };
-    await checkStoredArtifact(core.loadView, "view.json");
-    await checkStoredArtifact(core.loadPlan, "plan.json");
-    if (s.runDir !== undefined && typeof core.boardLockStatus === "function") {
-      try {
-        const lock = normalizeBoardLockStatus(
-          await core.boardLockStatus(s.runDir, { projectDir, env: io.env }),
-          s.runDir,
-        );
-        if (lock.state === "stale") {
-          unhealthy = true;
-          const hint =
-            "recovery: confirm no live writer holds this run, then remove the stale lock file (status/doctor never delete it)";
-          io.stdout(
-            escapeControlChars(
-              `${s.runId} board lock stale: ${lock.lockPath} ownerPid=${lock.ownerPid ?? "unknown"} — ${hint}`,
-            ),
-          );
-          io.stderr(`WARN: stale board lock for ${s.runId} at ${lock.lockPath} — ${hint}`);
-        } else if (lock.state === "unknown") {
-          unhealthy = true;
-          const hint =
-            "recovery: confirm no live writer holds this run, then remove the malformed/empty lock file (status/doctor never delete it)";
-          io.stdout(
-            escapeControlChars(
-              `${s.runId} board lock unknown: ${lock.lockPath} ownerPid=${lock.ownerPid ?? "unknown"} — ${hint}`,
-            ),
-          );
-          io.stderr(`WARN: unknown board lock for ${s.runId} at ${lock.lockPath} — ${hint}`);
-        }
-      } catch (error) {
-        // #439: an unverified lock check is unhealthy, exactly like the
-        // stale/unknown branches above — never report healthy on a WARN.
-        unhealthy = true;
-        io.stderr(`WARN: cannot check board lock for ${s.runId}: ${errorMessageOf(error)}`);
-      }
-    }
+    if (await reportRunStatus(core, s, projectDir, io.env, io)) unhealthy = true;
   }
   return unhealthy ? 1 : 0;
 }
@@ -3091,6 +3387,24 @@ type BoardArgsParse =
   | { ok: true; parsed: ParsedBoardArgs }
   | { ok: false; message: string | undefined };
 
+type BoardFlagOk = Extract<BoardFlagStep, { status: "ok" }>;
+
+function applyBoardFlagStep(values: BoardFlagValues, step: BoardFlagOk): string | undefined {
+  if (step.since !== undefined) {
+    if (values.since !== undefined) return "--since given more than once";
+    values.since = step.since;
+  }
+  if (step.member !== undefined) {
+    if (values.member !== undefined) return "--member given more than once";
+    values.member = step.member;
+  }
+  if (step.channel !== undefined) {
+    if (values.channel !== undefined) return "--channel given more than once";
+    values.channel = step.channel;
+  }
+  return undefined;
+}
+
 function parseBoardArgs(args: string[]): BoardArgsParse {
   const runId = args[0];
   if (!isRunIdToken(runId)) return { ok: false, message: undefined };
@@ -3102,21 +3416,106 @@ function parseBoardArgs(args: string[]): BoardArgsParse {
     if (handled.has(index)) continue;
     const step = parseBoardFlagStep(rest[index] as string, rest, index);
     if (step.status === "error") return { ok: false, message: step.message };
-    if (step.since !== undefined) {
-      if (values.since !== undefined) return { ok: false, message: "--since given more than once" };
-      values.since = step.since;
-    }
-    if (step.member !== undefined) {
-      if (values.member !== undefined) return { ok: false, message: "--member given more than once" };
-      values.member = step.member;
-    }
-    if (step.channel !== undefined) {
-      if (values.channel !== undefined) return { ok: false, message: "--channel given more than once" };
-      values.channel = step.channel;
-    }
+    const duplicateError = applyBoardFlagStep(values, step);
+    if (duplicateError !== undefined) return { ok: false, message: duplicateError };
     for (const consumed of step.consumed) handled.add(consumed);
   }
   return { ok: true, parsed: { runId, projectDir, since: values.since, member: values.member, channel: values.channel } };
+}
+
+interface WakeOptions {
+  mentionsOnly: boolean;
+  subscribedChannels: string[];
+  allChannels: boolean;
+  channels?: Array<{ name: string; archived: boolean }>;
+}
+
+function subscribedChannelsOf(found: Record<string, unknown>): string[] {
+  const channelsRaw = found["channels"];
+  const subscribedChannels = ["main"];
+  if (!Array.isArray(channelsRaw)) return subscribedChannels;
+  for (const channel of channelsRaw) {
+    if (typeof channel === "string" && channel !== "main" && !subscribedChannels.includes(channel)) {
+      subscribedChannels.push(channel);
+    }
+  }
+  return subscribedChannels;
+}
+
+function wakeOptionsFromRecord(
+  found: Record<string, unknown>,
+  registryChannels: Array<{ name: string; archived: boolean }> | undefined,
+  key: string,
+): WakeOptions {
+  const memberName = pickString(found, ["name"]) ?? key;
+  const memberRole = pickString(found, ["role"]) ?? "worker";
+  return {
+    mentionsOnly: typeof found["mentionsOnly"] === "boolean" ? found["mentionsOnly"] : true,
+    subscribedChannels: subscribedChannelsOf(found),
+    allChannels: isAllChannelMember({ name: memberName, role: memberRole }),
+    ...(registryChannels !== undefined ? { channels: registryChannels } : {}),
+  };
+}
+
+// Registry parity: when the seam can resolve the run and list members,
+// derive the member's wake options (mentionsOnly + subscriptions) from
+// its record, exactly as the plugin's board_wait does; seams without
+// resolveRunDir/listMembers (test fakes) or unregistered members keep
+// the legacy defaults (mentionsOnly=true, ["main"]).
+// #391: when BOTH seam ops exist, a derivation failure (corrupt
+// members.json) fails CLOSED — it propagates to main's ERROR/exit 1
+// exactly like `status`, never silently degrading to legacy wake
+// defaults (the plugin's board_wait / core messagesFor fail closed on
+// the same corrupt registry, so the CLI wake view must not diverge).
+async function deriveWakeOptions(
+  core: CoreSeam,
+  runId: string,
+  member: string,
+  projectDir: string,
+  env: EnvMap,
+): Promise<WakeOptions | undefined> {
+  if (typeof core.resolveRunDir !== "function") return undefined;
+  if (typeof core.loadMembers !== "function" && typeof core.listMembers !== "function") return undefined;
+  const runDir = await seamResolveRunDir(core, runId, projectDir, env);
+  const snapshot = await loadMemberSnapshot(core, runDir, projectDir, env);
+  const key = member.trim().replace(/^@+/, "").toLowerCase();
+  const found = snapshot.records.find(
+    (rec) => pickString(rec, ["name"])?.trim().replace(/^@+/, "").toLowerCase() === key,
+  );
+  if (found === undefined) return undefined;
+  return wakeOptionsFromRecord(found, snapshot.channels, key);
+}
+
+async function filterBoardMessages(
+  core: CoreSeam,
+  messages: BoardMessage[],
+  runId: string,
+  since: number | undefined,
+  member: string | undefined,
+  projectDir: string,
+  env: EnvMap,
+): Promise<BoardMessage[]> {
+  // CLI-side filtering too: correct even if the injected core ignores
+  // since/member. `--member` filters via core `messagesFor` over the
+  // normalized readBoard results (#247) — the wake rule is core's alone;
+  // wakesCliMember (delegating to wakesMember) remains for test compat.
+  if (member !== undefined) {
+    const wakeOptions = await deriveWakeOptions(core, runId, member, projectDir, env);
+    if (wakeOptions !== undefined) return messagesFor(member, messages, since ?? 0, undefined, wakeOptions);
+    return messagesFor(member, messages, since ?? 0);
+  }
+  if (since !== undefined) return messages.filter((m) => m.seq > since);
+  return messages;
+}
+
+function filterBoardChannel(messages: BoardMessage[], channel: string | undefined): BoardMessage[] {
+  // #318/#754: CLI-side home-channel filter (composes after since/member);
+  // "*" reads every channel. Normalized messages carry `channel`; compare
+  // with core's normalizeChannelForCompare (trim, strip @#/<@#> prefix,
+  // lowercase) so legacy/tolerated stored channels match core reads.
+  if (channel === undefined || channel === "*") return messages;
+  const wanted = normalizeChannelForCompare(channel);
+  return messages.filter((m) => normalizeChannelForCompare(m.channel ?? "main") === wanted);
 }
 
 async function runBoard(args: string[], io: ResolvedIO): Promise<number> {
@@ -3134,77 +3533,9 @@ async function runBoard(args: string[], io: ResolvedIO): Promise<number> {
     ...(since !== undefined ? { since } : {}),
     ...(member !== undefined ? { member } : {}),
   });
-  // CLI-side filtering too: correct even if the injected core ignores
-  // since/member. `--member` filters via core `messagesFor` over the
-  // normalized readBoard results (#247) — the wake rule is core's alone;
-  // wakesCliMember (delegating to wakesMember) remains for test compat.
-  // Registry parity: when the seam can resolve the run and list members,
-  // derive the member's wake options (mentionsOnly + subscriptions) from
-  // its record, exactly as the plugin's board_wait does; seams without
-  // resolveRunDir/listMembers (test fakes) or unregistered members keep
-  // the legacy defaults (mentionsOnly=true, ["main"]).
-  // #391: when BOTH seam ops exist, a derivation failure (corrupt
-  // members.json) fails CLOSED — it propagates to main's ERROR/exit 1
-  // exactly like `status`, never silently degrading to legacy wake
-  // defaults (the plugin's board_wait / core messagesFor fail closed on
-  // the same corrupt registry, so the CLI wake view must not diverge).
   let messages = normalizeBoardMessages(rawMessages);
-  if (member !== undefined) {
-    let wakeOptions:
-      | {
-          mentionsOnly: boolean;
-          subscribedChannels: string[];
-          allChannels: boolean;
-          channels?: Array<{ name: string; archived: boolean }>;
-        }
-      | undefined;
-    if (
-      typeof core.resolveRunDir === "function" &&
-      (typeof core.loadMembers === "function" || typeof core.listMembers === "function")
-    ) {
-      const runDir = await seamResolveRunDir(core, runId, projectDir, io.env);
-      const snapshot = await loadMemberSnapshot(core, runDir, projectDir, io.env);
-      const records = snapshot.records;
-      const key = member.trim().replace(/^@+/, "").toLowerCase();
-      const found = records.find((rec) => pickString(rec, ["name"])?.trim().replace(/^@+/, "").toLowerCase() === key);
-      if (found !== undefined) {
-        const channelsRaw = found["channels"];
-        const subscribedChannels = ["main"];
-        if (Array.isArray(channelsRaw)) {
-          for (const channel of channelsRaw) {
-            if (typeof channel === "string" && channel !== "main" && !subscribedChannels.includes(channel)) {
-              subscribedChannels.push(channel);
-            }
-          }
-        }
-        const registryChannels = snapshot.channels;
-        const memberName = pickString(found, ["name"]) ?? key;
-        const memberRole = pickString(found, ["role"]) ?? "worker";
-        wakeOptions = {
-          mentionsOnly: typeof found["mentionsOnly"] === "boolean" ? found["mentionsOnly"] : true,
-          subscribedChannels,
-          allChannels: isAllChannelMember({ name: memberName, role: memberRole }),
-          ...(registryChannels !== undefined ? { channels: registryChannels } : {}),
-        };
-      }
-    }
-    messages =
-      wakeOptions !== undefined
-        ? messagesFor(member, messages, since ?? 0, undefined, wakeOptions)
-        : messagesFor(member, messages, since ?? 0);
-  } else if (since !== undefined) {
-    messages = messages.filter((m) => m.seq > since);
-  }
-  // #318/#754: CLI-side home-channel filter (composes after since/member);
-  // "*" reads every channel. Normalized messages carry `channel`; compare
-  // with core's normalizeChannelForCompare (trim, strip @#/<@#> prefix,
-  // lowercase) so legacy/tolerated stored channels match core reads.
-  if (channel !== undefined && channel !== "*") {
-    const wanted = normalizeChannelForCompare(channel);
-    messages = messages.filter(
-      (m) => normalizeChannelForCompare(m.channel ?? "main") === wanted,
-    );
-  }
+  messages = await filterBoardMessages(core, messages, runId, since, member, projectDir, io.env);
+  messages = filterBoardChannel(messages, channel);
   for (const m of messages) io.stdout(escapeControlChars(`#${m.seq} ${m.from}: ${m.text}`));
   return 0;
 }
@@ -3385,6 +3716,53 @@ async function runPost(args: string[], io: ResolvedIO): Promise<number> {
   return 0;
 }
 
+type WakeTextParse = { ok: true; text: string | undefined } | { ok: false; error: string };
+
+function parseWakeTextValue(
+  token: string,
+  next: string | undefined,
+  current: string | undefined,
+): { ok: true; value: string } | { ok: false; error: string } {
+  if (current !== undefined) return { ok: false, error: "--text given more than once" };
+  const value = token === "--text" ? next : token.slice("--text=".length);
+  if (
+    value === undefined ||
+    value.trim() === "" ||
+    (token !== "--text" ? isInlineFlagLikeValue(value) : isSpacedFlagLikeValue(value))
+  ) {
+    return { ok: false, error: "--text requires a value (a flag-like token is not a value)" };
+  }
+  return { ok: true, value };
+}
+
+function parseWakeText(rest: string[]): WakeTextParse {
+  let text: string | undefined;
+  for (let i = 0; i < rest.length; i += 1) {
+    const token = rest[i] as string;
+    if (!isFlagPresent(token, "--text")) {
+      if (token.startsWith("-")) return { ok: false, error: `unknown wake flag: ${boundedEcho(token)}` };
+      return { ok: false, error: `unexpected wake argument: ${boundedEcho(token)}` };
+    }
+    const parsed = parseWakeTextValue(token, rest[i + 1], text);
+    if (!parsed.ok) return parsed;
+    text = parsed.value;
+    if (token === "--text") i += 1;
+  }
+  return { ok: true, text };
+}
+
+function wakeDoorbellText(canonical: string, text: string | undefined): string {
+  if (text === undefined) return `@${canonical} wake`;
+  if (
+    text === `@${canonical}` ||
+    text.startsWith(`@${canonical} `) ||
+    text.startsWith(`@${canonical}\t`)
+  ) {
+    return text;
+  }
+  return `@${canonical} ${text}`;
+}
+
 async function runWake(args: string[], io: ResolvedIO): Promise<number> {
   const runId = args[0];
   const member = args[1];
@@ -3400,23 +3778,9 @@ async function runWake(args: string[], io: ResolvedIO): Promise<number> {
   if (memberError !== undefined) return flagErrorExit(io, memberError);
   const { projectDir: flagProject, rest, error: projectError } = takeProjectFlag(args.slice(2), WAKE_VALUE_FLAGS);
   if (projectError !== undefined) return flagErrorExit(io, projectError);
-  let text: string | undefined;
-  for (let i = 0; i < rest.length; i += 1) {
-    const token = rest[i] as string;
-    if (token === "--text" || token.startsWith("--text=")) {
-      if (text !== undefined) return flagErrorExit(io, "--text given more than once");
-      const value = token === "--text" ? rest[i + 1] : token.slice("--text=".length);
-      if (value === undefined || value.trim() === "" || (token !== "--text" ? isInlineFlagLikeValue(value) : isSpacedFlagLikeValue(value))) {
-        return flagErrorExit(io, "--text requires a value (a flag-like token is not a value)");
-      }
-      text = value;
-      if (token === "--text") i += 1;
-    } else if (token.startsWith("-")) {
-      return flagErrorExit(io, `unknown wake flag: ${boundedEcho(token)}`);
-    } else {
-      return flagErrorExit(io, `unexpected wake argument: ${boundedEcho(token)}`);
-    }
-  }
+  const parsedText = parseWakeText(rest);
+  if (!parsedText.ok) return flagErrorExit(io, parsedText.error);
+  const text = parsedText.text;
   const projectDir = effectiveProjectDir(io, flagProject);
   if (projectDir === undefined) return 1;
   const core = await loadCore(io.raw);
@@ -3437,18 +3801,7 @@ async function runWake(args: string[], io: ResolvedIO): Promise<number> {
   if (memberRecord?.["state"] === "killed") {
     throw new Error(`cannot wake killed member: ${canonical}`);
   }
-  let doorbell: string;
-  if (text === undefined) {
-    doorbell = `@${canonical} wake`;
-  } else if (
-    text === `@${canonical}` ||
-    text.startsWith(`@${canonical} `) ||
-    text.startsWith(`@${canonical}\t`)
-  ) {
-    doorbell = text;
-  } else {
-    doorbell = `@${canonical} ${text}`;
-  }
+  const doorbell = wakeDoorbellText(canonical, text);
   await appendAndPrint(core, runDir, "coordinator", doorbell, projectDir, io.env, io);
   return 0;
 }
@@ -3531,6 +3884,161 @@ function assertBoardAppendable(runDir: string): void {
   }
 }
 
+type AddFlagValue = { ok: true; value: string; consumedNext: boolean } | { ok: false; error: string };
+type AddFlagStep = { ok: true; consumedNext: boolean } | { ok: false; error: string };
+
+interface AddFlagState {
+  brief?: string;
+  role?: string;
+  workspaceMode?: string;
+  model?: TierModelRef;
+}
+
+function takeAddFlagValue(token: string, flag: string, next: string | undefined): AddFlagValue {
+  const inline = token.startsWith(`${flag}=`) ? token.slice(flag.length + 1) : undefined;
+  if (inline !== undefined) {
+    if (inline.trim() === "" || isInlineFlagLikeValue(inline)) {
+      return { ok: false, error: `${flag} requires a value (a flag-like token is not a value)` };
+    }
+    return { ok: true, value: inline, consumedNext: false };
+  }
+  if (next === undefined || next.trim() === "" || isSpacedFlagLikeValue(next)) {
+    return { ok: false, error: `${flag} requires a value (a flag-like token is not a value)` };
+  }
+  return { ok: true, value: next, consumedNext: true };
+}
+
+function parseBriefFlag(token: string, next: string | undefined, state: AddFlagState): AddFlagStep | undefined {
+  if (!isFlagPresent(token, "--brief")) return undefined;
+  if (state.brief !== undefined) return { ok: false, error: "--brief given more than once" };
+  const taken = takeAddFlagValue(token, "--brief", next);
+  if (!taken.ok) return taken;
+  state.brief = taken.value;
+  return { ok: true, consumedNext: taken.consumedNext };
+}
+
+function parseRoleFlag(token: string, next: string | undefined, state: AddFlagState): AddFlagStep | undefined {
+  if (!isFlagPresent(token, "--role")) return undefined;
+  if (state.role !== undefined) return { ok: false, error: "--role given more than once" };
+  const taken = takeAddFlagValue(token, "--role", next);
+  if (!taken.ok) return taken;
+  if (!ROLE_PATTERN.test(taken.value)) {
+    return { ok: false, error: `member role is not valid: ${safeBoundedEcho(taken.value)}` };
+  }
+  state.role = taken.value;
+  return { ok: true, consumedNext: taken.consumedNext };
+}
+
+function parseWorkspaceFlag(token: string, next: string | undefined, state: AddFlagState): AddFlagStep | undefined {
+  if (!isFlagPresent(token, "--workspace")) return undefined;
+  if (state.workspaceMode !== undefined) return { ok: false, error: "--workspace given more than once" };
+  const taken = takeAddFlagValue(token, "--workspace", next);
+  if (!taken.ok) return taken;
+  if (taken.value !== "inherit" && taken.value !== "share" && taken.value !== "branch") {
+    return { ok: false, error: "--workspace requires inherit|share|branch" };
+  }
+  state.workspaceMode = taken.value;
+  return { ok: true, consumedNext: taken.consumedNext };
+}
+
+function parseModelFlag(token: string, next: string | undefined, state: AddFlagState): AddFlagStep | undefined {
+  if (!isFlagPresent(token, "--model")) return undefined;
+  if (state.model !== undefined) return { ok: false, error: "--model given more than once" };
+  const taken = takeAddFlagValue(token, "--model", next);
+  if (!taken.ok) return taken;
+  const parsed = parseTierModelSpec(taken.value);
+  if (!parsed.ok) return { ok: false, error: parsed.error };
+  state.model = parsed.ref;
+  return { ok: true, consumedNext: taken.consumedNext };
+}
+
+function parseOneAddFlag(token: string, next: string | undefined, state: AddFlagState): AddFlagStep {
+  const brief = parseBriefFlag(token, next, state);
+  if (brief !== undefined) return brief;
+  const role = parseRoleFlag(token, next, state);
+  if (role !== undefined) return role;
+  const workspace = parseWorkspaceFlag(token, next, state);
+  if (workspace !== undefined) return workspace;
+  const model = parseModelFlag(token, next, state);
+  if (model !== undefined) return model;
+  if (token.startsWith("-")) return { ok: false, error: `unknown add flag: ${boundedEcho(token)}` };
+  return { ok: false, error: `unexpected add argument: ${boundedEcho(token)}` };
+}
+
+type AddFlagsParse = { ok: true; state: AddFlagState } | { ok: false; error: string };
+
+function parseAddFlags(rest: string[]): AddFlagsParse {
+  const state: AddFlagState = {};
+  for (let i = 0; i < rest.length; i += 1) {
+    const step = parseOneAddFlag(rest[i] as string, rest[i + 1], state);
+    if (!step.ok) return { ok: false, error: step.error };
+    if (step.consumedNext) i += 1;
+  }
+  return { ok: true, state };
+}
+
+function prepareAddBrief(runDir: string, name: string, brief: string | undefined): string | undefined {
+  if (brief === undefined) return undefined;
+  const briefText = `@${name} ${brief}`;
+  // #726: prove board.jsonl is appendable before addMember mutates it.
+  const briefBytes = persistedJsonStringBytes(briefText);
+  if (briefBytes > MAX_BOARD_TEXT_BYTES) {
+    throw new Error(
+      `message text must be at most ${MAX_BOARD_TEXT_BYTES} bytes (persisted JSON string bytes, got ${briefBytes})`,
+    );
+  }
+  assertBoardAppendable(runDir);
+  return briefText;
+}
+
+async function rollbackAddedMember(
+  core: CoreSeam,
+  runDir: string,
+  createdMember: unknown,
+  projectDir: string,
+  env: EnvMap,
+  cause: unknown,
+): Promise<void> {
+  try {
+    const removeFn = seamRequired(core.removeAddedMember, "removeAddedMember");
+    const removed = await removeFn(runDir, createdMember, { projectDir, env });
+    if (removed !== true) {
+      throw new Error("core seam: removeAddedMember returned no removal for the added member");
+    }
+  } catch (rollbackError) {
+    throw new Error(
+      `add --brief failed (${errorMessageOf(cause)}); rollback of member registration failed: ${errorMessageOf(rollbackError)}`,
+    );
+  }
+}
+
+// #726: on a later append failure, roll back only this command's
+// registration via the core lock-guarded conditional remove (preserving
+// concurrent writers).
+async function appendAddBrief(
+  core: CoreSeam,
+  runDir: string,
+  createdMember: unknown,
+  briefText: string,
+  projectDir: string,
+  env: EnvMap,
+): Promise<number> {
+  try {
+    const appendFn = seamRequired(core.appendBoardMessage, "appendBoardMessage");
+    const raw = await appendFn(
+      runDir,
+      { from: "coordinator", text: briefText, channel: "main" },
+      { projectDir, env },
+    );
+    const message = normalizeBoardMessages([raw])[0];
+    if (message === undefined) throw new Error("core seam: appendBoardMessage returned no message");
+    return message.seq;
+  } catch (error) {
+    await rollbackAddedMember(core, runDir, createdMember, projectDir, env, error);
+    throw error;
+  }
+}
+
 async function runAdd(args: string[], io: ResolvedIO): Promise<number> {
   const runId = args[0];
   const name = args[1];
@@ -3552,63 +4060,9 @@ async function runAdd(args: string[], io: ResolvedIO): Promise<number> {
   if (isReservedMemberName(name)) {
     return flagErrorExit(io, `member name is reserved: ${safeBoundedEcho(name)}`);
   }
-  let brief: string | undefined;
-  let role: string | undefined;
-  let workspaceMode: string | undefined;
-  let model: TierModelRef | undefined;
-  for (let i = 0; i < rest.length; i += 1) {
-    const token = rest[i] as string;
-    const inlineValue = (flag: string): string | undefined =>
-      token.startsWith(`${flag}=`) ? token.slice(flag.length + 1) : undefined;
-    const takeValue = (flag: string): string | undefined => {
-      const inline = inlineValue(flag);
-      if (inline !== undefined) return inline;
-      const value = rest[i + 1];
-      if (value !== undefined) i += 1;
-      return value;
-    };
-    if (token === "--brief" || inlineValue("--brief") !== undefined) {
-      if (brief !== undefined) return flagErrorExit(io, "--brief given more than once");
-      const value = takeValue("--brief");
-      if (value === undefined || value.trim() === "" || (inlineValue("--brief") !== undefined ? isInlineFlagLikeValue(value) : isSpacedFlagLikeValue(value))) {
-        return flagErrorExit(io, "--brief requires a value (a flag-like token is not a value)");
-      }
-      brief = value;
-    } else if (token === "--role" || inlineValue("--role") !== undefined) {
-      if (role !== undefined) return flagErrorExit(io, "--role given more than once");
-      const value = takeValue("--role");
-      if (value === undefined || value.trim() === "" || (inlineValue("--role") !== undefined ? isInlineFlagLikeValue(value) : isSpacedFlagLikeValue(value))) {
-        return flagErrorExit(io, "--role requires a value (a flag-like token is not a value)");
-      }
-      if (!ROLE_PATTERN.test(value)) {
-        return flagErrorExit(io, `member role is not valid: ${safeBoundedEcho(value)}`);
-      }
-      role = value;
-    } else if (token === "--workspace" || inlineValue("--workspace") !== undefined) {
-      if (workspaceMode !== undefined) return flagErrorExit(io, "--workspace given more than once");
-      const value = takeValue("--workspace");
-      if (value === undefined || value.trim() === "" || (inlineValue("--workspace") !== undefined ? isInlineFlagLikeValue(value) : isSpacedFlagLikeValue(value))) {
-        return flagErrorExit(io, "--workspace requires a value (a flag-like token is not a value)");
-      }
-      if (value !== "inherit" && value !== "share" && value !== "branch") {
-        return flagErrorExit(io, "--workspace requires inherit|share|branch");
-      }
-      workspaceMode = value;
-    } else if (token === "--model" || inlineValue("--model") !== undefined) {
-      if (model !== undefined) return flagErrorExit(io, "--model given more than once");
-      const value = takeValue("--model");
-      if (value === undefined || value.trim() === "" || (inlineValue("--model") !== undefined ? isInlineFlagLikeValue(value) : isSpacedFlagLikeValue(value))) {
-        return flagErrorExit(io, "--model requires a value (a flag-like token is not a value)");
-      }
-      const parsed = parseTierModelSpec(value);
-      if (!parsed.ok) return flagErrorExit(io, parsed.error);
-      model = parsed.ref;
-    } else if (token.startsWith("-")) {
-      return flagErrorExit(io, `unknown add flag: ${boundedEcho(token)}`);
-    } else {
-      return flagErrorExit(io, `unexpected add argument: ${boundedEcho(token)}`);
-    }
-  }
+  const flags = parseAddFlags(rest);
+  if (!flags.ok) return flagErrorExit(io, flags.error);
+  const { brief, role, workspaceMode, model } = flags.state;
   const projectDir = effectiveProjectDir(io, flagProject);
   if (projectDir === undefined) return 1;
   const core = await loadCore(io.raw);
@@ -3622,19 +4076,7 @@ async function runAdd(args: string[], io: ResolvedIO): Promise<number> {
   // status/board/monitor/post/kill/tiers: missing/corrupt board.jsonl refuses
   // mutation before any member or brief write.
   await core.readBoard(runId, { projectDir, env: io.env });
-  const briefText = brief !== undefined ? `@${name} ${brief}` : undefined;
-  // #726: prove board.jsonl is appendable before addMember mutates it; on a
-  // later append failure, roll back only this command's registration via the
-  // core lock-guarded conditional remove (preserving concurrent writers).
-  if (briefText !== undefined) {
-    const briefBytes = persistedJsonStringBytes(briefText);
-    if (briefBytes > MAX_BOARD_TEXT_BYTES) {
-      throw new Error(
-        `message text must be at most ${MAX_BOARD_TEXT_BYTES} bytes (persisted JSON string bytes, got ${briefBytes})`,
-      );
-    }
-    assertBoardAppendable(runDir);
-  }
+  const briefText = prepareAddBrief(runDir, name, brief);
   const addFn = seamRequired(core.addMember, "addMember");
   const createdMember = await addFn(
     runDir,
@@ -3649,30 +4091,7 @@ async function runAdd(args: string[], io: ResolvedIO): Promise<number> {
   );
   let briefSeq: number | undefined;
   if (briefText !== undefined) {
-    try {
-      const appendFn = seamRequired(core.appendBoardMessage, "appendBoardMessage");
-      const raw = await appendFn(
-        runDir,
-        { from: "coordinator", text: briefText, channel: "main" },
-        { projectDir, env: io.env },
-      );
-      const message = normalizeBoardMessages([raw])[0];
-      if (message === undefined) throw new Error("core seam: appendBoardMessage returned no message");
-      briefSeq = message.seq;
-    } catch (error) {
-      try {
-        const removeFn = seamRequired(core.removeAddedMember, "removeAddedMember");
-        const removed = await removeFn(runDir, createdMember, { projectDir, env: io.env });
-        if (removed !== true) {
-          throw new Error("core seam: removeAddedMember returned no removal for the added member");
-        }
-      } catch (rollbackError) {
-        throw new Error(
-          `add --brief failed (${errorMessageOf(error)}); rollback of member registration failed: ${errorMessageOf(rollbackError)}`,
-        );
-      }
-      throw error;
-    }
+    briefSeq = await appendAddBrief(core, runDir, createdMember, briefText, projectDir, io.env);
   }
   io.stdout(
     `added-unbound ${name} (registered waiting; no host session created — bare CLI has no live plugin session; use teamwork_swarm_add in-session to bind a session)`,
@@ -3681,6 +4100,61 @@ async function runAdd(args: string[], io: ResolvedIO): Promise<number> {
     await updateAuthorReceipt(core, runDir, "coordinator", briefSeq, projectDir, io.env, io);
   }
   return 4;
+}
+
+type KillFlagsParse = { ok: true; force: boolean } | { ok: false; error: string };
+
+function parseKillFlagToken(token: string, force: boolean): KillFlagsParse {
+  if (token === "--force") {
+    if (force) return { ok: false, error: "--force given more than once" };
+    return { ok: true, force: true };
+  }
+  if (token.startsWith("--force=")) return { ok: false, error: "--force takes no value" };
+  if (token.startsWith("-")) return { ok: false, error: `unknown kill flag: ${boundedEcho(token)}` };
+  return { ok: false, error: `unexpected kill argument: ${boundedEcho(token)}` };
+}
+
+function parseKillFlags(rest: string[]): KillFlagsParse {
+  let force = false;
+  for (const token of rest) {
+    const step = parseKillFlagToken(token, force);
+    if (!step.ok) return step;
+    force = step.force;
+  }
+  return { ok: true, force };
+}
+
+async function assertLandableForKill(
+  getMemberFn: NonNullable<CoreSeam["getMember"]>,
+  landFn: NonNullable<CoreSeam["landMemberWorkspace"]>,
+  runDir: string,
+  canonical: string,
+  projectDir: string,
+  env: EnvMap,
+): Promise<void> {
+  const land = asRecord(await landFn(runDir, canonical, { projectDir, env })) ?? {};
+  const commitsAhead =
+    typeof land["commitsAhead"] === "number" && Number.isFinite(land["commitsAhead"])
+      ? Math.trunc(land["commitsAhead"] as number)
+      : 0;
+  // #552: landMemberWorkspace returns landed:false for a dirty tree even
+  // when commitsAhead is 0; only an explicit landed:true may proceed.
+  const landed = land["landed"] === true;
+  if (landed) return;
+  // #1015: landMemberWorkspace only returns {landed, commitsAhead}; read
+  // the refreshed member workspace to surface the dirty veto even when
+  // commitsAhead>0. A dirty tree cannot be cleared by `land` (dirty work
+  // still vetoes kill), so never advise landing while dirty (#859).
+  const refreshedRecord = asRecord(await getMemberFn(runDir, canonical, { projectDir, env }));
+  const workspace = asRecord(refreshedRecord?.["workspace"]);
+  const dirty = workspace?.["dirty"] === true;
+  const dirtyCause = dirty || commitsAhead === 0;
+  const hint = dirtyCause
+    ? "commit or discard the uncommitted/dirty changes first, or re-run with --force"
+    : "land its workspace first, or re-run with --force";
+  throw new Error(
+    `member ${canonical} has unlanded work (commitsAhead=${commitsAhead}${dirtyCause ? "; uncommitted/dirty workspace" : ""}): ${hint}`,
+  );
 }
 
 async function runKill(args: string[], io: ResolvedIO): Promise<number> {
@@ -3699,19 +4173,9 @@ async function runKill(args: string[], io: ResolvedIO): Promise<number> {
   if (memberError !== undefined) return flagErrorExit(io, memberError);
   const { projectDir: flagProject, rest, error: projectError } = takeProjectFlag(args.slice(2));
   if (projectError !== undefined) return flagErrorExit(io, projectError);
-  let force = false;
-  for (const token of rest) {
-    if (token === "--force") {
-      if (force) return flagErrorExit(io, "--force given more than once");
-      force = true;
-    } else if (token.startsWith("--force=")) {
-      return flagErrorExit(io, "--force takes no value");
-    } else if (token.startsWith("-")) {
-      return flagErrorExit(io, `unknown kill flag: ${boundedEcho(token)}`);
-    } else {
-      return flagErrorExit(io, `unexpected kill argument: ${boundedEcho(token)}`);
-    }
-  }
+  const parsedFlags = parseKillFlags(rest);
+  if (!parsedFlags.ok) return flagErrorExit(io, parsedFlags.error);
+  const force = parsedFlags.force;
   const projectDir = effectiveProjectDir(io, flagProject);
   if (projectDir === undefined) return 1;
   const core = await loadCore(io.raw);
@@ -3744,30 +4208,7 @@ async function runKill(args: string[], io: ResolvedIO): Promise<number> {
     return 0;
   }
   if (!force) {
-    const land = asRecord(await landFn(runDir, canonical, { projectDir, env: io.env })) ?? {};
-    const commitsAhead =
-      typeof land["commitsAhead"] === "number" && Number.isFinite(land["commitsAhead"])
-        ? Math.trunc(land["commitsAhead"] as number)
-        : 0;
-    // #552: landMemberWorkspace returns landed:false for a dirty tree even
-    // when commitsAhead is 0; only an explicit landed:true may proceed.
-    const landed = land["landed"] === true;
-    if (!landed) {
-      // #1015: landMemberWorkspace only returns {landed, commitsAhead}; read
-      // the refreshed member workspace to surface the dirty veto even when
-      // commitsAhead>0. A dirty tree cannot be cleared by `land` (dirty work
-      // still vetoes kill), so never advise landing while dirty (#859).
-      const refreshedRecord = asRecord(await getMemberFn(runDir, canonical, { projectDir, env: io.env }));
-      const workspace = asRecord(refreshedRecord?.["workspace"]);
-      const dirty = workspace?.["dirty"] === true;
-      const dirtyCause = dirty || commitsAhead === 0;
-      const hint = dirtyCause
-        ? "commit or discard the uncommitted/dirty changes first, or re-run with --force"
-        : "land its workspace first, or re-run with --force";
-      throw new Error(
-        `member ${canonical} has unlanded work (commitsAhead=${commitsAhead}${dirtyCause ? "; uncommitted/dirty workspace" : ""}): ${hint}`,
-      );
-    }
+    await assertLandableForKill(getMemberFn, landFn, runDir, canonical, projectDir, io.env);
   }
   await markFn(runDir, canonical, { projectDir, env: io.env });
   // #350: exit 0 would claim the member is dead; CLI can only set the
@@ -3839,50 +4280,57 @@ interface ParsedTiersArgs {
 
 type TiersArgsParse = { ok: true; parsed: ParsedTiersArgs } | { ok: false; message: string };
 
-function parseTiersArgs(args: string[]): TiersArgsParse {
-  const runId = args[0];
-  if (!isRunIdToken(runId)) return { ok: false, message: "usage" };
-  const { projectDir, rest, error: projectError } = takeProjectFlag(args.slice(1), TIERS_VALUE_FLAGS);
-  if (projectError !== undefined) return { ok: false, message: projectError };
-  let seenList = false;
-  let clearTier: string | undefined;
-  const positionals: string[] = [];
-  for (let i = 0; i < rest.length; i += 1) {
-    const token = rest[i] as string;
-    if (token === "--list" || token.startsWith("--list=")) {
-      if (token.startsWith("--list=")) return { ok: false, message: "--list takes no value" };
-      if (seenList) return { ok: false, message: "--list given more than once" };
-      seenList = true;
-    } else if (token === "--clear" || token.startsWith("--clear=")) {
-      if (clearTier !== undefined) return { ok: false, message: "--clear given more than once" };
-      let value: string | undefined;
-      if (token === "--clear") {
-        value = rest[i + 1];
-        i += 1;
-      } else {
-        value = token.slice("--clear=".length);
-      }
-      if (value === undefined || value.trim() === "" || (token.startsWith("--clear=") ? isInlineFlagLikeValue(value) : isSpacedFlagLikeValue(value))) {
-        return { ok: false, message: "--clear requires a tier name" };
-      }
-      clearTier = value;
-    } else if (token.startsWith("-")) {
-      return { ok: false, message: `unknown tiers flag: ${boundedEcho(token)}` };
-    } else {
-      positionals.push(token);
-    }
+interface TiersFlagState {
+  seenList: boolean;
+  clearTier: string | undefined;
+  positionals: string[];
+}
+
+type TiersFlagStep = { ok: true; consumedNext: boolean } | { ok: false; error: string };
+
+function parseTiersListFlag(token: string, state: TiersFlagState): TiersFlagStep {
+  if (token.startsWith("--list=")) return { ok: false, error: "--list takes no value" };
+  if (state.seenList) return { ok: false, error: "--list given more than once" };
+  state.seenList = true;
+  return { ok: true, consumedNext: false };
+}
+
+function parseTiersClearFlag(token: string, next: string | undefined, state: TiersFlagState): TiersFlagStep {
+  if (state.clearTier !== undefined) return { ok: false, error: "--clear given more than once" };
+  const isInline = token.startsWith("--clear=");
+  const value = isInline ? token.slice("--clear=".length) : next;
+  if (
+    value === undefined ||
+    value.trim() === "" ||
+    (isInline ? isInlineFlagLikeValue(value) : isSpacedFlagLikeValue(value))
+  ) {
+    return { ok: false, error: "--clear requires a tier name" };
   }
-  if (seenList && (clearTier !== undefined || positionals.length > 0)) {
-    return { ok: false, message: "--list cannot be combined with --clear or a tier spec" };
+  state.clearTier = value;
+  return { ok: true, consumedNext: !isInline };
+}
+
+function parseTiersFlagStep(token: string, next: string | undefined, state: TiersFlagState): TiersFlagStep {
+  if (isFlagPresent(token, "--list")) return parseTiersListFlag(token, state);
+  if (isFlagPresent(token, "--clear")) return parseTiersClearFlag(token, next, state);
+  if (token.startsWith("-")) return { ok: false, error: `unknown tiers flag: ${boundedEcho(token)}` };
+  state.positionals.push(token);
+  return { ok: true, consumedNext: false };
+}
+
+function finalizeTiersClear(runId: string, projectDir: string | undefined, clearTier: string): TiersArgsParse {
+  if (!TIER_NAME_PATTERN.test(clearTier)) {
+    return { ok: false, message: `--clear tier name is invalid: ${boundedEcho(clearTier)}` };
   }
-  if (clearTier !== undefined && positionals.length > 0) {
-    return { ok: false, message: "--clear cannot be combined with a tier spec" };
-  }
-  if (clearTier !== undefined) {
-    if (!TIER_NAME_PATTERN.test(clearTier)) return { ok: false, message: `--clear tier name is invalid: ${boundedEcho(clearTier)}` };
-    if (clearTier === RESERVED_TIER_ALIAS) return { ok: false, message: reservedTierMessage(clearTier) };
-    return { ok: true, parsed: { runId, projectDir, mode: "clear", tier: clearTier } };
-  }
+  if (clearTier === RESERVED_TIER_ALIAS) return { ok: false, message: reservedTierMessage(clearTier) };
+  return { ok: true, parsed: { runId, projectDir, mode: "clear", tier: clearTier } };
+}
+
+function finalizeTiersPositionals(
+  runId: string,
+  projectDir: string | undefined,
+  positionals: readonly string[],
+): TiersArgsParse {
   if (positionals.length === 0) {
     return { ok: true, parsed: { runId, projectDir, mode: "list" } };
   }
@@ -3899,6 +4347,32 @@ function parseTiersArgs(args: string[]): TiersArgsParse {
   const parsed = parseTierModelSpec(spec);
   if (!parsed.ok) return { ok: false, message: parsed.error };
   return { ok: true, parsed: { runId, projectDir, mode: "set", tier, ref: parsed.ref } };
+}
+
+function finalizeTiersArgs(runId: string, projectDir: string | undefined, state: TiersFlagState): TiersArgsParse {
+  const { seenList, clearTier, positionals } = state;
+  if (seenList && (clearTier !== undefined || positionals.length > 0)) {
+    return { ok: false, message: "--list cannot be combined with --clear or a tier spec" };
+  }
+  if (clearTier !== undefined && positionals.length > 0) {
+    return { ok: false, message: "--clear cannot be combined with a tier spec" };
+  }
+  if (clearTier !== undefined) return finalizeTiersClear(runId, projectDir, clearTier);
+  return finalizeTiersPositionals(runId, projectDir, positionals);
+}
+
+function parseTiersArgs(args: string[]): TiersArgsParse {
+  const runId = args[0];
+  if (!isRunIdToken(runId)) return { ok: false, message: "usage" };
+  const { projectDir, rest, error: projectError } = takeProjectFlag(args.slice(1), TIERS_VALUE_FLAGS);
+  if (projectError !== undefined) return { ok: false, message: projectError };
+  const state: TiersFlagState = { seenList: false, clearTier: undefined, positionals: [] };
+  for (let i = 0; i < rest.length; i += 1) {
+    const step = parseTiersFlagStep(rest[i] as string, rest[i + 1], state);
+    if (!step.ok) return { ok: false, message: step.error };
+    if (step.consumedNext) i += 1;
+  }
+  return finalizeTiersArgs(runId, projectDir, state);
 }
 
 async function runTiers(args: string[], io: ResolvedIO): Promise<number> {
@@ -3999,6 +4473,94 @@ function helpTokenIndex(argv: readonly string[]): number {
   return -1;
 }
 
+function fallbackIO(
+  ioOrPrint: CliIO | ((line: string) => void),
+  error: unknown,
+): ResolvedIO {
+  const raw: CliIO =
+    typeof ioOrPrint === "function" ? { stdout: ioOrPrint, stderr: ioOrPrint } : ioOrPrint;
+  return {
+    stdout: escapeControlSink(raw.stdout ?? ((line: string) => console.log(line))),
+    stderr: escapeControlSink(raw.stderr ?? ((line: string) => console.error(line))),
+    projectDir: raw.projectDir,
+    cwdError: raw.cwdError ?? errorMessageOf(error),
+    env: raw.env ?? process.env,
+    raw,
+  };
+}
+
+function handleHelpRequest(
+  command: string | undefined,
+  argv: readonly string[],
+  helpIndex: number,
+  io: ResolvedIO,
+): number {
+  // #658(C): help must be the terminal token; trailing junk after a
+  // recognized help token is malformed usage (exit 2), never ignored.
+  // #669 CR exception: doctor always exits 0 — malformed doctor
+  // invocations (incl. trailing help junk) run diagnostics, they do
+  // not route to usage.
+  if (command === "doctor" && helpIndex === 1 && argv.length > 2) {
+    return runDoctor(io);
+  }
+  if (helpIndex !== argv.length - 1) {
+    return flagErrorExit(
+      io,
+      `unexpected argument after ${argv[helpIndex]}: ${boundedEcho(argv[helpIndex + 1] ?? "")}`,
+    );
+  }
+  // `doctor --help` is a doctor invocation: keep the #443 sink guard.
+  if (command === "doctor") {
+    for (const line of HELP_LINES) writeDoctorLine(io, line);
+  } else {
+    for (const line of HELP_LINES) io.stdout(line);
+  }
+  return 0;
+}
+
+type CommandHandler = (args: string[], io: ResolvedIO) => Promise<number>;
+
+const CLI_COMMAND_HANDLERS: ReadonlyMap<string, CommandHandler> = new Map([
+  ["status", runStatus],
+  ["board", runBoard],
+  ["post", runPost],
+  ["wake", runWake],
+  ["add", runAdd],
+  ["monitor", runMonitor],
+  ["kill", runKill],
+  ["land", runLand],
+  ["tiers", runTiers],
+]);
+
+async function dispatchCommand(
+  command: string | undefined,
+  rest: string[],
+  io: ResolvedIO,
+): Promise<number> {
+  // #658(A): doctor ALWAYS exits 0 — trailing/malformed tokens never route
+  // to usage; diagnostics run regardless (exact `doctor --help` above is
+  // the only help-shaped exception, and it also exits 0).
+  if (command === "doctor") return runDoctor(io);
+  if (command === "run") {
+    if (rest[0] === "create") return runCreate(rest.slice(1), io);
+    return usageExit(io);
+  }
+  const handler = command === undefined ? undefined : CLI_COMMAND_HANDLERS.get(command);
+  if (handler === undefined) return usageExit(io);
+  return handler(rest, io);
+}
+
+function handleMainError(error: unknown, command: string | undefined, io: ResolvedIO): number {
+  // Doctor failures degrade to WARN + exit 0, never a stack trace (#145);
+  // the WARN write itself is sink-guarded (#443) — never write it raw.
+  if (command === "doctor") {
+    writeDoctorLine(io, `WARN: doctor failed: ${errorMessageOf(error)} (doctor still exits 0)`);
+    return 0;
+  }
+  io.stderr(`ERROR: ${errorMessageOf(error)}`);
+  return 1;
+}
+
 export async function main(
   argv: readonly string[] = process.argv.slice(2),
   ioOrPrint: CliIO | ((line: string) => void) = {},
@@ -4009,16 +4571,7 @@ export async function main(
   try {
     io = resolveIO(ioOrPrint);
   } catch (error) {
-    const raw: CliIO =
-      typeof ioOrPrint === "function" ? { stdout: ioOrPrint, stderr: ioOrPrint } : ioOrPrint;
-    io = {
-      stdout: escapeControlSink(raw.stdout ?? ((line: string) => console.log(line))),
-      stderr: escapeControlSink(raw.stderr ?? ((line: string) => console.error(line))),
-      projectDir: raw.projectDir,
-      cwdError: raw.cwdError ?? errorMessageOf(error),
-      env: raw.env ?? process.env,
-      raw,
-    };
+    io = fallbackIO(ioOrPrint, error);
   }
   // One leading `--` is an end-of-options separator on every interpreter
   // (#369): bun strips it before script argv, node does not, so normalizing
@@ -4029,29 +4582,7 @@ export async function main(
   const [command, ...rest] = normalizedArgv;
   const helpIndex = helpTokenIndex(normalizedArgv);
   try {
-    if (helpIndex >= 0) {
-      // #658(C): help must be the terminal token; trailing junk after a
-      // recognized help token is malformed usage (exit 2), never ignored.
-      // #669 CR exception: doctor always exits 0 — malformed doctor
-      // invocations (incl. trailing help junk) run diagnostics, they do
-      // not route to usage.
-      if (command === "doctor" && helpIndex === 1 && normalizedArgv.length > 2) {
-        return runDoctor(io);
-      }
-      if (helpIndex !== normalizedArgv.length - 1) {
-        return flagErrorExit(
-          io,
-          `unexpected argument after ${normalizedArgv[helpIndex]}: ${boundedEcho(normalizedArgv[helpIndex + 1] ?? "")}`,
-        );
-      }
-      // `doctor --help` is a doctor invocation: keep the #443 sink guard.
-      if (command === "doctor") {
-        for (const line of HELP_LINES) writeDoctorLine(io, line);
-      } else {
-        for (const line of HELP_LINES) io.stdout(line);
-      }
-      return 0;
-    }
+    if (helpIndex >= 0) return handleHelpRequest(command, normalizedArgv, helpIndex, io);
     if (command === "--version") {
       if (rest.length > 0) {
         return flagErrorExit(io, `unexpected argument after --version: ${boundedEcho(rest[0] ?? "")}`);
@@ -4059,30 +4590,9 @@ export async function main(
       io.stdout(PACKAGE_VERSION);
       return 0;
     }
-    // #658(A): doctor ALWAYS exits 0 — trailing/malformed tokens never route
-    // to usage; diagnostics run regardless (exact `doctor --help` above is
-    // the only help-shaped exception, and it also exits 0).
-    if (command === "doctor") return runDoctor(io);
-    if (command === "status") return await runStatus(rest, io);
-    if (command === "run" && rest[0] === "create") return await runCreate(rest.slice(1), io);
-    if (command === "board") return await runBoard(rest, io);
-    if (command === "post") return await runPost(rest, io);
-    if (command === "wake") return await runWake(rest, io);
-    if (command === "add") return await runAdd(rest, io);
-    if (command === "monitor") return await runMonitor(rest, io);
-    if (command === "kill") return await runKill(rest, io);
-    if (command === "land") return await runLand(rest, io);
-    if (command === "tiers") return await runTiers(rest, io);
-    return usageExit(io);
+    return await dispatchCommand(command, rest, io);
   } catch (error) {
-    // Doctor failures degrade to WARN + exit 0, never a stack trace (#145);
-    // the WARN write itself is sink-guarded (#443) — never write it raw.
-    if (command === "doctor") {
-      writeDoctorLine(io, `WARN: doctor failed: ${errorMessageOf(error)} (doctor still exits 0)`);
-      return 0;
-    }
-    io.stderr(`ERROR: ${errorMessageOf(error)}`);
-    return 1;
+    return handleMainError(error, command, io);
   }
 }
 
