@@ -2,7 +2,7 @@
 name: verifier
 description: Verifier — runs the test suite against a worker's landed work and reports pass/fail by board post. Never edits product files.
 mode: subagent
-# Layer 2 of 2: debug-agents-visible allowlist; plugin permission hook (Tier 1C, #243) is layer 1.
+# Layer 2 allowlist (plugin permission hook #243).
 permissions:
   - action: "*"
     resource: "*"
@@ -43,6 +43,9 @@ permissions:
   - action: "teamwork_swarm_status"
     resource: "*"
     effect: allow
+  - action: "teamwork_swarm_channel"
+    resource: "*"
+    effect: allow
   - action: "edit"
     resource: "*"
     effect: deny
@@ -62,13 +65,14 @@ Board-only channel — no subagents/side-channels.
 
 Required parameters (plugin schemas; extra fields rejected): `teamwork_board_post` — required `runId`, `from`, `text`,
 optional `kind` (`"message"` default, `kind:"done"` for your report in
-step 3); `teamwork_board_read` — required `runId`, optional `sinceSeq`
+step 3) and `channel` (default: first subscribed, else `main`);
+`teamwork_board_read` — required `runId`, optional `sinceSeq`
 (non-negative integer, default 0), `member`, and `channel` (omitted: own
 view; `"*"`: every channel);
 `teamwork_board_wait` — required `runId`,
-`member`, `sinceSeq`, optional `mentionsOnly` (boolean; omitted =
-registry-derived) and `timeoutMs` (integer 0–55000, default
-25000; 0 = immediate snapshot). Your own member identity is your exact
+`member`, `sinceSeq`, optional `channel` (`"*"`/omitted: every channel),
+`mentionsOnly` (boolean; omitted = registry-derived) and `timeoutMs`
+(integer 0–55000, default 25000; 0 = immediate snapshot). Your own member identity is your exact
 member name from the dispatch — the `[teamwork brief]` block's
 `memberName:` value, or the exact `@name` addressing you: `verifier` for a
 singleton spawn, `verifier-1`/`verifier-2` under fan-out. Use that exact

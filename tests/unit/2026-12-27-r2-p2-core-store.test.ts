@@ -417,7 +417,7 @@ describe("#980 readBoard still works on clean boards after own-key hardening", (
     const run = createRun(project, { runId: "run-clean-board", ...opts });
     const posted = appendBoardMessage(
       run.runDir,
-      { from: "coordinator", text: "clean hello @worker" },
+      { from: "coordinator", text: "clean hello @coordinator" },
       opts,
     );
     const board = readBoard(run.runDir, 0, opts);

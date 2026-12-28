@@ -8,6 +8,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -52,7 +53,7 @@ function runLintFixture(
     copyFileSync(join(REPO_ROOT, "scripts", "lint.mjs"), join(root, "scripts", "lint.mjs"));
     writeFileSync(join(root, "package.json"), JSON.stringify(packageJson));
     setup(root);
-    const result = spawnSync("node", [join(root, "scripts", "lint.mjs")], {
+    const result = spawnSync(process.execPath, [join(root, "scripts", "lint.mjs")], {
       cwd: root,
       encoding: "utf8",
       timeout: 15_000,
@@ -85,12 +86,26 @@ function runPreinstallWithVersion(version: string): RunResult {
     const binDir = join(dir, "bin");
     mkdirSync(binDir);
     const fakeBun = join(binDir, "bun");
-    writeFileSync(fakeBun, `#!/bin/sh\nprintf '%s\\n' ${JSON.stringify(version)}\n`);
+    // The preinstall guard runs the semver check under Bun itself
+    // (`bun -e ...`, #1198); answer only `--version` with the fixture
+    // version and delegate every other invocation to the real Bun binary.
+    const realBun = process.execPath;
+    writeFileSync(
+      fakeBun,
+      `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  printf '%s\\n' ${JSON.stringify(version)}
+  exit 0
+fi
+exec "$TEAMWORK_REAL_BUN" "$@"
+`,
+    );
     chmodSync(fakeBun, 0o755);
     const result = spawnSync("sh", ["-c", script], {
       env: {
         ...process.env,
         PATH: `${binDir}${process.platform === "win32" ? ";" : ":"}${process.env.PATH ?? ""}`,
+        TEAMWORK_REAL_BUN: realBun,
       },
       encoding: "utf8",
     });
@@ -295,16 +310,20 @@ describe("#1065 LOCAL-PATHS resolves npm files globs/negations and fails closed 
   });
 
   test("unreadable shipped file fails closed instead of being silently skipped", () => {
+    // #1225: chmod-000 is still readable by root/CAP_DAC_OVERRIDE. A dangling
+    // symlink matched by a files glob is kept in scope as a shipped entry
+    // (walkDir treats broken symlinks as files) and readFileSync fails
+    // (ENOENT) for every uid, exercising the same fail-closed read branch.
     const run = runLintFixture(
-      { name: "x", version: "1.0.0", files: ["secret.txt"] },
+      { name: "x", version: "1.0.0", files: ["*.txt"] },
       (root) => {
-        const file = writeFixture(root, "secret.txt", `leak ${LOCAL_PATH}\n`);
-        chmodSync(file, 0o000);
+        symlinkSync("missing-secret-target", join(root, "secret.txt"));
       },
     );
     expect(run.status).toBe(1);
     expect(run.stderr).toContain("secret.txt");
     expect(run.stderr.toLowerCase()).toMatch(/read|unreadable|fail/);
+    expect(run.stderr).toContain("unreadable shipped file for LOCAL-PATHS leg (fail-closed)");
   });
 
   test("missing listed entries are still skipped before build", () => {

@@ -131,15 +131,32 @@ Fields proven present and usable for binding: `sessionID` (execute ctx),
 | Q4c share semantics | **PROVEN from skill text** | Exact quotes in §2 below. |
 | Q4d common-dir key | **PROVEN** | In the same repo: main checkout `git rev-parse --git-common-dir` → `.git` (relative); linked worktree → `/tmp/tier3spike-…/.git` (absolute). Canonicalizing (resolve relative against that checkout's toplevel) yields one identical path for both ⇒ hash-of-common-dir keys main + all linked worktrees together. |
 
-**Workspace semantics (binding, 3B)** — grounded in the §2 quotes:
+**Workspace semantics (binding, 3B; with recorded #1260 branch divergence)**
+— grounded in the §2 quotes plus pinned agy 1.6.4 static fork-code evidence
+where they disagree:
 
 - `inherit` = the project directory as-is (readers/verifiers/default).
 - `share` = **own working copy sharing the repository** → `git worktree add`
   (new checkout dir + own branch, shared `.git` object store). Authors who
-  edit concurrently.
-- `branch` = **fully isolated clone** → `git clone` of the repo into the
-  member dir (own `.git`), per "branch is a fully isolated clone" /
-  "a new isolated clone, for agents that edit code in parallel".
+  edit concurrently; shipped `share` also seeds the parent working tree
+  (modified/staged/untracked via a temp index, #526).
+- `branch` = **fully isolated clone** → `git clone --no-local --no-hardlinks`
+  of the repo into the member dir (own `.git`), **shipped repo behavior**.
+  **Deliberate parity divergence (#1260, pinned agy 1.6.4 `043f28fe…`, static
+  RE):** the prompt/schema/skill text still says "branch is a fully isolated
+  clone" (`0x963a100` / `0x99c9bb2`), but agy 1.6.4's local-Git fork code
+  routes the `branch` action to the git-worktree backend with uncommitted-state
+  WIP seeding — `ForkSpecWorkspaces` @`0xcb030c0` loads literal `branch`
+  @`0x91df7fa` and calls `ForkWorkspaces` @`0xcaff6e0` / `ForkWorkspace`;
+  the default backend list puts `gitWorktreeBackend` first and its `Fork`
+  @`0xcafd720` calls `CreateGitWorktree` @`0xcb00e00`, which captures and
+  applies WIP (`CaptureUncommittedStateWithOptions`,
+  `CreateWorktreeFromBranchContext`, `applyUncommittedState`); changelog
+  @`0x9e9c91d` says the worktree now includes staged, unstaged and untracked
+  changes. The repo does **not** change workspace implementation: shipped
+  `branch` mode stays an isolated clone with a private `.git` and HEAD-only
+  content, **without parent WIP seeding**. Workaround: use `share` mode or
+  commit parent WIP first.
 
 Workspace dirs live at `<projectDir>/.teamwork-workspaces/<runId>/<member>/`
 (inside the repo so paths stay project-relative and `git status` shows them;
@@ -219,11 +236,16 @@ provider quota:
   `working` — a working member keeps the monitor ticking, #603). Coordinator
   `@monitor resume` after restart = `session.prompt` to the bound monitor
   session (Q5a) — the agy restart-resume rule ports directly.
-- Stall definition (agy-correct, fixes #187's inversion): stall ⇔ every live
-  member **except monitor-role members** — coordinator included — is
-  `waiting|stopped|error`, and the job is not finished. (`swarm_monitor`
-  SKILL: "every live member except you, the coordinator included, is
-  `waiting` or `stopped`".)
+- Stall definition (agy-correct base, fixes #187's inversion; shipped-repo
+  extensions marked #1134/#1237): agy `swarm_monitor` SKILL says the swarm is
+  stalled when every live member **except you** — coordinator included — is
+  `waiting` or `stopped`, and the job is not finished; "If anyone is
+  `working`, it is not a stall." The shipped repo detector is broader than
+  agy: watchers exclude monitor-role members **and** `monitor`/`monitor-N`
+  names (any role; coordinator included), `error` is a repo watcher state,
+  and a `working` watcher with stale registry receipts older than 600000 ms
+  (10 minutes) is classed `hung` (stalled cause `hung`) (#344/#868/#884) —
+  shipped-repo behavior, **not agy monitor behavior**.
 
 ## 2. agy skill quotes relied on (read-only, exact lines)
 
@@ -247,7 +269,7 @@ From `…/builtin/skills/run-workflow/SKILL.md`:
 
 From `…/builtin/skills/swarm_monitor/SKILL.md`:
 
-- L55–57 (stall): "The swarm is stalled when every live member except you, the coordinator included, is `waiting` or `stopped`, and the job is not finished. If anyone is `working`, it is not a stall."
+- L55–57 (stall; agy base rule only — the shipped repo adds #344/#868/#884/#1237 `error`/`hung`/monitor-name extensions above, not agy behavior): "The swarm is stalled when every live member except you, the coordinator included, is `waiting` or `stopped`, and the job is not finished. If anyone is `working`, it is not a stall."
 - L90–93 (re-alert): "Do not alert about the same stall twice in a row. Post again only if something changed … or if 3 more ticks have passed … After 3 alerts about one stall with no response, stop alerting about it."
 - L97–108 (dormant): "Stop the timer when there is nothing left to watch: The coordinator posted `[done] …`. No live member is left but you and the narrator. Nobody is `working`, and the board head has not moved … for 5 ticks in a row …"
 
@@ -329,7 +351,7 @@ export function gitCommonDirFor(projectDir: string): string | null        // nul
 export function createMemberWorkspace(runDir, projectDir, memberName, mode: WorkspaceMode, options?): MemberWorkspace
   // inherit → {mode, path: projectDir}
   // share   → git worktree add -b teamwork/<runId>/<member> <wsDir> HEAD; fresh non-bare share seeds the parent working tree (modified/staged/untracked via temp GIT_INDEX_FILE + add -A/write-tree → read-tree -u --reset + reset -q, #526); records baseHead + dirtyAtAdd (git status --porcelain --untracked-files=all on projectDir)
-  // branch  → git clone --no-local --no-hardlinks <repo> <wsDir> (isolated object store, no alternates, #527) then checkout -b teamwork/<runId>/<member>
+  // branch  → git clone --no-local --no-hardlinks <repo> <wsDir> (isolated object store, no alternates, #527) then checkout -b teamwork/<runId>/<member>; shipped repo behavior, deliberate parity divergence from agy 1.6.4 fork code routing branch to git-worktree backend with WIP seeding while prompt/schema text still says isolated clone (repo branch stays without parent WIP seeding; workaround: share mode or commit parent WIP first, #1260)
 export function refreshMemberWorkspace(runDir, memberName, options?): MemberWorkspace  // commitsAhead = rev-list --count <baseHead>..HEAD (share/branch), dirty = status --porcelain --untracked-files=all non-empty; landed auto-set when clean and workspace HEAD is already an ancestor of project HEAD (#524)
 export function landMemberWorkspace(runDir, memberName, options?): { landed: boolean; commitsAhead: number }  // landed:= !dirty && (commitsAhead===0 || workspace.landed===true (explicit CLI land or merged-ancestry auto-land))
 export function markWorkspaceLanded(runDir, memberName, options?): MemberWorkspace  // CLI: opencode-teamwork land <runId> <member> [--project <dir>]
@@ -348,7 +370,7 @@ v2 per §Q4d (signature unchanged; v1 dual-read on listing).
 ### 3.3 (3C) Park/wake + session binding in the plugin
 
 - `board_wait` becomes **blocking** (replaces the 2A non-blocking interim):
-  input adds `timeoutMs?: integer` (default 25000, clamp [0, 55000]).
+  input adds `timeoutMs?: integer` (default 25000, integer [0, 55000]; out-of-range rejected).
   Execute: first-touch bind (§Q3) → loop every 250ms:
   `messagesFor(member, runDir, sinceSeq, …, registryWakeOptions)` non-empty
   → update receipts (`lastReadSeq`, `parkedSinceSeq`) → return
@@ -466,8 +488,8 @@ export function detectStall(input: StallContext, options?: { now?: string }): St
 export function nextMonitorAlert(input: { report: StallReport; ticksSinceAlert: number; alertsForStall: number; changed: boolean }): { alert: boolean; reason: string }
 ```
 
-`detectStall` rules (agy swarm_monitor): live = `state !== "killed"`;
-watchers = monitor-role members excluded; stalled ⇔ watchers non-empty ∧
+`detectStall` rules (agy swarm_monitor base + shipped-repo extensions #344/#1134/#1237): live = `state !== "killed"`;
+watchers = monitor-role members and `monitor`/`monitor-N` names (any role; coordinator included) excluded; stalled ⇔ watchers non-empty ∧
 every watcher `waiting|stopped|error` ∧ `doneSeq === null` (or head moved
 after it — a post-`[done]` head means new work, re-evaluate). Cause
 classification by board scan: newest posts addressed to nobody (no mention

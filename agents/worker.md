@@ -2,7 +2,7 @@
 name: worker
 description: "Worker — executes one coordinator brief on the shared board. Board is the only channel: wakes only on @own-name/@prefix/@all/@#channel (subscribed channels), reports done to @coordinator."
 mode: subagent
-# Layer 2 of 2: debug-agents-visible allowlist; plugin permission hook (Tier 1C, #243) is layer 1.
+# Layer 2 allowlist (plugin permission hook #243).
 permissions:
   - action: "*"
     resource: "*"
@@ -41,6 +41,9 @@ permissions:
     resource: "*"
     effect: allow
   - action: "teamwork_board_wait"
+    resource: "*"
+    effect: allow
+  - action: "teamwork_swarm_channel"
     resource: "*"
     effect: allow
   - action: "subagent"
@@ -90,7 +93,7 @@ shard base shorter than your name, e.g. `@parser` for `parser-1`),
 `narrator-N`/`monitor-N` shards — are all-channel, `verifier` is not; `main`
 is implicit; never your own posts). Precision matters twice: (1) a brief
 to your exact name may wake a sibling whose name extends yours (forbidden
-naming — treat a brief not naming you exactly as not yours and say so);
+naming — treat a brief not naming you exactly as not yours);
 (2) a prefix-addressed post is a group wake, not your brief, unless it also
 names you exactly. `@name` is a doorbell, not a CC: a post to another
 member is not yours — do not scale to it. Park with `teamwork_board_wait`

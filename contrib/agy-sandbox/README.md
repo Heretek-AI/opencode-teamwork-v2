@@ -24,12 +24,17 @@ Phase 0 live check (2026-12-26, agy 1.6.4, isolated `$HOME`, local mock):
 The sandbox defaults to the recognised builtin id `gemini-4-neon` as the
 agy-side model id, so the full builtin profile applies (65,536 max output
 tokens, thinking enabled with `thinkingLevel: "HIGH"`). A custom `--model ID`
-sets `AGY_LLM_GATEWAY_MODELS` inline; on pinned agy 1.6.4 that path sends
-`maxOutputTokens: 65535` with `thinkingConfig {includeThoughts: true,
-thinkingBudget: 4096}` and no `not a recognized model family` / 4096-cap
-warning — not the 4096-token cap + no-thinking fallback documented for an
-unrecognized/unlisted custom id. A tiny alias proxy maps the agy-side id to
-the actual backend.
+sets `AGY_LLM_GATEWAY_MODELS` inline; on pinned agy 1.6.4 a recognized-family
+custom id (e.g. `gemini-custom-probe`) sends `maxOutputTokens: 65535` with
+`thinkingConfig {includeThoughts: true, thinkingBudget: 4096}` and no
+`not a recognized model family` / 4096-cap warning. An inline-listed custom id
+outside a recognized family (e.g. `acme-custom`) still gets the documented
+4096-token cap + no-thinking fallback (`includeThoughts: false`,
+`thinkingBudget: 0`) and logs the family-cap warning (`Resolving models from
+Tier 1 (Inline models.list)`; `"acme-custom" is not a recognized model
+family`). The 65,535 profile is thus limited to recognized-family custom ids,
+not every inline custom id. A tiny alias proxy maps the agy-side id to the
+actual backend.
 
 ## Quick start (offline deterministic mock)
 
@@ -43,7 +48,9 @@ What it does:
 
 1. Builds the image (Ubuntu 24.04 + pinned agy 1.6.4, sha256
    `043f28fec0cb2dcf11e48e3789bef1c3588ed820a852bb0f02ddcd666132c9b9`,
-   verified during build).
+   verified during build). `AGY_VERSION` and `AGY_SHA256` are passed as
+   Compose/Docker build args (and drive the `agy-sandbox:<version>` tag);
+   override both together so the tag and verified binary stay in sync.
 2. Starts `mock_gateway.py` on `127.0.0.1:8787` with
    `scenarios/teamwork-smoke.json` (no external network;
    Compose service uses `network_mode: none`).
@@ -90,7 +97,8 @@ never touched.
 --workspace DIR         host workspace mounted at /workspace (default: fresh temp dir)
 --audit-traces DIR      host directory mounted at /audit/.audit-traces (default: <repo>/.audit-traces)
 --run-dir DIR           host run directory holding home/ and workspace/ (default: fresh mktemp)
---no-build              skip docker compose build
+--no-build              skip docker compose build and require an existing local
+                        image (never builds or pulls implicitly)
 -- <agy args...>        arguments passed to agy through trace-agy.sh
 ```
 
@@ -103,8 +111,10 @@ Any agy args must include an explicit `--model` equal to `--model` because
 
 The container can proxy to a magpie routing group instead of the mock. The
 agy-side id stays `gemini-4-neon`; `alias_proxy.py` maps it to
-`group/agy-teamwork`, swaps in the magpie key, streams SSE back, and records
-every request as JSONL for the bundle.
+`group/agy-teamwork` (including GET `/v1beta/models/<id>` info paths), strips
+client credential headers, swaps in the magpie key, streams SSE back, and
+records every request as JSONL for the bundle (an in-flight request record is
+written as soon as it is received, before waiting on the upstream).
 
 A routing group alias can be created once on the host:
 
@@ -161,11 +171,13 @@ For a user-driven `/teamwork` run, use `--interactive` from your terminal:
   `<run-dir>` → `home/.gemini/antigravity-cli/log/cli-*.log`, brain
   transcripts, conversations, and
   `<workspace>/.agy-sandbox/{proxy,mock}-requests.jsonl`.
-- When agy exits, `run.sh` calls `dump.sh` and writes
-  `<repo>/.audit-traces/<team-id>/<timestamp>-interactive-dump.tar.gz`
+- When agy exits, `run.sh` calls `dump.sh` and writes a unique
+  `<repo>/.audit-traces/<team-id>/<timestamp>-<suffix>-interactive-dump.tar.gz`
   (+ `.sha256`) containing `home/` (excluding `home/.cache`, `home/.local`,
   and `home/.npm` by default), `workspace/` and
-  `interactive-dump.meta.json`. Pass `--include-caches` to include those
+  `interactive-dump.meta.json`. Temp/meta paths are unguessable mktemp files
+  opened without following symlinks, and re-runs with an explicit `--output`
+  inside the archived workspace exclude the previous archive and digest. Pass `--include-caches` to include those
   cache/npm/.local directories, or `--skip-workspace` to omit `workspace/`;
   `dump.sh --workspace DIR` archives a custom workspace outside the run dir
   as `workspace/` (run.sh passes `--workspace` through). Run
@@ -180,10 +192,13 @@ For a user-driven `/teamwork` run, use `--interactive` from your terminal:
 `genai` mode (`/v1beta/models`, `:generateContent`,
 `:streamGenerateContent?alt=sse`, `:countTokens`) plus basic OpenAI
 `/v1/chat/completions` and `/v1/models`. Routes are matched exactly
-(prefixes and trailing segments return 404 without consuming scenario
-responses), scenario entries are shape-validated at startup (malformed
-entries fail fast), and request-time scenario errors return a logged HTTP
-500 instead of crashing the handler. Both backends answer `/healthz` with
+(prefixes, trailing/double slashes, and extra colon segments return 404
+without consuming scenario responses), GenAI inference/countTokens routes
+reject model ids absent from the scenario `models` list with 404 without
+consuming a scripted response, scenario entries are shape-validated at
+startup including nested `parts[].text`/`parts[].functionCall` fields
+(malformed entries fail fast), and request-time scenario errors return a
+logged HTTP 500 instead of crashing the handler. Both backends answer `/healthz` with
 their backend id (`mock`/`magpie`) and the entrypoint verifies that identity
 plus the started backend PID before running agy.
 

@@ -20,6 +20,15 @@ Verified read-only against the installed host before writing these files:
 - `~/.config/opencode/agent(s)/`: none present on this host (names only
   checked; no secrets read).
 
+**OpenCode host format only (#1238):** these files are `.opencode/agents/*.md`
+OpenCode definitions. agy 1.6.4's separate workspace Markdown loader reads
+**both** `.agents/agents/<name>/agent.md` (nested) and `.agents/agents/<name>.md`
+(flat); in both forms frontmatter `name` selects the agent id and requires
+`name`/`description`, while `tools` is validated against its native registry.
+OpenCode `mode`/`permissions` are accepted but silently ignored, leaving the
+default six tools — see `docs/GROUND_TRUTH.md` §3. Do not copy these files
+there expecting OpenCode semantics.
+
 Files here use YAML frontmatter plus body = system prompt. All five carry
 `name`/`description`/`mode`; worker, narrator, monitor, and verifier also
 carry a `permissions:` block (layer 2 of 2 role enforcement) listing

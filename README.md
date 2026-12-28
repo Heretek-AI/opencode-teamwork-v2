@@ -12,7 +12,10 @@ Current release: [`v1.2.0`](https://github.com/Heretek-AI/opencode-teamwork-v2/r
 greenfield rebuild (PR #111). Main since `v1.2.0` adds the unreleased
 gateway sandbox for live `/teamwork` analysis, the 2026-12-27 audit
 remediation cycle ([PR #940](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/940),
-Epic #939), and the 2026-12-27-r2 remediation cycle (Epic #1093, Audit #941).
+Epic #939), the 2026-12-27-r2 remediation cycle (Epic #1093, Audit #941),
+and the 2026-12-27-r3 + re remediation cycle (Epic #1282; Audit Epics
+
+## 1095 and #1273)
 
 One Teamwork run mirrors the `agy` 1.6.4 native-swarm topology
 (`docs/GROUND_TRUTH.md` §4): a **coordinator** creates a run, briefs named
@@ -41,7 +44,7 @@ whose text starts `[done] brief=#<N> <summary>`. Standing roles: **narrator** (w
 Verified against **OpenCode v2.6.7** (host runtime contract in
 `GROUND_TRUTH.md` §9). Zero runtime dependencies.
 
-## Layout
+### Layout
 
 | Path | What |
 |---|---|
@@ -53,7 +56,7 @@ Verified against **OpenCode v2.6.7** (host runtime contract in
 | `tests/e2e/` | E2E: real-runtime tests (`runtime.test.ts` — bundled plugin in a throwaway project, driven by the installed `opencode` binary, no mocked loader) plus a direct-import scaffold smoke (`e2e.test.ts`, not host coverage) |
 | `.github/workflows/host-drift.yml` | Weekly (Mon 05:17 UTC) + dispatch host-drift probe (no-model checks vs pinned OpenCode v2.6.7 CLI; infra vs drift reporting) |
 
-## Tools (`teamwork_*`)
+### Tools (`teamwork_*`)
 
 `ping`, `run_create`, `run_list`, `board_post`, `board_read`, `board_wait`,
 `monitor_wait` (Tier 3E-A), `view_write`, `plan_write`, `swarm_add`,
@@ -115,7 +118,7 @@ kill (inherit members are surveyed at the CLI land/kill surface; a
 plugin inherit kill deletes nothing). Worker sessions are not plugin/MCP-free: `swarm_add` does not
 strip plugins/MCP, and the surfaces follow host/project config.
 
-## Honest limits (degraded / blocked)
+### Honest limits (degraded / blocked)
 
 - **Host quota numbers: blocked.** No OpenCode surface exposes
   `quota_remaining`/`quota_resets`; `swarm_models` renders them
@@ -140,7 +143,7 @@ strip plugins/MCP, and the surfaces follow host/project config.
 - **Fork is a fallback:** `swarm_add` fork injects the source session's
   recent context into a fresh session — there is no true in-plugin fork.
 
-## Setup
+### Setup
 
 Requires bun ≥1.4.4 (declared as `engines.bun` in `package.json`; the CLI
 bin runs under its `#!/usr/bin/env bun` shebang, so a node-only install
@@ -176,7 +179,7 @@ plugin/agents alone does not install it.
 Then, in the target project, ask the coordinator agent to create a run
 and brief workers.
 
-## Develop
+### Develop
 
 ```sh
 bun install
@@ -190,7 +193,7 @@ Host drift: `.github/workflows/host-drift.yml` runs weekly (Mondays
 v2.6.7 and asserts plugin load + agent catalog with no model call; infra
 failures are reported distinctly from drift.
 
-## Docs
+### Docs
 
 - `docs/GROUND_TRUTH.md` — clean-room behavioral spec (REA vs current `agy` 1.6.4 pin + live CLI + `~/.gemini` builtin assets + v2.6.6 spikes)
 - `docs/NOTES.md` — empirical log, milestone evidence, audit dispositions (#112 probe included)
@@ -206,6 +209,9 @@ Epic #800; [PR #888](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/888
 Epic #887) shipped as `v1.2.0`; main after `v1.2.0` carries the 2026-12-27
 cycle remediation ([PR #940](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/940),
 Epic #939), the 2026-12-27-r2 cycle remediation (Epic #1093, Audit #941),
-and the gateway sandbox. Keep Sonar's open cognitive-complexity
+the 2026-12-27-r3 + re cycle remediation (Epic #1282; Audit Epics #1095,
+
+## 1273), and the gateway sandbox. Keep Sonar's open cognitive-complexity
+
 follow-up [#650](https://github.com/Heretek-AI/opencode-teamwork-v2/issues/650)
 in the quality-debt queue.

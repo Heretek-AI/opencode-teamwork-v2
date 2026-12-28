@@ -17,7 +17,7 @@ function runLintFixture(packageJson: Record<string, unknown>): {
     mkdirSync(join(root, "scripts"), { recursive: true });
     copyFileSync(join(REPO_ROOT, "scripts", "lint.mjs"), join(root, "scripts", "lint.mjs"));
     writeFileSync(join(root, "package.json"), JSON.stringify(packageJson, null, 2));
-    const result = spawnSync("node", [join(root, "scripts", "lint.mjs")], {
+    const result = spawnSync(process.execPath, [join(root, "scripts", "lint.mjs")], {
       cwd: root,
       encoding: "utf8",
     });

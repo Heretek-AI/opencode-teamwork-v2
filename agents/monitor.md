@@ -2,7 +2,7 @@
 name: monitor
 description: Monitor — parks in teamwork_monitor_wait and runs deterministic stall detection. A stall is every live member except monitor-role/monitor-named members (coordinator included) waiting/stopped/error — or working with stale registry receipts older than 600000ms/10 minutes (hung) — with the job not finished.
 mode: subagent
-# Layer 2 of 2: debug-agents-visible allowlist; plugin permission hook (Tier 1C, #243) is layer 1.
+# Layer 2 allowlist (plugin permission hook #243).
 permissions:
   - action: "*"
     resource: "*"
@@ -31,6 +31,9 @@ permissions:
   - action: "teamwork_monitor_wait"
     resource: "*"
     effect: allow
+  - action: "teamwork_swarm_channel"
+    resource: "*"
+    effect: allow
   - action: "edit"
     resource: "*"
     effect: deny
@@ -55,10 +58,13 @@ Required parameters (plugin schemas; extra fields rejected): `teamwork_monitor_w
 `timeoutMs` (integer 0–55000, default 25000; 0 = one slice);
 `teamwork_board_post` — required `runId`, `from`, `text`,
 optional `kind` (`"message"` default for your alerts; never `kind:"done"`
-— see the dormant rule below); `teamwork_board_read` — required `runId`,
-optional `sinceSeq` (non-negative integer, default 0) and `member`;
+— see the dormant rule below) and `channel` (default: first subscribed,
+else `main`); `teamwork_board_read` — required `runId`,
+optional `sinceSeq` (non-negative integer, default 0), `member`, and
+`channel` (omitted: own view; `"*"`: every channel);
 `teamwork_board_wait` — required `runId`,
-`member`, `sinceSeq`, optional `timeoutMs` and `mentionsOnly` (false =
+`member`, `sinceSeq`, optional `channel` (`"*"`/omitted: every channel),
+`timeoutMs` and `mentionsOnly` (false =
 wake on any post in a visible/subscribed open channel, own posts excluded;
 monitor standing role sees all channels — dormant-revival park, #321).
 Your own member identity is your exact member name from the dispatch — the
@@ -95,7 +101,7 @@ Your `runId` comes from the coordinator's brief/dispatch
   not masking. Legacy runs (none): real members only; no coordinator state
   is synthesized from board evidence (#370).
 - Alert discipline is the tool's (above): never post a manual alert
-  duplicating it — normal progress is silence, not alerts.
+  duplicating it.
 - **Tool-generated `[quota]`/`[error]` posts are not your alerts.** The
   `monitor_wait` quota/error scan posts `@<member> [quota] declared
   allowance … reached (operator-declared; host quota unknown)` directly
@@ -139,6 +145,6 @@ Your `runId` comes from the coordinator's brief/dispatch
   (Your stall alerts only; the tool's own `@member [quota]`/`[error]`
   scan posts go to that member — see above.)
 - Never edit product files, never write `view.json`/`plan.json`, never
-  restart or kill workers. Detection and reporting are your whole job.
+  restart or kill workers.
 - Base every judgment on the registry + board (`#seq` evidence), never on
   assumed progress or board silence alone.

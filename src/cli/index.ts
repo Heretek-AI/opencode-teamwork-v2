@@ -161,12 +161,12 @@ export interface ExperimentalPresent {
 export function parseExperimentalPresent(raw: unknown): ExperimentalPresent {
   const out: ExperimentalPresent = {};
   if (typeof raw !== "object" || raw === null) return out;
-  const experimental = (raw as Record<string, unknown>)["experimental"];
+  const experimental = Object.hasOwn(raw as object, "experimental") ? (raw as Record<string, unknown>)["experimental"] : undefined;
   if (typeof experimental !== "object" || experimental === null) return out;
   const cfg = experimental as Record<string, unknown>;
-  if (typeof cfg["todo"] === "boolean") out.todo = cfg["todo"];
+  if (Object.hasOwn(cfg, "todo") && typeof cfg["todo"] === "boolean") out.todo = cfg["todo"];
   // `experimental.subagent_depth` is snake_case in opencode.json (§6/§9).
-  const depth = cfg["subagent_depth"];
+  const depth = Object.hasOwn(cfg, "subagent_depth") ? cfg["subagent_depth"] : undefined;
   if (typeof depth === "number") out.subagentDepth = depth;
   return out;
 }
@@ -174,8 +174,8 @@ export function parseExperimentalPresent(raw: unknown): ExperimentalPresent {
 export function parseExperimentalConfig(raw: unknown): ExperimentalConfig {
   const present = parseExperimentalPresent(raw);
   return {
-    todo: present.todo ?? "unknown",
-    subagentDepth: present.subagentDepth ?? "unknown",
+    todo: Object.hasOwn(present, "todo") && present.todo !== undefined ? present.todo : "unknown",
+    subagentDepth: Object.hasOwn(present, "subagentDepth") && present.subagentDepth !== undefined ? present.subagentDepth : "unknown",
   };
 }
 
@@ -261,7 +261,7 @@ export interface InvalidPluginCandidate {
 export interface DoctorInfo {
   opencode: string;
   bun: string;
-  node: string;
+  node: string; nodeProbe?: VersionProbeResult | undefined; nodeCompat?: string | undefined;
   configPath: string;
   configFound: boolean;
   configError: string | null;
@@ -312,7 +312,7 @@ export type VersionProbeResult =
 // dot-separated, and the optional suffix starts with a fixed separator, so
 // matching is linear in the (already first-line, additionally 256-char
 // capped) probe output.
-const SEMVERISH = /^[^\d]{0,32}\d{1,6}\.\d{1,6}\.\d{1,6}(?:[-+][0-9A-Za-z][0-9A-Za-z.-]{0,31})?$/;
+const SEMVERISH = /^[^\d]{0,32}(?:0|[1-9]\d{0,5})\.(?:0|[1-9]\d{0,5})\.(?:0|[1-9]\d{0,5})(?:-[0-9A-Za-z][0-9A-Za-z.-]{0,31})?(?:\+[0-9A-Za-z][0-9A-Za-z.-]{0,31})?$/;
 
 function isVersionLine(line: string): boolean {
   return SEMVERISH.test(line.slice(0, 256));
@@ -411,7 +411,7 @@ export function doctorLines(info: DoctorInfo): string[] {
   const lines = [
     info.opencodeProbe !== undefined ? probeDisplayLine(info.opencodeProbe) : `opencode: ${boundedEcho(info.opencode)}`,
     `bun: ${boundedEcho(info.bun)}`,
-    `node: ${boundedEcho(info.node)}`,
+    ...doctorNodeLines(info),
     ...(info.gitProbe !== undefined
       ? [probeDisplayLine(info.gitProbe, "git")]
       : info.git !== undefined
@@ -482,8 +482,8 @@ export function doctorLines(info: DoctorInfo): string[] {
   } else if (info.opencode === "not found") {
     lines.push("WARN: opencode not found on PATH (install OpenCode; doctor still exits 0)");
   }
-  // #354: a version-shaped answer is not enough — name a host that is not
-  // the verified v2.6.7 baseline, and a missing/too-old bun (engines floor).
+  lines.push(...doctorNodeWarnLines(info));
+  // #354: name a host that is not the verified v2.6.7 baseline, and a missing/too-old bun (engines floor).
   const opencodeVersionText =
     probe?.status === "ok"
       ? probe.version
@@ -681,7 +681,7 @@ child.stderr.on("data", function (chunk) {
   else if (!exited && !overflow) { overflow = true; killTarget(); }
 });
 child.on("exit", function (code, signal) {
-  exited = true;
+  exited = true; clearTimeout(timer);
   setTimeout(function () { finish(code, signal); }, 25);
 });
 `;
@@ -953,7 +953,7 @@ export interface CoreSeam {
   /** #350: append a board message by runDir (post/wake). */
   appendBoardMessage?: (
     runDir: string,
-    message: { from: string; text: string },
+    message: { from: string; text: string; channel?: string },
     input: RunDirInput,
   ) => unknown;
   /** #350: register a member by runDir (add; unbound — no host session). */
@@ -1126,7 +1126,7 @@ async function loadCore(io: CliIO): Promise<CoreSeam> {
     typeof mod["appendBoardMessage"] === "function"
       ? (mod["appendBoardMessage"] as (
           runDir: string,
-          message: { from: string; text: string },
+          message: { from: string; text: string; channel?: string },
           options?: StoreOptions,
         ) => unknown)
       : undefined;
@@ -1264,7 +1264,7 @@ async function loadCore(io: CliIO): Promise<CoreSeam> {
       ? {
           appendBoardMessage: (
             runDir: string,
-            message: { from: string; text: string },
+            message: { from: string; text: string; channel?: string },
             input: RunDirInput,
           ) => appendBoardMessageT(runDir, message, storeOpts(input.env)),
         }
@@ -1393,8 +1393,8 @@ function readConfigFile(path: string): ConfigRead {
           found: true,
           error: null,
           experimental: {
-            todo: present.todo ?? "unknown",
-            subagentDepth: present.subagentDepth ?? "unknown",
+            todo: Object.hasOwn(present, "todo") && present.todo !== undefined ? present.todo : "unknown",
+            subagentDepth: Object.hasOwn(present, "subagentDepth") && present.subagentDepth !== undefined ? present.subagentDepth : "unknown",
           },
           present,
         };
@@ -1474,7 +1474,7 @@ function checkPluginCandidate(path: string): PluginCheck {
         if (bytesRead <= 0) break;
         total += bytesRead;
       }
-      if (total > PLUGIN_CANDIDATE_MAX_BYTES) {
+      if (total === 0) { result = { state: "invalid", path, reason: "empty file" }; } else if (total > PLUGIN_CANDIDATE_MAX_BYTES) {
         result = { state: "invalid", path, reason: `file too large (max ${PLUGIN_CANDIDATE_MAX_BYTES} bytes)` };
       } else {
         const syntaxError = pluginSyntaxError(path, buffer.toString("utf8", 0, total));
@@ -1646,12 +1646,12 @@ export function collectDoctorInfo(io: CliIO = {}): DoctorInfo {
   // resetting them to "unknown". A corrupt/absent project config leaves the
   // global values in place (still WARNs via projectConfigError below).
   const experimental: ExperimentalConfig = {
-    todo: globalConfig.present.todo ?? "unknown",
-    subagentDepth: globalConfig.present.subagentDepth ?? "unknown",
+    todo: Object.hasOwn(globalConfig.present, "todo") && globalConfig.present.todo !== undefined ? globalConfig.present.todo : "unknown",
+    subagentDepth: Object.hasOwn(globalConfig.present, "subagentDepth") && globalConfig.present.subagentDepth !== undefined ? globalConfig.present.subagentDepth : "unknown",
   };
   if (projectConfig.found && projectConfig.error === null) {
-    if (projectConfig.present.todo !== undefined) experimental.todo = projectConfig.present.todo;
-    if (projectConfig.present.subagentDepth !== undefined) {
+    if (Object.hasOwn(projectConfig.present, "todo") && projectConfig.present.todo !== undefined) experimental.todo = projectConfig.present.todo;
+    if (Object.hasOwn(projectConfig.present, "subagentDepth") && projectConfig.present.subagentDepth !== undefined) {
       experimental.subagentDepth = projectConfig.present.subagentDepth;
     }
   }
@@ -1673,7 +1673,7 @@ export function collectDoctorInfo(io: CliIO = {}): DoctorInfo {
     }
   };
   const opencodeProbe = runProbe("opencode");
-  const gitProbe = runProbe("git");
+  const gitProbe = runProbe("git"); const nodeProbe = io.nodeVersion === undefined ? runProbe("node") : undefined;
   const opencode =
     opencodeProbe.status === "ok"
       ? opencodeProbe.version
@@ -1744,7 +1744,7 @@ export function collectDoctorInfo(io: CliIO = {}): DoctorInfo {
     storeWritable: store.storeWritable,
     storeError: store.storeError,
     bun: io.bunVersion ?? bunVersion(),
-    node: io.nodeVersion ?? process.version,
+    node: io.nodeVersion ?? (nodeProbe === undefined ? process.version : probeDisplayLine(nodeProbe, "node").slice("node: ".length)), nodeProbe, nodeCompat: process.version,
     configPath,
     configFound: globalConfig.found,
     configError: globalConfig.error,
@@ -1772,7 +1772,7 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 
 function pickString(rec: Record<string, unknown>, keys: string[]): string | undefined {
   for (const key of keys) {
-    const v = rec[key];
+    const v = Object.hasOwn(rec, key) ? rec[key] : undefined;
     if (typeof v === "string" && v.length > 0) return v;
   }
   return undefined;
@@ -1918,9 +1918,9 @@ function isDonePost(text: string): boolean {
  * prefix, then `[done]` at text start) so a binding quoted later in the
  * summary cannot reclassify the completion (CodeRabbit #118).
  */
-function doneBriefBinding(text: string): number | undefined {
-  const match = /^\s*(@coordinator\s+)?\[done\]\s+brief=#(\d+)/i.exec(text);
-  return match?.[2] === undefined ? undefined : Number.parseInt(match[2], 10);
+function doneBriefBinding(text: string): number | "malformed" | undefined {
+  const binding = parseDoneBriefBindingText(text);
+  return binding;
 }
 
 /**
@@ -1938,16 +1938,16 @@ function doneBriefBinding(text: string): number | undefined {
  */
 export function incompleteMembers(messages: readonly BoardMessage[]): string[] {
   const briefSeq = new Map<string, number>();
+  const knownMembers = collectExactMemberNames(messages);
   // Latest UNBOUND (legacy) completion per author. Bound completions are
-  // tracked separately and never feed this map, so a stale binding cannot
-  // mask a valid legacy completion posted after a re-brief (CodeRabbit #118).
+  // tracked separately so stale bindings never mask a legacy completion.
   const unboundDoneSeq = new Map<string, number>();
   const boundDone = new Map<string, Set<number>>();
   for (const message of messages) {
-    const author = statusMemberName(message.from);
+    const author = resolveStatusMember(statusMemberName(message.from), knownMembers);
     if (author === "coordinator") {
       for (const mention of message.mentions) {
-        const name = statusMemberName(mention);
+        const name = resolveStatusMention(statusMemberName(mention), message.text, knownMembers);
         if (name !== "" && name !== "all" && name !== "coordinator") {
           briefSeq.set(name, Math.max(briefSeq.get(name) ?? -1, message.seq));
         }
@@ -1957,15 +1957,15 @@ export function incompleteMembers(messages: readonly BoardMessage[]): string[] {
       const binding = doneBriefBinding(message.text);
       if (binding === undefined) {
         unboundDoneSeq.set(author, Math.max(unboundDoneSeq.get(author) ?? -1, message.seq));
-      } else if (message.seq > binding) {
+      } else if (typeof binding === "number" && message.seq > binding) {
         // Bindings posted before their referenced brief never count
         // (CodeRabbit #118); only record post-brief bindings.
         const set = boundDone.get(author) ?? new Set<number>();
         set.add(binding);
         boundDone.set(author, set);
       }
-      // Early bound posts (seq <= binding) are simply not recorded: they
-      // neither satisfy any brief nor block the legacy sequence path.
+      // Early bound posts (seq <= binding) and malformed bindings are not
+      // recorded: they satisfy no brief and never feed the legacy path.
     }
   }
   return [...briefSeq.entries()]
@@ -1979,6 +1979,112 @@ export function incompleteMembers(messages: readonly BoardMessage[]): string[] {
     })
     .map(([name]) => name)
     .sort((a, b) => a.localeCompare(b));
+}
+
+function trimTrailingHyphens(value: string): string {
+  let end = value.length;
+  while (end > 0 && value[end - 1] === "-") end -= 1;
+  return value.slice(0, end);
+}
+
+/** Exact @mention tokens from text with trailing hyphens preserved for status name resolution. */
+function exactMentionTokensFromText(text: string): string[] {
+  const out: string[] = [];
+  for (const match of text.matchAll(/(?:^|[^\p{L}\p{Decimal_Number}._%+\-@])@+([\p{L}\p{Decimal_Number}][\p{L}\p{Decimal_Number}_-]*)(?![\p{L}\p{Decimal_Number}_-])(?!\.[\p{L}])/gu)) {
+    const name = match[1];
+    if (name === undefined) continue;
+    const normalized = name.toLowerCase();
+    if (!MEMBER_PATTERN.test(normalized)) continue;
+    if (!out.includes(normalized)) out.push(normalized);
+  }
+  return out;
+}
+
+/** Exact member-name candidates for status derivation: authors, hyphenated mentions and text tokens. */
+function collectExactMemberNames(messages: readonly BoardMessage[]): Set<string> {
+  const names = new Set<string>();
+  const add = (raw: string): void => {
+    const name = statusMemberName(raw);
+    if (name !== "" && MEMBER_PATTERN.test(name)) names.add(name);
+  };
+  for (const message of messages) {
+    add(message.from);
+    for (const mention of message.mentions) {
+      const mentionName = statusMemberName(mention);
+      if (mentionName.endsWith("-")) add(mentionName);
+    }
+    for (const token of exactMentionTokensFromText(message.text)) add(token);
+  }
+  return names;
+}
+
+function resolveStatusMember(name: string, known: ReadonlySet<string>): string {
+  if (name === "" || known.has(name)) return name;
+  const matches: string[] = [];
+  for (const candidate of known) {
+    if (trimTrailingHyphens(candidate) === name) matches.push(candidate);
+  }
+  const only = matches[0];
+  return matches.length === 1 && only !== undefined ? only : name;
+}
+
+function resolveStatusMention(name: string, text: string, known: ReadonlySet<string>): string {
+  if (name === "") return name;
+  if (known.has(name)) return name;
+  const base = trimTrailingHyphens(name);
+  const candidates = new Set<string>();
+  for (const token of exactMentionTokensFromText(text)) {
+    if (trimTrailingHyphens(token) === base && known.has(token)) candidates.add(token);
+  }
+  if (candidates.size === 1) {
+    const only = candidates.values().next().value;
+    if (only !== undefined) return only;
+  }
+  return resolveStatusMember(name, known);
+}
+
+/** Parse the anchored `[done] brief=#<N>` binding; malformed binding tokens are not legacy unbound. */
+function parseDoneBriefBindingText(text: string): number | "malformed" | undefined {
+  const head = /^\s*(?:@coordinator\s+)?\[done\]\s+([\s\S]*)$/i.exec(text);
+  if (head === null) return undefined;
+  const rest = head[1] ?? "";
+  if (!/^brief=#/i.test(rest)) return undefined;
+  const binding = /^brief=#(0|[1-9]\d*)(?![0-9A-Za-z._-])/i.exec(rest);
+  if (binding === null) return "malformed";
+  const seq = Number.parseInt(binding[1] ?? "", 10);
+  return Number.isSafeInteger(seq) ? seq : "malformed";
+}
+
+function doctorNodeLines(info: DoctorInfo): string[] {
+  const nodeLine =
+    info.nodeProbe !== undefined
+      ? probeDisplayLine(info.nodeProbe, "node")
+      : `node: ${boundedEcho(info.node)}`;
+  if (info.nodeCompat === undefined) return [nodeLine];
+  return [nodeLine, `bun node-compat: ${boundedEcho(info.nodeCompat)}`];
+}
+
+function doctorNodeWarnLines(info: DoctorInfo): string[] {
+  const probe = info.nodeProbe;
+  if (probe === undefined) return [];
+  switch (probe.status) {
+    case "not_found":
+      return ["WARN: node not found on PATH (optional Node.js runtime absent; doctor still exits 0)"];
+    case "failed":
+      return [
+        `WARN: node --version failed (exit ${probe.exitCode ?? "unknown"}${probe.stderrFirstLine !== "" ? `: ${safeBoundedEcho(probe.stderrFirstLine)}` : ""}; doctor still exits 0)`,
+      ];
+    case "timeout":
+      return ["WARN: node --version timed out (doctor still exits 0)"];
+    case "signal":
+      return [`WARN: node --version terminated by signal ${safeBoundedEcho(probe.signal)} (doctor still exits 0)`];
+    case "unparsed":
+      return [
+        `WARN: node --version output is not a recognizable version: ${probe.output !== "" ? safeBoundedEcho(probe.output) : "(empty)"} (doctor still exits 0)`,
+      ];
+    case "ok":
+      return [];
+  }
 }
 
 function mentionsOf(rec: Record<string, unknown>, text: string): string[] {
@@ -2271,7 +2377,8 @@ export function parseTierModelSpec(spec: string): TierSpecParse {
  * `managed`, making the two stored shapes indistinguishable.
  */
 export function formatTierLine(tier: string, ref: TierModelRef): string {
-  const variant = ref.variant !== undefined && ref.variant !== "" ? `#${ref.variant}` : "";
+  const rawVariant = Object.hasOwn(ref, "variant") ? ref.variant : undefined;
+  const variant = rawVariant !== undefined && rawVariant !== "" ? `#${rawVariant}` : "";
   return `${tier}=${ref.providerID}/${ref.id}${variant}`;
 }
 
@@ -3372,7 +3479,11 @@ async function runAdd(args: string[], io: ResolvedIO): Promise<number> {
   if (briefText !== undefined) {
     try {
       const appendFn = seamRequired(core.appendBoardMessage, "appendBoardMessage");
-      const raw = await appendFn(runDir, { from: "coordinator", text: briefText }, { projectDir, env: io.env });
+      const raw = await appendFn(
+        runDir,
+        { from: "coordinator", text: briefText, channel: "main" },
+        { projectDir, env: io.env },
+      );
       const message = normalizeBoardMessages([raw])[0];
       if (message === undefined) throw new Error("core seam: appendBoardMessage returned no message");
       briefSeq = message.seq;
@@ -3628,10 +3739,11 @@ async function runTiers(args: string[], io: ResolvedIO): Promise<number> {
   if (projectDir === undefined) return 1;
   const core = await loadCore(io.raw);
   const runDir = await seamResolveRunDir(core, runId, projectDir, io.env);
-  // #547: fail closed on a run whose board.jsonl (or run.json) is
-  // missing/damaged before listing or mutating workflow tiers: readBoard
-  // enforces run + board health, matching status/board/monitor/post.
+  // #547/#1186: fail closed on a run whose board.jsonl or members.json
+  // (run + registry health) is missing/damaged before listing or mutating
+  // workflow tiers, matching status/board/monitor/post/add.
   await core.readBoard(runId, { projectDir, env: io.env });
+  await loadMemberSnapshot(core, runDir, projectDir, io.env);
   if (mode === "list") {
     const loadRunFn = seamRequired(core.loadRun, "loadRun");
     const tiers = normalizeWorkflowTiers(await loadRunFn(runDir, { projectDir, env: io.env }));
@@ -3815,7 +3927,7 @@ interface ParsedVersionToken {
 // (`1.4.5-canary.1+build.1`); digit groups and suffix runs are bounded
 // (linear, CodeQL-safe).
 const PARSED_VERSION_PATTERN =
-  /^[^\d]{0,32}(\d{1,6})\.(\d{1,6})\.(\d{1,6})(?:-([0-9A-Za-z][0-9A-Za-z.-]{0,31}))?(?:\+([0-9A-Za-z][0-9A-Za-z.-]{0,31}))?$/;
+  /^[^\d]{0,32}(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})(?:-([0-9A-Za-z][0-9A-Za-z.-]{0,31}))?(?:\+([0-9A-Za-z][0-9A-Za-z.-]{0,31}))?$/;
 
 function parseVersionToken(text: string): ParsedVersionToken | null {
   const match = PARSED_VERSION_PATTERN.exec(text.trim().slice(0, 256));

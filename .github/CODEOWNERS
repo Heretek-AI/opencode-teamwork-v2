@@ -28,3 +28,10 @@
 # Privilege and trust boundaries in the shipped core, plugin and CLI source.
 /src/ @BillyOutlast
 /agents/ @BillyOutlast
+
+# Privileged local hooks, sandbox/proxy tooling, trace harness and skills.
+/.claude/settings.json @BillyOutlast
+/.claude/hooks/ @BillyOutlast
+/contrib/agy-sandbox/ @BillyOutlast
+/.audit-traces/bin/trace-agy.sh @BillyOutlast
+/.agents/skills/ @BillyOutlast

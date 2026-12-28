@@ -72,13 +72,16 @@
  *    because binding the focused/skipped callable is the evasion.
  *    Non-test receivers keep the pre-existing call-only rule
  *    (`const only = cfg.only` stays legal). Grouped receivers/aliases,
- *    conditional aliases, dynamic `import("bun:test")` namespaces and
- *    optional-chained bracket members (`bt?.["test"]`) resolve the same
- *    way (#774/#764); call-result receivers (`makeTest().only`) and
- *    dynamic keys stay unclassified. Bracket keys built by string-literal
- *    concatenation (`test["sk" + "ip"]`) are decoded by a secondary pass
- *    over the original text (masking blanks string contents but leaves
- *    `+`/`()`/`[]` structure visible in masked).
+ *    conditional aliases, dynamic `import("bun:test")` and CommonJS
+ *    `require("bun:test")` namespaces/member chains, namespace-destructured
+ *    aliases (`const { xit: f } = bt`) and optional-chained bracket members
+ *    (`bt?.["test"]`) resolve the same way (#774/#764/#1194);
+ *    call-result receivers (`makeTest().only`) and dynamic keys stay
+ *    unclassified. Bracket keys are evaluated as constant string
+ *    expressions: string-literal concatenation (`test["sk" + "ip"]`),
+ *    constant-interpolated templates (``test[`sk${""}ip`]``) and
+ *    TypeScript `as`/`satisfies` assertions (`test["only" as const]`)
+ *    (#666/#1193).
  *  - No unbounded-input regexes: all scans are indexOf/char loops over
  *    the masked text (see the S8786 note below), and bracket-string
  *    extraction is capped so per-candidate work stays bounded.
@@ -610,25 +613,28 @@ function readIdentifierAt(text, start) {
 }
 
 /**
- * If a bracketed string (`["..."]` / `['...']` / `` [`...`] ``) starts at
- * `at` in the masked text, return its decoded contents and the index just
- * past `]`. Bounded to MAX_BRACKET_STRING so per-candidate work is capped;
- * JS escapes are decoded so `["\u0073kip"]` compares as `skip` (#506).
+ * If a bracketed constant string expression (`["..."]`, `` [`...`] ``,
+ * `["sk" + "ip"]`, string-concatenation/grouping parentheses, template
+ * literals with constant string interpolations, and TypeScript
+ * `as`/`satisfies` assertions such as `["only" as const]`) starts at `at`
+ * in the masked text, return its evaluated contents and the index just
+ * past `]`. Bounded to MAX_BRACKET_STRING content so per-candidate work
+ * stays capped; JS escapes are decoded so `["\u0073kip"]` compares as
+ * `skip` (#506/#1193).
  * @param {string} original
  * @param {string} masked
  * @param {number} at
  * @returns {{content: string, end: number} | undefined}
  */
 function bracketString(original, masked, at) {
-  const i = skipWhitespace(masked, at + 1);
-  const quote = masked[i];
-  if (quote !== "'" && quote !== '"' && quote !== "`") return undefined;
-  let j = i + 1;
-  while (j < masked.length && j - i <= MAX_BRACKET_STRING && masked[j] !== quote) j += 1;
-  if (j >= masked.length || masked[j] !== quote) return undefined;
-  const k = skipWhitespace(masked, j + 1);
+  if (masked[at] !== "[") return undefined;
+  const contentStart = skipWhitespace(masked, at + 1);
+  const limit = Math.min(masked.length, contentStart + MAX_BRACKET_STRING * 8);
+  const parsed = parseConstantStringExpression(original, masked, contentStart, limit, 0);
+  if (parsed === undefined) return undefined;
+  const k = skipWhitespace(masked, parsed.end);
   if (masked[k] !== "]") return undefined;
-  return { content: decodeStringEscapes(original.slice(i + 1, j)), end: k + 1 };
+  return { content: parsed.content, end: k + 1 };
 }
 
 /**
@@ -867,6 +873,14 @@ function isNoopCallStatement(raw, noopNames) {
 function isNoopStatement(raw, noopNames) {
   const s = trimWhitespace(raw);
   if (s === "") return true;
+  // #1195: redundant grouping parentheses around a noop expression
+  // (`(void 0);`, `({});`) make it an expression statement, not a block.
+  if (s[0] === "(" && findMatching(s, 0, "(", ")") === s.length - 1) {
+    const inner = trimWhitespace(s.slice(1, s.length - 1));
+    if (inner === "") return false;
+    if (isNoopCallStatement(inner, noopNames)) return true;
+    return isPureLiteralExpression(inner);
+  }
   if (s[0] === "{") {
     const close = findMatching(s, 0, "{", "}");
     if (close !== s.length - 1) return false;
@@ -1013,6 +1027,12 @@ function isPureLiteralExpression(raw) {
   }
   if (s === "") return false;
   if (isSimpleOperand(s)) return true;
+  // `void <pure>` has no side effect and mirrors the void noop family
+  // when wrapped in grouping parentheses (`() => (void 0)`, #1195).
+  if (startsWithWord(s, 0, "void")) {
+    const rest = trimWhitespace(s.slice(4));
+    return rest !== "" && isPureLiteralExpression(rest);
+  }
   const first = s[0] ?? "";
   // Prefix ++/-- are effectful updates, not repeated unary +/- signs.
   if ((first === "+" || first === "-") && s[1] === first) return false;
@@ -2433,55 +2453,251 @@ function parseSimpleStringAt(original, masked, i) {
 }
 
 /**
- * Bracket key built from string literals joined by `+` (parens allowed):
- * `["sk" + "ip"]`, `[('on' + 'ly')]`. Masking blanks the literal
- * contents but leaves `+`/`()`/`[]` visible, so the masked text gives
- * the token structure and the original gives each literal's value.
- * Any non-literal token (identifier, call, operator) rejects the key.
+ * Skip a nested template literal region starting at its opening backtick,
+ * handling escapes and nested `${...}` interpolations.
+ * @param {string} original
+ * @param {number} start
+ * @param {number} limit
+ * @param {number} depth
+ * @returns {number} index just past the closing backtick, or -1
+ */
+function skipTemplateLiteralRegion(original, start, limit, depth) {
+  if (depth > 16) return -1;
+  let i = start + 1;
+  while (i < limit) {
+    const ch = original[i] ?? "";
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === "`") return i + 1;
+    if (ch === "$" && original[i + 1] === "{") {
+      const close = findTemplateInterpolationClose(original, i + 2, limit, depth + 1);
+      if (close === -1) return -1;
+      i = close + 1;
+      continue;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+/**
+ * Index of the `}` closing a template interpolation opened before `start`,
+ * skipping quoted strings, comments and nested template literals.
+ * @param {string} original
+ * @param {number} start
+ * @param {number} limit
+ * @param {number} depth
+ * @returns {number}
+ */
+function findTemplateInterpolationClose(original, start, limit, depth) {
+  if (depth > 16) return -1;
+  let braceDepth = 1;
+  let i = start;
+  while (i < limit) {
+    const ch = original[i] ?? "";
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      i += 1;
+      while (i < limit) {
+        const c = original[i] ?? "";
+        if (c === "\\") {
+          i += 2;
+          continue;
+        }
+        if (c === quote) {
+          i += 1;
+          break;
+        }
+        if (c === "\n" || c === "\r") break;
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "`") {
+      const nestedEnd = skipTemplateLiteralRegion(original, i, limit, depth + 1);
+      if (nestedEnd === -1) return -1;
+      i = nestedEnd;
+      continue;
+    }
+    if (ch === "/" && original[i + 1] === "/") {
+      i += 2;
+      while (i < limit && original[i] !== "\n" && original[i] !== "\r") i += 1;
+      continue;
+    }
+    if (ch === "/" && original[i + 1] === "*") {
+      i += 2;
+      while (i < limit && !(original[i] === "*" && original[i + 1] === "/")) i += 1;
+      if (i < limit) i += 2;
+      continue;
+    }
+    if (ch === "{") {
+      braceDepth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === "}") {
+      braceDepth -= 1;
+      if (braceDepth === 0) return i;
+      i += 1;
+      continue;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+/**
+ * A template literal with constant string interpolations (#1193), e.g.
+ * `` `sk${""}ip` `` / `` `on${"ly"}` ``. Interpolations are parsed as
+ * constant string expressions; dynamic interpolations reject the key.
+ * @param {string} original
+ * @param {string} masked
+ * @param {number} start
+ * @param {number} limit
+ * @param {number} depth
+ * @returns {{content: string, end: number} | undefined}
+ */
+function parseConstantTemplateAt(original, masked, start, limit, depth) {
+  if (depth > 16) return undefined;
+  const maxEnd = Math.min(limit, start + MAX_BRACKET_STRING * 4 + 64);
+  let i = start + 1;
+  let segStart = i;
+  let content = "";
+  while (i < maxEnd) {
+    const ch = original[i] ?? "";
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === "`") {
+      content += decodeStringEscapes(original.slice(segStart, i));
+      if (content.length > MAX_BRACKET_STRING) return undefined;
+      return { content, end: i + 1 };
+    }
+    if (ch === "$" && original[i + 1] === "{") {
+      content += decodeStringEscapes(original.slice(segStart, i));
+      if (content.length > MAX_BRACKET_STRING) return undefined;
+      const exprStart = i + 2;
+      const close = findTemplateInterpolationClose(original, exprStart, maxEnd, depth + 1);
+      if (close === -1) return undefined;
+      const expr = parseConstantStringExpression(original, masked, exprStart, close, depth + 1);
+      if (expr === undefined || expr.end > close) return undefined;
+      // The interpolation-closing `}` is blanked in masked alongside the
+      // following template raw text, so verify only whitespace remains in
+      // the explicit [end, close) range (comments are masked whitespace).
+      for (let k = expr.end; k < close; k += 1) {
+        if (!isWhitespace(masked[k])) return undefined;
+      }
+      content += expr.content;
+      if (content.length > MAX_BRACKET_STRING) return undefined;
+      i = close + 1;
+      segStart = i;
+      continue;
+    }
+    i += 1;
+  }
+  return undefined;
+}
+
+/**
+ * One constant-string atom: a quoted literal, a constant template literal
+ * or a parenthesized constant string expression.
+ * @param {string} original
+ * @param {string} masked
+ * @param {number} start
+ * @param {number} limit
+ * @param {number} depth
+ * @returns {{content: string, end: number} | undefined}
+ */
+function parseConstantStringAtom(original, masked, start, limit, depth) {
+  if (depth > 16) return undefined;
+  let i = skipWhitespace(masked, start);
+  if (i >= limit) return undefined;
+  const ch = masked[i] ?? "";
+  if (ch === "(") {
+    const close = findMatching(masked, i, "(", ")");
+    if (close === -1 || close >= limit) return undefined;
+    const inner = parseConstantStringExpression(original, masked, i + 1, close, depth + 1);
+    if (inner === undefined) return undefined;
+    if (skipWhitespace(masked, inner.end) !== close) return undefined;
+    return { content: inner.content, end: close + 1 };
+  }
+  if (ch === "'" || ch === '"') {
+    const lit = parseSimpleStringAt(original, masked, i);
+    if (lit === undefined || lit.end > limit || lit.content.length > MAX_BRACKET_STRING) {
+      return undefined;
+    }
+    return { content: lit.content, end: lit.end };
+  }
+  if (ch === "`") {
+    return parseConstantTemplateAt(original, masked, i, limit, depth + 1);
+  }
+  return undefined;
+}
+
+/**
+ * Evaluate a constant string expression: atoms joined by `+` (parens
+ * allowed), with optional TypeScript `as`/`satisfies` assertion suffixes.
+ * @param {string} original
+ * @param {string} masked
+ * @param {number} start
+ * @param {number} limit
+ * @param {number} depth
+ * @returns {{content: string, end: number} | undefined}
+ */
+function parseConstantStringExpression(original, masked, start, limit, depth) {
+  if (depth > 16) return undefined;
+  const first = parseConstantStringAtom(original, masked, start, limit, depth);
+  if (first === undefined) return undefined;
+  let content = first.content;
+  if (content.length > MAX_BRACKET_STRING) return undefined;
+  let end = first.end;
+  for (let guard = 0; guard < 32; guard += 1) {
+    const plusAt = skipWhitespace(masked, end);
+    if (plusAt >= limit || masked[plusAt] !== "+") break;
+    const next = masked[plusAt + 1] ?? "";
+    if (next === "+" || next === "=") return undefined;
+    const rhs = parseConstantStringAtom(original, masked, plusAt + 1, limit, depth);
+    if (rhs === undefined) return undefined;
+    content += rhs.content;
+    if (content.length > MAX_BRACKET_STRING) return undefined;
+    end = rhs.end;
+  }
+  for (let guard = 0; guard < 8; guard += 1) {
+    const kwAt = skipWhitespace(masked, end);
+    if (kwAt >= limit) break;
+    let kwLength = 0;
+    if (startsWithWord(masked, kwAt, "as")) kwLength = 2;
+    else if (startsWithWord(masked, kwAt, "satisfies")) kwLength = 9;
+    if (kwLength === 0) break;
+    if (kwAt + kwLength > limit) return undefined;
+    const typeStart = skipWhitespace(masked, kwAt + kwLength);
+    if (kwLength === 2 && startsWithWord(masked, typeStart, "const")) {
+      end = typeStart + "const".length;
+      if (end > limit) return undefined;
+      continue;
+    }
+    const typeEnd = skipTypeAt(masked, typeStart);
+    if (typeEnd === -1 || typeEnd > limit) return undefined;
+    end = typeEnd;
+  }
+  return { content, end };
+}
+
+/**
+ * Bracket key built from constant string expressions: concatenation
+ * (`["sk" + "ip"]`, `[('on' + 'ly')]`), constant template interpolations
+ * (`[`sk${""}ip`]`) and TypeScript assertions (`["only" as const]`)
+ * (#666/#1193). Kept as a named fallback over `bracketString`.
  * @param {string} original
  * @param {string} masked
  * @param {number} at index of `[`
  * @returns {{content: string, end: number} | undefined}
  */
 function bracketComputedString(original, masked, at) {
-  let i = at + 1;
-  let content = "";
-  let sawString = false;
-  let parenDepth = 0;
-  for (let guard = 0; guard < 64; guard += 1) {
-    i = skipWhitespace(masked, i);
-    const ch = masked[i];
-    if (ch === "'" || ch === '"' || ch === "`") {
-      const lit = parseSimpleStringAt(original, masked, i);
-      if (lit === undefined) return undefined;
-      content += lit.content;
-      if (content.length > MAX_BRACKET_STRING) return undefined;
-      sawString = true;
-      i = lit.end;
-      continue;
-    }
-    if (ch === "+") {
-      i += 1;
-      continue;
-    }
-    if (ch === "(") {
-      parenDepth += 1;
-      i += 1;
-      continue;
-    }
-    if (ch === ")") {
-      if (parenDepth === 0) return undefined;
-      parenDepth -= 1;
-      i += 1;
-      continue;
-    }
-    if (ch === "]") {
-      if (parenDepth !== 0 || !sawString) return undefined;
-      return { content, end: i + 1 };
-    }
-    return undefined;
-  }
-  return undefined;
+  return bracketString(original, masked, at);
 }
 
 /**
@@ -2833,58 +3049,588 @@ function parseReferenceChain(original, masked, start, depth) {
 }
 
 /**
- * Parse a dynamic `import("spec")` expression covering [start, limit),
- * allowing `await`, grouping parentheses and a no-interpolation template
- * literal. Returns the decoded specifier or undefined when the range is
- * not exactly such an expression (#774/#764).
- * @param {string} original
+ * End (exclusive) of the body following a parameter list closing at
+ * `closeParen`: past the matching `}` of a following `{` body (after an
+ * optional `: return-type`), or just past the closing paren for body-less
+ * signatures (overloads/abstract members).
  * @param {string} masked
- * @param {number} start
- * @param {number} limit
- * @param {number} depth
- * @returns {string | undefined}
+ * @param {number} closeParen
+ * @returns {number}
  */
-function parseDynamicImportSpecifier(original, masked, start, limit, depth) {
-  if (depth > 16) return undefined;
-  let i = skipWhitespace(masked, start);
-  let hi = limit;
-  while (hi > i && isWhitespace(masked[hi - 1])) hi -= 1;
-  if (i >= hi) return undefined;
-  if (masked[i] === "(" && findMatching(masked, i, "(", ")") === hi - 1) {
-    return parseDynamicImportSpecifier(original, masked, i + 1, hi - 1, depth + 1);
+function bodyEndAfterParamList(masked, closeParen) {
+  let after = skipWhitespace(masked, closeParen + 1);
+  if (masked[after] === ":") {
+    const typeEnd = skipTypeAt(masked, after + 1);
+    if (typeEnd === -1) return closeParen + 1;
+    after = skipWhitespace(masked, typeEnd);
   }
-  if (startsWithWord(masked, i, "await")) {
-    i = skipWhitespace(masked, i + "await".length);
-    if (masked[i] === "(" && findMatching(masked, i, "(", ")") === hi - 1) {
-      return parseDynamicImportSpecifier(original, masked, i + 1, hi - 1, depth + 1);
-    }
+  if (masked[after] === "{") {
+    const close = findMatching(masked, after, "{", "}");
+    return close === -1 ? masked.length : close + 1;
   }
-  if (!startsWithWord(masked, i, "import")) return undefined;
-  const parenAt = skipWhitespace(masked, i + "import".length);
-  if (masked[parenAt] !== "(") return undefined;
-  const close = findMatching(masked, parenAt, "(", ")");
-  if (close !== hi - 1) return undefined;
-  const argStart = skipWhitespace(masked, parenAt + 1);
-  const lit = parseSimpleStringAt(original, masked, argStart);
-  if (lit === undefined) return undefined;
-  const after = skipWhitespace(masked, lit.end);
-  if (after !== close) {
-    if (masked[after] !== "," || skipWhitespace(masked, after + 1) !== close) return undefined;
-  }
-  return lit.content;
+  return closeParen + 1;
 }
 
 /**
- * Parse one assignment RHS into candidate testish references and whether
- * it is a test-runner dynamic-import namespace (#774/#764). Supports
- * grouping parentheses, top-level conditionals (both branch orders) and
- * dynamic imports; rejects call results and dynamic keys.
+ * True when the newline at `newlineAt` ends an arrow expression body via
+ * automatic semicolon insertion: the previous significant token can end
+ * an expression and the next token cannot continue it (call/member/index
+ * chains, binary operators and tagged templates do continue across lines).
+ * @param {string} masked
+ * @param {number} newlineAt
+ * @param {string} prevCh
+ * @returns {boolean}
+ */
+function isArrowBodyAsiBoundary(masked, newlineAt, prevCh) {
+  const canEndExpression =
+    isIdChar(prevCh) || prevCh === ")" || prevCh === "]" || prevCh === "}" ||
+    prevCh === "'" || prevCh === '"' || prevCh === "`";
+  if (!canEndExpression) return false;
+  const next = skipWhitespace(masked, newlineAt + 1);
+  if (next >= masked.length) return true;
+  // Postfix ++/-- cannot cross a newline (restricted production).
+  if (masked.startsWith("++", next) || masked.startsWith("--", next)) return true;
+  const nextCh = masked[next] ?? "";
+  if (".,:+-*/%&|^<>=!?([`".includes(nextCh)) return false;
+  return !startsWithWord(masked, next, "instanceof") && !startsWithWord(masked, next, "in");
+}
+
+/**
+ * End (exclusive) of an arrow expression body starting at `start`: stops
+ * before a top-level `,`/`;`, an ASI newline, or a delimiter closing an
+ * outer group.
+ * @param {string} masked
+ * @param {number} start
+ * @returns {number}
+ */
+function arrowExpressionBodyEnd(masked, start) {
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  let lastSig = "";
+  let i = start;
+  while (i < masked.length) {
+    const ch = masked[i] ?? "";
+    if (ch === "(") paren += 1;
+    else if (ch === ")") {
+      if (paren === 0) break;
+      paren -= 1;
+    } else if (ch === "[") bracket += 1;
+    else if (ch === "]") {
+      if (bracket === 0) break;
+      bracket -= 1;
+    } else if (ch === "{") brace += 1;
+    else if (ch === "}") {
+      if (brace === 0) break;
+      brace -= 1;
+    } else if ((ch === "," || ch === ";") && paren === 0 && bracket === 0 && brace === 0) break;
+    else if (
+      (ch === "\n" || ch === "\r") && paren === 0 && bracket === 0 && brace === 0 &&
+      isArrowBodyAsiBoundary(masked, i, lastSig)
+    ) {
+      break;
+    }
+    if (!isWhitespace(ch)) lastSig = ch;
+    i += 1;
+  }
+  return i;
+}
+
+/**
+ * True when the parameter list `(open, close]` binds `require` (plain,
+ * rest or destructured parameter).
+ * @param {string} masked
+ * @param {number} open
+ * @param {number} close
+ * @returns {boolean}
+ */
+function paramListBindsRequire(masked, open, close) {
+  let found = false;
+  collectParamBindings(masked, open + 1, close, (name) => {
+    if (name === "require") found = true;
+  });
+  return found;
+}
+
+/**
+ * Range `[start, end)` of the innermost `{...}` enclosing `at`, or the
+ * whole file when there is none (top-level scope).
+ * @param {string} masked
+ * @param {number} at
+ * @returns {[number, number]}
+ */
+function innermostEnclosingBraceRange(masked, at) {
+  let i = at - 1;
+  while (i >= 0) {
+    const ch = masked[i] ?? "";
+    if (ch === ")" || ch === "]" || ch === "}") {
+      const openChar = ch === ")" ? "(" : ch === "]" ? "[" : "{";
+      const closeChar = ch === ")" ? ")" : ch === "]" ? "]" : "}";
+      const open = findMatchingBackward(masked, i, openChar, closeChar);
+      if (open < 0) break;
+      i = open - 1;
+      continue;
+    }
+    if (ch === "{") {
+      const close = findMatching(masked, i, "{", "}");
+      return [i, close === -1 ? masked.length : close + 1];
+    }
+    i -= 1;
+  }
+  return [0, masked.length];
+}
+
+/**
+ * Scope range `[start, end)` for a `let`/`const` declaration at `at` when
+ * it sits in a `for` header: the header parens plus the loop body (block
+ * or single statement). Returns null outside a for header, so callers fall
+ * back to the enclosing-block scope. `var` never uses this (it hoists).
+ * @param {string} masked
+ * @param {number} at
+ * @returns {[number, number] | null}
+ */
+function forHeaderScopeRange(masked, at) {
+  const opener = findEnclosingOpenerBackward(masked, at - 1);
+  if (opener === null || opener.ch !== "(") return null;
+  const beforeParen = prevSignificantIndex(masked, opener.index - 1);
+  if (beforeParen < 0 || !isIdChar(masked[beforeParen])) return null;
+  let wordStart = beforeParen;
+  while (wordStart > 0 && isIdChar(masked[wordStart - 1])) wordStart -= 1;
+  let word = masked.slice(wordStart, beforeParen + 1);
+  if (word === "await") {
+    const beforeAwait = prevSignificantIndex(masked, wordStart - 1);
+    if (beforeAwait < 0 || !isIdChar(masked[beforeAwait])) return null;
+    let awaitWordStart = beforeAwait;
+    while (awaitWordStart > 0 && isIdChar(masked[awaitWordStart - 1])) awaitWordStart -= 1;
+    word = masked.slice(awaitWordStart, beforeAwait + 1);
+  }
+  if (word !== "for") return null;
+  const close = findMatching(masked, opener.index, "(", ")");
+  if (close === -1) return null;
+  const bodyStart = skipWhitespace(masked, close + 1);
+  if (masked[bodyStart] === "{") {
+    const bodyClose = findMatching(masked, bodyStart, "{", "}");
+    return [opener.index, bodyClose === -1 ? masked.length : bodyClose + 1];
+  }
+  return [opener.index, arrowExpressionBodyEnd(masked, bodyStart)];
+}
+
+/**
+ * Scope range for a named `function`/`class` declaration or expression
+ * whose keyword is at `kwAt`. Expression names bind only inside the
+ * expression (function body / class body); declarations bind their
+ * enclosing block, as innermostEnclosingBraceRange computes.
+ * @param {string} masked
+ * @param {number} kwAt
+ * @param {string} kw
+ * @returns {[number, number]}
+ */
+function namedDeclarationScopeRange(masked, kwAt, kw) {
+  let isExpression = false;
+  const before = prevSignificantIndex(masked, kwAt - 1);
+  if (before >= 0) {
+    const beforeCh = masked[before] ?? "";
+    if ("=(:,[!&|?+-*/%<>".includes(beforeCh)) {
+      isExpression = true;
+    } else if (isIdChar(beforeCh)) {
+      let wordStart = before;
+      while (wordStart > 0 && isIdChar(masked[wordStart - 1])) wordStart -= 1;
+      const word = masked.slice(wordStart, before + 1);
+      if (word === "async") {
+        const beforeAsync = prevSignificantIndex(masked, wordStart - 1);
+        isExpression =
+          beforeAsync >= 0 && "=(:,[!&|?+-*/%<>".includes(masked[beforeAsync] ?? "");
+      } else if (
+        word === "return" || word === "typeof" || word === "await" || word === "yield" ||
+        word === "case" || word === "in" || word === "of" || word === "instanceof"
+      ) {
+        isExpression = true;
+      }
+    }
+  }
+  if (!isExpression) return innermostEnclosingBraceRange(masked, kwAt);
+  if (kw === "function") {
+    let i = skipWhitespace(masked, kwAt + "function".length);
+    if (masked[i] === "*") i = skipWhitespace(masked, i + 1);
+    if (isIdStart(masked[i])) {
+      let j = i + 1;
+      while (isIdChar(masked[j])) j += 1;
+      i = skipWhitespace(masked, j);
+    }
+    if (masked[i] !== "(") return innermostEnclosingBraceRange(masked, kwAt);
+    const close = findMatching(masked, i, "(", ")");
+    if (close === -1) return innermostEnclosingBraceRange(masked, kwAt);
+    return [kwAt, bodyEndAfterParamList(masked, close)];
+  }
+  if (kw === "class") {
+    let paren = 0;
+    let bracket = 0;
+    for (let i = kwAt + "class".length; i < masked.length; i += 1) {
+      const ch = masked[i] ?? "";
+      if (ch === "(") paren += 1;
+      else if (ch === ")") paren -= 1;
+      else if (ch === "[") bracket += 1;
+      else if (ch === "]") bracket -= 1;
+      else if (ch === "{" && paren === 0 && bracket === 0) {
+        const close = findMatching(masked, i, "{", "}");
+        return [kwAt, close === -1 ? masked.length : close + 1];
+      } else if (ch === ";" && paren === 0 && bracket === 0) break;
+    }
+  }
+  return innermostEnclosingBraceRange(masked, kwAt);
+}
+
+/** @type {string | null} */
+let requireBindingScopesMasked = null;
+/** @type {Array<[number, number]>} */
+let requireBindingScopesCache = [];
+
+/**
+ * Scopes in `masked` where `require` is a locally bound name (function,
+ * arrow, method or catch parameter, or a variable/function/class
+ * declaration), as `[start, end)` ranges. Parameter scopes span their
+ * body; declaration scopes span their enclosing block (whole file at top
+ * level). Computed once per masked text and cached for reuse.
+ * @param {string} masked
+ * @returns {Array<[number, number]>}
+ */
+function collectRequireBindingScopes(masked) {
+  /** @type {Array<[number, number]>} */
+  const scopes = [];
+  // Function declarations/expressions: parameter lists and their bodies.
+  let from = 0;
+  for (;;) {
+    const at = masked.indexOf("function", from);
+    if (at === -1) break;
+    from = at + "function".length;
+    if (isIdChar(masked[at - 1]) || isIdChar(masked[at + "function".length])) continue;
+    let i = skipWhitespace(masked, at + "function".length);
+    if (masked[i] === "*") i = skipWhitespace(masked, i + 1);
+    if (isIdStart(masked[i])) {
+      let j = i + 1;
+      while (isIdChar(masked[j])) j += 1;
+      i = skipWhitespace(masked, j);
+    }
+    if (masked[i] !== "(") continue;
+    const close = findMatching(masked, i, "(", ")");
+    if (close === -1) continue;
+    if (paramListBindsRequire(masked, i, close)) scopes.push([i, bodyEndAfterParamList(masked, close)]);
+  }
+  // Arrow functions: parenthesized or single-identifier parameters.
+  from = 0;
+  for (;;) {
+    const at = masked.indexOf("=>", from);
+    if (at === -1) break;
+    from = at + 2;
+    const params = locateArrowParams(masked, at);
+    if (params === null) continue;
+    let binds = false;
+    let start = 0;
+    if (params.kind === "paren") {
+      start = params.open;
+      binds = paramListBindsRequire(masked, params.open, params.close);
+    } else {
+      start = params.start;
+      binds = params.name === "require";
+    }
+    if (!binds) continue;
+    const bodyStart = skipWhitespace(masked, at + 2);
+    let end = arrowExpressionBodyEnd(masked, bodyStart);
+    if (masked[bodyStart] === "{") {
+      const close = findMatching(masked, bodyStart, "{", "}");
+      end = close === -1 ? masked.length : close + 1;
+    }
+    scopes.push([start, end]);
+  }
+  // Method/constructor parameter lists `name(require) [: Return] { ... }`.
+  from = 0;
+  for (;;) {
+    const at = masked.indexOf("(", from);
+    if (at === -1) break;
+    from = at + 1;
+    const before = prevSignificantIndex(masked, at - 1);
+    if (before < 0 || !isIdChar(masked[before])) continue;
+    let wordStart = before;
+    while (wordStart > 0 && isIdChar(masked[wordStart - 1])) wordStart -= 1;
+    const word = masked.slice(wordStart, before + 1);
+    if (NON_METHOD_PAREN_WORDS.has(word)) continue;
+    const close = findMatching(masked, at, "(", ")");
+    if (close === -1) continue;
+    if (paramListBindsRequire(masked, at, close)) scopes.push([at, bodyEndAfterParamList(masked, close)]);
+  }
+  // Catch parameters: `catch (require) { ... }`.
+  from = 0;
+  for (;;) {
+    const at = masked.indexOf("catch", from);
+    if (at === -1) break;
+    from = at + "catch".length;
+    if (isIdChar(masked[at - 1]) || isIdChar(masked[at + "catch".length]) || masked[at - 1] === ".") continue;
+    const i = skipWhitespace(masked, at + "catch".length);
+    if (masked[i] !== "(") continue;
+    const close = findMatching(masked, i, "(", ")");
+    if (close === -1) continue;
+    if (paramListBindsRequire(masked, i, close)) scopes.push([i, bodyEndAfterParamList(masked, close)]);
+  }
+  // Variable declarations binding `require` (incl. destructuring).
+  for (const kw of ["const", "let", "var"]) {
+    let kwFrom = 0;
+    for (;;) {
+      const at = masked.indexOf(kw, kwFrom);
+      if (at === -1) break;
+      kwFrom = at + kw.length;
+      if (isIdChar(masked[at - 1]) || isIdChar(masked[at + kw.length]) || masked[at - 1] === ".") continue;
+      let cursor = skipWhitespace(masked, at + kw.length);
+      for (let declarator = 0; declarator < 128; declarator += 1) {
+        if (
+          !isIdStart(masked[cursor]) &&
+          masked[cursor] !== "{" &&
+          masked[cursor] !== "[" &&
+          !masked.startsWith("...", cursor)
+        ) {
+          break;
+        }
+        let binds = false;
+        const afterPattern = parseBindingPattern(masked, cursor, (name) => {
+          if (name === "require") binds = true;
+        }, 0);
+        if (binds) {
+          const forRange = kw === "var" ? null : forHeaderScopeRange(masked, at);
+          scopes.push(forRange ?? innermostEnclosingBraceRange(masked, at));
+        }
+        if (afterPattern <= cursor) break;
+        let next = skipWhitespace(masked, afterPattern);
+        if (masked[next] === "!" || masked[next] === "?") {
+          const afterModifier = skipWhitespace(masked, next + 1);
+          if (
+            masked[afterModifier] === ":" ||
+            masked[afterModifier] === "=" ||
+            masked[afterModifier] === "," ||
+            masked[afterModifier] === ";" ||
+            masked[afterModifier] === ")"
+          ) {
+            next = afterModifier;
+          }
+        }
+        if (masked[next] === ":") {
+          const typeEnd = skipTypeAt(masked, next + 1);
+          if (typeEnd === -1) break;
+          next = skipWhitespace(masked, typeEnd);
+        }
+        if (startsWithWord(masked, next, "of") || startsWithWord(masked, next, "in")) break;
+        if (masked[next] === "=" && masked[next + 1] !== ">" && masked[next + 1] !== "=") {
+          const sep = skipDeclaratorInitializer(masked, next + 1);
+          if (sep.kind === "comma") {
+            cursor = skipWhitespace(masked, sep.index + 1);
+            continue;
+          }
+          break;
+        }
+        if (masked[next] === ",") {
+          cursor = skipWhitespace(masked, next + 1);
+          continue;
+        }
+        break;
+      }
+    }
+  }
+  // Function/class/enum/namespace/module declarations named `require`.
+  for (const kw of ["function", "class", "enum", "namespace", "module"]) {
+    let kwFrom = 0;
+    for (;;) {
+      const at = masked.indexOf(kw, kwFrom);
+      if (at === -1) break;
+      kwFrom = at + kw.length;
+      if (isIdChar(masked[at - 1]) || isIdChar(masked[at + kw.length]) || masked[at - 1] === ".") continue;
+      let i = skipWhitespace(masked, at + kw.length);
+      if (kw === "function" && masked[i] === "*") i = skipWhitespace(masked, i + 1);
+      if (!isIdStart(masked[i])) continue;
+      let j = i + 1;
+      while (isIdChar(masked[j])) j += 1;
+      const name = masked.slice(i, j);
+      if (name === "require") {
+        scopes.push(namedDeclarationScopeRange(masked, at, kw));
+      }
+    }
+  }
+  return scopes;
+}
+
+/**
+ * True when the `require` at `at` is locally bound (a parameter or
+ * declaration in scope there) rather than the CommonJS loader.
+ * @param {string} masked
+ * @param {number} at
+ * @returns {boolean}
+ */
+function isLocallyBoundRequire(masked, at) {
+  if (requireBindingScopesMasked !== masked) {
+    requireBindingScopesCache = collectRequireBindingScopes(masked);
+    requireBindingScopesMasked = masked;
+  }
+  return requireBindingScopesCache.some(([start, end]) => at >= start && at < end);
+}
+
+/**
+ * Parse a module namespace call at [start, limit): optional `await`, then
+ * dynamic `import("spec")` or CommonJS `require("spec")`. Returns the
+ * decoded specifier and the index just past the call's closing paren.
+ * @param {string} original
+ * @param {string} masked
+ * @param {number} start
+ * @param {number} limit
+ * @returns {{ specifier: string, end: number } | undefined}
+ */
+function parseModuleCallAt(original, masked, start, limit, depth = 0) {
+  if (depth > 32) return undefined;
+  let i = skipWhitespace(masked, start);
+  if (i >= limit) return undefined;
+  if (startsWithWord(masked, i, "await")) {
+    i = skipWhitespace(masked, i + "await".length);
+    if (i >= limit) return undefined;
+  }
+  if (masked[i] === "(") {
+    const close = findMatching(masked, i, "(", ")");
+    if (close === -1 || close >= limit) return undefined;
+    const inner = parseModuleCallAt(original, masked, i + 1, close, depth + 1);
+    if (inner === undefined || inner.end !== close) return undefined;
+    return { specifier: inner.specifier, end: close + 1 };
+  }
+  const isImport = startsWithWord(masked, i, "import");
+  // A locally bound/shadowed `require` (parameter or declaration) is not
+  // the CommonJS loader, so its calls are not module imports.
+  const isRequire = !isImport && startsWithWord(masked, i, "require") && !isLocallyBoundRequire(masked, i);
+  if (!isImport && !isRequire) return undefined;
+  i = skipWhitespace(masked, i + (isImport ? "import".length : "require".length));
+  if (i >= limit || masked[i] !== "(") return undefined;
+  const close = findMatching(masked, i, "(", ")");
+  if (close === -1 || close >= limit) return undefined;
+  const argStart = skipWhitespace(masked, i + 1);
+  const lit = parseSimpleStringAt(original, masked, argStart);
+  if (lit === undefined || lit.end > close) return undefined;
+  const after = skipWhitespace(masked, lit.end);
+  if (after !== close) {
+    if (after >= close || masked[after] !== ",") return undefined;
+    if (skipWhitespace(masked, after + 1) !== close) return undefined;
+  }
+  return { specifier: lit.content, end: close + 1 };
+}
+
+/**
+ * Parse a module namespace atom, optionally wrapped in grouping parens
+ * (`(await import("bun:test"))`, `(require("bun:test"))`).
+ * @param {string} original
+ * @param {string} masked
+ * @param {number} start
+ * @param {number} limit
+ * @returns {{ specifier: string, end: number } | undefined}
+ */
+function parseModuleHeadAt(original, masked, start, limit) {
+  const i = skipWhitespace(masked, start);
+  if (i >= limit) return undefined;
+  if (masked[i] === "(") {
+    const close = findMatching(masked, i, "(", ")");
+    if (close === -1 || close >= limit) return undefined;
+    const inner = parseModuleCallAt(original, masked, i + 1, close);
+    if (inner !== undefined && inner.end === close) {
+      return { specifier: inner.specifier, end: close + 1 };
+    }
+    const nested = parseModuleHeadAt(original, masked, i + 1, close);
+    if (nested !== undefined && nested.end === close) {
+      return { specifier: nested.specifier, end: close + 1 };
+    }
+    return undefined;
+  }
+  return parseModuleCallAt(original, masked, i, limit);
+}
+
+/**
+ * Parse a module namespace expression plus a static member chain covering
+ * [start, limit): dynamic `import("spec")` / `require("spec")` (optionally
+ * awaited/grouped) followed by `.member` / `?.member` / static `[key]`
+ * segments and TypeScript assertions. Returns the module specifier and the
+ * member segments after the namespace (#1194).
  * @param {string} original
  * @param {string} masked
  * @param {number} start
  * @param {number} limit
  * @param {number} depth
- * @returns {{ refs: Array<{ root: string, firstSeg: string | undefined }>, namespace: boolean } | undefined}
+ * @returns {{ specifier: string, segments: string[] } | undefined}
+ */
+function parseModuleExpressionChain(original, masked, start, limit, depth) {
+  if (depth > 16) return undefined;
+  let lo = skipWhitespace(masked, start);
+  let hi = limit;
+  while (hi > lo && isWhitespace(masked[hi - 1])) hi -= 1;
+  if (lo >= hi) return undefined;
+  if (masked[lo] === "(" && findMatching(masked, lo, "(", ")") === hi - 1) {
+    return parseModuleExpressionChain(original, masked, lo + 1, hi - 1, depth + 1);
+  }
+  const head = parseModuleHeadAt(original, masked, lo, hi);
+  if (head === undefined) return undefined;
+  let i = head.end;
+  /** @type {string[]} */
+  const segments = [];
+  for (let guard = 0; guard < 32; guard += 1) {
+    i = skipWhitespace(masked, i);
+    if (i >= hi) break;
+    const ch = masked[i] ?? "";
+    if (ch === "?" && masked[i + 1] === ".") {
+      const id = readIdentifierAt(masked, skipWhitespace(masked, i + 2));
+      if (id === undefined || id.end > hi) return undefined;
+      segments.push(id.value);
+      i = id.end;
+      continue;
+    }
+    if (ch === ".") {
+      const id = readIdentifierAt(masked, skipWhitespace(masked, i + 1));
+      if (id === undefined || id.end > hi) return undefined;
+      segments.push(id.value);
+      i = id.end;
+      continue;
+    }
+    if (ch === "[") {
+      const br = bracketString(original, masked, i);
+      if (br === undefined || br.end > hi) return undefined;
+      segments.push(br.content);
+      i = br.end;
+      continue;
+    }
+    break;
+  }
+  for (let guard = 0; guard < 8; guard += 1) {
+    i = skipWhitespace(masked, i);
+    if (i >= hi) break;
+    let kwLength = 0;
+    if (startsWithWord(masked, i, "as")) kwLength = 2;
+    else if (startsWithWord(masked, i, "satisfies")) kwLength = 9;
+    if (kwLength === 0) break;
+    if (i + kwLength > hi) return undefined;
+    const typeStart = skipWhitespace(masked, i + kwLength);
+    if (kwLength === 2 && startsWithWord(masked, typeStart, "const")) {
+      i = typeStart + "const".length;
+      if (i > hi) return undefined;
+      continue;
+    }
+    const typeEnd = skipTypeAt(masked, typeStart);
+    if (typeEnd === -1 || typeEnd > hi) return undefined;
+    i = typeEnd;
+  }
+  if (skipWhitespace(masked, i) !== hi) return undefined;
+  return { specifier: head.specifier, segments };
+}
+
+/**
+ * Parse one assignment RHS into candidate testish references, dynamic/
+ * require module member chains (#1194), and whether it is a test-runner
+ * namespace (#774/#764). Supports grouping parentheses, top-level
+ * conditionals (both branch orders), dynamic imports and require calls;
+ * rejects call results and dynamic keys.
+ * @param {string} original
+ * @param {string} masked
+ * @param {number} start
+ * @param {number} limit
+ * @param {number} depth
+ * @returns {{ refs: Array<{ root: string, firstSeg: string | undefined }>, moduleRefs: Array<{ specifier: string, segments: string[] }>, namespace: boolean } | undefined}
  */
 function parseAliasValue(original, masked, start, limit, depth) {
   if (depth > 16) return undefined;
@@ -2904,8 +3650,13 @@ function parseAliasValue(original, masked, start, limit, depth) {
     const refs = [];
     if (left !== undefined) refs.push(...left.refs);
     if (right !== undefined) refs.push(...right.refs);
+    /** @type {Array<{ specifier: string, segments: string[] }>} */
+    const moduleRefs = [];
+    if (left !== undefined) moduleRefs.push(...left.moduleRefs);
+    if (right !== undefined) moduleRefs.push(...right.moduleRefs);
     return {
       refs,
+      moduleRefs,
       namespace:
         (left !== undefined && left.namespace) || (right !== undefined && right.namespace),
     };
@@ -2919,20 +3670,157 @@ function parseAliasValue(original, masked, start, limit, depth) {
     const refs = [];
     if (left !== undefined) refs.push(...left.refs);
     if (right !== undefined) refs.push(...right.refs);
+    /** @type {Array<{ specifier: string, segments: string[] }>} */
+    const moduleRefs = [];
+    if (left !== undefined) moduleRefs.push(...left.moduleRefs);
+    if (right !== undefined) moduleRefs.push(...right.moduleRefs);
     return {
       refs,
+      moduleRefs,
       namespace:
         (left !== undefined && left.namespace) || (right !== undefined && right.namespace),
     };
   }
-  const specifier = parseDynamicImportSpecifier(original, masked, lo, hi, depth);
-  if (specifier !== undefined) {
-    return { refs: [], namespace: isTestModuleSpecifier(specifier) };
+  const moduleExpr = parseModuleExpressionChain(original, masked, lo, hi, depth);
+  if (moduleExpr !== undefined) {
+    if (moduleExpr.segments.length === 0) {
+      return {
+        refs: [],
+        moduleRefs: [],
+        namespace: isTestModuleSpecifier(moduleExpr.specifier),
+      };
+    }
+    return {
+      refs: [],
+      moduleRefs: isTestModuleSpecifier(moduleExpr.specifier) ? [moduleExpr] : [],
+      namespace: false,
+    };
   }
   const chain = parseReferenceChain(original, masked, lo, depth);
   if (chain === undefined) return undefined;
   if (chain.end !== hi) return undefined;
-  return { refs: [{ root: chain.root, firstSeg: chain.firstSeg }], namespace: false };
+  return {
+    refs: [{ root: chain.root, firstSeg: chain.firstSeg }],
+    moduleRefs: [],
+    namespace: false,
+  };
+}
+
+/**
+ * Destructuring-pattern entries `{ key: local, key2 }` for one pattern.
+ * Nested patterns/rest elements are skipped (no plain local binding).
+ * @param {string} original
+ * @param {string} masked
+ * @param {number} open
+ * @param {number} close
+ * @returns {Array<{ key: string, local: string }>}
+ */
+function destructuredPatternBindings(original, masked, open, close) {
+  /** @type {Array<{ key: string, local: string }>} */
+  const entries = [];
+  let i = open + 1;
+  while (i < close) {
+    i = skipWhitespace(masked, i);
+    if (i >= close) break;
+    const ch = masked[i] ?? "";
+    if (ch === ",") {
+      i += 1;
+      continue;
+    }
+    if (ch === "." && masked[i + 1] === "." && masked[i + 2] === ".") {
+      i = skipPatternEntry(masked, i + 3, close);
+      continue;
+    }
+    /** @type {string | undefined} */
+    let key;
+    let afterKey;
+    if (ch === "[") {
+      const br = bracketString(original, masked, i);
+      if (br === undefined) {
+        i = skipPatternEntry(masked, i, close);
+        continue;
+      }
+      key = br.content;
+      afterKey = br.end;
+    } else if (ch === "'" || ch === '"' || ch === "`") {
+      const lit = parseConstantStringExpression(original, masked, i, close, 0);
+      if (lit === undefined) {
+        i = skipPatternEntry(masked, i, close);
+        continue;
+      }
+      key = lit.content;
+      afterKey = lit.end;
+    } else {
+      const id = readIdentifierAt(masked, i);
+      if (id === undefined) {
+        i = skipPatternEntry(masked, i, close);
+        continue;
+      }
+      key = id.value;
+      afterKey = id.end;
+    }
+    const entryEnd = skipPatternEntry(masked, afterKey, close);
+    let local = key;
+    const colonAt = skipWhitespace(masked, afterKey);
+    if (colonAt < close && masked[colonAt] === ":") {
+      const target = readIdentifierAt(masked, skipWhitespace(masked, colonAt + 1));
+      if (target === undefined) {
+        i = entryEnd;
+        continue;
+      }
+      local = target.value;
+    }
+    entries.push({ key, local });
+    i = entryEnd;
+  }
+  return entries;
+}
+
+/**
+ * All `{...} = <alias expression>` destructuring assignments in the file
+ * whose RHS parses as a reference/module/namespace expression.
+ * @param {string} original
+ * @param {string} masked
+ * @returns {Array<{ open: number, close: number, parsed: { refs: Array<{ root: string, firstSeg: string | undefined }>, moduleRefs: Array<{ specifier: string, segments: string[] }>, namespace: boolean } }>}
+ */
+function collectDestructuredAssignments(original, masked) {
+  /** @type {Array<{ open: number, close: number, parsed: { refs: Array<{ root: string, firstSeg: string | undefined }>, moduleRefs: Array<{ specifier: string, segments: string[] }>, namespace: boolean } }>} */
+  const list = [];
+  let from = 0;
+  for (;;) {
+    const open = masked.indexOf("{", from);
+    if (open === -1) return list;
+    from = open + 1;
+    const close = findMatching(masked, open, "{", "}");
+    if (close === -1) return list;
+    let i = skipWhitespace(masked, close + 1);
+    if (masked[i] === ":") {
+      let j = i + 1;
+      let depth = 0;
+      let found = -1;
+      while (j < masked.length && j - close < 4096) {
+        const c = masked[j];
+        if (c === "{" || c === "[" || c === "(" || c === "<") depth += 1;
+        else if (c === "}" || c === "]" || c === ")" || c === ">") {
+          if (depth === 0) break;
+          depth -= 1;
+        } else if (depth === 0 && c === "=") {
+          found = j;
+          break;
+        } else if (depth === 0 && (c === ";" || c === ",")) break;
+        j += 1;
+      }
+      if (found === -1) continue;
+      i = found;
+    }
+    if (masked[i] !== "=" || masked[i + 1] === "=" || masked[i + 1] === ">") continue;
+    const rhsStart = skipWhitespace(masked, i + 1);
+    const rhsEnd = findRhsExprEnd(masked, rhsStart);
+    const parsed = parseAliasValue(original, masked, rhsStart, rhsEnd, 0);
+    if (parsed === undefined) continue;
+    if (parsed.refs.length === 0 && parsed.moduleRefs.length === 0 && !parsed.namespace) continue;
+    list.push({ open, close, parsed });
+  }
 }
 
 /**
@@ -3025,9 +3913,10 @@ function collectTestishNames(original, masked) {
       names.add(headFirst.value);
     }
   }
-  // Simple assignment aliases, grouping parentheses, conditional branches
-  // and dynamic test-runner imports (#774/#764).
-  /** @type {Array<{ lhs: string, refs: Array<{ root: string, firstSeg: string | undefined }>, namespace: boolean }>} */
+  // Simple assignment aliases, grouping parentheses, conditional branches,
+  // dynamic test-runner imports and require()/module member chains
+  // (#774/#764/#1194).
+  /** @type {Array<{ lhs: string, refs: Array<{ root: string, firstSeg: string | undefined }>, moduleRefs: Array<{ specifier: string, segments: string[] }>, namespace: boolean }>} */
   const bindings = [];
   let i = 0;
   while (i < masked.length) {
@@ -3051,9 +3940,21 @@ function collectTestishNames(original, masked) {
     const rhsEnd = findRhsExprEnd(masked, rhsStart);
     const parsed = parseAliasValue(original, masked, rhsStart, rhsEnd, 0);
     if (parsed === undefined) continue;
-    if (parsed.refs.length === 0 && !parsed.namespace) continue;
-    bindings.push({ lhs: word.value, refs: parsed.refs, namespace: parsed.namespace });
+    if (parsed.refs.length === 0 && parsed.moduleRefs.length === 0 && !parsed.namespace) continue;
+    bindings.push({
+      lhs: word.value,
+      refs: parsed.refs,
+      moduleRefs: parsed.moduleRefs,
+      namespace: parsed.namespace,
+    });
   }
+  // Destructured namespace bindings (`const { test: t } = require(...)`,
+  // `const { xit: f } = bt`, `const { test: t } = await import("bun:test")`)
+  // and destructured test-receiver aliases (#1194).
+  const destructured = collectDestructuredAssignments(original, masked).map((item) => ({
+    parsed: item.parsed,
+    entries: destructuredPatternBindings(original, masked, item.open, item.close),
+  }));
   let changed = true;
   for (let pass = 0; changed && pass < 64; pass += 1) {
     changed = false;
@@ -3081,6 +3982,38 @@ function collectTestishNames(original, masked) {
               SKIPPED_CALLABLE_WORDS.has(ref.firstSeg)))
         ) {
           skipped.add(binding.lhs);
+          changed = true;
+        }
+      }
+      for (const modRef of binding.moduleRefs) {
+        if (!isTestModuleSpecifier(modRef.specifier)) continue;
+        const first = modRef.segments[0];
+        if (modRef.segments.length !== 1 || first === undefined) continue;
+        if (TEST_RECEIVER_WORDS.has(first) && !names.has(binding.lhs)) {
+          names.add(binding.lhs);
+          changed = true;
+        }
+        if (SKIPPED_CALLABLE_WORDS.has(first) && !skipped.has(binding.lhs)) {
+          skipped.add(binding.lhs);
+          changed = true;
+        }
+      }
+    }
+    for (const item of destructured) {
+      if (item.entries.length === 0) continue;
+      const wholeNamespace =
+        item.parsed.namespace ||
+        item.parsed.refs.some(
+          (ref) => ref.firstSeg === undefined && namespaces.has(ref.root),
+        );
+      if (!wholeNamespace) continue;
+      for (const entry of item.entries) {
+        if (TEST_RECEIVER_WORDS.has(entry.key) && !names.has(entry.local)) {
+          names.add(entry.local);
+          changed = true;
+        }
+        if (SKIPPED_CALLABLE_WORDS.has(entry.key) && !skipped.has(entry.local)) {
+          skipped.add(entry.local);
           changed = true;
         }
       }
@@ -3175,6 +4108,18 @@ function testishReceiverAt(original, masked, accessPos, testish) {
         ) {
           return undefined;
         }
+      }
+      // #1194: a grouped dynamic import / require expression is a module
+      // namespace receiver, e.g. `(await import("bun:test")).test.only`.
+      const mod = parseModuleExpressionChain(original, masked, open, at + 1, 0);
+      if (mod !== undefined) {
+        if (!isTestModuleSpecifier(mod.specifier)) return undefined;
+        const combined = [...mod.segments, ...segments];
+        const first = combined[0];
+        if (first !== undefined && first !== null && TEST_RECEIVER_WORDS.has(first)) {
+          return { start: open };
+        }
+        return undefined;
       }
       pos = at;
       continue;
@@ -3334,38 +4279,8 @@ function destructuredPatternHasModifier(original, masked, open, close) {
  * @returns {boolean}
  */
 function hasTestishDestructuredModifier(original, masked, testish) {
-  let from = 0;
-  for (;;) {
-    const open = masked.indexOf("{", from);
-    if (open === -1) return false;
-    from = open + 1;
-    const close = findMatching(masked, open, "{", "}");
-    if (close === -1) return false;
-    let i = skipWhitespace(masked, close + 1);
-    if (masked[i] === ":") {
-      let j = i + 1;
-      let depth = 0;
-      let found = -1;
-      while (j < masked.length && j - close < 4096) {
-        const c = masked[j];
-        if (c === "{" || c === "[" || c === "(" || c === "<") depth += 1;
-        else if (c === "}" || c === "]" || c === ")" || c === ">") {
-          if (depth === 0) break;
-          depth -= 1;
-        } else if (depth === 0 && c === "=") {
-          found = j;
-          break;
-        } else if (depth === 0 && (c === ";" || c === ",")) break;
-        j += 1;
-      }
-      if (found === -1) continue;
-      i = found;
-    }
-    if (masked[i] !== "=" || masked[i + 1] === "=" || masked[i + 1] === ">") continue;
-    const rhsStart = skipWhitespace(masked, i + 1);
-    const rhsEnd = findRhsExprEnd(masked, rhsStart);
-    const parsed = parseAliasValue(original, masked, rhsStart, rhsEnd, 0);
-    if (parsed === undefined || parsed.refs.length === 0) continue;
+  for (const item of collectDestructuredAssignments(original, masked)) {
+    const parsed = item.parsed;
     let srcTestish = false;
     for (const ref of parsed.refs) {
       if (testish.names.has(ref.root)) {
@@ -3381,9 +4296,23 @@ function hasTestishDestructuredModifier(original, masked, testish) {
         break;
       }
     }
+    if (!srcTestish) {
+      for (const modRef of parsed.moduleRefs) {
+        if (
+          isTestModuleSpecifier(modRef.specifier) &&
+          modRef.segments.length >= 1 &&
+          modRef.segments[0] !== undefined &&
+          TEST_RECEIVER_WORDS.has(modRef.segments[0])
+        ) {
+          srcTestish = true;
+          break;
+        }
+      }
+    }
     if (!srcTestish) continue;
-    if (destructuredPatternHasModifier(original, masked, open, close)) return true;
+    if (destructuredPatternHasModifier(original, masked, item.open, item.close)) return true;
   }
+  return false;
 }
 
 /**
@@ -4201,6 +5130,33 @@ function isTypeContextAt(masked, at, depth) {
 }
 
 /**
+ * True when `at` sits inside a computed class member name: walking the
+ * enclosing openers outward from `at` reaches a class body `{` (through
+ * grouping/call/array brackets) before any other brace. A mapped-type
+ * constraint (`{ [K in any]: 1 }`) reaches its type-literal `{` first and
+ * stays a type position; value expressions in computed names
+ * (`class C { ["k" in any ? "a" : "b"]() {} }`) stay value identifiers.
+ * @param {string} masked
+ * @param {number} at
+ * @returns {boolean}
+ */
+function isInsideComputedClassMemberName(masked, at) {
+  let seenBracket = false;
+  let opener = findEnclosingOpenerBackward(masked, at - 1);
+  let guard = 0;
+  while (opener !== null && guard < 64) {
+    guard += 1;
+    if (opener.ch === "[") {
+      seenBracket = true;
+    } else if (opener.ch === "{") {
+      return seenBracket && classifyBraceKind(masked, opener.index, 0) === "class";
+    }
+    opener = findEnclosingOpenerBackward(masked, opener.index - 1);
+  }
+  return false;
+}
+
+/**
  * Explicit `any` in a type position in masked text (#281): a standalone
  * `any` word whose previous non-whitespace token is a type introducer
  * (`:`, `<`, `(`, `|`, `&`, `[`, `?`) or one of the keywords
@@ -4235,9 +5191,11 @@ function hasExplicitAnyInMasked(masked) {
       return true;
     }
     // `any` as a parameter/property NAME after a comma (`(a: T, any: U)`,
-    // `{ a: T, any: U }`, `(a: T, any?)`) is followed by its annotation/
-    // optional marker, not a type use; `[string, any?]` is an optional
-    // tuple element TYPE and must stay flagged.
+    // `{ a: T, any: U }`, `(a: T, any?)`), as a first function-type
+    // parameter (`(any: string) => void`) or as a tuple label
+    // (`[any: string]`) is followed by its annotation/optional marker, not
+    // a type use; `[string, any?]` / `[any?]` are optional tuple element
+    // TYPEs and must stay flagged.
     const afterAny = skipWhitespace(masked, at + 3);
     const nextToken = masked[afterAny] ?? "";
     if (prevCh === ",") {
@@ -4268,6 +5226,16 @@ function hasExplicitAnyInMasked(masked) {
         }
         if (enclosing !== "bracket") continue;
       }
+    } else if ((prevCh === "(" || prevCh === "[") && (nextToken === ":" || nextToken === "!")) {
+      continue;
+    } else if ((prevCh === "(" || prevCh === "[") && nextToken === "?") {
+      const afterQuestion = skipWhitespace(masked, afterAny + 1);
+      const afterQ = masked[afterQuestion] ?? "";
+      if (prevCh === "[") {
+        if (afterQ === ":" || afterQ === "!" || afterQ === "=") continue;
+      } else if (afterQ === ":" || afterQ === "!" || afterQ === "=" || afterQ === "," || afterQ === ")") {
+        continue;
+      }
     }
     if (
       prevWord === "as" ||
@@ -4279,6 +5247,12 @@ function hasExplicitAnyInMasked(masked) {
     ) {
       return true;
     }
+    // Mapped-type key constraint `{ [K in any]: V }`: `in` is type-only
+    // in a type context; value `in` operators (`k in any`, for-in) stay
+    // unflagged through isTypeContextAt. Computed class member names are
+    // value expressions even though the class body classifies as a type
+    // context for isTypeContextAt, so they are excluded here.
+    if (prevWord === "in" && !isInsideComputedClassMemberName(masked, at) && isTypeContextAt(masked, at, 0)) return true;
     if (prevCh === "(") {
       // Call argument `f(any)` vs grouping/tuple `(any)`: a call's paren
       // follows an operand (identifier, `)`, `]`); anything else groups.
@@ -4505,12 +5479,15 @@ function walk(dir, canonicalRoots, visited) {
  * (forward slash, backslash, runs of either as in escaped string
  * literals), Windows drive-rooted Users/home paths (drive letter is
  * case-insensitive, root word matched case-insensitively), and the
- * localhost-host file-URL spelling of the home roots. Left boundaries
- * still reject relative paths and ordinary URLs (an authority segment
- * before the root word), so repo-relative prose stays legal.
+ * localhost-host file-URL spelling of the home roots (#1197: file-URL
+ * roots, separator-mixed roots and drive-rooted roots are all matched
+ * case-insensitively, including separator-preceded file/UNC drive roots).
+ * Left boundaries still reject relative paths and ordinary URLs (an
+ * authority segment before the root word), so repo-relative prose stays
+ * legal.
  */
 const LOCAL_PATH_ROOTS = ["/home/", "/Users/"];
-const LOCAL_PATH_FILE_ROOTS = ["home/", "Users/", "root/"];
+const LOCAL_PATH_FILE_ROOTS = ["home/", "users/", "root/"];
 
 /**
  * @param {string | undefined} ch
@@ -4607,6 +5584,33 @@ function startsWithIgnoreCaseAt(text, i, lowerNeedle) {
 }
 
 /**
+ * True when a separator immediately before a drive-rooted path belongs to
+ * a recognised file URL (`file:///c:/...`) or extended-length UNC prefix
+ * (`\\?\c:\...`), rather than an ordinary URL/relative path (#1197).
+ * @param {string} text
+ * @param {number} sepIndex
+ * @returns {boolean}
+ */
+function isAllowedDriveRootPrefix(text, sepIndex) {
+  let runStart = sepIndex;
+  while (runStart > 0 && isPathSeparatorChar(text[runStart - 1])) runStart -= 1;
+  const beforeRun = runStart - 1;
+  if (beforeRun >= 4 && text.slice(beforeRun - 4, beforeRun + 1).toLowerCase() === "file:") {
+    return true;
+  }
+  if (beforeRun >= 0 && text[beforeRun] === "?") {
+    let q = beforeRun - 1;
+    let separators = 0;
+    while (q >= 0 && isPathSeparatorChar(text[q])) {
+      separators += 1;
+      q -= 1;
+    }
+    if (separators >= 2) return true;
+  }
+  return false;
+}
+
+/**
  * Offsets of machine-local paths in `text` (start of each match, sorted,
  * de-overlapped so a `file:///` spelling is reported once).
  * @param {string} text
@@ -4638,13 +5642,38 @@ export function findMachineLocalPathOffsets(text) {
   for (const root of LOCAL_PATH_ROOTS) {
     scan(root, (at) => at + root.length);
   }
-  scan("file:///", (at) => {
-    const rest = at + "file:///".length;
+  // #1197: file-URL home roots are case-insensitive (including mixed-case
+  // drive-rooted forms such as `file:///c:/users/<user>`), and the scheme
+  // itself is matched case-insensitively like the localhost branch below.
+  for (let i = 0; i < text.length; i += 1) {
+    if (text[i] !== "f" && text[i] !== "F") continue;
+    if (!startsWithIgnoreCaseAt(text, i, "file:///")) continue;
+    const prev = i > 0 ? text[i - 1] : undefined;
+    if (prev !== undefined && (isLocalPathUserChar(prev) || prev === "/")) continue;
+    const rest = i + "file:///".length;
+    let segStart = -1;
     for (const fileRoot of LOCAL_PATH_FILE_ROOTS) {
-      if (text.startsWith(fileRoot, rest)) return rest + fileRoot.length;
+      if (startsWithIgnoreCaseAt(text, rest, fileRoot)) {
+        segStart = rest + fileRoot.length;
+        break;
+      }
     }
-    return -1;
-  });
+    if (segStart === -1 && isAsciiLetter(text[rest]) && text[rest + 1] === ":") {
+      const afterDriveSep = localPathSeparatorRunEnd(text, rest + 2);
+      const driveWord =
+        afterDriveSep === -1 ? undefined : localPathAsciiWordAt(text, afterDriveSep);
+      if (driveWord !== undefined) {
+        const lowered = driveWord.word.toLowerCase();
+        if (lowered === "users" || lowered === "home") {
+          const afterRootSep = localPathSeparatorRunEnd(text, driveWord.end);
+          if (afterRootSep !== -1) segStart = afterRootSep;
+        }
+      }
+    }
+    if (segStart === -1) continue;
+    const end = localPathSegmentEnd(text, segStart);
+    if (end !== -1) spans.push({ start: i, end });
+  }
   // #666 (separator mixes): a rooted home/Users path where any separator
   // in the run may be `/` or `\` — a backslash after the root word, a
   // leading backslash, and runs of either. Only the first char of a
@@ -4659,7 +5688,9 @@ export function findMachineLocalPathOffsets(text) {
     const afterSep = localPathSeparatorRunEnd(text, i);
     if (afterSep === -1) continue;
     const rootWord = localPathAsciiWordAt(text, afterSep);
-    if (rootWord === undefined || (rootWord.word !== "home" && rootWord.word !== "Users")) continue;
+    if (rootWord === undefined) continue;
+    const loweredRoot = rootWord.word.toLowerCase();
+    if (loweredRoot !== "home" && loweredRoot !== "users") continue;
     const afterRootSep = localPathSeparatorRunEnd(text, rootWord.end);
     if (afterRootSep === -1) continue;
     const end = localPathSegmentEnd(text, afterRootSep);
@@ -4672,7 +5703,14 @@ export function findMachineLocalPathOffsets(text) {
   for (let i = 0; i + 2 < text.length; i += 1) {
     if (!isAsciiLetter(text[i]) || text[i + 1] !== ":") continue;
     const prev = i > 0 ? text[i - 1] : undefined;
-    if (prev !== undefined && (isLocalPathUserChar(prev) || isPathSeparatorChar(prev) || prev === ":")) continue;
+    if (
+      prev !== undefined &&
+      (isLocalPathUserChar(prev) ||
+        prev === ":" ||
+        (isPathSeparatorChar(prev) && !isAllowedDriveRootPrefix(text, i - 1)))
+    ) {
+      continue;
+    }
     const afterSep = localPathSeparatorRunEnd(text, i + 2);
     if (afterSep === -1) continue;
     const rootWord = localPathAsciiWordAt(text, afterSep);
@@ -4713,12 +5751,12 @@ export function findMachineLocalPathOffsets(text) {
     }
     if (userStart === -1) {
       const rootWord = localPathAsciiWordAt(text, afterHostSep);
-      if (
-        rootWord !== undefined &&
-        (rootWord.word === "home" || rootWord.word === "Users" || rootWord.word === "root")
-      ) {
-        const afterRootSep = localPathSeparatorRunEnd(text, rootWord.end);
-        if (afterRootSep !== -1) userStart = afterRootSep;
+      if (rootWord !== undefined) {
+        const lowered = rootWord.word.toLowerCase();
+        if (lowered === "home" || lowered === "users" || lowered === "root") {
+          const afterRootSep = localPathSeparatorRunEnd(text, rootWord.end);
+          if (afterRootSep !== -1) userStart = afterRootSep;
+        }
       }
     }
     if (userStart === -1) continue;
@@ -4967,8 +6005,9 @@ function isGeneratedDistPath(rel) {
  * - `files` entries support globs (`*`, `?`, `[...]`, `**`) and `!`
  *   negations; matched directories include their contents recursively;
  *   negations remove matches regardless of order (#1065).
- * - package.json and root README/LICENSE/LICENCE files are always
- *   packed and scanned even when omitted from `files` (#932/#1009).
+ * - package.json, root README/LICENSE/LICENCE files and the `main`/`bin`
+ *   targets are always packed and scanned even when omitted from `files`
+ *   (#932/#1009/#1196).
  * Generated `dist/` output is excluded: it is rebuilt from the listed
  * `src/` entries by scripts/build.mjs (prepack), so its content is
  * source-owned and scanning it would race the rebuild. Missing literal
@@ -5089,6 +6128,42 @@ function findShippedLocalPathViolations() {
       for (const rel of [...included]) {
         if (shippedPatternMatches(pattern, rel)) included.delete(rel);
       }
+    }
+  }
+  // npm always packs files referenced by `main` and `bin` even when they
+  // are absent from `files` (#1196).
+  /** @type {string[]} */
+  const entryTargets = [];
+  if (typeof pkg?.main === "string" && pkg.main.length > 0) entryTargets.push(pkg.main);
+  if (typeof pkg?.bin === "string" && pkg.bin.length > 0) {
+    entryTargets.push(pkg.bin);
+  } else if (pkg?.bin !== null && typeof pkg?.bin === "object" && !Array.isArray(pkg.bin)) {
+    for (const target of Object.values(pkg.bin)) {
+      if (typeof target === "string" && target.length > 0) entryTargets.push(target);
+    }
+  }
+  for (const target of entryTargets) {
+    const pattern = normalizeShippedPattern(target);
+    if (pattern === "" || pattern === "." || isUnsafeShippedPattern(pattern)) continue;
+    let stats;
+    try {
+      stats = statSync(join(ROOT, pattern));
+    } catch (error) {
+      const code =
+        error !== null && typeof error === "object" && "code" in error
+          ? String(error.code)
+          : "";
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        found.push(
+          `${pattern}: cannot stat shipped entry for LOCAL-PATHS leg (fail-closed): ${String(error)}`,
+        );
+      }
+      continue;
+    }
+    if (stats.isDirectory()) {
+      walkDir(pattern, (rel) => included.add(rel));
+    } else if (stats.isFile() && !isGeneratedDistPath(pattern)) {
+      included.add(pattern);
     }
   }
   // npm always packs package.json and root README*/LICENSE*/LICENCE* files

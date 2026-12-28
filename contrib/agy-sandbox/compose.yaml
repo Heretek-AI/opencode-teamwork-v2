@@ -4,6 +4,9 @@ x-sandbox-common: &sandbox-common
   build:
     context: .
     dockerfile: Dockerfile
+    args:
+      AGY_VERSION: ${AGY_VERSION:-1.6.4}
+      AGY_SHA256: ${AGY_SHA256:-043f28fec0cb2dcf11e48e3789bef1c3588ed820a852bb0f02ddcd666132c9b9}
   image: agy-sandbox:${AGY_VERSION:-1.6.4}
   user: "${AGY_SANDBOX_UID:-1000}:${AGY_SANDBOX_GID:-1000}"
   working_dir: /workspace

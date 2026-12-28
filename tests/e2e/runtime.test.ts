@@ -373,7 +373,7 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
         '1. teamwork_ping with message "e2e-tools".\n' +
         '2. teamwork_run_create with goal "e2e smoke". Take the runId from its JSON output.\n' +
         "3. teamwork_run_list with no arguments.\n" +
-        '4. teamwork_board_post with runId set to that runId, from "coordinator", and text "@parser hello".\n' +
+        '4. teamwork_board_post with runId set to that runId, from "coordinator", and text "@all hello".\n' +
         "5. teamwork_board_read with that runId.\n" +
         '6. teamwork_board_wait with that runId, member "coordinator", sinceSeq 0, and timeoutMs 0.\n' +
         `7. teamwork_view_write with that runId and view set to exactly this JSON object: ${viewFixture}\n` +
@@ -411,13 +411,13 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
       const postOut = JSON.parse(posted.output) as Record<string, unknown>;
       expect(postOut["seq"]).toBe(1);
       expect(postOut["from"]).toBe("coordinator");
-      expect(postOut["text"]).toBe("@parser hello");
-      expect(postOut["mentions"]).toContain("parser");
+      expect(postOut["text"]).toBe("@all hello");
+      expect(postOut["mentions"]).toContain("all");
 
       const readOut = JSON.parse(read.output) as unknown[];
       expect(Array.isArray(readOut)).toBe(true);
       expect(readOut.length).toBeGreaterThanOrEqual(1);
-      expect(readOut[0]).toMatchObject({ seq: 1, from: "coordinator", text: "@parser hello" });
+      expect(readOut[0]).toMatchObject({ seq: 1, from: "coordinator", text: "@all hello" });
 
       // #222 gate-independent assertions: ping, run_list and board_wait must
       // appear as completed tool_use parts on the real host. If any of these
@@ -438,7 +438,7 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
 
       const waited = completedTool(parsed, "teamwork_board_wait");
       // member=coordinator, sinceSeq=0, timeoutMs=0 (single snapshot): the
-      // only post is the coordinator's own @parser brief, which never wakes
+      // only post is the coordinator's own @all broadcast, which never wakes
       // its author -> Tier 3C timeout outcome, board head at seq 1.
       expect(JSON.parse(waited.output)).toEqual({ outcome: "timeout", messages: [], headSeq: 1 });
 
@@ -490,8 +490,8 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
 
       const boardLines = boardRaw.split("\n").filter((l) => l.trim() !== "").map((l) => JSON.parse(l));
       expect(boardLines).toHaveLength(1);
-      expect(boardLines[0]).toMatchObject({ seq: 1, from: "coordinator", text: "@parser hello" });
-      expect((boardLines[0] as Record<string, unknown>)["mentions"]).toContain("parser");
+      expect(boardLines[0]).toMatchObject({ seq: 1, from: "coordinator", text: "@all hello" });
+      expect((boardLines[0] as Record<string, unknown>)["mentions"]).toContain("all");
     },
     TEST_TIMEOUT_MS,
   );

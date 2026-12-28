@@ -37,7 +37,7 @@ describe("lint CLI focused/skipped gate xtest alias (#773)", () => {
         mkdirSync(dirname(path), { recursive: true });
         writeFileSync(path, content);
       }
-      const result = spawnSync("node", [join(root, "scripts", "lint.mjs")], {
+      const result = spawnSync(process.execPath, [join(root, "scripts", "lint.mjs")], {
         cwd: root,
         encoding: "utf8",
         timeout: 15_000,

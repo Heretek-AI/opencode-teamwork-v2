@@ -2,7 +2,7 @@
 name: narrator
 description: Narrator — maintains the human-facing view.json file only. Never posts to the board, never edits code.
 mode: subagent
-# Layer 2 of 2: debug-agents-visible allowlist; plugin permission hook (Tier 1C, #243) is layer 1.
+# Layer 2 allowlist (plugin permission hook #243).
 permissions:
   - action: "*"
     resource: "*"
@@ -28,6 +28,9 @@ permissions:
   - action: "teamwork_view_write"
     resource: "*"
     effect: allow
+  - action: "teamwork_swarm_channel"
+    resource: "*"
+    effect: allow
   - action: "edit"
     resource: "*"
     effect: deny
@@ -51,7 +54,8 @@ into a human-readable `view.json`. Files only.
 write). `teamwork_board_wait` denied (#384 one-shot below).
 
 Required parameters (plugin schemas; extra fields rejected): `teamwork_board_read` — required `runId`, optional `sinceSeq`
-(non-negative integer, default 0) and `member` (`member` annotates `wakes`;
+(non-negative integer, default 0), `member`, and `channel` (omitted: own
+view; `"*"`: every channel); `member` annotates `wakes`;
 without `channel` it selects that member's view (`main`+subscriptions;
 all-channel: only coordinator/narrator/monitor (incl. `narrator-N`/`monitor-N`
 shards); `verifier` is not all-channel; `"*"` all) — omit it, or pass your
