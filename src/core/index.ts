@@ -11914,18 +11914,22 @@ function assertAddressedBoardMentions(registry: MembersFile, mentions: readonly 
  * so listRunsDetailed and orphan sweeps ignore the lock path.
  */
 function withProjectSessionBindingLock<T>(projectDir: string, options: StoreOptions | undefined, operation: () => T): T {
-  const base = canonicalIfExists(xdgDataHome(options));
-  const projectStore = join(base, "opencode", "teamwork", projectStoreKeys(projectDir)[0] ?? fail("io", "cannot derive project store key for the session-binding lock"));
-  ensureDirectoryWithin(base, projectStore);
-  const lockPath = join(projectStore, ".session-binding.lock");
-  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
-  const lock = acquireBoardLock(lockPath, noFollow);
-  try {
-    assertBoardLockOwned(lock, lockPath);
-    return operation();
-  } finally {
-    releaseBoardLock(lock, lockPath);
-  }
+  // One shared Git deadline covers lock-key derivation (projectStoreKeys
+  // probes Git) and the binding operation it serializes.
+  return withGitDeadline(() => {
+    const base = canonicalIfExists(xdgDataHome(options));
+    const projectStore = join(base, "opencode", "teamwork", projectStoreKeys(projectDir)[0] ?? fail("io", "cannot derive project store key for the session-binding lock"));
+    ensureDirectoryWithin(base, projectStore);
+    const lockPath = join(projectStore, ".session-binding.lock");
+    const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+    const lock = acquireBoardLock(lockPath, noFollow);
+    try {
+      assertBoardLockOwned(lock, lockPath);
+      return operation();
+    } finally {
+      releaseBoardLock(lock, lockPath);
+    }
+  });
 }
 
 /** #1143: own-property goal read/validation for repairRun. */
@@ -12401,7 +12405,7 @@ function copyDirEntryNoFollow(sourcePath: string, destPath: string): void {
   let fd: number | undefined;
   try {
     try {
-      fd = openSync(sourcePath, fsConstants.O_RDONLY | noFollow);
+      fd = openSync(sourcePath, fsConstants.O_RDONLY | noFollow | (fsConstants.O_NONBLOCK ?? 0));
     } catch (error) {
       const code = errorCode(error);
       if (code === "ELOOP") {
@@ -12497,7 +12501,7 @@ function openComparedDirEntry(path: string): ComparedDirEntry {
   const noFollow = fsConstants.O_NOFOLLOW ?? 0;
   let fd: number | undefined;
   try {
-    fd = openSync(path, fsConstants.O_RDONLY | noFollow);
+    fd = openSync(path, fsConstants.O_RDONLY | noFollow | (fsConstants.O_NONBLOCK ?? 0));
   } catch (error) {
     const code = errorCode(error);
     if (code === "ELOOP") {

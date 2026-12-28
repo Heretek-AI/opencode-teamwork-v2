@@ -3072,8 +3072,33 @@ function bodyEndAfterParamList(masked, closeParen) {
 }
 
 /**
+ * True when the newline at `newlineAt` ends an arrow expression body via
+ * automatic semicolon insertion: the previous significant token can end
+ * an expression and the next token cannot continue it (call/member/index
+ * chains, binary operators and tagged templates do continue across lines).
+ * @param {string} masked
+ * @param {number} newlineAt
+ * @param {string} prevCh
+ * @returns {boolean}
+ */
+function isArrowBodyAsiBoundary(masked, newlineAt, prevCh) {
+  const canEndExpression =
+    isIdChar(prevCh) || prevCh === ")" || prevCh === "]" || prevCh === "}" ||
+    prevCh === "'" || prevCh === '"' || prevCh === "`";
+  if (!canEndExpression) return false;
+  const next = skipWhitespace(masked, newlineAt + 1);
+  if (next >= masked.length) return true;
+  // Postfix ++/-- cannot cross a newline (restricted production).
+  if (masked.startsWith("++", next) || masked.startsWith("--", next)) return true;
+  const nextCh = masked[next] ?? "";
+  if (".,:+-*/%&|^<>=!?([`".includes(nextCh)) return false;
+  return !startsWithWord(masked, next, "instanceof") && !startsWithWord(masked, next, "in");
+}
+
+/**
  * End (exclusive) of an arrow expression body starting at `start`: stops
- * before a top-level `,`/`;` or a delimiter closing an outer group.
+ * before a top-level `,`/`;`, an ASI newline, or a delimiter closing an
+ * outer group.
  * @param {string} masked
  * @param {number} start
  * @returns {number}
@@ -3082,6 +3107,7 @@ function arrowExpressionBodyEnd(masked, start) {
   let paren = 0;
   let bracket = 0;
   let brace = 0;
+  let lastSig = "";
   let i = start;
   while (i < masked.length) {
     const ch = masked[i] ?? "";
@@ -3098,6 +3124,13 @@ function arrowExpressionBodyEnd(masked, start) {
       if (brace === 0) break;
       brace -= 1;
     } else if ((ch === "," || ch === ";") && paren === 0 && bracket === 0 && brace === 0) break;
+    else if (
+      (ch === "\n" || ch === "\r") && paren === 0 && bracket === 0 && brace === 0 &&
+      isArrowBodyAsiBoundary(masked, i, lastSig)
+    ) {
+      break;
+    }
+    if (!isWhitespace(ch)) lastSig = ch;
     i += 1;
   }
   return i;
@@ -3145,6 +3178,106 @@ function innermostEnclosingBraceRange(masked, at) {
     i -= 1;
   }
   return [0, masked.length];
+}
+
+/**
+ * Scope range `[start, end)` for a `let`/`const` declaration at `at` when
+ * it sits in a `for` header: the header parens plus the loop body (block
+ * or single statement). Returns null outside a for header, so callers fall
+ * back to the enclosing-block scope. `var` never uses this (it hoists).
+ * @param {string} masked
+ * @param {number} at
+ * @returns {[number, number] | null}
+ */
+function forHeaderScopeRange(masked, at) {
+  const opener = findEnclosingOpenerBackward(masked, at - 1);
+  if (opener === null || opener.ch !== "(") return null;
+  const beforeParen = prevSignificantIndex(masked, opener.index - 1);
+  if (beforeParen < 0 || !isIdChar(masked[beforeParen])) return null;
+  let wordStart = beforeParen;
+  while (wordStart > 0 && isIdChar(masked[wordStart - 1])) wordStart -= 1;
+  let word = masked.slice(wordStart, beforeParen + 1);
+  if (word === "await") {
+    const beforeAwait = prevSignificantIndex(masked, wordStart - 1);
+    if (beforeAwait < 0 || !isIdChar(masked[beforeAwait])) return null;
+    let awaitWordStart = beforeAwait;
+    while (awaitWordStart > 0 && isIdChar(masked[awaitWordStart - 1])) awaitWordStart -= 1;
+    word = masked.slice(awaitWordStart, beforeAwait + 1);
+  }
+  if (word !== "for") return null;
+  const close = findMatching(masked, opener.index, "(", ")");
+  if (close === -1) return null;
+  const bodyStart = skipWhitespace(masked, close + 1);
+  if (masked[bodyStart] === "{") {
+    const bodyClose = findMatching(masked, bodyStart, "{", "}");
+    return [opener.index, bodyClose === -1 ? masked.length : bodyClose + 1];
+  }
+  return [opener.index, arrowExpressionBodyEnd(masked, bodyStart)];
+}
+
+/**
+ * Scope range for a named `function`/`class` declaration or expression
+ * whose keyword is at `kwAt`. Expression names bind only inside the
+ * expression (function body / class body); declarations bind their
+ * enclosing block, as innermostEnclosingBraceRange computes.
+ * @param {string} masked
+ * @param {number} kwAt
+ * @param {string} kw
+ * @returns {[number, number]}
+ */
+function namedDeclarationScopeRange(masked, kwAt, kw) {
+  let isExpression = false;
+  const before = prevSignificantIndex(masked, kwAt - 1);
+  if (before >= 0) {
+    const beforeCh = masked[before] ?? "";
+    if ("=(:,[!&|?+-*/%<>".includes(beforeCh)) {
+      isExpression = true;
+    } else if (isIdChar(beforeCh)) {
+      let wordStart = before;
+      while (wordStart > 0 && isIdChar(masked[wordStart - 1])) wordStart -= 1;
+      const word = masked.slice(wordStart, before + 1);
+      if (word === "async") {
+        const beforeAsync = prevSignificantIndex(masked, wordStart - 1);
+        isExpression =
+          beforeAsync >= 0 && "=(:,[!&|?+-*/%<>".includes(masked[beforeAsync] ?? "");
+      } else if (
+        word === "return" || word === "typeof" || word === "await" || word === "yield" ||
+        word === "case" || word === "in" || word === "of" || word === "instanceof"
+      ) {
+        isExpression = true;
+      }
+    }
+  }
+  if (!isExpression) return innermostEnclosingBraceRange(masked, kwAt);
+  if (kw === "function") {
+    let i = skipWhitespace(masked, kwAt + "function".length);
+    if (masked[i] === "*") i = skipWhitespace(masked, i + 1);
+    if (isIdStart(masked[i])) {
+      let j = i + 1;
+      while (isIdChar(masked[j])) j += 1;
+      i = skipWhitespace(masked, j);
+    }
+    if (masked[i] !== "(") return innermostEnclosingBraceRange(masked, kwAt);
+    const close = findMatching(masked, i, "(", ")");
+    if (close === -1) return innermostEnclosingBraceRange(masked, kwAt);
+    return [kwAt, bodyEndAfterParamList(masked, close)];
+  }
+  if (kw === "class") {
+    let paren = 0;
+    let bracket = 0;
+    for (let i = kwAt + "class".length; i < masked.length; i += 1) {
+      const ch = masked[i] ?? "";
+      if (ch === "(") paren += 1;
+      else if (ch === ")") paren -= 1;
+      else if (ch === "[") bracket += 1;
+      else if (ch === "]") bracket -= 1;
+      else if (ch === "{" && paren === 0 && bracket === 0) {
+        const close = findMatching(masked, i, "{", "}");
+        return [kwAt, close === -1 ? masked.length : close + 1];
+      } else if (ch === ";" && paren === 0 && bracket === 0) break;
+    }
+  }
+  return innermostEnclosingBraceRange(masked, kwAt);
 }
 
 /** @type {string | null} */
@@ -3202,12 +3335,10 @@ function collectRequireBindingScopes(masked) {
     }
     if (!binds) continue;
     const bodyStart = skipWhitespace(masked, at + 2);
-    let end = masked.length;
+    let end = arrowExpressionBodyEnd(masked, bodyStart);
     if (masked[bodyStart] === "{") {
       const close = findMatching(masked, bodyStart, "{", "}");
       end = close === -1 ? masked.length : close + 1;
-    } else {
-      end = arrowExpressionBodyEnd(masked, bodyStart);
     }
     scopes.push([start, end]);
   }
@@ -3262,7 +3393,10 @@ function collectRequireBindingScopes(masked) {
         const afterPattern = parseBindingPattern(masked, cursor, (name) => {
           if (name === "require") binds = true;
         }, 0);
-        if (binds) scopes.push(innermostEnclosingBraceRange(masked, at));
+        if (binds) {
+          const forRange = kw === "var" ? null : forHeaderScopeRange(masked, at);
+          scopes.push(forRange ?? innermostEnclosingBraceRange(masked, at));
+        }
         if (afterPattern <= cursor) break;
         let next = skipWhitespace(masked, afterPattern);
         if (masked[next] === "!" || masked[next] === "?") {
@@ -3314,7 +3448,7 @@ function collectRequireBindingScopes(masked) {
       while (isIdChar(masked[j])) j += 1;
       const name = masked.slice(i, j);
       if (name === "require") {
-        scopes.push(innermostEnclosingBraceRange(masked, i));
+        scopes.push(namedDeclarationScopeRange(masked, at, kw));
       }
     }
   }

@@ -124,11 +124,17 @@ class ProxyState:
         )
 
     def _write_replace_journal(
-        self, seq: int, start: int, end: int, data: bytes
+        self, seq: int, start: int, end: int, data: bytes, original: bytes = b""
     ) -> None:
         header = (
             json.dumps(
-                {"seq": seq, "start": start, "end": end, "length": len(data)},
+                {
+                    "seq": seq,
+                    "start": start,
+                    "end": end,
+                    "length": len(data),
+                    "original_length": len(original),
+                },
                 separators=(",", ":"),
             )
             + "\n"
@@ -136,6 +142,7 @@ class ProxyState:
         with open(self._replace_journal_path, "wb") as handle:
             handle.write(header)
             handle.write(data)
+            handle.write(original)
             self._sync_handle(handle)
         self._fsync_directory(
             os.path.dirname(os.path.abspath(self._replace_journal_path))
@@ -147,29 +154,40 @@ class ProxyState:
         # journal payload is the complete intended line, so re-applying it
         # (truncate at the recorded span start, rewrite, sync) restores a
         # whole record instead of a torn tail. A journal that does not
-        # parse, or whose span no longer bounds the log tail (later appends
-        # landed after it), is stale and discarded without touching the log.
+        # parse is stale and discarded without touching the log. Replay is
+        # also refused unless the log tail at the recorded span is still a
+        # prefix of the intended line or of the original line captured in
+        # the journal: a retained journal whose discard failed after a
+        # successful rollback must not replay over records appended since.
         try:
             with open(self._replace_journal_path, "rb") as handle:
                 raw = handle.read()
         except OSError:
             return
-        header_line, sep, payload = raw.partition(b"\n")
+        header_line, sep, rest = raw.partition(b"\n")
         start = end = length = -1
+        payload = original = b""
         try:
             meta = json.loads(header_line.decode("utf-8"))
             if not isinstance(meta, dict) or not sep:
                 raise ValueError("bad replace journal")
-            for key in ("seq", "start", "end", "length"):
+            for key in ("seq", "start", "end", "length", "original_length"):
                 value = meta.get(key)
                 if not isinstance(value, int) or isinstance(value, bool) or value < 0:
                     raise ValueError("bad replace journal field")
             start = meta["start"]
             end = meta["end"]
             length = meta["length"]
-            if end < start or len(payload) != length:
+            original_length = meta["original_length"]
+            if (
+                end < start
+                or original_length != end - start
+                or len(rest) != length + original_length
+            ):
                 raise ValueError("bad replace journal span")
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            payload = rest[:length]
+            original = rest[length:]
+        except (json.JSONDecodeError, ValueError):
             self._discard_replace_journal()
             return
         try:
@@ -181,6 +199,11 @@ class ProxyState:
             self._discard_replace_journal()
             return
         with open(self.log_path, "r+b") as handle:
+            handle.seek(start)
+            tail = handle.read()
+            if tail != original[: len(tail)] and tail != payload[: len(tail)]:
+                self._discard_replace_journal()
+                return
             handle.seek(start)
             handle.truncate(start)
             handle.write(payload)
@@ -202,7 +225,7 @@ class ProxyState:
             original = handle.read(end - start)
         if len(original) != end - start:
             raise OSError(f"log record at {start} changed before replacement")
-        self._write_replace_journal(seq, start, end, data)
+        self._write_replace_journal(seq, start, end, data, original)
         try:
             with open(self.log_path, "r+b") as handle:
                 handle.seek(start)

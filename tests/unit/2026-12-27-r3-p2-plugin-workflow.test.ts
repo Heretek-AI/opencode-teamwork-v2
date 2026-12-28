@@ -928,7 +928,7 @@ describe("PR #1283 review: retained deadline checked after async model resolutio
         steps: [
           {
             budget: {
-              limits: { max_seconds: 0.05 },
+              limits: { max_seconds: 0.5 },
               steps: [
                 {
                   bindings: {
@@ -948,22 +948,24 @@ describe("PR #1283 review: retained deadline checked after async model resolutio
               ],
             },
           },
-          { sleep: 250 },
+          { sleep: 2500 },
           { return: { $var: "bg" } },
         ],
       };
       outerPromise = runSpec(captured, outerSpec, { runId: run.runId });
       // Release the gated lookup only after the outer budget scope has
-      // exited and its 50ms retained deadline has passed, but while the
+      // exited and its 500ms retained deadline has passed, but while the
       // outer workflow is still in its post-budget sleep step (releasing
       // after outer settlement would cancel the child instead). The
-      // child signals resolution start from inside the scope, so 75ms
+      // child signals resolution start from inside the scope, so 750ms
       // after that signal is past both scope exit (~10ms wait) and the
-      // 50ms deadline, and well before the outer 250ms sleep ends.
+      // 500ms deadline, and well before the outer 2500ms sleep ends. The
+      // wide windows (vs a 50ms budget) keep nested-workflow setup time
+      // from expiring the budget before the gate is even reached.
       let getStartedAt = 0;
       const released = await waitFor(() => {
         if (getStarted && getStartedAt === 0) getStartedAt = Date.now();
-        return getStartedAt > 0 && Date.now() >= getStartedAt + 75;
+        return getStartedAt > 0 && Date.now() >= getStartedAt + 750;
       }, 2000);
       expect(released).toBe(true);
       releaseGet();
