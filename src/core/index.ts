@@ -6301,12 +6301,12 @@ function parseStoredChannel(raw: unknown, index: number, path: string): ChannelR
   if (isReservedChannelName(name) && name !== "main") return failInvalidMember(`${what}.name "${name}" is reserved`); // #757
   const topic = ownField(raw, "topic"); if (typeof topic !== "string") return failInvalidMember(`${what}.topic must be a string`);
   if (hasControlChars(topic)) return failInvalidMember(`${what}.topic must not contain control characters`);
-  const topicBytes = persistedJsonStringBytes(topic);
-  if (topicBytes > MAX_CHANNEL_TOPIC_BYTES) {
-    return failInvalidMember(
-      `${what}.topic must be at most ${MAX_CHANNEL_TOPIC_BYTES} bytes (persisted JSON string bytes, got ${topicBytes})`,
-    );
-  }
+  // #1118: legacy pre-#752 writers bounded topics by raw UTF-8 bytes, so
+  // the read path accepts that legacy bound (new writes enforce persisted JSON).
+  const topicRawBytes = byteLength(topic);
+  if (topicRawBytes > MAX_CHANNEL_TOPIC_BYTES) return failInvalidMember(
+    `${what}.topic must be at most ${MAX_CHANNEL_TOPIC_BYTES} bytes (UTF-8, got ${topicRawBytes})`,
+  );
   const creator = requireRegistryMemberName(ownField(raw, "creator"), `${what}.creator`); // #751: member rules, not channel rules
   if (isReservedMemberName(creator) && creator !== "coordinator") return failInvalidMember(`${what}.creator "${creator}" is reserved`);
   const archived = ownField(raw, "archived"); if (typeof archived !== "boolean") return failInvalidMember(`${what}.archived must be a boolean`);

@@ -311,6 +311,39 @@ describe("Wave P3 core-store remediation", () => {
     expectCode(() => core.loadRun(run.runDir, opts), "invalid_json");
   });
 
+  test("#1118 legacy raw-byte channel-topic payloads remain loadable while raw-oversized topics fail", () => {
+    const { xdg, project } = makeFixture("1118-topic");
+    const opts = { xdgDataHome: xdg };
+    const run = core.createRun(project, { runId: "run-legacy-topic", ...opts });
+    const membersPath = join(run.runDir, "members.json");
+    const file = JSON.parse(readFileSync(membersPath, "utf8")) as {
+      channels: Array<{ name: string; topic: string }>;
+    };
+    const main = file.channels.find((channel) => channel.name === "main");
+    if (main === undefined) throw new Error("main channel missing from members.json");
+
+    const legacyTopic = '"'.repeat(600);
+    expect(Buffer.byteLength(legacyTopic, "utf8")).toBeLessThanOrEqual(core.MAX_CHANNEL_TOPIC_BYTES);
+    expect(core.persistedJsonStringBytes(legacyTopic)).toBeGreaterThan(core.MAX_CHANNEL_TOPIC_BYTES);
+    main.topic = legacyTopic;
+    writeFileSync(membersPath, `${JSON.stringify(file, null, 2)}\n`);
+    const loaded = core.loadMembers(run.runDir, opts);
+    expect(loaded.channels.find((channel) => channel.name === "main")?.topic).toBe(legacyTopic);
+
+    // New writes keep the stricter persisted-JSON byte cap.
+    expectCode(
+      () => core.createChannel(run.runDir, { name: "ops", topic: legacyTopic }, opts),
+      "invalid_member",
+    );
+
+    // A raw-oversized stored topic still fails closed.
+    const overTopic = '"'.repeat(core.MAX_CHANNEL_TOPIC_BYTES + 1);
+    expect(Buffer.byteLength(overTopic, "utf8")).toBeGreaterThan(core.MAX_CHANNEL_TOPIC_BYTES);
+    main.topic = overTopic;
+    writeFileSync(membersPath, `${JSON.stringify(file, null, 2)}\n`);
+    expectCode(() => core.loadMembers(run.runDir, opts), "invalid_member");
+  });
+
   test("#1120 listRunsDetailed/listRuns validate projectDir instead of resolving cwd or throwing TypeError", () => {
     const { xdg, project } = makeFixture("1120");
     const opts = { xdgDataHome: xdg };
