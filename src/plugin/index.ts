@@ -5079,7 +5079,7 @@ function reapPendingEphemeralMembers(rt: WorkflowRuntime, record: WorkflowRecord
     reportWorkflowFailure(rt.hostCtx, record, `cleanup ephemeral reaping skipped: ${detailText(error)}`);
   }
   if (runDir === undefined) return;
-  for (const memberName of [...record.pendingEphemeralReaps]) {
+  for (const memberName of record.pendingEphemeralReaps) {
     try {
       reapEphemeralMemberForCleanup(rt, record, runDir, memberName);
     } catch (error) {
@@ -5112,7 +5112,7 @@ function reapSwarmMemberForCleanup(
 
 function reapPendingSwarmMembers(rt: WorkflowRuntime, record: WorkflowRecord): void {
   if (record.pendingSwarmReaps.size === 0) return;
-  for (const [key, member] of [...record.pendingSwarmReaps.entries()]) {
+  for (const [key, member] of record.pendingSwarmReaps.entries()) {
     try {
       reapSwarmMemberForCleanup(rt, record, key, member);
     } catch (error) {
@@ -19665,7 +19665,8 @@ function sleepWorkflow(record: WorkflowRecord, ms: number): Promise<void> {
 async function refreshSnapshots(rt: WorkflowRuntime, record: WorkflowRecord): Promise<void> {
   const getFn = hostFn(rt.hostCtx, "session", "get");
   if (getFn === undefined) return;
-  for (const sessionID of [...record.sessions]) {
+  const sessionSnapshot = Array.from(record.sessions);
+  for (const sessionID of sessionSnapshot) {
     assertBudgetScopeActive();
     assertNotCancelled(record);
     try {
