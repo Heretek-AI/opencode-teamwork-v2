@@ -105,7 +105,18 @@ mkdir -p "$AUDIT_TRACES/$TEAM_ID"
 chmod 0700 "$AUDIT_TRACES/$TEAM_ID"
 AUDIT_TRACES="$(cd "$AUDIT_TRACES" && pwd -P)"
 if [ -z "$OUTPUT" ]; then
-  OUTPUT="$AUDIT_TRACES/$TEAM_ID/$(date -u +%Y%m%dT%H%M%SZ)-interactive-dump.tar.gz"
+  STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+  while :; do
+    TOKEN_PATH="$(mktemp "$AUDIT_TRACES/$TEAM_ID/.dump-name.XXXXXX")"
+    TOKEN="$(basename "$TOKEN_PATH")"
+    TOKEN="${TOKEN#.dump-name.}"
+    rm -f -- "$TOKEN_PATH"
+    CANDIDATE="$AUDIT_TRACES/$TEAM_ID/${STAMP}-${TOKEN}-interactive-dump.tar.gz"
+    if [ ! -e "$CANDIDATE" ] && [ ! -L "$CANDIDATE" ] && [ ! -e "${CANDIDATE}.sha256" ] && [ ! -L "${CANDIDATE}.sha256" ]; then
+      OUTPUT="$CANDIDATE"
+      break
+    fi
+  done
 fi
 [ ! -d "$OUTPUT" ] || die "output path is a directory: $OUTPUT"
 [ ! -d "${OUTPUT}.sha256" ] || die "checksum path is a directory: ${OUTPUT}.sha256"
@@ -122,19 +133,30 @@ path_within() {
 
 # If the output (and its sibling temp/meta paths) would sit inside an archived
 # tree, stage the archive/metadata outside it so tar never walks its own inputs.
+# Also exclude any pre-existing output archive and digest at this path so a
+# re-run with --output inside --workspace never archives its own prior version.
 STAGE_OUTSIDE=0
+TAR_EXCLUDES=()
 if [ -n "$WORKSPACE" ] && [ "$SKIP_WORKSPACE" -eq 0 ] && path_within "$OUTPUT_ABS" "$WORKSPACE"; then
   STAGE_OUTSIDE=1
+  REL="${OUTPUT_ABS#"$WORKSPACE"/}"
+  if [ "$WORKSPACE" = "$RUN_DIR/workspace" ]; then
+    TAR_EXCLUDES+=("workspace/$REL" "workspace/$REL.sha256")
+  else
+    TAR_EXCLUDES+=("./$REL" "./$REL.sha256")
+  fi
 fi
 if [ -d "$RUN_DIR/home" ] && path_within "$OUTPUT_ABS" "$RUN_DIR/home"; then
   STAGE_OUTSIDE=1
+  REL="${OUTPUT_ABS#"$RUN_DIR/home"/}"
+  TAR_EXCLUDES+=("home/$REL" "home/$REL.sha256")
 fi
 
 STAGE_DIR=""
 META_DIR=""
 TAR_OUTPUT=""
-TMP_OUTPUT="${OUTPUT_ABS}.tmp.$$"
-TMP_SHA="${OUTPUT_ABS}.sha256.tmp.$$"
+TMP_OUTPUT=""
+TMP_SHA=""
 
 cleanup() {
   if [ -n "$STAGE_DIR" ]; then
@@ -144,10 +166,10 @@ cleanup() {
     rm -rf -- "$META_DIR"
   fi
   if [ -n "$TMP_OUTPUT" ]; then
-    rm -f "$TMP_OUTPUT"
+    rm -f -- "$TMP_OUTPUT"
   fi
   if [ -n "$TMP_SHA" ]; then
-    rm -f "$TMP_SHA"
+    rm -f -- "$TMP_SHA"
   fi
 }
 trap cleanup EXIT INT TERM
@@ -166,7 +188,8 @@ if [ "$STAGE_OUTSIDE" -eq 1 ]; then
   TAR_OUTPUT="$STAGE_DIR/archive.tar.gz"
 else
   META_DIR="$(mktemp -d "${OUTPUT_ABS}.meta.XXXXXX")"
-  TAR_OUTPUT="$TMP_OUTPUT"
+  TMP_OUTPUT="$(mktemp -- "${OUTPUT_ABS}.tmp.XXXXXX")"
+  chmod 0600 "$TMP_OUTPUT"
 fi
 python3 - "$META_DIR/interactive-dump.meta.json" "$TEAM_ID" "$RUN_DIR" "$OUTPUT" <<'PYEOF'
 import json
@@ -193,9 +216,14 @@ with os.fdopen(fd, "w", encoding="utf-8") as handle:
     handle.write("\n")
 PYEOF
 
-: >"$TAR_OUTPUT"
-chmod 0600 "$TAR_OUTPUT"
-TAR_ARGS=(-czf "$TAR_OUTPUT" -C "$META_DIR")
+if [ "$STAGE_OUTSIDE" -eq 1 ]; then
+  TAR_ARGS=(-czf "$TAR_OUTPUT" -C "$META_DIR")
+else
+  TAR_ARGS=(-czf - -C "$META_DIR")
+fi
+if [ "${#TAR_EXCLUDES[@]}" -gt 0 ]; then
+  TAR_ARGS+=(--no-wildcards)
+fi
 if [ "$INCLUDE_CACHES" -eq 0 ]; then
   TAR_ARGS+=(
     --anchored
@@ -203,6 +231,11 @@ if [ "$INCLUDE_CACHES" -eq 0 ]; then
     --exclude=home/.local
     --exclude=home/.npm
   )
+fi
+if [ "${#TAR_EXCLUDES[@]}" -gt 0 ]; then
+  for EXCLUDE_PATTERN in "${TAR_EXCLUDES[@]}"; do
+    TAR_ARGS+=("--exclude=$EXCLUDE_PATTERN")
+  done
 fi
 TAR_ARGS+=(interactive-dump.meta.json)
 if [ -d "$RUN_DIR/home" ]; then
@@ -215,13 +248,36 @@ if [ "$SKIP_WORKSPACE" -eq 0 ] && [ -n "$WORKSPACE" ]; then
     TAR_ARGS+=(-C "$WORKSPACE" --transform='flags=rh;s,^\.,workspace,' .)
   fi
 fi
-tar "${TAR_ARGS[@]}"
-SHA="$(sha256sum "$TAR_OUTPUT" | awk '{print $1}')"
-if [ "$TAR_OUTPUT" != "$TMP_OUTPUT" ]; then
-  cp -p -- "$TAR_OUTPUT" "$TMP_OUTPUT"
+if [ "$STAGE_OUTSIDE" -eq 1 ]; then
+  tar "${TAR_ARGS[@]}"
+  TMP_OUTPUT="$(mktemp -- "${OUTPUT_ABS}.tmp.XXXXXX")"
+  chmod 0600 "$TMP_OUTPUT"
+  python3 -c 'import os, shutil, sys
+src, dst = sys.argv[1], sys.argv[2]
+flags = os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+fd = os.open(dst, flags)
+with os.fdopen(fd, "wb") as out, open(src, "rb") as inp:
+    shutil.copyfileobj(inp, out, 1024 * 1024)
+' "$TAR_OUTPUT" "$TMP_OUTPUT"
+else
+  tar "${TAR_ARGS[@]}" | python3 -c 'import os, shutil, sys
+dst = sys.argv[1]
+flags = os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+fd = os.open(dst, flags)
+with os.fdopen(fd, "wb") as out:
+    shutil.copyfileobj(sys.stdin.buffer, out, 1024 * 1024)
+' "$TMP_OUTPUT"
 fi
-printf '%s  %s\n' "$SHA" "$(basename "$OUTPUT_ABS")" >"$TMP_SHA"
+SHA="$(sha256sum "$TMP_OUTPUT" | awk '{print $1}')"
+TMP_SHA="$(mktemp -- "${OUTPUT_ABS}.sha256.tmp.XXXXXX")"
 chmod 0600 "$TMP_SHA"
+python3 -c 'import os, sys
+path, digest, name = sys.argv[1], sys.argv[2], sys.argv[3]
+flags = os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+fd = os.open(path, flags)
+with os.fdopen(fd, "w", encoding="utf-8") as handle:
+    handle.write(f"{digest}  {name}\n")
+' "$TMP_SHA" "$SHA" "$(basename "$OUTPUT_ABS")"
 mv -fT "$TMP_OUTPUT" "$OUTPUT_ABS"
 TMP_OUTPUT=""
 mv -fT "$TMP_SHA" "${OUTPUT_ABS}.sha256"

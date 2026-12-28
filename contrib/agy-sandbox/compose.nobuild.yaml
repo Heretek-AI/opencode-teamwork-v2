@@ -1,0 +1,7 @@
+# Used by run.sh --no-build to remove the build section so docker compose run
+# fails closed on a missing local image instead of implicitly building one.
+services:
+  sandbox:
+    build: !reset null
+  sandbox-magpie:
+    build: !reset null
