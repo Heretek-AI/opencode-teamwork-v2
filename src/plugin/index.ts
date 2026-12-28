@@ -5321,7 +5321,7 @@ async function resolveInheritedTierModel(rt: WorkflowRuntime): Promise<MemberMod
   );
 }
 
-async function resolveTierStringModel(rt: WorkflowRuntime, model: string): Promise<MemberModelRef> {
+function resolveTierStringModel(rt: WorkflowRuntime, model: string): MemberModelRef {
   if (hasControlChars(model)) {
     throw new WorkflowError(`agent model tier ${boundedEcho(model)} must not contain control characters`);
   }
@@ -6526,6 +6526,10 @@ function traceWorkflowStepOutcome(record: WorkflowRecord, trace: unknown[], valu
   while (record.logs.length > WORKFLOW_MAX_LOGS) record.logs.shift();
 }
 
+function formatTemplateValue(value: unknown): string {
+  return typeof value === "string" ? value : boundedEcho(toolResultText(value));
+}
+
 async function runWorkflowSpec(
   rt: WorkflowRuntime,
   record: WorkflowRecord,
@@ -6584,10 +6588,6 @@ async function runWorkflowSpec(
       value = isRecord(value) || Array.isArray(value) ? ownRead(value, path[index] as string) : undefined;
     }
     return value;
-  }
-
-  function formatTemplateValue(value: unknown): string {
-    return typeof value === "string" ? value : boundedEcho(toolResultText(value));
   }
 
   function evalTemplateExpression(tpl: unknown): string {
@@ -7757,12 +7757,12 @@ function advanceBoardReadReceipt(
   return failures;
 }
 
-async function boardReadTool(
+function boardReadTool(
   setupState: PluginSetupState,
   ctx: unknown,
   input: unknown,
   callCtx: ToolCallContext | undefined,
-): Promise<ToolResult> {
+): ToolResult {
   const record = requireInputObject(input);
   assertAllowedKeys(record, [
     "runId",
@@ -8030,11 +8030,11 @@ function boardWaitTimeoutResult(state: BoardWaitState, snapshot: BoardMessage[])
   });
 }
 
-async function pollBoardWaitOnce(
+function pollBoardWaitOnce(
   state: BoardWaitState,
   allBreaker: ReturnType<typeof allWakeBreakerFor>,
   deadline: number,
-): Promise<BoardWaitPollResult> {
+): BoardWaitPollResult {
   const aborted = boardWaitPollAborted(state);
   if (aborted !== null) return { kind: "result", result: aborted };
   const registryView = registryMemberEntry(state.runDir, state.member);
@@ -8136,7 +8136,7 @@ async function boardWaitTool(
   // return so the suppression is diagnosable, never silent.
   const allBreaker = allWakeBreakerFor(setupState, runDir, targetKey, callCtx);
   for (;;) {
-    const polled = await pollBoardWaitOnce(state, allBreaker, deadline);
+    const polled = pollBoardWaitOnce(state, allBreaker, deadline);
     if (polled.kind === "result") {
       reportBoardWaitReceipts(ctx, state.receiptFailures);
       return polled.result;
@@ -8318,7 +8318,7 @@ function assertBoundResumeBriefsCompatible(
   // conflicts with this call's brief is a permanent refusal
   // (kill-before-replacement guard), so an earlier fan-out shard must
   // never be created/bound/briefed/prompted before it is raised.
-  if (!resolvedPlans.some((plan) => plan.existing !== null && plan.existing.sessionID !== null)) return;
+  if (!resolvedPlans.some((plan) => (plan.existing?.sessionID ?? null) !== null)) return;
   const boardSnapshot = readBoard(runDir, 0);
   for (const plan of resolvedPlans) {
     const existing = plan.existing;
@@ -9212,11 +9212,11 @@ async function swarmModelsTool(
   return textResult(lines.join("\n"));
 }
 
-const SWARM_CHANNEL_OPS: readonly string[] = ["create", "subscribe", "unsubscribe", "list", "archive"];
+const SWARM_CHANNEL_OPS: ReadonlySet<string> = new Set(["create", "subscribe", "unsubscribe", "list", "archive"]);
 
 function parseSwarmChannelOp(record: Record<string, unknown>): string {
   const op = requireNonEmptyString(record, "op");
-  if (!SWARM_CHANNEL_OPS.includes(op)) {
+  if (!SWARM_CHANNEL_OPS.has(op)) {
     throw new InputError(`op must be create, subscribe, unsubscribe, list, or archive: ${boundedEcho(op)}`);
   }
   return op;
@@ -9285,7 +9285,6 @@ function resolveSwarmChannelAuthorization(
 }
 
 function runSwarmChannelManageOp(
-  ctx: unknown,
   op: string,
   channelName: string,
   record: Record<string, unknown>,
@@ -9347,12 +9346,12 @@ function resolveSwarmChannelTargetMember(
   throw new InputError(`swarm_channel ${op} denied: coordinator or the subscribing member only`);
 }
 
-async function swarmChannelTool(
+function swarmChannelTool(
   setupState: PluginSetupState,
   ctx: unknown,
   input: unknown,
   callCtx: ToolCallContext | undefined,
-): Promise<ToolResult> {
+): ToolResult {
   const record = requireInputObject(input);
   assertAllowedKeys(record, ["runId", "op", "name", "topic", "member"]);
   const runId = requireRunId(record);
@@ -9378,7 +9377,6 @@ async function swarmChannelTool(
   }
   if (op === "create" || op === "archive") {
     return runSwarmChannelManageOp(
-      ctx,
       op,
       channelName,
       record,
@@ -9654,16 +9652,28 @@ function planSwarmKillWorkspaceRemovals(
   return removeWorkspace;
 }
 
-function removeKilledMemberWorkspace(
-  runDir: string,
-  recName: string,
-  workspace: MemberWorkspace,
-  shouldRemoveWorkspace: boolean,
-  isTarget: boolean,
-  prefix: string,
-  details: string[],
-  workspaceRemovedByTarget: Map<string, boolean>,
-): void {
+interface RemoveKilledWorkspaceContext {
+  runDir: string;
+  recName: string;
+  workspace: MemberWorkspace;
+  shouldRemoveWorkspace: boolean;
+  isTarget: boolean;
+  prefix: string;
+  details: string[];
+  workspaceRemovedByTarget: Map<string, boolean>;
+}
+
+function removeKilledMemberWorkspace(context: RemoveKilledWorkspaceContext): void {
+  const {
+    runDir,
+    recName,
+    workspace,
+    shouldRemoveWorkspace,
+    isTarget,
+    prefix,
+    details,
+    workspaceRemovedByTarget,
+  } = context;
   const hasRemovableWorkspace = workspace.mode !== "inherit" && workspace.path !== undefined;
   if (hasRemovableWorkspace && !shouldRemoveWorkspace) {
     if (isTarget) workspaceRemovedByTarget.set(recName, false);
@@ -9733,19 +9743,36 @@ function postKilledMemberBoardNotice(
   }
 }
 
+interface CleanupKilledSubtreeContext {
+  ctx: unknown;
+  setupState: PluginSetupState;
+  activeWorkflow: WorkflowRecord | undefined;
+  runDir: string;
+  subtreePostOrder: readonly MemberRecord[];
+  stoppedMembers: Map<string, MemberRecord>;
+  targetNames: ReadonlySet<string>;
+  groupMode: boolean;
+  removeWorkspace: Map<string, boolean>;
+  targets: MemberRecord[];
+  details: string[];
+}
+
 async function cleanupKilledSubtreeMembers(
-  ctx: unknown,
-  setupState: PluginSetupState,
-  activeWorkflow: WorkflowRecord | undefined,
-  runDir: string,
-  subtreePostOrder: readonly MemberRecord[],
-  stoppedMembers: Map<string, MemberRecord>,
-  targetNames: ReadonlySet<string>,
-  groupMode: boolean,
-  removeWorkspace: Map<string, boolean>,
-  targets: MemberRecord[],
-  details: string[],
+  input: CleanupKilledSubtreeContext,
 ): Promise<Map<string, boolean>> {
+  const {
+    ctx,
+    setupState,
+    activeWorkflow,
+    runDir,
+    subtreePostOrder,
+    stoppedMembers,
+    targetNames,
+    groupMode,
+    removeWorkspace,
+    targets,
+    details,
+  } = input;
   // Destructive cleanup after every workspace re-check: remove allowed
   // workspaces, remove sessions (unregistering locally), post one
   // idempotent [killed] notice per member. Failures are details, never
@@ -9759,16 +9786,16 @@ async function cleanupKilledSubtreeMembers(
     const isTarget = targetNames.has(rec.name);
     const prefix = groupMode || !isTarget ? `${rec.name}: ` : "";
     const shouldRemoveWorkspace = removeWorkspace.get(rec.name) === true;
-    removeKilledMemberWorkspace(
+    removeKilledMemberWorkspace({
       runDir,
-      rec.name,
-      stopped.workspace,
+      recName: rec.name,
+      workspace: stopped.workspace,
       shouldRemoveWorkspace,
       isTarget,
       prefix,
       details,
       workspaceRemovedByTarget,
-    );
+    });
     const sid = stopped.sessionID === null ? null : stopped.sessionID.trim();
     if (sid !== null) {
       await removeKilledMemberSession(ctx, setupState, activeWorkflow, sid, prefix, details);
@@ -9901,7 +9928,7 @@ async function swarmKillTool(
     force,
     details,
   );
-  const workspaceRemovedByTarget = await cleanupKilledSubtreeMembers(
+  const workspaceRemovedByTarget = await cleanupKilledSubtreeMembers({
     ctx,
     setupState,
     activeWorkflow,
@@ -9913,7 +9940,7 @@ async function swarmKillTool(
     removeWorkspace,
     targets,
     details,
-  );
+  });
   const memberPayloads = buildSwarmKillTargetPayloads(
     targets,
     stoppedMembers,
@@ -10446,10 +10473,10 @@ interface MonitorPostScanSlice {
   headSeq: number;
 }
 
-async function evaluateMonitorPostScanSlice(
+function evaluateMonitorPostScanSlice(
   monitor: MonitorWaitContext,
   preScan: { report: StallReport; members: MemberRecord[]; headSeq: number },
-): Promise<MonitorPostScanSlice> {
+): MonitorPostScanSlice {
   // #565/#879: abort or workflow cancellation may have flipped while
   // the quota scan awaited host calls — return aborted before
   // timeout/alert/dormant handling so no alert is posted and the
@@ -10669,7 +10696,7 @@ async function runMonitorSlice(monitor: MonitorWaitContext): Promise<ToolResult 
   );
   if (preDormant !== null) return preDormant;
   await runMonitorQuotaScanStage(monitor, snapshot.members, snapshot.headSeq);
-  const postScan = await evaluateMonitorPostScanSlice(monitor, snapshot);
+  const postScan = evaluateMonitorPostScanSlice(monitor, snapshot);
   if (postScan.outcome !== undefined) return postScan.outcome;
   const handled = postScan.report.stalled
     ? handleMonitorStalledSlice(monitor.runDir, monitor.state, postScan.report, postScan.headSeq)
@@ -11425,7 +11452,7 @@ function registerTools(
     },
     options: { namespace: "teamwork", codemode: false },
     execute: (input, callCtx) =>
-      guard(() => boardReadTool(setupState, ctx, input, callCtx)),
+      guard(() => Promise.resolve(boardReadTool(setupState, ctx, input, callCtx))),
   });
 
   addAndRegister({
@@ -11883,7 +11910,7 @@ function registerTools(
     },
     options: { namespace: "teamwork", codemode: false },
     execute: (input, callCtx) =>
-      guard(() => swarmChannelTool(setupState, ctx, input, callCtx)),
+      guard(() => Promise.resolve(swarmChannelTool(setupState, ctx, input, callCtx))),
   });
 
   addAndRegister({
@@ -17828,16 +17855,19 @@ function evaluatePermissionShellDenials(
   }
 }
 
-function evaluatePermissionSpawnDenial(
-  event: HookEvent,
-  source: Record<string, unknown>,
-  action: string,
-  tool: string,
-  display: string,
-  notes: string[],
-  setupState: PluginSetupState,
-  hostCtx: unknown,
-): void {
+interface PermissionSpawnDenialContext {
+  event: HookEvent;
+  source: Record<string, unknown>;
+  action: string;
+  tool: string;
+  display: string;
+  notes: string[];
+  setupState: PluginSetupState;
+  hostCtx: unknown;
+}
+
+function evaluatePermissionSpawnDenial(input: PermissionSpawnDenialContext): void {
+  const { event, source, action, tool, display, notes, setupState, hostCtx } = input;
   // Spawn denial (#243): swarm subagent-role agents must not spawn.
   // Primary/default/coordinator sessions keep the host spawn contract.
   const spawnAction = isSpawnTool(action) || isSpawnTool(tool);
@@ -17881,7 +17911,16 @@ function evaluatePermissionHookDecision(
   const action = asString(safeGet(source, "action"));
   const tool = toolNameOf(source);
   evaluatePermissionShellDenials(event, source, action, tool, display, notes, hostCtx);
-  evaluatePermissionSpawnDenial(event, source, action, tool, display, notes, setupState, hostCtx);
+  evaluatePermissionSpawnDenial({
+    event,
+    source,
+    action,
+    tool,
+    display,
+    notes,
+    setupState,
+    hostCtx,
+  });
 }
 
 function permissionHookFallbackDeny(
