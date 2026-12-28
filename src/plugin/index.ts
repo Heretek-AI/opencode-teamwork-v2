@@ -39,9 +39,9 @@
  * Every session this process binds (declared or first-touch) is
  * remembered in-process so both spawn hooks deny spawn tools from
  * bound member sessions regardless of agent name (#243-residual):
- * same-process only — a binding made by another process joins the
- * set only when this plugin next binds/touches that session (no
- * filesystem scans in hooks, by design).
+ * the in-process set is only a fast path — on a miss the hooks scan
+ * the project registries so another process's binding still denies;
+ * scan errors fail closed and deny spawn (#325).
  *
  * Tier 3D2 dynamic workflow (§3.4b, Q5/R1, GT §4.2): `workflow_run`
  * executes a coordinator-authored declarative JSON spec in this process
@@ -54,8 +54,8 @@
  * S1523 and specs are declarative only. `workflow_status` polls the
  * process-local record. Spec failures are returned as
  * `{status:"failed", …}` JSON (never thrown into the host); tool-level
- * misuse is `ERROR:` content. Workflow records live only in this
- * process — status is lost on plugin unload/host restart.
+ * misuse is `ERROR:` content. Workflow records are per-setup and
+ * process-local — status is lost on setup cleanup/plugin unload/host restart.
  *
  * Tier 3E-A monitor/quota/effort (§3.5/Q6/Q7, #187/#212/#213/#235/#245/#252/
  * #560/#603):
@@ -335,8 +335,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 /**
  * Guarded host property read: returns `undefined` for nullish sources and
  * for throwing getters/proxies instead of propagating into the host
- * (#150/#199). Every read of a host-supplied object in setup/hooks goes
- * through here.
+ * (#150/#199). Most host reads use this; hook event snapshot/decision
+ * helpers read directly inside fail-closed handler try/catch (#664/#821/#957).
  */
 function safeGet(source: unknown, key: string): unknown {
   try {
@@ -431,7 +431,7 @@ function loudSignal(hostCtx: unknown, level: "warn" | "info", message: string): 
       const fn = safeGet(logObj, name);
       if (typeof fn !== "function") continue;
       try {
-        (fn as (msg: string) => unknown).call(logObj, boundedMessage);
+        guardHostLogResult((fn as (msg: string) => unknown).call(logObj, boundedMessage), boundedMessage, failures);
         return;
       } catch (error) {
         failures.push(errorMessage(error));
@@ -2516,7 +2516,7 @@ async function fetchForkPrefix(sourceSessionID: string | null, ctx: unknown): Pr
   const contextFn = requireHostSessionFn(ctx, "context");
   let rawContext: unknown;
   try {
-    rawContext = await contextFn({ sessionID: sourceSessionID });
+    rawContext = await contextFn({ sessionID: sourceSessionID.trim() });
   } catch (error) {
     throw new InputError(
       `swarm_add fork source unresolvable (session ${boundedEcho(sourceSessionID)}): ${detailText(error)}`,
@@ -2570,7 +2570,7 @@ async function resolveForkPrefix(
   const fork = forkRaw;
   assertAllowedKeys(fork, ["fromMember", "sessionID"]);
   const fromMember = optionalString(fork, "fromMember");
-  const forkSessionID = optionalString(fork, "sessionID");
+  const forkSessionID = optionalString(fork, "sessionID")?.trim();
   // #428: fallback to the caller is for OMITTED fields only. A
   // present-but-empty/blank field is invalid input (schema
   // minLength 1) and must fail loudly — never silently fork a
@@ -2620,7 +2620,7 @@ async function resolveForkPrefix(
     } catch (error) {
       throw new InputError(`swarm_add fork source member unresolvable: ${boundedEcho(fromMember)}: ${detailText(error)}`);
     }
-    sourceSessionID = sourceMember.sessionID;
+    sourceSessionID = sourceMember.sessionID === null ? null : sourceMember.sessionID.trim();
     if (sourceSessionID === null) {
       throw new InputError(`swarm_add fork source member is unbound: ${boundedEcho(fromMember)}`);
     }
@@ -2684,9 +2684,9 @@ function parseSessionGet(raw: unknown): ParsedSessionGet {
  * evaluation; see runWorkflowSpec) with injected primitives. `agent` maps
  * to the proven host session drive
  * (create → prompt → wait → context last-assistant text → schema finish
- * gate). Records are process-local (module scope, like the bound-session
- * set): `workflow_status` works only in the plugin process that ran the
- * workflow and is lost on unload/host restart (documented).
+ * gate). Records are per-setup process-local state (`PluginSetupState`,
+ * isolated per #997): `workflow_status` works only in the setup/process
+ * that ran it and is lost on unload/host restart (documented).
  */
 
 /** Script-visible workflow failure (finish gate, tier/workspace/tool errors). */
@@ -4813,7 +4813,7 @@ function parseAgentOpts(raw: unknown): AgentOpts {
   const workspace = stringField("workspace");
   if (workspace !== undefined) out.workspace = workspace;
   const sessionID = stringField("sessionID");
-  if (sessionID !== undefined) out.sessionID = sessionID;
+  if (sessionID !== undefined) out.sessionID = sessionID.trim();
   if (Object.hasOwn(raw, "model") && raw["model"] !== undefined) out.model = raw["model"];
   return out;
 }
@@ -8057,7 +8057,7 @@ function registerTools(
             const prefix = isTarget ? "" : `${rec.name}: `;
             const outcomeDetails: string[] = [];
             let targetInterrupted = false;
-            const sid = marked.sessionID;
+            const sid = marked.sessionID === null ? null : marked.sessionID.trim();
             if (sid === null) return { outcomeDetails, targetInterrupted };
             if (interruptFn === undefined) {
               outcomeDetails.push(`${prefix}interrupt: host session API unavailable`);
@@ -8154,7 +8154,7 @@ function registerTools(
               if (isTarget) targetWorkspaceRemoved = false;
             }
           }
-          const sid = stopped.sessionID;
+          const sid = stopped.sessionID === null ? null : stopped.sessionID.trim();
           if (sid !== null) {
             const removeFn = hostFn(ctx, "session", "remove");
             let sessionRemoved = false;
@@ -8187,7 +8187,7 @@ function registerTools(
           }
         }
         const stoppedTarget = stoppedMembers.get(target.name) ?? target;
-        const sessionID = stoppedTarget.sessionID;
+        const sessionID = stoppedTarget.sessionID === null ? null : stoppedTarget.sessionID.trim();
         const payload: Record<string, unknown> = {
           outcome: "killed",
           ...(alreadyKilled ? { alreadyKilled: true } : {}),
@@ -8275,25 +8275,26 @@ function registerTools(
                 : `swarm_prompt denied: only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may prompt ${target.name}`,
           );
         }
+        const targetSessionID = target.sessionID.trim();
         const promptFn = requireHostSessionFn(ctx, "prompt");
         assertWorkflowToolCallActive(activeWorkflow);
         try {
-          await promptFn({ sessionID: target.sessionID, text });
+          await promptFn({ sessionID: targetSessionID, text });
         } catch (error) {
           throw new InputError(
-            `swarm_prompt prompt step failed for member ${target.name} session ${boundedEcho(target.sessionID)}: ${detailText(error)}`,
+            `swarm_prompt prompt step failed for member ${target.name} session ${boundedEcho(targetSessionID)}: ${detailText(error)}`,
           );
         }
         // #1127: a workflow cancel/budget deadline that elapsed during the
         // prompt await must not register the binding or flip state to working.
         assertWorkflowToolCallActive(activeWorkflow);
-        registerBoundSessionID(setupState, target.sessionID, target.name);
+        registerBoundSessionID(setupState, targetSessionID, target.name);
         // Best-effort receipt: the prompt already landed, so a registry
         // write failure never fails the revival (board/session are truth).
         const receiptFailures: string[] = [];
         bestEffortUpdateMember(runDir, target.name, { state: "working" }, receiptFailures);
         reportBestEffortFailures(ctx, "swarm_prompt receipt", receiptFailures);
-        return jsonResult({ outcome: "prompted", name: target.name, sessionID: target.sessionID });
+        return jsonResult({ outcome: "prompted", name: target.name, sessionID: targetSessionID });
       }),
   });
 
@@ -15367,6 +15368,26 @@ async function resolveSwarmAddPlans(
   return resolvedPlans;
 }
 
+function isThenableValue(value: unknown): boolean {
+  return (
+    value !== null &&
+    (typeof value === "object" || typeof value === "function") &&
+    typeof safeGet(value, "then") === "function"
+  );
+}
+
+/** #1177: handle thenable host logger returns so rejections never surface unhandled. */
+function guardHostLogResult(result: unknown, boundedMessage: string, failures: string[]): void {
+  if (!isThenableValue(result)) return;
+  Promise.resolve(result).catch((error: unknown) => {
+    try {
+      console.warn(`${boundedMessage} [log delivery rejected: ${errorMessage(error)}]`);
+    } catch (fallbackError) {
+      failures.push(errorMessage(fallbackError));
+    }
+  });
+}
+
 const plugin = {
   id: "opencode-teamwork",
   // No `version` field (#290): the v2.6.6 loader schema accepts only
@@ -15521,14 +15542,48 @@ const plugin = {
               let localFailure: string | undefined;
               let localOtherFailure = false;
               const localAddFailedNames: string[] = [];
+              let pendingEditorOps = 0;
+              let fireSignalEmitted = false;
               const fail = (message: string): void => {
                 if (localFailure === undefined) localFailure = message;
                 recordToolsFailure(message);
               };
+              const rollbackRejectedAdd = (toolDef: ToolDefinition): void => {
+                if (namesBeforeFire.has(toolDef.name)) return;
+                toolExecuteRegistry.delete(toolDef.name);
+                cumulativeRegistered.delete(toolDef.name);
+              };
+              const finishFire = (): void => {
+                if (cleanupCalled || fireSignalEmitted || pendingEditorOps > 0) return;
+                fireSignalEmitted = true;
+                // #293: a re-fire whose ONLY failures are duplicate
+                // re-adds of names this setup already registered is not
+                // degradation — fire #1's tools stand in the host catalog.
+                // Roll back this fire's failure notes and signal the
+                // cumulative distinct count instead of a false 0-tool WARN.
+                const duplicateOnlyFailure =
+                  localFailure !== undefined &&
+                  !localOtherFailure &&
+                  localAddFailedNames.length > 0 &&
+                  localAddFailedNames.every((name) => namesBeforeFire.has(name));
+                if (duplicateOnlyFailure) {
+                  notes.length = notesBeforeFire;
+                  toolsFailure = toolsFailureBeforeFire;
+                  emitToolSignal(undefined, cumulativeRegistered.size);
+                } else {
+                  emitToolSignal(localFailure, cumulativeRegistered.size);
+                }
+              };
+              const settleEditorOp = (): void => {
+                if (pendingEditorOps > 0) pendingEditorOps -= 1;
+                finishFire();
+              };
               // Per-call isolation: a missing/throwing namespace cannot
               // block adds, and one throwing add cannot block the rest.
-              // `add` returns false on rejection (#295) so registerTools
+              // #295/#598: `add` returns false on rejection so registerTools
               // skips the workflow registry entry for that tool.
+              // #1177: thenable host returns settle asynchronously; the fire
+              // signal waits for them and a rejected/false add is rolled back.
               const safeEditor: ToolEditor = {
                 namespace: (ns) => {
                   const namespaceFn = safeGet(editor, "namespace");
@@ -15538,7 +15593,22 @@ const plugin = {
                     return;
                   }
                   try {
-                    (namespaceFn as (ns: { name: string; description: string }) => unknown).call(editor, ns);
+                    const namespaceResult = (namespaceFn as (ns: { name: string; description: string }) => unknown).call(editor, ns);
+                    if (isThenableValue(namespaceResult)) {
+                      pendingEditorOps += 1;
+                      Promise.resolve(namespaceResult).then(
+                        () => {
+                          settleEditorOp();
+                        },
+                        (error: unknown) => {
+                          if (!cleanupCalled) {
+                            localOtherFailure = true;
+                            fail(`editor.namespace failed: ${errorMessage(error)}`);
+                          }
+                          settleEditorOp();
+                        },
+                      );
+                    }
                   } catch (error) {
                     localOtherFailure = true;
                     fail(`editor.namespace failed: ${errorMessage(error)}`);
@@ -15553,6 +15623,32 @@ const plugin = {
                   }
                   try {
                     const addResult = (addFn as (tool: ToolDefinition) => unknown).call(editor, toolDef);
+                    if (isThenableValue(addResult)) {
+                      pendingEditorOps += 1;
+                      Promise.resolve(addResult).then(
+                        (resolved: unknown) => {
+                          if (resolved === false) {
+                            rollbackRejectedAdd(toolDef);
+                            if (!cleanupCalled) {
+                              localAddFailedNames.push(toolDef.name);
+                              fail(`editor.add(${toolDef.name}) failed: host editor rejected the definition (returned false)`);
+                            }
+                          }
+                          settleEditorOp();
+                        },
+                        (error: unknown) => {
+                          rollbackRejectedAdd(toolDef);
+                          if (!cleanupCalled) {
+                            localAddFailedNames.push(toolDef.name);
+                            fail(`editor.add(${toolDef.name}) failed: ${errorMessage(error)}`);
+                          }
+                          settleEditorOp();
+                        },
+                      );
+                      // The settled thenable decides acceptance; rollback above
+                      // restores the sync-false posture if it rejects/false.
+                      return true;
+                    }
                     // #598: a host `add` that returns false rejected the
                     // definition — treat it like a throw (loud degraded
                     // warning, workflow registry pruned, other tools keep
@@ -15576,23 +15672,7 @@ const plugin = {
                 localOtherFailure = true;
                 fail(`registerTools failed: ${errorMessage(error)}`);
               }
-              // #293: a re-fire whose ONLY failures are duplicate
-              // re-adds of names this setup already registered is not
-              // degradation — fire #1's tools stand in the host catalog.
-              // Roll back this fire's failure notes and signal the
-              // cumulative distinct count instead of a false 0-tool WARN.
-              const duplicateOnlyFailure =
-                localFailure !== undefined &&
-                !localOtherFailure &&
-                localAddFailedNames.length > 0 &&
-                localAddFailedNames.every((name) => namesBeforeFire.has(name));
-              if (duplicateOnlyFailure) {
-                notes.length = notesBeforeFire;
-                toolsFailure = toolsFailureBeforeFire;
-                emitToolSignal(undefined, cumulativeRegistered.size);
-              } else {
-                emitToolSignal(localFailure, cumulativeRegistered.size);
-              }
+              finishFire();
             },
           );
           transformAccepted = true;
