@@ -35,3 +35,4 @@
 /contrib/agy-sandbox/ @BillyOutlast
 /.audit-traces/bin/trace-agy.sh @BillyOutlast
 /.agents/skills/ @BillyOutlast
+/.github/skills @BillyOutlast
