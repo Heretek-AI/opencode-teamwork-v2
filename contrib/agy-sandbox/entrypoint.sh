@@ -7,7 +7,7 @@ set -euo pipefail
 # Isolate the optional magpie upstream key from env/argv/proc surfaces before
 # any child starts: move it off the environment into an anonymous pipe fd and
 # re-exec this script, so the long-lived shell's /proc environment is clean.
-if [ -n "${AGY_SANDBOX_MAGPIE_KEY+x}" ]; then
+if [[ -n "${AGY_SANDBOX_MAGPIE_KEY+x}" ]]; then
   _agy_sandbox_magpie_key="${AGY_SANDBOX_MAGPIE_KEY:-magpie-agy}"
   unset AGY_SANDBOX_MAGPIE_KEY
   exec 3< <(printf '%s\n' "$_agy_sandbox_magpie_key")
@@ -16,7 +16,7 @@ if [ -n "${AGY_SANDBOX_MAGPIE_KEY+x}" ]; then
   exec bash "$0" "$@"
 fi
 MAGPIE_KEY=""
-if [ "${AGY_SANDBOX_INTERNAL_KEY_FD:-}" = "3" ]; then
+if [[ "${AGY_SANDBOX_INTERNAL_KEY_FD:-}" = "3" ]]; then
   IFS= read -r MAGPIE_KEY <&3 || true
   exec 3<&-
   unset AGY_SANDBOX_INTERNAL_KEY_FD
@@ -51,7 +51,7 @@ wait_health() {
   local pid="$3"
   local attempt=0
   local rc=0
-  while [ "$attempt" -lt 80 ]; do
+  while [[ "$attempt" -lt 80 ]]; do
     rc=0
     python3 - "$port" "$backend" "$pid" <<'PYEOF' || rc=$?
 import json
@@ -105,10 +105,10 @@ if payload.get("backend") != expected_backend:
     sys.exit(3)
 sys.exit(0)
 PYEOF
-    if [ "$rc" -eq 0 ]; then
+    if [[ "$rc" -eq 0 ]]; then
       return 0
     fi
-    if [ "$rc" -eq 2 ] || [ "$rc" -eq 3 ]; then
+    if [[ "$rc" -eq 2 ]] || [[ "$rc" -eq 3 ]]; then
       return 1
     fi
     attempt=$((attempt + 1))
@@ -120,10 +120,10 @@ PYEOF
 export AGY_SANDBOX_SCENARIO_ROOT="${AGY_SANDBOX_SCENARIO_ROOT:-/opt/agy-sandbox/scenarios}"
 export AGY_SANDBOX_LOG_ROOT="$WORKSPACE/.agy-sandbox"
 
-if [ "$BACKEND" = "mock" ]; then
+if [[ "$BACKEND" = "mock" ]]; then
   unset MAGPIE_KEY
   scenario="${AGY_SANDBOX_SCENARIO:-/opt/agy-sandbox/scenarios/scenario.json}"
-  if [ ! -f "$scenario" ]; then
+  if [[ ! -f "$scenario" ]]; then
     scenario="/opt/agy-sandbox/scenarios/teamwork-smoke.json"
   fi
   python3 -u /opt/agy-sandbox/mock_gateway.py \
@@ -134,7 +134,7 @@ if [ "$BACKEND" = "mock" ]; then
     --model "$MODEL" \
     >"$WORKSPACE/.agy-sandbox/mock-server.log" 2>&1 &
   BACKEND_PID=$!
-elif [ "$BACKEND" = "magpie" ]; then
+elif [[ "$BACKEND" = "magpie" ]]; then
   upstream="${AGY_SANDBOX_MAGPIE_URL:-http://127.0.0.1:3425}"
   upstream_model="${AGY_SANDBOX_MAGPIE_MODEL:-group/agy-teamwork}"
   upstream_key="${MAGPIE_KEY:-magpie-agy}"
@@ -161,15 +161,16 @@ if ! wait_health "$PORT" "$BACKEND" "$BACKEND_PID"; then
   exit 1
 fi
 
-if [ "${AGY_SANDBOX_INTERACTIVE:-0}" = "1" ]; then
+if [[ "${AGY_SANDBOX_INTERACTIVE:-0}" = "1" ]]; then
   cd "$WORKSPACE"
   has_model=0
   for arg in "$@"; do
     case "$arg" in
     --model | --model=*) has_model=1 ;;
+    *) ;;
     esac
   done
-  if [ "$has_model" -eq 0 ]; then
+  if [[ "$has_model" -eq 0 ]]; then
     set -- --model "$MODEL" "$@"
   fi
   set +e
@@ -180,12 +181,12 @@ if [ "${AGY_SANDBOX_INTERACTIVE:-0}" = "1" ]; then
 fi
 
 TRACE_SCRIPT="${AGY_SANDBOX_TRACE_SCRIPT:-/audit/.audit-traces/bin/trace-agy.sh}"
-if [ ! -f "$TRACE_SCRIPT" ]; then
+if [[ ! -f "$TRACE_SCRIPT" ]]; then
   echo "ERROR: trace harness not found at $TRACE_SCRIPT (mount the audit repo's .audit-traces at /audit/.audit-traces)" >&2
   exit 1
 fi
 
-if [ "$#" -eq 0 ]; then
+if [[ "$#" -eq 0 ]]; then
   set -- --model "$MODEL" --output-format stream-json \
     "--print=/teamwork [skip-interview] Create hello.txt containing hello."
 fi
