@@ -2,7 +2,7 @@
 name: worker
 description: "Worker — executes one coordinator brief on the shared board. Board is the only channel: wakes only on @own-name/@prefix/@all/@#channel (subscribed channels), reports done to @coordinator."
 mode: subagent
-# Layer 2 of 2: debug-agents-visible allowlist; plugin permission hook (Tier 1C, #243) is layer 1.
+# Layer 2 allowlist (plugin permission hook #243).
 permissions:
   - action: "*"
     resource: "*"
@@ -41,6 +41,9 @@ permissions:
     resource: "*"
     effect: allow
   - action: "teamwork_board_wait"
+    resource: "*"
+    effect: allow
+  - action: "teamwork_swarm_channel"
     resource: "*"
     effect: allow
   - action: "subagent"

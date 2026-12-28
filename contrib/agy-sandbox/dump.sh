@@ -2,6 +2,9 @@
 # Package an interactive agy-sandbox run directory into a timestamped dump
 # archive under .audit-traces/<team-id>/ (local-only, ignored by git).
 set -euo pipefail
+# Raw sandbox home/workspace state is private to the owning user: never let the
+# caller's umask publish dump dirs, archives, or digests group/world-accessible.
+umask 077
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel 2>/dev/null || (cd "$SCRIPT_DIR/../.." && pwd -P) )"
@@ -99,6 +102,7 @@ elif [ -d "$RUN_DIR/workspace" ]; then
   WORKSPACE="$RUN_DIR/workspace"
 fi
 mkdir -p "$AUDIT_TRACES/$TEAM_ID"
+chmod 0700 "$AUDIT_TRACES/$TEAM_ID"
 AUDIT_TRACES="$(cd "$AUDIT_TRACES" && pwd -P)"
 if [ -z "$OUTPUT" ]; then
   OUTPUT="$AUDIT_TRACES/$TEAM_ID/$(date -u +%Y%m%dT%H%M%SZ)-interactive-dump.tar.gz"
@@ -190,9 +194,7 @@ with os.fdopen(fd, "w", encoding="utf-8") as handle:
 PYEOF
 
 : >"$TAR_OUTPUT"
-if [ -e "$OUTPUT" ]; then
-  chmod --reference="$OUTPUT" "$TAR_OUTPUT"
-fi
+chmod 0600 "$TAR_OUTPUT"
 TAR_ARGS=(-czf "$TAR_OUTPUT" -C "$META_DIR")
 if [ "$INCLUDE_CACHES" -eq 0 ]; then
   TAR_ARGS+=(
@@ -219,6 +221,7 @@ if [ "$TAR_OUTPUT" != "$TMP_OUTPUT" ]; then
   cp -p -- "$TAR_OUTPUT" "$TMP_OUTPUT"
 fi
 printf '%s  %s\n' "$SHA" "$(basename "$OUTPUT_ABS")" >"$TMP_SHA"
+chmod 0600 "$TMP_SHA"
 mv -fT "$TMP_OUTPUT" "$OUTPUT_ABS"
 TMP_OUTPUT=""
 mv -fT "$TMP_SHA" "${OUTPUT_ABS}.sha256"

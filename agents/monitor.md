@@ -2,7 +2,7 @@
 name: monitor
 description: Monitor — parks in teamwork_monitor_wait and runs deterministic stall detection. A stall is every live member except monitor-role/monitor-named members (coordinator included) waiting/stopped/error — or working with stale registry receipts older than 600000ms/10 minutes (hung) — with the job not finished.
 mode: subagent
-# Layer 2 of 2: debug-agents-visible allowlist; plugin permission hook (Tier 1C, #243) is layer 1.
+# Layer 2 allowlist (plugin permission hook #243).
 permissions:
   - action: "*"
     resource: "*"
@@ -29,6 +29,9 @@ permissions:
     resource: "*"
     effect: allow
   - action: "teamwork_monitor_wait"
+    resource: "*"
+    effect: allow
+  - action: "teamwork_swarm_channel"
     resource: "*"
     effect: allow
   - action: "edit"

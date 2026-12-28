@@ -2,7 +2,7 @@
 name: verifier
 description: Verifier — runs the test suite against a worker's landed work and reports pass/fail by board post. Never edits product files.
 mode: subagent
-# Layer 2 of 2: debug-agents-visible allowlist; plugin permission hook (Tier 1C, #243) is layer 1.
+# Layer 2 allowlist (plugin permission hook #243).
 permissions:
   - action: "*"
     resource: "*"
@@ -41,6 +41,9 @@ permissions:
     resource: "*"
     effect: allow
   - action: "teamwork_swarm_status"
+    resource: "*"
+    effect: allow
+  - action: "teamwork_swarm_channel"
     resource: "*"
     effect: allow
   - action: "edit"
