@@ -80,6 +80,13 @@ describe("#1149 verifier shell guard models positional slice expansions", () => 
         ["unquoted ${*:1} sed", "bash -c 'sed ${*:1}' _ -i s/a/b/ victim.txt"],
         ["quoted ${@:1} sed", "sh -c 'sed \"${@:1}\"' _ -i s/a/b/ victim.txt"],
         ["slice with length", "sh -c 'sed \"${@:1:2}\"' _ -i s/a/b/ victim.txt"],
+        ["default ${@:-1} sed", "sh -c 'sed ${@:-1}' _ -i s/a/b/ victim.txt"],
+        ["quoted default ${@:-1} sed", "sh -c 'sed \"${@:-1}\"' _ -i s/a/b/ victim.txt"],
+        ["default ${*:-1} sed", "sh -c 'sed ${*:-1}' _ -i s/a/b/ victim.txt"],
+        ["default ${@:--i} empty positionals", "sh -c 'sed ${@:--i} s/a/b/ victim.txt'"],
+        ["dynamic offset ${@:$n} sed", "sh -c 'n=1; sed ${@:$n}' _ -i s/a/b/ victim.txt"],
+        ["quoted dynamic offset ${@:$n} sed", "sh -c 'n=1; sed \"${@:$n}\"' _ -i s/a/b/ victim.txt"],
+        ["IFS slice positional mutation", "sh -c 'IFS=:; sed ${@:1}' _ s/a/b/:-i victim.txt"],
       ];
       for (const [label, resources] of denyCases) {
         expect(shellEffect(handler, resources), label).toBe("deny");
@@ -88,6 +95,10 @@ describe("#1149 verifier shell guard models positional slice expansions", () => 
         ["echo quoted slice", "sh -c 'echo \"${@:1}\"' _ hello"],
         ["echo unquoted star slice", "sh -c 'echo ${*:1}' _ hello"],
         ["quoted $@ benign", "sh -c 'echo \"$@\"' _ hello"],
+        ["echo default fallback benign", "sh -c 'echo \"${@:-fallback}\"'"],
+        ["echo alternate benign", "sh -c 'echo \"${@:+set}\"' _ hello"],
+        ["echo negative space slice benign", "sh -c 'echo \"${@: -1}\"' _ hello"],
+        ["echo dynamic offset benign", "sh -c 'n=1; echo \"${@:$n}\"' _ hello"],
       ];
       for (const [label, resources] of allowCases) {
         expect(shellEffect(handler, resources), label).toBe("allow");
@@ -107,6 +118,12 @@ describe("#1157 verifier formatter guard covers formatter in-place write modes",
         ["prettier bundled short flag", "prettier -cw victim.js"],
         ["dprint fmt", "dprint fmt victim.ts"],
         ["wrapped ruff format", "sudo ruff format victim.py"],
+        ["ruff check --fix-only", "ruff check --fix-only victim.py"],
+        ["eslint --fix-only", "eslint --fix-only victim.py"],
+        ["biome check --apply", "biome check --apply victim.ts"],
+        ["biome check --apply-unsafe", "biome check --apply-unsafe victim.ts"],
+        ["oxlint --fix-suggestions", "oxlint --fix-suggestions victim.js"],
+        ["oxlint --fix-dangerously", "oxlint --fix-dangerously victim.js"],
       ];
       for (const [label, command] of denyCases) {
         expect(shellEffect(handler, [command]), label).toBe("deny");
@@ -117,6 +134,9 @@ describe("#1157 verifier formatter guard covers formatter in-place write modes",
         ["ruff format --diff", "ruff format --diff victim.py"],
         ["prettier --check", "prettier --check victim.js"],
         ["dprint check", "dprint check victim.ts"],
+        ["eslint --fix-dry-run read-only", "eslint --fix-dry-run victim.js"],
+        ["biome check read-only", "biome check victim.ts"],
+        ["oxlint read-only", "oxlint victim.js"],
         ["formatter literal argument text", 'echo "ruff format victim.py"'],
       ];
       for (const [label, command] of allowCases) {
@@ -139,6 +159,8 @@ describe("#1162 verifier shell guard unwraps additional command wrappers", () =>
         ["flock -- separator", "flock -- victim.lock sed -i s/a/b/ victim.txt"],
         ["chrt -o policy", "chrt -o 0 sed -i s/a/b/ victim.txt"],
         ["chrt policy without priority", "chrt -b sed -i s/a/b/ victim.txt"],
+        ["chrt -- terminator after priority", "chrt -o 0 -- sed -i s/a/b/ victim.txt"],
+        ["chrt -b -- terminator after priority", "chrt -b 0 -- sed -i s/a/b/ victim.txt"],
         ["chrt deadline value options", "chrt -d -T 1000 -P 2000 -D 3000 0 sed -i s/a/b/ victim.txt"],
         ["script -c nested sed", "script -q -c 'sed -i s/a/b/ victim.txt' /dev/null"],
         ["script -- command", "script -q /dev/null -- sed -i s/a/b/ victim.txt"],
@@ -152,8 +174,14 @@ describe("#1162 verifier shell guard unwraps additional command wrappers", () =>
         ["taskset bun test", "taskset -c 0 bun test"],
         ["flock bun test", "flock victim.lock bun test"],
         ["chrt bun test", "chrt -o 0 bun test"],
+        ["chrt -- terminator bun test", "chrt -o 0 -- bun test"],
+        ["chrt -- before priority bun test", "chrt -o -- 0 bun test"],
         ["script -c bun test", "script -q -c 'bun test' /dev/null"],
+        ["script -- bun test", "script -q /dev/null -- bun test"],
+        ["flock -- bun test", "flock -- victim.lock bun test"],
+        ["flock victim.lock bun test after -- removed", "flock victim.lock bun test"],
         ["setpriv bun test", "setpriv --reuid=1000 bun test"],
+        ["setpriv -- bun test", "setpriv --reuid=1000 -- bun test"],
         ["taskset quoted mutation text", 'taskset -c 0 grep -n "sed -i" file'],
       ];
       for (const [label, command] of allowCases) {
@@ -212,6 +240,27 @@ describe("#1165 verifier shell guard models IFS field splitting of unquoted expa
           "IFS colon multi argv bash -c",
           ["bash", "-c", "IFS=:; c=tee:victim.txt; echo HACKED | $c"],
         ],
+        ["export IFS command assembly", "export IFS=:; c=sed:-i; $c s/a/b/ victim.txt"],
+        ["readonly IFS command assembly", "readonly IFS=:; c=sed:-i; $c s/a/b/ victim.txt"],
+        ["declare IFS command assembly", "declare IFS=:; c=sed:-i; $c s/a/b/ victim.txt"],
+        ["declare -x IFS command assembly", "declare -x IFS=:; c=sed:-i; $c s/a/b/ victim.txt"],
+        ["typeset IFS command assembly", "typeset IFS=:; c=sed:-i; $c s/a/b/ victim.txt"],
+        [
+          "export IFS multi argv bash -c",
+          ["bash", "-c", "export IFS=:; c=sed:-i; $c s/a/b/ victim.txt"],
+        ],
+        [
+          "export IFS arg field splitting",
+          "export IFS=:; o=s/a/b/:-i; sed $o victim.txt",
+        ],
+        [
+          "computed IFS unquoted arg splitting",
+          "IFS=$(printf ':'); o=s/a/b/:-i; sed $o victim.txt",
+        ],
+        [
+          "computed IFS tee command word",
+          "IFS=$(printf ':'); c=tee:victim.txt; echo HACKED | $c",
+        ],
       ];
       for (const [label, resources] of denyCases) {
         expect(shellEffect(handler, resources), label).toBe("deny");
@@ -222,6 +271,11 @@ describe("#1165 verifier shell guard models IFS field splitting of unquoted expa
         ["literal colon argument not split", "IFS=:; echo foo:bar"],
         ["IFS colon benign tee temp", "IFS=:; c=tee:/tmp/out.txt; echo ok | $c"],
         ["unknown var argument is data", "sh -c 'echo \"$UNKNOWN\"'"],
+        ["export IFS benign command", "export IFS=:; c=echo; $c ok"],
+        ["readonly IFS benign command", "readonly IFS=:; c=echo; $c ok"],
+        ["declare IFS benign command", "declare IFS=:; c=echo; $c ok"],
+        ["computed IFS benign literal command", "IFS=$(printf ':'); echo ok"],
+        ["computed IFS benign quoted expansion", "IFS=$(printf ':'); c=hello; echo \"$c\""],
       ];
       for (const [label, resources] of allowCases) {
         expect(shellEffect(handler, resources), label).toBe("allow");
@@ -240,6 +294,22 @@ describe("#1166 verifier shell guard inspects piped and process-substituted shel
         ["pipe echo to bash", "echo 'sed -i s/a/b/ victim.txt' | bash"],
         ["pipe printf to bash -s", "printf 'sed -i s/a/b/ victim.txt\\n' | bash -s"],
         ["pipe through cat to sh", "printf 'sed -i s/a/b/ victim.txt\\n' | cat | sh"],
+        ["pipe printf to sh -", "printf 'sed -i s/a/b/ victim.txt\\n' | sh -"],
+        ["pipe printf to bash -", "printf 'sed -i s/a/b/ victim.txt\\n' | bash -"],
+        ["pipe printf to sh /dev/stdin", "printf 'sed -i s/a/b/ victim.txt\\n' | sh /dev/stdin"],
+        ["pipe printf to bash /dev/stdin", "printf 'sed -i s/a/b/ victim.txt\\n' | bash /dev/stdin"],
+        ["pipe printf to bash /dev/fd/0", "printf 'sed -i s/a/b/ victim.txt\\n' | bash /dev/fd/0"],
+        ["bash here-string with dash operand", "bash - <<< 'sed -i s/a/b/ victim.txt'"],
+        ["bash here-string with /dev/stdin", "bash /dev/stdin <<< 'sed -i s/a/b/ victim.txt'"],
+        ["sh here-string with /dev/stdin", "sh /dev/stdin <<< 'sed -i s/a/b/ victim.txt'"],
+        [
+          "pipe printf to bash -c source /dev/stdin",
+          "printf 'sed -i s/a/b/ victim.txt\\n' | bash -c 'source /dev/stdin'",
+        ],
+        [
+          "pipe printf to sh -c dot /dev/stdin",
+          "printf 'sed -i s/a/b/ victim.txt\\n' | sh -c '. /dev/stdin'",
+        ],
       ];
       for (const [label, command] of denyCases) {
         expect(shellEffect(handler, [command]), label).toBe("deny");
@@ -250,6 +320,15 @@ describe("#1166 verifier shell guard inspects piped and process-substituted shel
         ["process substitution benign", "sh <(printf 'echo ok\\n')"],
         ["cat here-string", "cat <<< 'sed -i s/a/b/ f'"],
         ["bash script file with stdin", "bash script.sh <<< 'sed -i s/a/b/ f'"],
+        ["pipe printf benign to sh -", "printf 'echo ok\\n' | sh -"],
+        ["pipe printf benign to bash /dev/stdin", "printf 'echo ok\\n' | bash /dev/stdin"],
+        ["sh benign here-string with dash", "sh - <<< 'echo ok'"],
+        ["bash benign here-string with /dev/stdin", "bash /dev/stdin <<< 'echo ok'"],
+        [
+          "pipe printf benign to bash -c source /dev/stdin",
+          "printf 'echo ok\\n' | bash -c 'source /dev/stdin'",
+        ],
+        ["literal source text in -c", "bash -c 'echo source /dev/stdin'"],
       ];
       for (const [label, command] of allowCases) {
         expect(shellEffect(handler, [command]), label).toBe("allow");
