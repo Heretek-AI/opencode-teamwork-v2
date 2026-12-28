@@ -1002,7 +1002,7 @@ function globalOpencodeConfigDir(projectDir: string): string {
 }
 /** Strip JSONC comments/trailing commas (#1169); strings preserved. */
 function stripJsoncSyntax(text: string): string {
-  const input = text.codePointAt(0)! === 0xfeff ? text.slice(1) : text;
+  const input = (text.codePointAt(0) ?? Number.NaN) === 0xfeff ? text.slice(1) : text;
   const noComments = input.replace(/"(?:\\.|[^"\\])*"|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g, (t) => (t.startsWith('"') ? t : " "));
   return noComments.replace(/"(?:\\.|[^"\\])*"|,(?=\s*[}\]])/g, (t) => (t.startsWith('"') ? t : ""));
 }
@@ -1394,31 +1394,36 @@ function monitorSignature(members: readonly MemberRecord[], headSeq: number): st
  * #1151: assertAuthority() runs after every await and before each monitor
  * board post or membership state write, so denials throw before mutation.
  */
-async function monitorQuotaScan(input: {
-  ctx: unknown;
+interface MonitorScanTarget {
+  member: MemberRecord;
+  sessionID: string;
+  declared: number | undefined;
+  quotaKey: string | null;
+  mustWarnQuota: boolean;
+  mustWarnError: boolean;
+}
+
+interface MonitorScanResult {
+  target: MonitorScanTarget;
+  rawGet: unknown;
+  failure: string | null;
+}
+
+interface MonitorScanRun {
   callCtx: unknown;
   runDir: string;
   state: MonitorRunState;
-  members: readonly MemberRecord[];
   headSeq: number;
-  scanBudgetMs: number;
   assertAuthority: () => void;
-}): Promise<void> {
-  const { ctx, callCtx, runDir, state, members, headSeq, scanBudgetMs, assertAuthority } = input;
-  if (monitorCallAborted(callCtx)) return;
-  const getTimeoutMs = Math.min(scanBudgetMs, hostCallTimeoutMs("get"));
-  if (getTimeoutMs <= 0) return;
-  const getFn = hostFn(ctx, "session", "get", getTimeoutMs);
-  if (getFn === undefined) return;
-  interface ScanTarget {
-    member: MemberRecord;
-    sessionID: string;
-    declared: number | undefined;
-    quotaKey: string | null;
-    mustWarnQuota: boolean;
-    mustWarnError: boolean;
-  }
-  const targets: ScanTarget[] = [];
+  scanResults: MonitorScanResult[];
+  failures: string[];
+}
+
+function buildMonitorScanTargets(
+  members: readonly MemberRecord[],
+  state: MonitorRunState,
+): MonitorScanTarget[] {
+  const targets: MonitorScanTarget[] = [];
   for (const member of members) {
     if (member.sessionID === null || member.state === "killed") continue;
     const declared = member.quotaRemaining;
@@ -1436,8 +1441,14 @@ async function monitorQuotaScan(input: {
       mustWarnError,
     });
   }
-  const failures: string[] = [];
-  const scanResults = await Promise.all(
+  return targets;
+}
+
+async function scanMonitorTargets(
+  getFn: (arg: { sessionID: string }) => unknown,
+  targets: MonitorScanTarget[],
+): Promise<MonitorScanResult[]> {
+  return Promise.all(
     targets.map(async (target) => {
       try {
         const rawGet: unknown = await getFn({ sessionID: target.sessionID });
@@ -1447,6 +1458,110 @@ async function monitorQuotaScan(input: {
       }
     }),
   );
+}
+
+function monitorDoneAtScanEnd(
+  runDir: string,
+  freshBoard: ReturnType<typeof readBoard>,
+  freshDoneSeq: number | null,
+): boolean {
+  if (freshDoneSeq === null) return false;
+  return monitorNonMonitorHeadSeq(freshBoard, loadMembers(runDir).members) === freshDoneSeq;
+}
+
+function collectScanFailures(scanResults: MonitorScanResult[], failures: string[]): void {
+  for (const result of scanResults) {
+    if (result.failure !== null) failures.push(result.failure);
+  }
+}
+
+function recordMonitorMemberError(
+  runDir: string,
+  memberName: string,
+  failures: string[],
+): void {
+  try {
+    updateMember(runDir, memberName, { state: "error" });
+  } catch (updateError) {
+    failures.push(detailText(updateError));
+  }
+}
+
+function warnQuotaIfReached(run: MonitorScanRun, result: MonitorScanResult): void {
+  const { member, declared, quotaKey, mustWarnQuota } = result.target;
+  if (!mustWarnQuota || quotaKey === null || declared === undefined) return;
+  if (run.state.warnedQuota.has(quotaKey)) return;
+  const spent = tokenSnapshotOf(isRecord(result.rawGet) ? safeGet(result.rawGet, "tokens") : undefined).total;
+  if (spent < declared) return;
+  run.assertAuthority();
+  try {
+    appendBoardMessage(run.runDir, {
+      from: "monitor",
+      text: `@${member.name} [quota] declared allowance ${declared} tokens reached (operator-declared; host quota unknown) #${run.headSeq}`,
+    });
+    run.state.warnedQuota.add(quotaKey);
+  } catch (error) {
+    run.failures.push(detailText(error));
+  }
+}
+
+function warnErrorOutcomeIfNeeded(run: MonitorScanRun, result: MonitorScanResult): void {
+  const { member, mustWarnError } = result.target;
+  const errorKey = `error:${member.name}`;
+  if (!mustWarnError || run.state.warnedQuota.has(errorKey)) return;
+  const outcome = parseSessionGet(result.rawGet).outcome;
+  if (!outcome?.toLowerCase().includes("error")) return;
+  run.assertAuthority();
+  try {
+    appendBoardMessage(run.runDir, {
+      from: "monitor",
+      text: `@${member.name} [error] session outcome=${boundedEcho(outcome)}`,
+    });
+    // #344 producer: an error outcome writes the registry error state so
+    // later slices (and status) see a stalled watcher instead of a
+    // perpetually "working" one. Best-effort: a registry failure is
+    // recorded and retried next slice via the un-warned key only when the
+    // whole block did not land — here the board post landed, so a failed
+    // write is logged, not fatal.
+    run.assertAuthority();
+    recordMonitorMemberError(run.runDir, member.name, run.failures);
+    run.state.warnedQuota.add(errorKey);
+  } catch (error) {
+    run.failures.push(detailText(error));
+  }
+}
+
+function processMonitorScanResults(run: MonitorScanRun): void {
+  for (const result of run.scanResults) {
+    if (monitorCallAborted(run.callCtx)) return;
+    if (result.failure !== null) {
+      run.failures.push(result.failure);
+      continue;
+    }
+    warnQuotaIfReached(run, result);
+    warnErrorOutcomeIfNeeded(run, result);
+  }
+}
+
+async function monitorQuotaScan(input: {
+  ctx: unknown;
+  callCtx: unknown;
+  runDir: string;
+  state: MonitorRunState;
+  members: readonly MemberRecord[];
+  headSeq: number;
+  scanBudgetMs: number;
+  assertAuthority: () => void;
+}): Promise<void> {
+  const { ctx, callCtx, runDir, state, members, headSeq, scanBudgetMs, assertAuthority } = input;
+  if (monitorCallAborted(callCtx)) return;
+  const getTimeoutMs = Math.min(scanBudgetMs, hostCallTimeoutMs("get"));
+  if (getTimeoutMs <= 0) return;
+  const getFn = hostFn(ctx, "session", "get", getTimeoutMs);
+  if (getFn === undefined) return;
+  const targets = buildMonitorScanTargets(members, state);
+  const failures: string[] = [];
+  const scanResults = await scanMonitorTargets(getFn, targets);
   if (monitorCallAborted(callCtx)) return;
   assertAuthority();
   // #739: the awaited scan reads may have raced a coordinator [done] landing
@@ -1458,76 +1573,25 @@ async function monitorQuotaScan(input: {
   // #960: compare the NON-monitor board head against doneSeq, matching
   // detectStall/monitor_wait — a monitor post landing during the scan must
   // not defeat the #739 post-done guard.
-  if (
-    freshDoneSeq !== null &&
-    monitorNonMonitorHeadSeq(freshBoard, loadMembers(runDir).members) === freshDoneSeq
-  ) {
-    for (const result of scanResults) {
-      if (result.failure !== null) failures.push(result.failure);
-    }
+  if (monitorDoneAtScanEnd(runDir, freshBoard, freshDoneSeq)) {
+    collectScanFailures(scanResults, failures);
     reportBestEffortFailures(ctx, "monitor quota/error scan", failures);
     return;
   }
-  for (const result of scanResults) {
-    if (monitorCallAborted(callCtx)) return;
-    if (result.failure !== null) {
-      failures.push(result.failure);
-      continue;
-    }
-    const { target, rawGet } = result;
-    const { member, declared, quotaKey, mustWarnQuota, mustWarnError } = target;
-    // #1050: concurrent slices share warnedQuota; re-check after the awaited
-    // session.get right before the synchronous post+add so only one posts.
-    if (mustWarnQuota && quotaKey !== null && declared !== undefined && !state.warnedQuota.has(quotaKey)) {
-      const spent = tokenSnapshotOf(isRecord(rawGet) ? safeGet(rawGet, "tokens") : undefined).total;
-      if (spent >= declared) {
-        assertAuthority();
-        try {
-          appendBoardMessage(runDir, {
-            from: "monitor",
-            text: `@${member.name} [quota] declared allowance ${declared} tokens reached (operator-declared; host quota unknown) #${headSeq}`,
-          });
-          state.warnedQuota.add(quotaKey);
-        } catch (error) {
-          failures.push(detailText(error));
-        }
-      }
-    }
-    const errorKey = `error:${member.name}`;
-    if (mustWarnError && !state.warnedQuota.has(errorKey)) {
-      const outcome = parseSessionGet(rawGet).outcome;
-      if (outcome?.toLowerCase().includes("error")) {
-        assertAuthority();
-        try {
-          appendBoardMessage(runDir, {
-            from: "monitor",
-            text: `@${member.name} [error] session outcome=${boundedEcho(outcome)}`,
-          });
-          // #344 producer: an error outcome writes the registry error
-          // state so later slices (and status) see a stalled watcher
-          // instead of a perpetually "working" one. Best-effort: a
-          // registry failure is recorded and retried next slice via the
-          // un-warned key only when the whole block did not land — here
-          // the board post landed, so a failed write is logged, not fatal.
-          assertAuthority();
-          try {
-            updateMember(runDir, member.name, { state: "error" });
-          } catch (updateError) {
-            failures.push(detailText(updateError));
-          }
-          state.warnedQuota.add(errorKey);
-        } catch (error) {
-          failures.push(detailText(error));
-        }
-      }
-    }
-  }
+  processMonitorScanResults({
+    callCtx,
+    runDir,
+    state,
+    headSeq,
+    assertAuthority,
+    scanResults,
+    failures,
+  });
   // #440: surface scan failures (session.get, alert post, registry
   // write) instead of voiding them — a persistently failing scan is
   // now visible in the log while the tick outcome is unchanged.
   reportBestEffortFailures(ctx, "monitor quota/error scan", failures);
 }
-
 interface QuotaGateInput {
   quotaRemaining?: number;
   useCredits?: boolean;
@@ -4083,7 +4147,7 @@ function raceWorkflowCancellation<T>(record: WorkflowRecord, operation: () => Pr
       if (scope !== undefined) scope.waiters.delete(onScopeCancel);
       if (parallelScope !== undefined) parallelScope.waiters.delete(onParallelCancel);
     };
-    const { finish, isSettled } = makeSettledFinisher(cleanup);
+    const { finish } = makeSettledFinisher(cleanup);
     const { onRecordCancel, onScopeCancel, onParallelCancel } = makeWorkflowCancelHandlers(
       finish,
       reject,
@@ -4884,7 +4948,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       const modelRef = await resolveTier(rt, opts.model);
       assertBudgetScopeActive(); assertBudgetDeadlineNotExceeded();
       assertNotCancelled(record);
-      const resolved = await resolveWorkspace(opts, agentName);
+      const resolved = resolveWorkspace(opts, agentName);
       assertBudgetScopeActive(); assertBudgetDeadlineNotExceeded();
       assertNotCancelled(record);
       const createFn = wfSessionFn(rt, "create", async (created) => {
@@ -15666,6 +15730,208 @@ function assertSwarmAddMemberIdentity(memberName: string, role: string): void {
   }
 }
 
+interface SwarmAddFallbackState {
+  resolved: boolean;
+  ref: MemberModelRef | undefined;
+  defaultResolved: boolean;
+  defaultCache: MemberModelRef | null;
+}
+
+interface SwarmAddPlanArgs {
+  ctx: unknown;
+  runDir: string;
+  callCtx: unknown;
+  roleOpt: string | undefined;
+  modelRef: MemberModelRef | undefined;
+  effort: string | undefined;
+  workspaceProvided: boolean;
+  workspaceMode: WorkspaceMode;
+  inheritedModelRef: MemberModelRef | null;
+  fallbackState: SwarmAddFallbackState;
+}
+
+type SwarmAddPlanInput = { name: string; brief: string };
+
+async function resolveEffortBaseModel(
+  args: SwarmAddPlanArgs,
+): Promise<MemberModelRef | null> {
+  if (args.modelRef !== undefined) return args.modelRef;
+  if (args.inheritedModelRef !== null) return args.inheritedModelRef;
+  if (!args.fallbackState.defaultResolved) {
+    args.fallbackState.defaultCache = await defaultModelRef(args.ctx);
+    args.fallbackState.defaultResolved = true;
+  }
+  return args.fallbackState.defaultCache;
+}
+
+async function resolveEffortFallbackModel(
+  args: SwarmAddPlanArgs,
+): Promise<MemberModelRef> {
+  const baseRef = await resolveEffortBaseModel(args);
+  if (baseRef === null) {
+    throw new InputError(
+      "swarm_add effort given without any resolvable model: pass model, or ensure ctx.model.default() resolves a model",
+    );
+  }
+  const effortBase = effortBaseRef(baseRef, args.modelRef !== undefined);
+  return applyEffortVariant(args.ctx, effortBase, args.effort as string, "swarm_add");
+}
+
+async function resolveSwarmAddFallbackModel(
+  args: SwarmAddPlanArgs,
+): Promise<MemberModelRef | undefined> {
+  if (args.fallbackState.resolved) return args.fallbackState.ref;
+  let ref: MemberModelRef | undefined;
+  if (args.effort !== undefined) {
+    ref = await resolveEffortFallbackModel(args);
+  } else if (args.inheritedModelRef !== null) {
+    ref = args.inheritedModelRef;
+  } else {
+    ref = args.modelRef;
+  }
+  args.fallbackState.ref = ref;
+  args.fallbackState.resolved = true;
+  return ref;
+}
+
+async function resolveBoundDesiredModel(
+  args: SwarmAddPlanArgs,
+  existing: MemberRecord,
+): Promise<MemberModelRef | undefined> {
+  if (args.modelRef !== undefined) {
+    if (args.effort !== undefined) {
+      return applyEffortVariant(args.ctx, effortBaseRef(args.modelRef, true), args.effort, "swarm_add");
+    }
+    return args.modelRef;
+  }
+  if (existing.model !== null) {
+    if (args.effort !== undefined) {
+      return applyEffortVariant(args.ctx, effortBaseRef(existing.model, false), args.effort, "swarm_add");
+    }
+    return existing.model;
+  }
+  return resolveSwarmAddFallbackModel(args);
+}
+
+async function resolveBoundResumePlan(
+  args: SwarmAddPlanArgs,
+  plan: SwarmAddPlanInput,
+  existing: MemberRecord,
+): Promise<ResolvedSwarmAddPlan> {
+  if (args.roleOpt !== undefined && args.roleOpt !== existing.role) {
+    throw new InputError(
+      `swarm_add role conflict for member ${plan.name}: bound member stored role ${existing.role} differs from requested role ${args.roleOpt}; kill and re-add the member to change its role`,
+    );
+  }
+  const requestedModel = args.modelRef !== undefined || args.effort !== undefined;
+  let desiredModel: MemberModelRef | undefined;
+  if (requestedModel) {
+    desiredModel = await resolveBoundDesiredModel(args, existing);
+  } else {
+    desiredModel = existing.model ?? undefined;
+  }
+  const updateModel =
+    requestedModel &&
+    desiredModel !== undefined &&
+    (existing.model === null || !sameMemberModelRef(desiredModel, existing.model));
+  if (args.workspaceProvided && args.workspaceMode !== existing.workspace.mode) {
+    throw new InputError(
+      `swarm_add workspace conflict for member ${plan.name}: bound member workspace mode ${existing.workspace.mode} differs from requested mode ${args.workspaceMode}; the binding and stored workspace are authoritative`,
+    );
+  }
+  return {
+    name: plan.name,
+    brief: plan.brief,
+    existing,
+    effectiveModelRef: desiredModel,
+    effectiveWorkspaceMode: existing.workspace.mode,
+    updateModel,
+  };
+}
+
+async function resolveUnboundModelPlan(
+  args: SwarmAddPlanArgs,
+  plan: SwarmAddPlanInput,
+  existing: MemberRecord | null,
+): Promise<{ modelRef: MemberModelRef | undefined; updateModel: boolean }> {
+  if (existing !== null && existing.model !== null) {
+    if (args.modelRef !== undefined && !sameMemberModelRef(args.modelRef, existing.model)) {
+      throw new InputError(
+        `swarm_add model conflict for member ${plan.name}: stored model ${memberModelRefLabel(existing.model)} differs from requested model ${memberModelRefLabel(args.modelRef)}; the stored model pin is authoritative`,
+      );
+    }
+    let planModelRef: MemberModelRef;
+    if (args.effort !== undefined) {
+      planModelRef = await applyEffortVariant(
+        args.ctx,
+        effortBaseRef(existing.model, true),
+        args.effort,
+        "swarm_add",
+      );
+    } else {
+      planModelRef = existing.model;
+    }
+    return {
+      modelRef: planModelRef,
+      updateModel:
+        existing.sessionID === null &&
+        !sameMemberModelRef(planModelRef, existing.model),
+    };
+  }
+  const planModelRef = await resolveSwarmAddFallbackModel(args);
+  return {
+    modelRef: planModelRef,
+    updateModel:
+      existing !== null &&
+      existing.sessionID === null &&
+      existing.model === null &&
+      planModelRef !== undefined,
+  };
+}
+
+function resolveUnboundWorkspaceMode(
+  args: SwarmAddPlanArgs,
+  plan: SwarmAddPlanInput,
+  existing: MemberRecord | null,
+): WorkspaceMode {
+  if (existing === null) return args.workspaceMode;
+  if (existing.sessionID !== null) {
+    if (args.workspaceProvided && args.workspaceMode !== existing.workspace.mode) {
+      throw new InputError(
+        `swarm_add workspace conflict for member ${plan.name}: bound member workspace mode ${existing.workspace.mode} differs from requested mode ${args.workspaceMode}; the binding and stored workspace are authoritative`,
+      );
+    }
+    return existing.workspace.mode;
+  }
+  const storedMode = existing.workspace.mode;
+  if (!args.workspaceProvided) return storedMode;
+  if (args.workspaceMode === storedMode) return args.workspaceMode;
+  if (storedMode === "inherit" && existing.workspace.path === undefined) {
+    // Default/placeholder inherit may be overridden explicitly (e.g.
+    // retry after a failed share workspace left the record).
+    return args.workspaceMode;
+  }
+  throw new InputError(
+    `swarm_add workspace conflict for member ${plan.name}: stored workspace mode ${storedMode}${existing.workspace.path !== undefined ? " (workspace path already recorded)" : ""} differs from requested mode ${args.workspaceMode}; the stored workspace declaration is authoritative`,
+  );
+}
+
+async function resolveNewOrUnboundPlan(
+  args: SwarmAddPlanArgs,
+  plan: SwarmAddPlanInput,
+  existing: MemberRecord | null,
+): Promise<ResolvedSwarmAddPlan> {
+  const model = await resolveUnboundModelPlan(args, plan, existing);
+  return {
+    name: plan.name,
+    brief: plan.brief,
+    existing,
+    effectiveModelRef: model.modelRef,
+    effectiveWorkspaceMode: resolveUnboundWorkspaceMode(args, plan, existing),
+    updateModel: model.updateModel,
+  };
+}
+
 async function resolveSwarmAddPlans(input: {
   ctx: unknown;
   runDir: string;
@@ -15677,182 +15943,48 @@ async function resolveSwarmAddPlans(input: {
   workspaceProvided: boolean;
   workspaceMode: WorkspaceMode;
 }): Promise<ResolvedSwarmAddPlan[]> {
-  const {
-    ctx,
-    runDir,
-    memberPlans,
-    callCtx,
-    roleOpt,
-    modelRef,
-    effort,
-    workspaceProvided,
-    workspaceMode,
-  } = input;
   // Tier 3E-A effort → variant (#235): resolved and verified BEFORE any
   // member is created (a miss/conflict fails with zero side effects, like
   // the fork preflight). With no explicit model the caller/coordinator
   // model (#330) is the base, then the host default; with neither, effort
   // is an ERROR (never silently dropped). Omitted model inherits the
   // coordinator/caller session's model at add-time (agy parity).
-  const inheritedModelRef = modelRef === undefined ? await callerModelRef(ctx, callCtx) : null;
-  let fallbackModelResolved = false;
-  let fallbackModelRef: MemberModelRef | undefined;
-  let defaultModelResolved = false;
-  let defaultModelCache: MemberModelRef | null = null;
-  const resolveFallbackModel = async (): Promise<MemberModelRef | undefined> => {
-    if (fallbackModelResolved) return fallbackModelRef;
-    if (effort !== undefined) {
-      let baseRef: MemberModelRef | null;
-      if (modelRef !== undefined) {
-        baseRef = modelRef;
-      } else if (inheritedModelRef !== null) {
-        baseRef = inheritedModelRef;
-      } else {
-        if (!defaultModelResolved) {
-          defaultModelCache = await defaultModelRef(ctx);
-          defaultModelResolved = true;
-        }
-        baseRef = defaultModelCache;
-      }
-      if (baseRef === null) {
-        throw new InputError(
-          "swarm_add effort given without any resolvable model: pass model, or ensure ctx.model.default() resolves a model",
-        );
-      }
-      const effortBase = effortBaseRef(baseRef, modelRef !== undefined);
-      fallbackModelRef = await applyEffortVariant(ctx, effortBase, effort, "swarm_add");
-    } else if (inheritedModelRef !== null) {
-      fallbackModelRef = inheritedModelRef;
-    } else {
-      fallbackModelRef = modelRef;
-    }
-    fallbackModelResolved = true;
-    return fallbackModelRef;
+  const args: SwarmAddPlanArgs = {
+    ctx: input.ctx,
+    runDir: input.runDir,
+    callCtx: input.callCtx,
+    roleOpt: input.roleOpt,
+    modelRef: input.modelRef,
+    effort: input.effort,
+    workspaceProvided: input.workspaceProvided,
+    workspaceMode: input.workspaceMode,
+    inheritedModelRef:
+      input.modelRef === undefined ? await callerModelRef(input.ctx, input.callCtx) : null,
+    fallbackState: {
+      resolved: false,
+      ref: undefined,
+      defaultResolved: false,
+      defaultCache: null,
+    },
   };
   const resolvedPlans: ResolvedSwarmAddPlan[] = [];
-  for (const plan of memberPlans) {
-    const existing = registryMember(runDir, plan.name);
+  for (const plan of input.memberPlans) {
+    const existing = registryMember(input.runDir, plan.name);
     if (existing !== null && existing.state === "killed") {
       // #1087: killed member names are permanent refusals (tombstones cannot
       // be reused), so fail this preflight before any plan side effect.
       throw new InputError(`member ${plan.name} is killed and its name cannot be reused`);
     }
-    const intendedRole = roleOpt ?? existing?.role ?? "worker";
+    const intendedRole = args.roleOpt ?? existing?.role ?? "worker";
     assertSwarmAddMemberIdentity(plan.name, intendedRole);
     if (existing !== null && existing.sessionID !== null) {
-      // #1129: explicit role/model/effort declarations on a bound-resume
-      // must never be silently dropped. A role change needs a fresh host
-      // agent/session (refuse loudly naming stored + requested), while an
-      // explicit model/effort change is applied to the bound session via
-      // switchModel + registry update in the bound-resume branch below.
-      if (roleOpt !== undefined && roleOpt !== existing.role) {
-        throw new InputError(
-          `swarm_add role conflict for member ${plan.name}: bound member stored role ${existing.role} differs from requested role ${roleOpt}; kill and re-add the member to change its role`,
-        );
-      }
-      const requestedModel = modelRef !== undefined || effort !== undefined;
-      let desiredModel: MemberModelRef | undefined;
-      if (requestedModel) {
-        if (modelRef !== undefined) {
-          desiredModel =
-            effort !== undefined
-              ? await applyEffortVariant(ctx, effortBaseRef(modelRef, true), effort, "swarm_add")
-              : modelRef;
-        } else if (existing.model !== null) {
-          desiredModel =
-            effort !== undefined
-              ? await applyEffortVariant(ctx, effortBaseRef(existing.model, false), effort, "swarm_add")
-              : existing.model;
-        } else {
-          desiredModel = await resolveFallbackModel();
-        }
-      } else {
-        desiredModel = existing.model ?? undefined;
-      }
-      const updateModel =
-        requestedModel &&
-        desiredModel !== undefined &&
-        (existing.model === null || !sameMemberModelRef(desiredModel, existing.model));
-      let planWorkspaceMode: WorkspaceMode;
-      if (workspaceProvided && workspaceMode !== existing.workspace.mode) {
-        throw new InputError(
-          `swarm_add workspace conflict for member ${plan.name}: bound member workspace mode ${existing.workspace.mode} differs from requested mode ${workspaceMode}; the binding and stored workspace are authoritative`,
-        );
-      }
-      planWorkspaceMode = existing.workspace.mode;
-      resolvedPlans.push({
-        name: plan.name,
-        brief: plan.brief,
-        existing,
-        effectiveModelRef: desiredModel,
-        effectiveWorkspaceMode: planWorkspaceMode,
-        updateModel,
-      });
+      resolvedPlans.push(await resolveBoundResumePlan(args, plan, existing));
       continue;
     }
-    let planModelRef: MemberModelRef | undefined;
-    let updateModel = false;
-    if (existing !== null && existing.model !== null) {
-      if (modelRef !== undefined && !sameMemberModelRef(modelRef, existing.model)) {
-        throw new InputError(
-          `swarm_add model conflict for member ${plan.name}: stored model ${memberModelRefLabel(existing.model)} differs from requested model ${memberModelRefLabel(modelRef)}; the stored model pin is authoritative`,
-        );
-      }
-      if (effort !== undefined) {
-        planModelRef = await applyEffortVariant(ctx, effortBaseRef(existing.model, true), effort, "swarm_add");
-      } else {
-        planModelRef = existing.model;
-      }
-      updateModel =
-        existing.sessionID === null &&
-        planModelRef !== undefined &&
-        !sameMemberModelRef(planModelRef, existing.model);
-    } else {
-      planModelRef = await resolveFallbackModel();
-      updateModel =
-        existing !== null &&
-        existing.sessionID === null &&
-        existing.model === null &&
-        planModelRef !== undefined;
-    }
-    let planWorkspaceMode: WorkspaceMode;
-    if (existing === null) {
-      planWorkspaceMode = workspaceMode;
-    } else if (existing.sessionID !== null) {
-      if (workspaceProvided && workspaceMode !== existing.workspace.mode) {
-        throw new InputError(
-          `swarm_add workspace conflict for member ${plan.name}: bound member workspace mode ${existing.workspace.mode} differs from requested mode ${workspaceMode}; the binding and stored workspace are authoritative`,
-        );
-      }
-      planWorkspaceMode = existing.workspace.mode;
-    } else {
-      const storedMode = existing.workspace.mode;
-      if (!workspaceProvided) {
-        planWorkspaceMode = storedMode;
-      } else if (workspaceMode === storedMode) {
-        planWorkspaceMode = workspaceMode;
-      } else if (storedMode === "inherit" && existing.workspace.path === undefined) {
-        // Default/placeholder inherit may be overridden explicitly (e.g.
-        // retry after a failed share workspace left the record).
-        planWorkspaceMode = workspaceMode;
-      } else {
-        throw new InputError(
-          `swarm_add workspace conflict for member ${plan.name}: stored workspace mode ${storedMode}${existing.workspace.path !== undefined ? " (workspace path already recorded)" : ""} differs from requested mode ${workspaceMode}; the stored workspace declaration is authoritative`,
-        );
-      }
-    }
-    resolvedPlans.push({
-      name: plan.name,
-      brief: plan.brief,
-      existing,
-      effectiveModelRef: planModelRef,
-      effectiveWorkspaceMode: planWorkspaceMode,
-      updateModel,
-    });
+    resolvedPlans.push(await resolveNewOrUnboundPlan(args, plan, existing));
   }
   return resolvedPlans;
 }
-
 function isThenableValue(value: unknown): boolean {
   if (value === null || (typeof value !== "object" && typeof value !== "function")) return false;
   // #1313: a throwing `then` getter is a rejecting thenable — callers route

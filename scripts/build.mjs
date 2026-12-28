@@ -147,7 +147,7 @@ function isIdStartChar(ch) {
     (ch >= "a" && ch <= "z") ||
     ch === "$" ||
     ch === "_" ||
-    (ch.codePointAt(0) ?? NaN) > 127
+    (ch.codePointAt(0) ?? Number.NaN) > 127
   );
 }
 

@@ -474,9 +474,9 @@ export function maskNonCode(text) {
  */
 function hexDigitValue(ch) {
   if (ch === undefined) return -1;
-  if (ch >= "0" && ch <= "9") return (ch.codePointAt(0) ?? NaN) - 48;
-  if (ch >= "a" && ch <= "f") return (ch.codePointAt(0) ?? NaN) - 87;
-  if (ch >= "A" && ch <= "F") return (ch.codePointAt(0) ?? NaN) - 55;
+  if (ch >= "0" && ch <= "9") return (ch.codePointAt(0) ?? Number.NaN) - 48;
+  if (ch >= "a" && ch <= "f") return (ch.codePointAt(0) ?? Number.NaN) - 87;
+  if (ch >= "A" && ch <= "F") return (ch.codePointAt(0) ?? Number.NaN) - 55;
   return -1;
 }
 

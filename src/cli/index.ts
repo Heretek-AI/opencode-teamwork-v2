@@ -740,6 +740,114 @@ child.on("exit", function (code, signal) {
 });
 `;
 
+function cleanupSupervisorDir(dir: string | undefined): string | undefined {
+  if (dir === undefined) return undefined;
+  try {
+    rmSync(dir, { recursive: true, force: true });
+    return undefined;
+  } catch {
+    // #1312: surface the leaked dir on the result (doctor WARN names it)
+    // instead of voiding the failure while the probe reports ok.
+    return dir;
+  }
+}
+
+function parseSupervisorReport(stdout: unknown): Record<string, unknown> | null {
+  const outText = typeof stdout === "string" ? stdout : "";
+  const lastLine = outText.trim().split("\n").pop() ?? "";
+  let report: unknown;
+  try {
+    report = JSON.parse(lastLine) as unknown;
+  } catch {
+    return null;
+  }
+  if (typeof report !== "object" || report === null) return null;
+  return report as Record<string, unknown>;
+}
+
+function nonEmptyStringField(rec: Record<string, unknown>, key: string): string | null {
+  const value = rec[key];
+  return typeof value === "string" && value !== "" ? value : null;
+}
+
+function decodedReportField(rec: Record<string, unknown>, key: string): string {
+  const value = rec[key];
+  return Buffer.from(typeof value === "string" ? value : "", "base64").toString("utf8");
+}
+
+function overflowReportResult(
+  rec: Record<string, unknown>,
+  reportStdout: string,
+): VersionProbeResult {
+  // #1025: when the direct child exits cleanly with a parseable version
+  // line, a background grandchild flooding stdout past the cap (possibly
+  // before the exit event is delivered) must not turn the good exit into
+  // a false ENOBUFS failure. A killed/signalled or version-less output
+  // still fails closed as ENOBUFS below.
+  const overflowStatus = typeof rec["status"] === "number" ? rec["status"] : null;
+  const overflowSignal = rec["signal"];
+  const cleanExit =
+    overflowStatus === 0 &&
+    (overflowSignal === null || overflowSignal === undefined || overflowSignal === "");
+  const versionLine = firstLine(reportStdout.slice(0, 512));
+  if (cleanExit && isVersionLine(versionLine)) {
+    return { status: "ok", version: versionLine };
+  }
+  return { status: "failed", exitCode: null, stderrFirstLine: "output exceeded buffer limit (ENOBUFS)" };
+}
+
+function classifySupervisorReport(rec: Record<string, unknown>): VersionProbeResult {
+  if (rec["timedOut"] === true) return { status: "timeout" };
+  if (rec["errorCode"] === "ENOENT") return { status: "not_found" };
+  const reportStdout = decodedReportField(rec, "stdoutBase64");
+  if (rec["overflow"] === true) return overflowReportResult(rec, reportStdout);
+  const signal = nonEmptyStringField(rec, "signal");
+  if (signal !== null) return { status: "signal", signal };
+  const errorCode = nonEmptyStringField(rec, "errorCode");
+  if (errorCode !== null) {
+    const message = typeof rec["errorMessage"] === "string" ? rec["errorMessage"] : errorCode;
+    return { status: "failed", exitCode: null, stderrFirstLine: firstLine(message) };
+  }
+  const status = typeof rec["status"] === "number" ? rec["status"] : null;
+  if (status !== 0) {
+    return {
+      status: "failed",
+      exitCode: status,
+      stderrFirstLine: firstLine(decodedReportField(rec, "stderrBase64")),
+    };
+  }
+  const line = firstLine(reportStdout);
+  return isVersionLine(line) ? { status: "ok", version: line } : { status: "unparsed", output: line };
+}
+
+function runSupervisorProbe(
+  dir: string,
+  resolvedCommand: string,
+  args: readonly string[],
+  timeoutMs: number,
+): VersionProbeResult | null {
+  const scriptPath = join(dir, "probe.mjs");
+  writeFileSync(scriptPath, PROBE_SUPERVISOR_SOURCE, { mode: 0o600 });
+  const result = spawnSync(
+    process.execPath,
+    [scriptPath, resolvedCommand, String(timeoutMs), String(PROBE_MAX_BUFFER_BYTES), ...args],
+    {
+      timeout: timeoutMs + 5000,
+      killSignal: "SIGKILL",
+      maxBuffer: PROBE_MAX_BUFFER_BYTES * 4 + 1024 * 1024,
+      encoding: "utf8",
+      shell: false,
+    },
+  );
+  const spawnErrCode = (result.error as NodeJS.ErrnoException | undefined)?.code;
+  if (spawnErrCode === "ENOBUFS") {
+    return { status: "failed", exitCode: null, stderrFirstLine: "output exceeded buffer limit (ENOBUFS)" };
+  }
+  const report = parseSupervisorReport(result.stdout);
+  if (report === null) return null;
+  return classifySupervisorReport(report);
+}
+
 /**
  * Run the probe target under {@link PROBE_SUPERVISOR_SOURCE} and map its
  * JSON report onto the discriminated probe result (same ordering as the
@@ -756,84 +864,13 @@ function probeViaSupervisor(
   let dir: string | undefined;
   let outcome: VersionProbeResult | null = null;
   let cleanupLeakedPath: string | undefined;
-  const runProbe = (): VersionProbeResult | null => {
-    dir = mkdtempSync(join(tmpdir(), "tw-probe-"));
-    const scriptPath = join(dir, "probe.mjs");
-    writeFileSync(scriptPath, PROBE_SUPERVISOR_SOURCE, { mode: 0o600 });
-    const result = spawnSync(
-      process.execPath,
-      [scriptPath, resolvedCommand, String(timeoutMs), String(PROBE_MAX_BUFFER_BYTES), ...args],
-      {
-        timeout: timeoutMs + 5000,
-        killSignal: "SIGKILL",
-        maxBuffer: PROBE_MAX_BUFFER_BYTES * 4 + 1024 * 1024,
-        encoding: "utf8",
-        shell: false,
-      },
-    );
-    const spawnErrCode = (result.error as NodeJS.ErrnoException | undefined)?.code;
-    if (spawnErrCode === "ENOBUFS") {
-      return { status: "failed", exitCode: null, stderrFirstLine: "output exceeded buffer limit (ENOBUFS)" };
-    }
-    const outText = typeof result.stdout === "string" ? result.stdout : "";
-    const lastLine = outText.trim().split("\n").pop() ?? "";
-    let report: unknown;
-    try {
-      report = JSON.parse(lastLine) as unknown;
-    } catch {
-      return null;
-    }
-    if (typeof report !== "object" || report === null) return null;
-    const rec = report as Record<string, unknown>;
-    const reportStdout = Buffer.from(typeof rec["stdoutBase64"] === "string" ? rec["stdoutBase64"] : "", "base64").toString("utf8");
-    const reportStderr = Buffer.from(typeof rec["stderrBase64"] === "string" ? rec["stderrBase64"] : "", "base64").toString("utf8");
-    if (rec["timedOut"] === true) return { status: "timeout" };
-    if (rec["errorCode"] === "ENOENT") return { status: "not_found" };
-    if (rec["overflow"] === true) {
-      // #1025: when the direct child exits cleanly with a parseable version
-      // line, a background grandchild flooding stdout past the cap (possibly
-      // before the exit event is delivered) must not turn the good exit into
-      // a false ENOBUFS failure. A killed/signalled or version-less output
-      // still fails closed as ENOBUFS below.
-      const overflowStatus = typeof rec["status"] === "number" ? rec["status"] : null;
-      const overflowSignal = rec["signal"];
-      const cleanExit =
-        overflowStatus === 0 &&
-        (overflowSignal === null || overflowSignal === undefined || overflowSignal === "");
-      const versionLine = firstLine(reportStdout.slice(0, 512));
-      if (cleanExit && isVersionLine(versionLine)) {
-        return { status: "ok", version: versionLine };
-      }
-      return { status: "failed", exitCode: null, stderrFirstLine: "output exceeded buffer limit (ENOBUFS)" };
-    }
-    if (typeof rec["signal"] === "string" && rec["signal"] !== "") {
-      return { status: "signal", signal: rec["signal"] };
-    }
-    if (typeof rec["errorCode"] === "string" && rec["errorCode"] !== "") {
-      const message = typeof rec["errorMessage"] === "string" ? rec["errorMessage"] : rec["errorCode"];
-      return { status: "failed", exitCode: null, stderrFirstLine: firstLine(message) };
-    }
-    const status = typeof rec["status"] === "number" ? rec["status"] : null;
-    if (status !== 0) {
-      return { status: "failed", exitCode: status, stderrFirstLine: firstLine(reportStderr) };
-    }
-    const line = firstLine(reportStdout);
-    return isVersionLine(line) ? { status: "ok", version: line } : { status: "unparsed", output: line };
-  };
   try {
-    outcome = runProbe();
+    dir = mkdtempSync(join(tmpdir(), "tw-probe-"));
+    outcome = runSupervisorProbe(dir, resolvedCommand, args, timeoutMs);
   } catch {
     outcome = null;
   } finally {
-    if (dir !== undefined) {
-      try {
-        rmSync(dir, { recursive: true, force: true });
-      } catch {
-        // #1312: surface the leaked dir on the result (doctor WARN names it)
-        // instead of voiding the failure while the probe reports ok.
-        cleanupLeakedPath = dir;
-      }
-    }
+    cleanupLeakedPath = cleanupSupervisorDir(dir);
   }
   return cleanupLeakedPath === undefined ? { result: outcome } : { result: outcome, cleanupLeakedPath };
 }
