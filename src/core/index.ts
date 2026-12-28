@@ -282,8 +282,8 @@ function xdgDataHome(options?: StoreOptions): string {
   // silently address a different store). Non-string options are a caller
   // bug and fail exactly as before.
   const candidates: readonly unknown[] = [
-    options?.dataDir,
-    options?.xdgDataHome,
+    ownStoreOption(options, "dataDir"),
+    ownStoreOption(options, "xdgDataHome"),
     process.env["XDG_DATA_HOME"],
   ];
   for (const candidate of candidates) {
@@ -1188,8 +1188,8 @@ function validateWorkflowDepthEntry(
   if (
     typeof sessionID !== "string" ||
     sessionID.trim() === "" ||
-    byteLength(sessionID) > MAX_WORKFLOW_DEPTH_KEY_BYTES ||
-    /[\u0000-\u001f\u007f]/.test(sessionID)
+    persistedJsonStringBytes(sessionID) > MAX_WORKFLOW_DEPTH_KEY_BYTES ||
+    hasControlChars(sessionID)
   ) {
     fail(code, `workflow depth session id is invalid in ${filePath}`);
   }
@@ -1210,7 +1210,7 @@ export function loadWorkflowSessionDepths(
   options?: StoreOptions,
 ): Record<string, number> {
   const { base, filePath } = workflowStoreFile(projectDir, "workflow-depths.json", options);
-  return loadWorkflowSessionDepthsAt(base, filePath);
+  return aliasLegacyTrimmedWorkflowDepthKeys(loadWorkflowSessionDepthsAt(base, filePath));
 }
 
 function loadWorkflowSessionDepthsAt(
@@ -1292,11 +1292,11 @@ function loadWorkflowDepthActiveIDsAt(
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
     fail("invalid_json", `${WORKFLOW_DEPTH_ACTIVE_FILE} must contain an object: ${filePath}`);
   }
-  const record = parsed as Record<string, unknown>;
-  if (record["version"] !== 1 || !Array.isArray(record["active"])) {
+  const record = parsed as Record<string, unknown>, version = ownField(record, "version"), active = ownField(record, "active");
+  if (version !== 1 || !Array.isArray(active)) {
     fail("invalid_json", `${WORKFLOW_DEPTH_ACTIVE_FILE} has an unsupported shape: ${filePath}`);
   }
-  const raw = record["active"] as unknown[];
+  const raw = active as unknown[];
   if (raw.length > MAX_WORKFLOW_DEPTH_ACTIVE_ENTRIES) {
     fail("invalid_json", `${WORKFLOW_DEPTH_ACTIVE_FILE} exceeds the ${MAX_WORKFLOW_DEPTH_ACTIVE_ENTRIES}-entry cap: ${filePath}`);
   }
@@ -1348,7 +1348,7 @@ function withWorkflowDepthActiveLockAt<T>(
   const noFollow = fsConstants.O_NOFOLLOW ?? 0;
   const lock = acquireBoardLock(lockPath, noFollow);
   try {
-    return operation();
+    assertBoardLockOwned(lock, lockPath); return operation();
   } finally {
     releaseBoardLock(lock, lockPath);
   }
@@ -1409,11 +1409,11 @@ function parsePendingSessionRemovals(raw: unknown, filePath: string): string[] {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
     fail("invalid_json", `pending-session-removals.json must contain an object: ${filePath}`);
   }
-  const record = raw as Record<string, unknown>;
-  if (record["version"] !== 1 || !Array.isArray(record["pending"])) {
+  const record = raw as Record<string, unknown>, version = ownField(record, "version"), pending = ownField(record, "pending");
+  if (version !== 1 || !Array.isArray(pending)) {
     fail("invalid_json", `pending-session-removals.json has an unsupported shape: ${filePath}`);
   }
-  const pendingRaw = record["pending"] as unknown[];
+  const pendingRaw = pending as unknown[];
   if (pendingRaw.length > MAX_PENDING_SESSION_REMOVALS) {
     fail(
       "invalid_json",
@@ -1627,7 +1627,7 @@ function projectStoreKeys(projectDir: string): string[] {
   const commonDir = gitCommonDirFor(canonical);
   if (commonDir === null) return [...new Set([wideProjectKeyFromCanonical(canonical), projectKeyFromCanonical(canonical), legacyProjectKeyForProjectDir(projectDir)])];
   const keyInput = basename(commonDir) === ".git" ? dirname(commonDir) : commonDir;
-  const keys = [wideProjectKeyFromCanonical(keyInput), projectKeyFromCanonical(keyInput), ...repositoryLegacyV1Keys(canonical, keyInput)];
+  const keys = [wideProjectKeyFromCanonical(keyInput), projectKeyFromCanonical(keyInput), ...repositoryLegacyV1Keys(canonical, keyInput, commonDir)];
   return [...new Set(keys)];
 }
 
@@ -1773,7 +1773,7 @@ export function resolveRunDir(
     fail("invalid_run_id", `invalid run id: ${boundedEcho(runId)}`);
   }
   const base = canonicalIfExists(xdgDataHome(options));
-  const keys = projectStoreKeys(projectDir);
+  const keys = withGitDeadline(() => projectStoreKeys(projectDir));
   let v2RunDir = "";
   for (const key of keys) {
     const candidate = join(base, "opencode", "teamwork", key, runId);
@@ -1808,21 +1808,21 @@ function parseRunDirSegments(resolved: string): string[] {
   return segments;
 }
 
-function assertTailComponentsUnsymlinked(segments: string[]): void {
-  const tailStart = segments.length - 4;
-  let current = `${sep}${segments.slice(0, tailStart).join(sep)}`;
-  for (const part of segments.slice(tailStart)) {
+function assertTailComponentsUnsymlinked(segments: string[], lexicalBase: string, canonicalBase: string): void {
+  // #1161: lstat every lexical component outside the trusted base prefix.
+  let current: string = sep;
+  for (const part of segments) {
     current = join(current, part);
+    if (isSameOrAncestorPath(current, lexicalBase) || isSameOrAncestorPath(current, canonicalBase)) continue;
     let stats;
     try {
       stats = lstatSync(current);
     } catch (error) {
-      if (errorCode(error) === "ENOENT") break;
+      const code = errorCode(error);
+      if (code === "ENOENT" || code === "ENOTDIR") break;
       fail("io", `cannot inspect path component ${current}: ${errorMessage(error)}`);
     }
-    if (stats.isSymbolicLink()) {
-      fail("symlink", `refusing symlinked path component: ${current}`);
-    }
+    if (stats.isSymbolicLink()) fail("symlink", `refusing symlinked path component: ${current}`);
   }
 }
 
@@ -1867,7 +1867,7 @@ export function assertContainedRunDir(runDir: string, options?: StoreOptions): s
     fail("containment", `runDir escapes its root: ${boundedEcho(resolved)}`);
   }
   assertNoSymlinkComponents(base, canonicalResolved);
-  assertTailComponentsUnsymlinked(segments);
+  assertTailComponentsUnsymlinked(segments, resolve(xdgDataHome(options)), base);
   assertRunDirIsRealDirectory(resolved);
   return resolved;
 }
@@ -2235,7 +2235,7 @@ function writeBytesAtomic(filePath: string, content: Buffer): void {
  * run.json stays atomic so SIGKILL mid-create still leaves no published
  * record (#446).
  */
-function writeBytesAtomicExclusive(filePath: string, content: Buffer): void {
+function writeBytesAtomicExclusive(filePath: string, content: Buffer, afterLink?: () => void): void {
   assertFileSafe(filePath);
   const tmpPath = `${filePath}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
   let tmpFd: number | undefined;
@@ -2296,6 +2296,7 @@ function writeBytesAtomicExclusive(filePath: string, content: Buffer): void {
     }
     fail("io", `cannot publish ${filePath}: ${errorMessage(error)}`);
   }
+  if (afterLink !== undefined) runAfterLinkCallback(afterLink, tmpPath);
   try {
     rmSync(tmpPath, { force: true });
   } catch (error) {
@@ -2303,9 +2304,8 @@ function writeBytesAtomicExclusive(filePath: string, content: Buffer): void {
   }
   fsyncDirectorySync(dirname(filePath));
 }
-
-function writeJsonAtomicExclusive(filePath: string, value: unknown): void {
-  writeBytesAtomicExclusive(filePath, Buffer.from(`${JSON.stringify(value, null, 2)}\n`, "utf8"));
+function writeJsonAtomicExclusive(filePath: string, value: unknown, afterLink?: () => void): void {
+  writeBytesAtomicExclusive(filePath, Buffer.from(`${JSON.stringify(value, null, 2)}\n`, "utf8"), afterLink);
 }
 
 function writeJsonAtomic(filePath: string, value: unknown): void {
@@ -2394,7 +2394,7 @@ function parseRunRecord(raw: unknown, runDir: string): RunRecord {
   }) as RunRecord;
   if (goal !== undefined) {
     if (typeof goal !== "string") fail("invalid_json", `run.json goal is invalid in ${runDir}`);
-    if (persistedJsonStringBytes(goal) > MAX_GOAL_BYTES) fail("invalid_json", `run.json goal exceeds the ${MAX_GOAL_BYTES}-byte cap in ${runDir}`);
+    if (persistedJsonStringBytes(goal) > MAX_GOAL_BYTES && byteLength(goal) > MAX_GOAL_BYTES) fail("invalid_json", `run.json goal exceeds the ${MAX_GOAL_BYTES}-byte cap in ${runDir}`); // #1118 legacy raw-byte read tolerance
     out.goal = goal;
   } // #334/#872: title absent is fine; present must match setRunTitle (#613).
   const title = ownField(record, "title");
@@ -2488,19 +2488,19 @@ function readJsonFile(filePath: string): unknown {
 }
 
 function resolveCreateRunId(options?: CreateRunOptions): string {
-  const runId = options?.runId ?? options?.runIdGenerator?.() ?? generateRunId();
-  if (!isValidRunId(runId)) fail("invalid_run_id", `invalid run id: ${boundedEcho(runId)}`);
-  return runId;
+  const explicitRunId = ownCreateRunField(options, "runId"), generator = ownCreateRunField(options, "runIdGenerator");
+  const runId = explicitRunId ?? (typeof generator === "function" ? (generator as () => string)() : undefined) ?? generateRunId();
+  if (!isValidRunId(runId)) fail("invalid_run_id", `invalid run id: ${boundedEcho(runId)}`); return runId;
 }
 
 function validateGoalOption(options?: CreateRunOptions): void {
-  if (options?.goal !== undefined && typeof options.goal !== "string") {
+  const goal = ownCreateRunField(options, "goal");
+  if (goal !== undefined && typeof goal !== "string") {
     fail("invalid_input", "goal must be a string when provided");
   }
-  if (options?.goal !== undefined) {
+  if (goal !== undefined) {
     // #153/#752: goal payload cap on persisted JSON-escaped string bytes.
-    // The goal is persisted in run.json and echoed by run_list (inclusive).
-    const goalBytes = persistedJsonStringBytes(options.goal);
+    const goalBytes = persistedJsonStringBytes(goal);
     if (goalBytes > MAX_GOAL_BYTES) {
       fail("invalid_input", `goal must be at most ${MAX_GOAL_BYTES} bytes (persisted JSON string bytes, got ${goalBytes})`);
     }
@@ -2508,9 +2508,10 @@ function validateGoalOption(options?: CreateRunOptions): void {
 }
 
 function resolveCreatedAt(options?: CreateRunOptions): string {
-  if (options?.now instanceof Date && !Number.isFinite(options.now.getTime())) fail("invalid_input", "now must be a valid Date or non-empty string");
+  const now = ownCreateRunField(options, "now");
+  if (now instanceof Date && !Number.isFinite(now.getTime())) fail("invalid_input", "now must be a valid Date or non-empty string");
   const createdAt =
-    options?.now instanceof Date ? options.now.toISOString() : (options?.now ?? new Date().toISOString());
+    now instanceof Date ? now.toISOString() : (now ?? new Date().toISOString());
   if (typeof createdAt !== "string" || createdAt.trim() === "") {
     fail("invalid_input", "now must be a Date or non-empty string");
   }
@@ -2528,7 +2529,7 @@ function makeRunRecord(
   options?: CreateRunOptions,
 ): RunRecord {
   const record: RunRecord = { runId, projectDir: canonicalProject, createdAt };
-  if (options?.goal !== undefined) record.goal = options.goal;
+  const goal = ownCreateRunField(options, "goal"); if (goal !== undefined) record.goal = goal as string;
   return record;
 }
 
@@ -2545,10 +2546,9 @@ function refuseExistingRunDir(runDir: string): never {
 
 /**
  * Creator marker for mid-create orphans (#308): written into the fresh
- * run dir immediately after mkdir and removed immediately before
- * `run.json` publishes (#743). A SIGKILLed creator leaves `{pid}:{hex}`
- * behind, letting a later reap prove the creator dead instead of
- * guessing from age alone.
+ * run dir immediately after mkdir and removed during the `run.json` publish
+ * step (#743/#1114): the hard link publishes `run.json` first and the
+ * verified marker is then removed before the publish directory fsync.
  */
 const CREATE_OWNER_FILE = "create-owner";
 const CREATE_ORPHAN_GRACE_MS = 60_000;
@@ -3049,8 +3049,8 @@ function createRunInner(projectDir: string, options?: CreateRunOptions): RunHand
   const createdAt = resolveCreatedAt(options);
   // #311: only GENERATED ids retry — an explicit caller-chosen runId that
   // collides must surface already_exists unchanged (never silently mint a
-  // different run than the caller asked for).
-  const attempts = options?.runId !== undefined ? 1 : GENERATED_RUN_ID_ATTEMPTS;
+  // different run than the caller asked for). #1272: own property only.
+  const attempts = ownCreateRunField(options, "runId") !== undefined ? 1 : GENERATED_RUN_ID_ATTEMPTS;
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     const runId = resolveCreateRunId(options);
     try {
@@ -3150,10 +3150,10 @@ function createRunAttempt(
     // #580: re-verify dev+ino ownership/marker token/no published run.json.
     assertRunDirOwnedForPublish(runDir, ownership);
     const markerToken = ownership.markerToken;
-    // #743: remove verified marker before publish; fail closed if not ours.
-    if (markerToken === null || !removeOwnedMarkerIfToken(runDir, markerToken)) fail("io", `cannot remove create-owner marker during creation of ${runDir}: marker not confirmed as ours`);
-    ownership.markerRemoved = true;
-    writeJsonAtomicExclusive(join(runDir, "run.json"), record);
+    // #743/#1114: keep the verified marker until the hard link publishes
+    // run.json, then remove it before the publish fsync (SIGKILL before the
+    // link leaves the dead marker behind; a published run has no marker).
+    writeJsonAtomicExclusive(join(runDir, "run.json"), record, () => removePublishMarkerAndOwn(runDir, markerToken, ownership));
   } catch (error) {
     const removed = ownership !== null && removeOwnedCreateDir(runDir, ownership, error);
     // #758: rolled-back intermediate artifact fsync errors no longer claim
@@ -3388,7 +3388,7 @@ export function listRunsDetailed(projectDir: string, options?: StoreOptions): Ru
 }
 
 function listRunsDetailedInner(projectDir: string, options?: StoreOptions): RunListing {
-  const canonicalProject = canonicalIfExists(resolve(projectDir));
+  if (typeof projectDir !== "string" || projectDir.trim() === "") fail("invalid_project_dir", "projectDir must be a non-empty string"); const canonicalProject = canonicalIfExists(resolve(projectDir));
   const base = canonicalIfExists(xdgDataHome(options));
   // Dual-read (#183, widened #310, linked worktrees #750): enumerate the
   // wide write-key store first, then the legacy v2/v1 stores (identical
@@ -5500,7 +5500,7 @@ export interface RunRepairResult {
  * or routing it into the destructive reap path. Symlink/io corruption
  * fails closed without quarantining; repair via repairMembers after loadRun.
  */
-export function repairRun(
+function repairRunInner(
   runDir: string,
   input: RunRepairInput,
   options?: StoreOptions,
@@ -6151,8 +6151,8 @@ function parseWorkspacePresentFields(
   if (ownField(raw, "mode") !== undefined) {
     out.mode = requireEnum<WorkspaceMode>("invalid_member", ownField(raw, "mode"), WORKSPACE_MODES, `${what}.mode`);
   }
-  if (ownField(raw, "path") !== undefined) out.path = requireRegistryString(ownField(raw, "path"), `${what}.path`);
-  if (ownField(raw, "branch") !== undefined) out.branch = requireRegistryString(ownField(raw, "branch"), `${what}.branch`);
+  if (ownField(raw, "path") !== undefined) out.path = requireRunRecordPathString(ownField(raw, "path"), `${what}.path`);
+  if (ownField(raw, "branch") !== undefined) out.branch = requireRunRecordPathString(ownField(raw, "branch"), `${what}.branch`);
   if (ownField(raw, "baseHead") !== undefined) out.baseHead = requireRegistryString(ownField(raw, "baseHead"), `${what}.baseHead`);
   if (ownField(raw, "dirtyAtAdd") !== undefined) {
     if (typeof ownField(raw, "dirtyAtAdd") !== "boolean") return failInvalidMember(`${what}.dirtyAtAdd must be a boolean`);
@@ -6172,7 +6172,7 @@ function parseWorkspacePresentFields(
   if (ownField(raw, "landedHead") !== undefined) {
     out.landedHead = requireRegistryString(ownField(raw, "landedHead"), `${what}.landedHead`);
   }
-  if (ownField(raw, "rootDir") !== undefined) out.rootDir = requireRegistryString(ownField(raw, "rootDir"), `${what}.rootDir`);
+  if (ownField(raw, "rootDir") !== undefined) out.rootDir = requireRunRecordPathString(ownField(raw, "rootDir"), `${what}.rootDir`);
   return out;
 }
 
@@ -6299,9 +6299,9 @@ function parseStoredChannel(raw: unknown, index: number, path: string): ChannelR
   if (!isRecord(raw)) return failInvalidMember(`${what} is not an object`);
   const name = requireRegistryChannelName(ownField(raw, "name"), `${what}.name`);
   if (isReservedChannelName(name) && name !== "main") return failInvalidMember(`${what}.name "${name}" is reserved`); // #757
-  if (typeof ownField(raw, "topic") !== "string") return failInvalidMember(`${what}.topic must be a string`);
-  if (hasControlChars(raw["topic"] as string)) return failInvalidMember(`${what}.topic must not contain control characters`);
-  const topicBytes = persistedJsonStringBytes(raw["topic"] as string);
+  const topic = ownField(raw, "topic"); if (typeof topic !== "string") return failInvalidMember(`${what}.topic must be a string`);
+  if (hasControlChars(topic)) return failInvalidMember(`${what}.topic must not contain control characters`);
+  const topicBytes = persistedJsonStringBytes(topic);
   if (topicBytes > MAX_CHANNEL_TOPIC_BYTES) {
     return failInvalidMember(
       `${what}.topic must be at most ${MAX_CHANNEL_TOPIC_BYTES} bytes (persisted JSON string bytes, got ${topicBytes})`,
@@ -6309,8 +6309,8 @@ function parseStoredChannel(raw: unknown, index: number, path: string): ChannelR
   }
   const creator = requireRegistryMemberName(ownField(raw, "creator"), `${what}.creator`); // #751: member rules, not channel rules
   if (isReservedMemberName(creator) && creator !== "coordinator") return failInvalidMember(`${what}.creator "${creator}" is reserved`);
-  if (typeof ownField(raw, "archived") !== "boolean") return failInvalidMember(`${what}.archived must be a boolean`);
-  return { name, topic: raw["topic"] as string, creator, archived: raw["archived"] as boolean };
+  const archived = ownField(raw, "archived"); if (typeof archived !== "boolean") return failInvalidMember(`${what}.archived must be a boolean`);
+  if (name === "main" && archived) return failInvalidMember(`${what}.name "main" cannot be archived`); return { name, topic, creator, archived };
 }
 
 function parseMembersFile(raw: unknown, path: string): MembersFile {
@@ -6358,7 +6358,7 @@ function parseMembersFile(raw: unknown, path: string): MembersFile {
     }
     seenChannels.add(channel.name);
   }
-  return { version: 1, members, channels };
+  if (!seenChannels.has("main")) return failInvalidMember(`members.json is missing the main channel in ${path}`); return { version: 1, members, channels };
 }
 
 /**
@@ -6651,8 +6651,8 @@ export function addMember(
 ): MemberRecord {
   const dir = assertContainedRunDir(runDir, options);
   const validated = validateAddMemberInput(input);
-  const now = resolveCreatedAt(options);
-  return mutateMembers(dir, (registry) => {
+  const now = resolveCreatedAt(options); const projectDir = validated.sessionID === null ? null : loadRun(dir, options).projectDir;
+  const mutate = (): MemberRecord => mutateMembers(dir, (registry) => {
     const existing = registry.members.find((member) => member.name === validated.name);
     if (existing !== undefined) {
       if (existing.state === "killed") {
@@ -6668,10 +6668,9 @@ export function addMember(
           member.sessionID.trim() === validated.sessionID,
       )
     ) {
-      // #831/#1070: a session bound to any other member record (including a
-      // killed tombstone) refuses a new binding, matching bindMemberSession.
       return failInvalidMember(`session ${validated.sessionID} is already bound to another member`);
     }
+    if (validated.sessionID !== null && projectDir !== null && sessionBoundInOtherRun(projectDir, dir, validated.sessionID, options)) return failInvalidMember(`session ${validated.sessionID} is already bound to another member`);
     if (registry.members.length >= MAX_REGISTRY_MEMBERS) {
       return failInvalidMember(`registry already holds the maximum of ${MAX_REGISTRY_MEMBERS} members`);
     }
@@ -6698,6 +6697,7 @@ export function addMember(
     registry.members.push(record);
     return { value: cloneMember(record), changed: true };
   }, options);
+  return validated.sessionID === null ? mutate() : withProjectSessionBindingLock(dir, mutate);
 }
 
 function stableValueKey(value: unknown): string {
@@ -7190,7 +7190,7 @@ function withMemberWorkspaceLock<T>(dir: string, memberName: string, fn: () => T
   const noFollow = fsConstants.O_NOFOLLOW ?? 0;
   const lock = acquireBoardLock(lockPath, noFollow);
   try {
-    return fn();
+    assertBoardLockOwned(lock, lockPath); return fn();
   } finally {
     releaseBoardLock(lock, lockPath);
   }
@@ -9449,10 +9449,33 @@ function requireEnum<T extends string>(
 }
 
 /**
+ * #1150: `JSON.stringify` drops non-enumerable own properties and invokes a
+ * callable `toJSON` (own or inherited) that rewrites the persisted value.
+ * Strict loss-free validation rejects both before serialization; array
+ * `length` is the single intrinsic non-enumerable property allowed.
+ */
+function assertLossFreeOwnProperties(
+  current: object,
+  isArray: boolean,
+  notSerializable: (detail: string) => never,
+): void {
+  for (const name of Object.getOwnPropertyNames(current)) {
+    if (isArray && name === "length") continue;
+    const descriptor = Object.getOwnPropertyDescriptor(current, name);
+    if (descriptor === undefined || !descriptor.enumerable) {
+      notSerializable(`non-enumerable own property "${boundedEcho(name)}"`);
+    }
+  }
+  const toJson = (current as { toJSON?: unknown }).toJSON;
+  if (typeof toJson === "function") notSerializable("callable toJSON");
+}
+
+/**
  * Strict loss-free JSON-value check for artifact inputs (#162): rejects
  * BigInt/circular/non-plain values and every value `JSON.stringify` would
  * silently drop or rewrite (`undefined`, functions, symbols, non-finite
- * numbers, sparse-array holes, symbol-keyed or non-index properties).
+ * numbers, sparse-array holes, symbol-keyed or non-index properties,
+ * non-enumerable own properties and callable `toJSON`).
  * Iterative (explicit stack + ancestor set), so deeply nested input cannot
  * overflow the call stack, and shared non-circular references are accepted.
  * Any raw throw (throwing getter/proxy) is converted to a coded RunError.
@@ -9482,6 +9505,7 @@ function assertJsonValue(value: unknown, code: RunErrorCode, what: string): void
         notSerializable("symbol-keyed properties");
       }
       if (Array.isArray(current)) {
+        assertLossFreeOwnProperties(current, true, notSerializable);
         for (const key of Object.keys(current)) {
           const index = Number(key);
           if (!Number.isInteger(index) || String(index) !== key || index < 0 || index >= current.length) {
@@ -9496,6 +9520,7 @@ function assertJsonValue(value: unknown, code: RunErrorCode, what: string): void
       } else {
         const proto = Object.getPrototypeOf(current) as unknown;
         if (proto !== Object.prototype && proto !== null) notSerializable("non-plain object");
+        assertLossFreeOwnProperties(obj, false, notSerializable);
         ancestors.add(obj);
         stack.push({ value: current, exit: true });
         for (const entryValue of Object.values(obj)) stack.push({ value: entryValue, exit: false });
@@ -9611,6 +9636,7 @@ function exactSerializedByteLength(
         notSerializable("symbol-keyed properties");
       }
       if (Array.isArray(current)) {
+        assertLossFreeOwnProperties(current, true, notSerializable);
         for (const key of Object.keys(current)) {
           const index = Number(key);
           if (!Number.isInteger(index) || String(index) !== key || index < 0 || index >= current.length) {
@@ -9633,6 +9659,7 @@ function exactSerializedByteLength(
       } else {
         const proto = Object.getPrototypeOf(current) as unknown;
         if (proto !== Object.prototype && proto !== null) notSerializable("non-plain object");
+        assertLossFreeOwnProperties(obj, false, notSerializable);
         const keys = Object.keys(obj);
         const count = keys.length;
         if (count === 0) {
@@ -10851,7 +10878,7 @@ function withWorkflowDepthsLockAt<T>(
   const noFollow = fsConstants.O_NOFOLLOW ?? 0;
   const lock = acquireBoardLock(lockPath, noFollow);
   try {
-    return operation();
+    assertBoardLockOwned(lock, lockPath); return operation();
   } finally {
     releaseBoardLock(lock, lockPath);
   }
@@ -10991,7 +11018,11 @@ export function setBoardLockOwnershipCheckHookForTest(
  * so main and linked-worktree queries produce the same deterministic key
  * order. Broken probes fail closed io via {@link failGitIo}.
  */
-function repositoryLegacyV1Keys(canonical: string, keyInput: string): string[] {
+function repositoryLegacyV1Keys(
+  canonical: string,
+  keyInput: string,
+  knownProjectCommonDir?: string,
+): string[] {
   const result = runGit(["-C", canonical, "worktree", "list", "--porcelain"]);
   if (!gitOk(result)) {
     return failGitIo(`git worktree list --porcelain failed in ${boundedEcho(canonical)}`, result);
@@ -11002,7 +11033,7 @@ function repositoryLegacyV1Keys(canonical: string, keyInput: string): string[] {
   // dir). A forged .git/worktrees/<id>/gitdir pointing at a foreign repo
   // would otherwise widen this project's legacy v1 key set to expose the
   // foreign project's runs. Probe spawn/signal faults fail closed io.
-  const projectCommonDir = gitCommonDirFor(canonical);
+  const projectCommonDir = knownProjectCommonDir ?? gitCommonDirFor(canonical);
   const paths = new Set<string>([canonical, keyInput]);
   for (const rawLine of result.stdout.split("\n")) {
     if (!rawLine.startsWith("worktree ")) continue;
@@ -11894,4 +11925,90 @@ function ownRepairCreatedAt(input: RunRepairInput): string {
     fail("invalid_input", "now must be a Date or non-empty string");
   }
   return createdAtRaw === undefined ? resolveCreatedAt() : resolveCreatedAt({ now: createdAtRaw });
+}
+
+/** #1175: legacy pre-#974 padded depth keys also match trimmed lookups. */
+function aliasLegacyTrimmedWorkflowDepthKeys(
+  depths: Record<string, number>,
+): Record<string, number> {
+  let aliased: Record<string, number> | null = null;
+  for (const [sessionID, depth] of Object.entries(depths)) {
+    const trimmed = sessionID.trim();
+    if (trimmed === "" || trimmed === sessionID || Object.hasOwn(depths, trimmed)) continue;
+    if (aliased === null) {
+      aliased = Object.assign(Object.create(null) as object, depths) as Record<string, number>;
+    }
+    const existing = aliased[trimmed];
+    aliased[trimmed] = existing === undefined ? depth : Math.max(existing, depth);
+  }
+  return aliased ?? depths;
+}
+
+/** #1272: createRun options are read only through own properties. */
+function ownCreateRunField(
+  options: CreateRunOptions | undefined,
+  key: keyof CreateRunOptions,
+): unknown {
+  if (typeof options !== "object" || options === null) return undefined;
+  return ownField(options, key);
+}
+
+/** #1161: true when `ancestor` is `descendant` or one of its ancestors. */
+function isSameOrAncestorPath(ancestor: string, descendant: string): boolean {
+  const rel = relative(ancestor, descendant);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+/** #1114: run the post-link callback, cleaning the temp on failure. */
+function runAfterLinkCallback(afterLink: () => void, tmpPath: string): void {
+  try {
+    afterLink();
+  } catch (error) {
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch (cleanupError) {
+      failPublished(
+        "io",
+        `${errorMessage(error)}; cleanup of published temp ${tmpPath} failed: ${errorMessage(cleanupError)}`,
+      );
+    }
+    throw error;
+  }
+}
+
+/** #1114: remove the verified marker after the run.json link, before fsync. */
+function removePublishMarkerAndOwn(
+  runDir: string,
+  markerToken: string | null,
+  ownership: CreateDirOwnership | null,
+): void {
+  if (markerToken === null || !removeOwnedMarkerIfToken(runDir, markerToken)) {
+    failPublished("io", `cannot remove create-owner marker during creation of ${runDir}: marker not confirmed as ours`);
+  }
+  if (ownership !== null) ownership.markerRemoved = true;
+}
+
+/** #1117: member-workspace paths/refs use the run-record path cap. */
+function requireRunRecordPathString(raw: unknown, what: string): string {
+  const failure = runRecordPathStringFailure(raw, what);
+  if (failure !== null) return failInvalidMember(failure);
+  return raw as string;
+}
+
+/** #1122: compound repairRun git probes share the single #432 deadline. */
+export function repairRun(
+  runDir: string,
+  input: RunRepairInput,
+  options?: StoreOptions,
+): RunRepairResult {
+  return withGitDeadline(() => repairRunInner(runDir, input, options));
+}
+
+/** #1272: store options are read only through own properties. */
+function ownStoreOption(
+  options: StoreOptions | undefined,
+  key: keyof StoreOptions,
+): unknown {
+  if (typeof options !== "object" || options === null) return undefined;
+  return ownField(options, key);
 }
