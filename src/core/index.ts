@@ -70,13 +70,13 @@ import {
   mkdirSync,
   mkdtempSync,
   openSync,
-  readFileSync,
+  readFileSync, readlinkSync,
   readSync,
   readdirSync,
   realpathSync,
   renameSync,
   rmSync,
-  statSync,
+  statSync, symlinkSync,
   writeSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -838,7 +838,7 @@ const GIT_SAFETY_CONFIG_ARGS: readonly string[] = [
   "-c",
   "core.hooksPath=/dev/null",
   "-c",
-  "core.fsmonitor=false", "-c", "core.useReplaceRefs=false", "--no-replace-objects",
+  "core.fsmonitor=false", "-c", "core.useReplaceRefs=false", "--no-replace-objects", "-c", "advice.graftFileDeprecated=false",
 ];
 
 type GitConfigEnvPairsProbe = "supported" | "unsupported" | "failed" | "timeout";
@@ -890,7 +890,7 @@ function gitSupportsConfigEnvPairs(
 function runGit(
   args: readonly string[],
   cwd?: string,
-  extraEnv?: Readonly<Record<string, string>>,
+  extraEnv?: Readonly<Record<string, string>>, input?: string | Buffer,
 ): GitRunResult {
   const gitPath = resolveGitPath();
   if (gitPath === null) {
@@ -958,7 +958,7 @@ function runGit(
       maxBuffer: GIT_MAX_BUFFER_BYTES,
       killSignal: "SIGKILL",
       encoding: "utf8",
-      shell: false,
+      shell: false, ...(input === undefined ? {} : { input }),
     });
   } catch (error) {
     // spawnSync throws synchronously only for invalid arguments (incl. a
@@ -7229,7 +7229,7 @@ function ensureWorkspaceExclude(canonicalProject: string): boolean {
         return false;
       }
     }
-    if (content.split("\n").some((line) => line.trim() === WORKSPACE_EXCLUDE_LINE)) return true;
+    if (isWorkspaceExcludeLinePresent(content)) return true;
     const prefix = content === "" || content.endsWith("\n") ? "" : "\n";
     const fd = openSync(
       excludePath,
@@ -7560,6 +7560,14 @@ function runIdFromRunDir(dir: string): string {
  * the canonical run projectDir plus every listed worktree that independently
  * re-verifies as a worktree of the same repository (forged/stale entries are
  * excluded; probe spawn/signal faults fail closed).
+ *
+ * #1256: independent re-verification covers both sides of worktree metadata —
+ * a main worktree must carry a real `.git` directory matching the common dir,
+ * while a linked worktree's absolute git dir must live directly under
+ * `<commonDir>/worktrees/<id>` with its `.git` file and admin `gitdir`
+ * back-pointer canonicalizing to each other (#1254/#1256). A forged marker
+ * or admin back-pointer is excluded and nested independent repositories are
+ * rejected by common-dir identity.
  */
 function repositoryWorktreeRoots(canonicalRunProject: string, memberName: string): string[] {
   const projectCommonDir = gitCommonDirFor(canonicalRunProject);
@@ -7578,21 +7586,7 @@ function repositoryWorktreeRoots(canonicalRunProject: string, memberName: string
       if (error instanceof RunError) continue;
       throw error;
     }
-    const top = runGit(["-C", canonicalListed, "rev-parse", "--show-toplevel"]);
-    if (top.spawnErrorCode !== undefined || top.signal !== null) {
-      return failGitIo(`cannot verify listed project worktree for member ${memberName}`, top);
-    }
-    if (!gitOk(top)) continue;
-    const topRaw = gitFirstLine(top);
-    if (topRaw === "") continue;
-    let canonicalTop: string;
-    try { canonicalTop = canonicalIfExists(topRaw); } catch (error) {
-      if (error instanceof RunError) continue;
-      throw error;
-    }
-    if (canonicalTop !== canonicalListed) continue;
-    const listedCommonDir = gitCommonDirFor(canonicalListed);
-    if (listedCommonDir === null || listedCommonDir !== projectCommonDir) continue;
+    if (!verifyListedProjectWorktreeRoot(canonicalListed, projectCommonDir, `cannot verify listed project worktree for member ${memberName}`)) continue;
     roots.add(canonicalListed);
   }
   return [...roots];
@@ -7606,6 +7600,13 @@ function repositoryWorktreeRoots(canonicalRunProject: string, memberName: string
  * linked worktree rootDir allowed); anything else fails `invalid_member`
  * before any git op or deletion. The validated canonical root is used for
  * both stored-path validation and pathless crash-orphan recovery.
+ *
+ * #1254/#1256: validation is repository-identity based, not merely lexical —
+ * the root's git common dir must equal the run repository's common dir, its
+ * checkout top-level must be one of the independently verified worktree
+ * roots, and a root carrying its own `.git` marker must itself be a verified
+ * root. That rejects nested foreign repositories and forged `.git` metadata
+ * inside the project tree, not just paths lexically outside it.
  */
 function validatedWorkspaceRoot(member: MemberRecord, canonicalRunProject: string): string {
   const rawRoot = member.workspace.rootDir;
@@ -7617,8 +7618,7 @@ function validatedWorkspaceRoot(member: MemberRecord, canonicalRunProject: strin
   }
   const canonicalRoot = canonicalIfExists(rawRoot);
   if (canonicalRoot === canonicalRunProject) return canonicalRoot;
-  const allowedRoots = repositoryWorktreeRoots(canonicalRunProject, member.name);
-  if (!allowedRoots.some((root) => isAtOrUnderDir(canonicalRoot, root))) {
+  if (!allowedWorkspaceProjectRoot(canonicalRoot, canonicalRunProject, member.name)) {
     return failInvalidMember(
       `member ${member.name} workspace rootDir escapes the run project's repository: ${boundedEcho(rawRoot)}`,
     );
@@ -7806,7 +7806,7 @@ function skipWorktreeModified(cwd: string, action: string): boolean {
         );
       }
     }
-    const hash = runGit(["-C", cwd, "hash-object", "--", path]);
+    const hash = hashWorktreeEntryForCompare(cwd, path, indexMode, stats);
     if (hash.spawnErrorCode !== undefined || hash.signal !== null) return failGitIo(action, hash);
     if (!gitOk(hash)) {
       // A sparse-checkout omission is also skip-worktree but deliberately
@@ -8009,15 +8009,13 @@ function isCrashOrphanBranchClone(
   if (!gitOk(origin)) return false;
   const originUrl = gitFirstLine(origin);
   if (originUrl === "") return false;
-  if (originUrl !== canonicalProject) {
-    if (!isAbsolute(originUrl)) return false;
-    try {
-      if (canonicalIfExists(originUrl) !== canonicalProject) return false;
-    } catch (error) {
-      if (error instanceof RunError) return false;
-      throw error;
-    }
-  }
+  let canonicalOrigin: string;
+  if (originUrl === canonicalProject) canonicalOrigin = canonicalProject;
+  else if (isAbsolute(originUrl)) {
+    try { canonicalOrigin = canonicalIfExists(originUrl); } catch (error) { if (error instanceof RunError) return false; throw error; }
+  } else return false;
+  const cloneRoot = checkoutRootForWorktree(canonicalProject);
+  if (canonicalOrigin !== canonicalProject && canonicalOrigin !== cloneRoot) return false;
   // #11: kind check — an isolated clone's common dir is its own `.git`
   // inside wsDir, distinct from the canonical project's common dir. A
   // linked (share) worktree shares the project's common dir and fails.
@@ -8032,7 +8030,8 @@ function isCrashOrphanBranchClone(
     if (error instanceof RunError) return false;
     throw error;
   }
-  return wsCommonDir === ownGitDir;
+  if (wsCommonDir !== ownGitDir) return false;
+  return branchCloneObjectsContainedInProject(canonicalProject, wsDir, memberName);
 }
 
 /**
@@ -8072,7 +8071,8 @@ function isProjectLinkedWorktree(
   const wsCommonDir = gitCommonDirFor(wsDir);
   const projectCommonDir = gitCommonDirFor(canonicalProject);
   if (wsCommonDir === null || projectCommonDir === null) return false;
-  return wsCommonDir === projectCommonDir;
+  if (wsCommonDir !== projectCommonDir) return false;
+  return verifyRegisteredLinkedWorktreeRoot(wsDir, projectCommonDir, `cannot verify linked worktree for member ${memberName}`);
 }
 
 function createMemberWorkspaceInner(
@@ -8091,7 +8091,7 @@ function createMemberWorkspaceInner(
   if (member.state === "killed") {
     return failInvalidMember(`cannot create a workspace for killed member: ${member.name}`);
   }
-  const canonicalProject = canonicalProjectDir(projectDir);
+  let canonicalProject = canonicalProjectDir(projectDir);
   // #663 (P2): the caller checkout must be the run's recorded project or a
   // worktree of the same repository (#534 — the same validation
   // refresh/remove apply via validatedWorkspaceRoot against the trusted
@@ -8102,13 +8102,11 @@ function createMemberWorkspaceInner(
   // non-repo runs keep their existing behavior (share/branch fail io at
   // the git legs, inherit needs no git).
   const canonicalRunProject = canonicalProjectDir(loadRun(dir, options).projectDir);
-  if (canonicalProject !== canonicalRunProject) {
-    const allowedRoots = repositoryWorktreeRoots(canonicalRunProject, member.name);
-    if (!allowedRoots.some((root) => isAtOrUnderDir(canonicalProject, root))) {
-      return failInvalidMember(
-        `member ${member.name} workspace projectDir escapes the run project's repository: ${boundedEcho(canonicalProject)}`,
-      );
-    }
+  const copyBranch = mode === "branch" && gitCommonDirFor(canonicalRunProject) === null;
+  if (canonicalProject !== canonicalRunProject && !allowedWorkspaceProjectRoot(canonicalProject, canonicalRunProject, member.name)) {
+    return failInvalidMember(
+      `member ${member.name} workspace projectDir escapes the run project's repository: ${boundedEcho(canonicalProject)}`,
+    );
   }
   const wsRootParent = join(canonicalProject, ".teamwork-workspaces", runId);
   const expectedPath =
@@ -8132,7 +8130,7 @@ function createMemberWorkspaceInner(
       // an unknown ahead-count; returning it as-is would let refresh/land
       // report commitsAhead=0 and launder sole-copy commits into a kill.
       // Fail closed (io), mirroring refresh.
-      if (member.workspace.baseHead === undefined) {
+      if (member.workspace.baseHead === undefined && !copyBranch) {
         return fail(
           "io",
           `cannot create workspace for member ${member.name}: existing workspace record has a path but no baseHead`,
@@ -8151,7 +8149,7 @@ function createMemberWorkspaceInner(
     return { ...updated.workspace };
   }
 
-  const wsDir = expectedPath;
+  const wsDir = expectedPath; const recordRootDir = canonicalProject;
   // Containment re-verified before ANY git op: no symlinked component below
   // the project, and the canonical wsDir is exactly the expected path.
   assertNoSymlinkComponents(canonicalProject, wsDir);
@@ -8161,7 +8159,7 @@ function createMemberWorkspaceInner(
   // Hygiene exclude before the dirty survey so the workspace root itself
   // never counts as project dirt. Non-fatal by integrator decision.
   ensureWorkspaceExclude(canonicalProject);
-  const dirtyAtAdd = porcelainDirty(
+  const dirtyAtAdd = copyBranch ? false : porcelainDirty(
     canonicalProject,
     `cannot survey project status before creating workspace for member ${member.name}`,
   );
@@ -8177,6 +8175,8 @@ function createMemberWorkspaceInner(
   if (canonicalIfExists(wsDir) !== wsDir) {
     return fail("containment", `workspace path escapes its root: ${boundedEcho(wsDir)}`);
   }
+  // Non-VCS branch workspaces are isolated directory copies (#1261).
+  if (copyBranch) return createNonGitBranchWorkspaceRecord(dir, member.name, mode, wsDir, canonicalProject, wsRootParent, existedBefore, options);
 
   const branch = `teamwork/${runId}/${member.name}`;
   // Branch ownership for failed-creation cleanup: only a branch this
@@ -8232,7 +8232,7 @@ function createMemberWorkspaceInner(
         let seedTempDir: string | null = null;
         try {
           seedTempDir = mkdtempSync(join(tmpdir(), "teamwork-seed-"));
-          const seedEnv = { GIT_INDEX_FILE: join(seedTempDir, "index") };
+          const seedEnv = { GIT_INDEX_FILE: join(seedTempDir, "index") }; copyProjectIndexForSeed(canonicalProject, seedEnv.GIT_INDEX_FILE, member.name);
           // #1080: plain `git add -A` fails on an untracked nested Git
           // repository with no commit checked out. Match agy 1.6.3: list
           // untracked non-ignored entries (ls-files omits non-regular
@@ -8360,7 +8360,7 @@ function createMemberWorkspaceInner(
       return failGitIo(`cannot adopt orphaned branch workspace for member ${member.name}`, adoptResult);
     }
     adoptedExisting = true;
-  } else {
+  } else { canonicalProject = checkoutRootForWorktree(canonicalProject);
     // #527: full isolated local clone (no alternates, no hardlinks) so the
     // workspace object store survives source reset/reflog-expire/gc. Deliberate parity divergence (#1260): agy 1.6.4 fork code routes `branch` to the git-worktree backend with WIP seeding while its prompt/schema text still says isolated clone; repo `branch` stays an isolated clone without parent WIP seeding (workaround: use `share` mode or commit parent WIP first).
     const cloneResult = runGit(["clone", "--no-local", "--no-hardlinks", canonicalProject, wsDir]);
@@ -8411,7 +8411,7 @@ function createMemberWorkspaceInner(
           dirty: initialDirty,
           commitsAhead: initialCommitsAhead,
           landed: false,
-          rootDir: canonicalProject,
+          rootDir: recordRootDir,
         },
       },
       options,
@@ -8509,7 +8509,7 @@ function refreshMemberWorkspaceInner(
   const handle = loadRun(dir, options);
   const canonicalRunProject = canonicalProjectDir(handle.projectDir);
   const validatedRoot = validatedWorkspaceRoot(member, canonicalRunProject);
-  const wsDir = storedWorkspacePath(member, runIdFromRunDir(dir), validatedRoot);
+  const wsDir = storedWorkspacePath(member, runIdFromRunDir(dir), validatedRoot); if (member.workspace.mode === "branch" && gitCommonDirFor(canonicalRunProject) === null) return refreshNonGitBranchCopyWorkspace(dir, member, validatedRoot, wsDir, options);
   let commitsAhead = 0;
   let branchTipSha: string | undefined;
   let branchRef: string | undefined; let extraBranchRefs: Array<{ ref: string; tipSha: string }> = [];
@@ -8554,7 +8554,7 @@ function refreshMemberWorkspaceInner(
     if (member.workspace.mode === "branch") {
       for (const localRef of branchCloneLocalRefs(wsDir, member.name, canonicalRunProject)) {
         if (localRef.ref === `refs/heads/${derivedBranch}`) continue;
-        aheadRanges.push(`${baseHead}..${localRef.ref}`);
+        aheadRanges.push(`${baseHead}..${localRef.tipSha}`);
         extraBranchRefs.push(localRef);
       }
     }
@@ -9172,13 +9172,24 @@ function globPathMatches(pattern: string, subject: string): boolean {
   // subject segments.
   let dp: boolean[] = new Array<boolean>(sSegs.length + 1).fill(false);
   dp[0] = true;
-  for (const tokens of tokenized) {
+  for (let pi = 0; pi < tokenized.length; pi += 1) {
+    const tokens = tokenized[pi];
+    if (tokens === undefined) continue;
     if (tokens === null) {
-      // `**` spans zero or more whole segments: prefix-OR reachability.
+      // A trailing `/**` matches contents INSIDE the base directory, not the
+      // base itself: require at least one subject segment for a final `**`.
+      // Non-final `**` spans zero or more whole segments (e.g. `a/**/b`).
+      const requireOne = pi === tokenized.length - 1;
       let reached = false;
       for (let si = 0; si <= sSegs.length; si += 1) {
-        reached = reached || dp[si] === true;
-        dp[si] = reached;
+        const prior = dp[si] === true;
+        if (requireOne) {
+          dp[si] = reached;
+        } else {
+          reached = reached || prior;
+          dp[si] = reached;
+        }
+        reached = reached || prior;
       }
       continue;
     }
@@ -11020,23 +11031,7 @@ function repositoryLegacyV1Keys(canonical: string, keyInput: string): string[] {
       continue;
     }
     if (projectCommonDir === null) continue;
-    const top = runGit(["-C", canonicalListed, "rev-parse", "--show-toplevel"]);
-    if (top.spawnErrorCode !== undefined || top.signal !== null) {
-      return failGitIo(`cannot verify listed project worktree in ${boundedEcho(canonical)}`, top);
-    }
-    if (!gitOk(top)) continue;
-    const topRaw = gitFirstLine(top);
-    if (topRaw === "") continue;
-    let canonicalTop: string;
-    try {
-      canonicalTop = canonicalIfExists(topRaw);
-    } catch (error) {
-      if (error instanceof RunError) continue;
-      throw error;
-    }
-    if (canonicalTop !== canonicalListed) continue;
-    const listedCommonDir = gitCommonDirFor(canonicalListed);
-    if (listedCommonDir === null || listedCommonDir !== projectCommonDir) continue;
+    if (!verifyListedProjectWorktreeRoot(canonicalListed, projectCommonDir, `cannot verify listed project worktree in ${boundedEcho(canonical)}`)) continue;
     paths.add(canonicalListed);
   }
   return [...paths]
@@ -11737,16 +11732,42 @@ function branchCloneLocalRefs(
     memberName,
     "cannot list local refs in workspace",
   );
+  let refs: Array<{ ref: string; tipSha: string }>;
   if (!entries.some((entry) => entry.ref.startsWith("refs/tags/"))) {
-    return entries.map((entry) => ({ ref: entry.ref, tipSha: entry.tipSha }));
-  }
-  const projectTags = projectTagIdentities(projectDir, memberName);
-  const refs: Array<{ ref: string; tipSha: string }> = [];
-  for (const entry of entries) {
-    if (entry.ref.startsWith("refs/tags/") && projectTags.get(entry.ref) === entry.tagIdentity) {
-      continue;
+    refs = entries.map((entry) => ({ ref: entry.ref, tipSha: entry.tipSha }));
+  } else {
+    const projectTags = projectTagIdentities(projectDir, memberName);
+    refs = [];
+    for (const entry of entries) {
+      if (entry.ref.startsWith("refs/tags/") && projectTags.get(entry.ref) === entry.tagIdentity) {
+        continue;
+      }
+      refs.push({ ref: entry.ref, tipSha: entry.tipSha });
     }
-    refs.push({ ref: entry.ref, tipSha: entry.tipSha });
+  }
+  // #1257: nested linked worktrees inside the clone record their HEAD only in
+  // `.git/worktrees/<id>/HEAD`; `git worktree list --porcelain` reports those
+  // commit tips so sole-copy commits cannot hide from the land/kill guard.
+  const worktreeList = runGit(["-C", wsDir, "worktree", "list", "--porcelain"]);
+  if (!gitOk(worktreeList)) {
+    return failGitIo(`cannot list nested worktrees in workspace for member ${memberName}`, worktreeList);
+  }
+  const seenTips = new Set(refs.map((entry) => entry.tipSha));
+  let worktreeIndex = 0;
+  for (const line of worktreeList.stdout.split("\n")) {
+    if (!line.startsWith("HEAD ")) continue;
+    worktreeIndex += 1;
+    const sha = line.slice("HEAD ".length).trim().toLowerCase();
+    if (/^0+$/.test(sha)) continue;
+    if (!GIT_SHA_PATTERN.test(sha)) {
+      return fail(
+        "io",
+        `cannot list nested worktrees in workspace for member ${memberName}: invalid HEAD sha: ${boundedEcho(line)}`,
+      );
+    }
+    if (seenTips.has(sha)) continue;
+    seenTips.add(sha);
+    refs.push({ ref: `worktree-head-${worktreeIndex}`, tipSha: sha });
   }
   return refs;
 }
@@ -11766,7 +11787,7 @@ function workspaceAheadRanges(
   const ranges = [`${baseHead}..HEAD`];
   if (includeLocalRefs) {
     for (const localRef of branchCloneLocalRefs(wsDir, memberName, projectDir)) {
-      ranges.push(`${baseHead}..${localRef.ref}`);
+      ranges.push(`${baseHead}..${localRef.tipSha}`);
     }
   }
   return ranges;
@@ -11894,4 +11915,550 @@ function ownRepairCreatedAt(input: RunRepairInput): string {
     fail("invalid_input", "now must be a Date or non-empty string");
   }
   return createdAtRaw === undefined ? resolveCreatedAt() : resolveCreatedAt({ now: createdAtRaw });
+}
+
+// ---------------------------------------------------------------------------
+// R3 P3 core-git helpers (appended at EOF to keep doc-cited line anchors stable)
+// ---------------------------------------------------------------------------
+
+/** Exact exclude entry presence, preserving leading whitespace (#1259/#1083). */
+function isWorkspaceExcludeLinePresent(content: string): boolean {
+  for (const rawLine of content.split("\n")) {
+    let line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    let end = line.length;
+    while (end > 0 && line[end - 1] === " ") {
+      let backslashes = 0;
+      for (let index = end - 2; index >= 0 && line[index] === "\\"; index -= 1) {
+        backslashes += 1;
+      }
+      if (backslashes % 2 === 1) break;
+      end -= 1;
+    }
+    line = line.slice(0, end);
+    if (line === WORKSPACE_EXCLUDE_LINE) return true;
+  }
+  return false;
+}
+
+/** Hash a worktree entry for skip-worktree/assume-unchanged comparison (#1253). */
+function hashWorktreeEntryForCompare(
+  cwd: string,
+  path: string,
+  indexMode: string,
+  stats: ReturnType<typeof lstatSync> | null,
+): GitRunResult {
+  if (indexMode === "120000" && stats?.isSymbolicLink() === true) {
+    let target: Buffer;
+    try {
+      target = readlinkSync(join(cwd, path), { encoding: "buffer" });
+    } catch (error) {
+      return { status: null, stdout: "", stderr: "", signal: null, spawnErrorCode: errorCode(error) ?? "EIO" };
+    }
+    return runGit(["-C", cwd, "hash-object", "--stdin"], undefined, undefined, target);
+  }
+  return runGit(["-C", cwd, "hash-object", "--", path]);
+}
+
+/** Copy the project's real index into the seed temp index (#1262). */
+function copyProjectIndexForSeed(
+  canonicalProject: string,
+  seedIndexPath: string,
+  memberName: string,
+): void {
+  const root = checkoutRootForWorktree(canonicalProject);
+  const result = runGit(["-C", root, "rev-parse", "--git-path", "index"]);
+  if (!gitOk(result)) {
+    return failGitIo(`cannot locate project index to snapshot working tree for member ${memberName}`, result);
+  }
+  const raw = gitFirstLine(result);
+  if (raw === "") {
+    return fail("io", `cannot locate project index to snapshot working tree for member ${memberName}: empty path`);
+  }
+  const realIndex = isAbsolute(raw) ? raw : resolve(root, raw);
+  let stats;
+  try {
+    stats = lstatSync(realIndex);
+  } catch (error) {
+    const code = errorCode(error);
+    if (code === "ENOENT" || code === "ENOTDIR") return;
+    return fail("io", `cannot inspect project index for member ${memberName}: ${errorMessage(error)}`);
+  }
+  if (stats.isSymbolicLink() || !stats.isFile()) {
+    return fail("io", `project index is not a regular file for member ${memberName}: ${boundedEcho(realIndex)}`);
+  }
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  let srcFd: number | undefined;
+  let dstFd: number | undefined;
+  try {
+    srcFd = openSync(realIndex, fsConstants.O_RDONLY | noFollow);
+    const srcStats = fstatSync(srcFd);
+    if (!srcStats.isFile()) {
+      return fail("io", `project index is not a regular file for member ${memberName}: ${boundedEcho(realIndex)}`);
+    }
+    dstFd = openSync(
+      seedIndexPath,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | noFollow,
+      FILE_MODE,
+    );
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    for (;;) {
+      const bytes = readSync(srcFd, buffer, 0, buffer.length, null);
+      if (bytes <= 0) break;
+      writeAllSync(dstFd, buffer.subarray(0, bytes));
+    }
+  } catch (error) {
+    if (error instanceof RunError) throw error;
+    return fail(
+      "io",
+      `cannot copy project index to snapshot working tree for member ${memberName}: ${errorMessage(error)}`,
+    );
+  } finally {
+    if (srcFd !== undefined) closeSyncGuarded(srcFd);
+    if (dstFd !== undefined) closeSyncGuarded(dstFd);
+  }
+}
+
+/** lstat-based marker kind without following symlinks (#1256). */
+function lstatGitMarkerKind(path: string): "none" | "directory" | "file" | "other" {
+  let stats;
+  try {
+    stats = lstatSync(path);
+  } catch (error) {
+    const code = errorCode(error);
+    if (code === "ENOENT" || code === "ENOTDIR") return "none";
+    return fail("io", `cannot inspect repository marker ${boundedEcho(path)}: ${errorMessage(error)}`);
+  }
+  if (stats.isSymbolicLink()) return "other";
+  if (stats.isDirectory()) return "directory";
+  if (stats.isFile()) return "file";
+  return "other";
+}
+
+/** Read a `gitdir: <path>` pointer file without following symlinks (#1256). */
+function readGitdirPointer(filePath: string): string | null {
+  if (lstatGitMarkerKind(filePath) !== "file") return null;
+  let content: string;
+  try {
+    content = readTextNoFollow(filePath);
+  } catch {
+    return null;
+  }
+  const line = (content.split("\n")[0] ?? "").replace(/\r$/, "");
+  if (!line.startsWith("gitdir: ")) return null;
+  const target = line.slice("gitdir: ".length).trim();
+  return target === "" ? null : target;
+}
+
+/** Admin worktree `gitdir` back-pointer file: raw absolute worktree `.git` path. */
+function readWorktreeBackPointer(filePath: string): string | null {
+  if (lstatGitMarkerKind(filePath) !== "file") return null;
+  let content: string;
+  try {
+    content = readTextNoFollow(filePath);
+  } catch {
+    return null;
+  }
+  const line = (content.split("\n")[0] ?? "").replace(/\r$/, "").trim();
+  return line === "" ? null : line;
+}
+
+function canonicalResolvedPath(base: string, target: string): string | null {
+  const raw = isAbsolute(target) ? target : resolve(base, target);
+  try {
+    return canonicalIfExists(raw);
+  } catch (error) {
+    if (error instanceof RunError) return null;
+    throw error;
+  }
+}
+
+function probeAbsoluteGitDir(listed: string, action: string): string | null {
+  const result = runGit(["-C", listed, "rev-parse", "--absolute-git-dir"]);
+  if (result.spawnErrorCode !== undefined || result.signal !== null) return failGitIo(action, result);
+  if (!gitOk(result)) return null;
+  const raw = gitFirstLine(result);
+  if (raw === "") return null;
+  return canonicalResolvedPath(listed, raw);
+}
+
+function verifyMainWorktreeRoot(listed: string, projectCommonDir: string): boolean {
+  const markerPath = join(listed, ".git");
+  if (lstatGitMarkerKind(markerPath) !== "directory") return false;
+  return canonicalResolvedPath(listed, markerPath) === projectCommonDir;
+}
+
+function verifyLinkedWorktreeWithGitDir(
+  listed: string,
+  gitDir: string,
+  projectCommonDir: string,
+): boolean {
+  const worktreesDir = join(projectCommonDir, "worktrees");
+  if (dirname(gitDir) !== worktreesDir) return false;
+  if (lstatGitMarkerKind(worktreesDir) !== "directory") return false;
+  if (lstatGitMarkerKind(gitDir) !== "directory") return false;
+  const markerPath = join(listed, ".git");
+  if (lstatGitMarkerKind(markerPath) !== "file") return false;
+  const markerTarget = readGitdirPointer(markerPath);
+  if (markerTarget === null || canonicalResolvedPath(listed, markerTarget) !== gitDir) return false;
+  const backPointerPath = join(gitDir, "gitdir");
+  if (lstatGitMarkerKind(backPointerPath) !== "file") return false;
+  const backTarget = readWorktreeBackPointer(backPointerPath);
+  if (backTarget === null) return false;
+  return canonicalResolvedPath(gitDir, backTarget) === canonicalResolvedPath(listed, markerPath);
+}
+
+function verifyRegisteredLinkedWorktreeRoot(
+  listed: string,
+  projectCommonDir: string,
+  action: string,
+): boolean {
+  const gitDir = probeAbsoluteGitDir(listed, action);
+  if (gitDir === null || gitDir === projectCommonDir) return false;
+  return verifyLinkedWorktreeWithGitDir(listed, gitDir, projectCommonDir);
+}
+
+function verifyProjectWorktreeRoot(
+  listed: string,
+  projectCommonDir: string,
+  action: string,
+): boolean {
+  const gitDir = probeAbsoluteGitDir(listed, action);
+  if (gitDir === null) return false;
+  if (gitDir === projectCommonDir) return verifyMainWorktreeRoot(listed, projectCommonDir);
+  return verifyLinkedWorktreeWithGitDir(listed, gitDir, projectCommonDir);
+}
+
+function verifyListedProjectWorktreeRoot(
+  listed: string,
+  projectCommonDir: string,
+  action: string,
+): boolean {
+  const top = runGit(["-C", listed, "rev-parse", "--show-toplevel"]);
+  if (top.spawnErrorCode !== undefined || top.signal !== null) return failGitIo(action, top);
+  if (!gitOk(top)) return false;
+  const topRaw = gitFirstLine(top);
+  if (topRaw === "") return false;
+  const canonicalTop = canonicalResolvedPath(listed, topRaw);
+  if (canonicalTop === null || canonicalTop !== listed) return false;
+  const listedCommonDir = gitCommonDirFor(listed);
+  if (listedCommonDir === null || listedCommonDir !== projectCommonDir) return false;
+  return verifyProjectWorktreeRoot(listed, projectCommonDir, action);
+}
+
+/** Whether `candidate` is the run project or a verified repository root/subdir (#1254/#1256). */
+function allowedWorkspaceProjectRoot(
+  candidate: string,
+  canonicalRunProject: string,
+  memberName: string,
+): boolean {
+  if (candidate === canonicalRunProject) return true;
+  const projectCommonDir = gitCommonDirFor(canonicalRunProject);
+  const candidateCommonDir = gitCommonDirFor(candidate);
+  if (candidateCommonDir !== projectCommonDir) return false;
+  const allowedRoots = repositoryWorktreeRoots(canonicalRunProject, memberName);
+  if (!allowedRoots.some((root) => isAtOrUnderDir(candidate, root))) return false;
+  if (projectCommonDir === null) return true;
+  const top = runGit(["-C", candidate, "rev-parse", "--show-toplevel"]);
+  if (top.spawnErrorCode !== undefined || top.signal !== null) {
+    return failGitIo(`cannot verify workspace project root for member ${memberName}`, top);
+  }
+  if (!gitOk(top)) return false;
+  const topRaw = gitFirstLine(top);
+  if (topRaw === "") return false;
+  const canonicalTop = canonicalResolvedPath(candidate, topRaw);
+  return canonicalTop !== null && allowedRoots.includes(canonicalTop);
+}
+
+/** #1255: an unrelated repo with the project as origin URL still lacks project objects. */
+function branchCloneObjectsContainedInProject(
+  canonicalProject: string,
+  wsDir: string,
+  memberName: string,
+): boolean {
+  const status = runGit(worktreeStatusArgs(wsDir, false));
+  if (status.spawnErrorCode !== undefined || status.signal !== null) {
+    return failGitIo(`cannot survey existing workspace path for member ${memberName}`, status);
+  }
+  if (!gitOk(status) || status.stdout.trim() !== "") return false;
+  const refs = runGit(["-C", wsDir, "for-each-ref", "--format=%(objectname)"]);
+  if (refs.spawnErrorCode !== undefined || refs.signal !== null) {
+    return failGitIo(`cannot list refs in existing workspace path for member ${memberName}`, refs);
+  }
+  if (!gitOk(refs)) return false;
+  const objectShas: string[] = [];
+  for (const line of refs.stdout.split("\n")) {
+    const sha = line.trim().toLowerCase();
+    if (sha === "") continue;
+    if (!GIT_SHA_PATTERN.test(sha)) return false;
+    objectShas.push(sha);
+  }
+  const head = runGit(["-C", wsDir, "rev-parse", "--verify", "--quiet", "HEAD"]);
+  if (head.spawnErrorCode !== undefined || head.signal !== null) {
+    return failGitIo(`cannot read existing workspace HEAD for member ${memberName}`, head);
+  }
+  if (gitOk(head)) {
+    const sha = gitFirstLine(head).toLowerCase();
+    if (GIT_SHA_PATTERN.test(sha)) objectShas.push(sha);
+  }
+  const projectHead = runGit(["-C", canonicalProject, "rev-parse", "--verify", "--quiet", "HEAD"]);
+  if (projectHead.spawnErrorCode !== undefined || projectHead.signal !== null) {
+    return failGitIo(`cannot read project HEAD to verify workspace clone for member ${memberName}`, projectHead);
+  }
+  if (gitOk(projectHead) && objectShas.length === 0) return false;
+  if (objectShas.length === 0) return true;
+  const uniqueShas = [...new Set(objectShas)];
+  const check = runGit(
+    ["-C", canonicalProject, "cat-file", "--batch-check"],
+    undefined,
+    undefined,
+    `${uniqueShas.join("\n")}\n`,
+  );
+  if (check.spawnErrorCode !== undefined || check.signal !== null) {
+    return failGitIo(`cannot verify workspace clone objects for member ${memberName}`, check);
+  }
+  if (!gitOk(check)) return false;
+  const lines = check.stdout.split("\n").filter((line) => line !== "");
+  if (lines.length !== uniqueShas.length) return false;
+  return lines.every((line) => !line.endsWith(" missing"));
+}
+
+const DIR_COPY_MARKER = ".jetski-dircopy";
+const DIR_COPY_MAX_ENTRIES = 100_000;
+const DIR_COPY_MAX_BYTES = 4 * 1024 * 1024 * 1024;
+
+interface DirCopyStats {
+  entries: number;
+  bytes: number;
+}
+
+function scanDirCopyLimits(dir: string, top: boolean): DirCopyStats {
+  let entries = 0;
+  let bytes = 0;
+  const names = readdirSync(dir);
+  for (const name of names) {
+    if (top && (name === ".teamwork-workspaces" || name === DIR_COPY_MARKER)) continue;
+    entries += 1;
+    const entryPath = join(dir, name);
+    let stats;
+    try {
+      stats = lstatSync(entryPath);
+    } catch (error) {
+      return fail("io", `cannot inspect workspace entry ${boundedEcho(entryPath)}: ${errorMessage(error)}`);
+    }
+    if (stats.isSymbolicLink()) {
+      bytes += Buffer.byteLength(readlinkSync(entryPath));
+    } else if (stats.isDirectory()) {
+      const nested = scanDirCopyLimits(entryPath, false);
+      entries += nested.entries;
+      bytes += nested.bytes;
+    } else if (stats.isFile()) {
+      bytes += stats.size;
+    }
+    if (entries > DIR_COPY_MAX_ENTRIES || bytes > DIR_COPY_MAX_BYTES) break;
+  }
+  return { entries, bytes };
+}
+
+function copyDirEntryNoFollow(sourcePath: string, destPath: string): void {
+  let stats;
+  try {
+    stats = lstatSync(sourcePath);
+  } catch (error) {
+    return fail("io", `cannot inspect workspace entry ${boundedEcho(sourcePath)}: ${errorMessage(error)}`);
+  }
+  if (stats.isSymbolicLink()) {
+    symlinkSync(readlinkSync(sourcePath), destPath);
+    return;
+  }
+  if (stats.isDirectory()) {
+    mkdirSync(destPath, { mode: stats.mode & 0o777 });
+    for (const name of readdirSync(sourcePath)) {
+      copyDirEntryNoFollow(join(sourcePath, name), join(destPath, name));
+    }
+    return;
+  }
+  if (!stats.isFile()) return;
+  const fd = openSync(sourcePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+  try {
+    const fstats = fstatSync(fd);
+    if (!fstats.isFile()) return;
+    const out = openSync(
+      destPath,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0),
+      stats.mode & 0o777,
+    );
+    try {
+      const buffer = Buffer.allocUnsafe(64 * 1024);
+      for (;;) {
+        const bytes = readSync(fd, buffer, 0, buffer.length, null);
+        if (bytes <= 0) break;
+        writeAllSync(out, buffer.subarray(0, bytes));
+      }
+    } finally {
+      closeSyncGuarded(out);
+    }
+  } finally {
+    closeSyncGuarded(fd);
+  }
+}
+
+function createNonGitBranchCopy(
+  canonicalProject: string,
+  wsDir: string,
+  memberName: string,
+): void {
+  try {
+    const limits = scanDirCopyLimits(canonicalProject, true);
+    if (limits.entries > DIR_COPY_MAX_ENTRIES || limits.bytes > DIR_COPY_MAX_BYTES) {
+      fail(
+        "invalid_input",
+        `workspace ${boundedEcho(canonicalProject)} is too large to branch by copying (${limits.entries} entries, ${limits.bytes} bytes; limits ${DIR_COPY_MAX_ENTRIES} entries, ${DIR_COPY_MAX_BYTES} bytes); put it under version control to branch it`,
+      );
+    }
+    mkdirSync(wsDir, { mode: DIR_MODE });
+    for (const name of readdirSync(canonicalProject)) {
+      if (name === ".teamwork-workspaces" || name === DIR_COPY_MARKER) continue;
+      copyDirEntryNoFollow(join(canonicalProject, name), join(wsDir, name));
+    }
+    const markerFd = openSync(
+      join(wsDir, DIR_COPY_MARKER),
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0),
+      FILE_MODE,
+    );
+    closeSyncGuarded(markerFd);
+  } catch (error) {
+    if (error instanceof RunError) throw error;
+    return fail("io", `cannot copy workspace for member ${memberName}: ${errorMessage(error)}`);
+  }
+  chmodDirBestEffort(wsDir);
+}
+
+function compareDirContents(sourceDir: string, copyDir: string, top: boolean): boolean {
+  const sourceNames = readdirSync(sourceDir)
+    .filter((name) => !(top && (name === ".teamwork-workspaces" || name === DIR_COPY_MARKER)))
+    .sort();
+  const copyNames = readdirSync(copyDir)
+    .filter((name) => !(top && name === DIR_COPY_MARKER))
+    .sort();
+  if (sourceNames.length !== copyNames.length) return true;
+  for (let index = 0; index < sourceNames.length; index += 1) {
+    const sourceName = sourceNames[index] as string;
+    if (sourceName !== copyNames[index]) return true;
+    const sourcePath = join(sourceDir, sourceName);
+    const copyPath = join(copyDir, copyNames[index] as string);
+    let sourceStats;
+    let copyStats;
+    try {
+      sourceStats = lstatSync(sourcePath);
+      copyStats = lstatSync(copyPath);
+    } catch {
+      return true;
+    }
+    if (sourceStats.isSymbolicLink() !== copyStats.isSymbolicLink()) return true;
+    if (sourceStats.isSymbolicLink()) {
+      let sourceTarget: string;
+      let copyTarget: string;
+      try {
+        sourceTarget = readlinkSync(sourcePath);
+        copyTarget = readlinkSync(copyPath);
+      } catch {
+        return true;
+      }
+      if (sourceTarget !== copyTarget) return true;
+      continue;
+    }
+    if (sourceStats.isDirectory() !== copyStats.isDirectory()) return true;
+    if (sourceStats.isDirectory()) {
+      if (compareDirContents(sourcePath, copyPath, false)) return true;
+      continue;
+    }
+    if (!sourceStats.isFile() || !copyStats.isFile()) continue;
+    if (sourceStats.size !== copyStats.size) return true;
+    let sourceFd: number | undefined;
+    let copyFd: number | undefined;
+    try {
+      sourceFd = openSync(sourcePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+      copyFd = openSync(copyPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+      const sourceBuffer = Buffer.allocUnsafe(64 * 1024);
+      const copyBuffer = Buffer.allocUnsafe(64 * 1024);
+      for (;;) {
+        const sourceBytes = readSync(sourceFd, sourceBuffer, 0, sourceBuffer.length, null);
+        const copyBytes = readSync(copyFd, copyBuffer, 0, copyBuffer.length, null);
+        if (sourceBytes !== copyBytes) return true;
+        if (sourceBytes <= 0) break;
+        if (!sourceBuffer.subarray(0, sourceBytes).equals(copyBuffer.subarray(0, copyBytes))) return true;
+      }
+    } catch {
+      return true;
+    } finally {
+      if (sourceFd !== undefined) closeSyncGuarded(sourceFd);
+      if (copyFd !== undefined) closeSyncGuarded(copyFd);
+    }
+  }
+  return false;
+}
+
+function nonGitBranchCopyDirty(canonicalProject: string, wsDir: string): boolean {
+  try {
+    return compareDirContents(canonicalProject, wsDir, true);
+  } catch (error) {
+    return fail("io", `cannot survey non-git workspace for dirty state: ${errorMessage(error)}`);
+  }
+}
+
+function refreshNonGitBranchCopyWorkspace(
+  dir: string,
+  member: MemberRecord,
+  sourceRoot: string,
+  wsDir: string,
+  options?: WorkspaceOptions,
+): MemberWorkspace {
+  const dirty = nonGitBranchCopyDirty(sourceRoot, wsDir);
+  const surveyed: MemberWorkspace = { ...member.workspace, commitsAhead: 0, dirty };
+  if (dirty) surveyed.landed = false;
+  if (member.state === "killed") return surveyed;
+  const updated = updateMember(dir, member.name, { workspace: surveyed }, options);
+  return { ...updated.workspace };
+}
+
+function createNonGitBranchWorkspaceRecord(
+  dir: string,
+  memberName: string,
+  mode: WorkspaceMode,
+  wsDir: string,
+  canonicalProject: string,
+  wsRootParent: string,
+  existedBefore: boolean,
+  options?: WorkspaceOptions,
+): MemberWorkspace {
+  if (existedBefore) {
+    return fail(
+      "invalid_input",
+      `workspace path already exists for member ${memberName}: ${boundedEcho(wsDir)}`,
+    );
+  }
+  try {
+    createNonGitBranchCopy(canonicalProject, wsDir, memberName);
+    const updated = updateMember(
+      dir,
+      memberName,
+      {
+        workspace: {
+          mode,
+          path: wsDir,
+          dirtyAtAdd: false,
+          dirty: false,
+          commitsAhead: 0,
+          landed: false,
+          rootDir: canonicalProject,
+        },
+      },
+      options,
+    );
+    return { ...updated.workspace };
+  } catch (error) {
+    if (error instanceof RunError && error.published) throw error;
+    cleanupPartialWorkspace(canonicalProject, wsDir, wsRootParent, memberName, mode, existedBefore, null);
+    throw error;
+  }
 }
