@@ -1095,10 +1095,7 @@ function isTopLevelDepth(depth) {
 function isDeclaratorEqualsAt(decl, i) {
   const prev = decl[i - 1] ?? "";
   const next = decl[i + 1] ?? "";
-  if (next === "=" || next === ">" || prev === "=" || prev === "!" || prev === "<" || prev === ">") {
-    return false;
-  }
-  return true;
+  return next !== "=" && next !== ">" && prev !== "=" && prev !== "!" && prev !== "<" && prev !== ">";
 }
 
 /**
@@ -7498,7 +7495,8 @@ function globSegmentAdvanceStep(pattern, p, ch) {
   if (pc === "?") return { kind: "advance", nextP: p + 1 };
   if (pc === "[") {
     const cls = globClassMatch(pattern, p, ch);
-    if (cls !== undefined && cls.matched) return { kind: "advance", nextP: cls.end };
+    if (cls === undefined) return { kind: "fallthrough" };
+    if (cls.matched) return { kind: "advance", nextP: cls.end };
     return { kind: "fallthrough" };
   }
   if (pc === ch) return { kind: "advance", nextP: p + 1 };
