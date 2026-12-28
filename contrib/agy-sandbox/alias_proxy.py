@@ -317,7 +317,7 @@ class ProxyState:
     def _entry_seq(raw: bytes) -> Any:
         try:
             parsed = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
+        except ValueError:
             return None
         return parsed.get("seq") if isinstance(parsed, dict) else None
 
