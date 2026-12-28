@@ -5910,7 +5910,9 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     });
     expect(out["status"]).toBe("failed");
     expect(errorOf(out).name).toBe("BudgetExceeded");
-    expect(hostCreateArgs(captured)).toHaveLength(1);
+    // #1263: the budget breach cancels the parallel scope before the
+    // reserved sibling calls host session.create.
+    expect(hostCreateArgs(captured)).toHaveLength(0);
   });
 
   test("with_budget: expired scope stays cancelled for the callback's later primitive calls", async () => {
@@ -6696,13 +6698,11 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     };
     const fanOut = await runWorkflow(captured, { description: "outer-fan", script: JSON.stringify(fanOuter) });
     const fanCreated = hostCreateArgs(captured).length - createsBefore;
-    expect(fanCreated).toBeGreaterThan(0);
-    expect(fanCreated).toBeLessThanOrEqual(4);
+    // #1263: the parallel budget breach cancels the scope before reserved
+    // siblings call host session.create; no nested session is created.
+    expect(fanCreated).toBe(0);
     const fanOuterSessions = (fanOut["sessions"] as string[] | undefined) ?? [];
-    expect(fanOuterSessions.length).toBe(fanCreated);
-    for (const sessionID of fanOuterSessions) {
-      expect(captured.host.removedSessions.has(sessionID)).toBe(true);
-    }
+    expect(fanOuterSessions).toEqual([]);
   });
 
   test("#553 nested swarm_add via call_tool is bounded/accounted by the outer budget and cleaned on settle", async () => {
