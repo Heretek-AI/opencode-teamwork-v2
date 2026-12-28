@@ -2971,12 +2971,13 @@ with tempfile.TemporaryDirectory() as td:
     }
   });
 
-  test("ProxyState log path confinement rejects outside and symlink escapes", () => {
+  test("log path confinement rejects outside and symlink escapes, including at the CLI boundary", () => {
     const py = `
-import json, os, sys, tempfile
+import json, os, subprocess, sys, tempfile
 sys.path.insert(0, os.environ["SANDBOX_DIR"])
-import alias_proxy
+import sandbox_paths
 
+sandbox = os.environ["SANDBOX_DIR"]
 with tempfile.TemporaryDirectory() as td:
     root = os.path.join(td, "logs")
     outside = os.path.join(td, "outside")
@@ -2994,15 +2995,26 @@ with tempfile.TemporaryDirectory() as td:
         "dotdot": os.path.join(root, "..", "outside", "proxy.jsonl"),
     }.items():
         try:
-            alias_proxy.ProxyState("http://127.0.0.1:1", {}, "k", path, log_root=root)
+            sandbox_paths.resolve_within(path, root, "log path")
             results[name] = "accepted"
         except ValueError as exc:
             results[name] = "ValueError: " + str(exc)
     try:
-        alias_proxy.ProxyState("http://127.0.0.1:1", {}, "k", inner, log_root="/")
+        sandbox_paths.resolve_within(inner, "/", "log path")
         results["root"] = "accepted"
     except ValueError as exc:
         results["root"] = "ValueError: " + str(exc)
+    env = {**os.environ, "AGY_SANDBOX_LOG_ROOT": root}
+    rejected = subprocess.run(
+        [
+            sys.executable, os.path.join(sandbox, "alias_proxy.py"),
+            "--upstream", "http://127.0.0.1:1",
+            "--log", outer,
+        ],
+        capture_output=True, text=True, env=env, timeout=5,
+    )
+    results["cli_rc"] = str(rejected.returncode)
+    results["cli_stderr"] = rejected.stderr
     print(json.dumps(results))
 `;
     const res = runPython(py);
@@ -3013,6 +3025,8 @@ with tempfile.TemporaryDirectory() as td:
     for (const name of ["outside", "symlink", "dotdot"]) {
       expect(data[name], name).toMatch(/^ValueError: log path .* outside allowed directory/);
     }
+    expect(data.cli_rc).not.toBe("0");
+    expect(data.cli_stderr).toContain("outside allowed directory");
   });
 
   test("sanitize_upstream_path rejects traversal and proxy returns 400 without forwarding", () => {

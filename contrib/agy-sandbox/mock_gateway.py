@@ -291,7 +291,7 @@ class MockHandler(BaseHTTPRequestHandler):
                 self.send_json(model_entry(requested))
             else:
                 self.send_json(
-                    {"error": {"code": 404, "message": f"unknown model {requested}"}},
+                    {"error": {"code": 404, "message": "unknown model"}},
                     404,
                 )
             return
@@ -326,7 +326,7 @@ class MockHandler(BaseHTTPRequestHandler):
             }
         )
         self.send_json(
-            {"error": {"code": 404, "message": f"not found: {safe_path}"}}, 404
+            {"error": {"code": 404, "message": "not found"}}, 404
         )
 
     def do_POST(self) -> None:
@@ -351,7 +351,7 @@ class MockHandler(BaseHTTPRequestHandler):
                     }
                 )
                 self.send_json(
-                    {"error": {"code": 404, "message": f"unknown model {model}"}},
+                    {"error": {"code": 404, "message": "unknown model"}},
                     404,
                 )
                 return
@@ -391,7 +391,7 @@ class MockHandler(BaseHTTPRequestHandler):
             }
         )
         self.send_json(
-            {"error": {"code": 404, "message": f"not found: {safe_path}"}}, 404
+            {"error": {"code": 404, "message": "not found"}}, 404
         )
 
     def handle_scenario_error(

@@ -88,13 +88,10 @@ class ProxyState:
         model_map: dict[str, str],
         upstream_key: str,
         log_path: str,
-        log_root: str | None = None,
     ):
         parsed = urllib.parse.urlparse(upstream)
         if parsed.scheme not in {"http", "https"} or not parsed.hostname:
             raise ValueError(f"invalid upstream URL: {upstream}")
-        if log_root is not None:
-            log_path = resolve_within(log_path, log_root, "log path")
         self.scheme = parsed.scheme
         self.host = parsed.hostname
         self.port = parsed.port or (443 if parsed.scheme == "https" else 80)
@@ -754,13 +751,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.upstream_key_stdin:
         upstream_key = sys.stdin.readline().rstrip("\r\n")
     log_root = os.environ.get(LOG_ROOT_ENV, DEFAULT_LOG_ROOT)
-    state = ProxyState(
-        args.upstream,
-        parse_map(args.map),
-        upstream_key,
-        args.log,
-        log_root=log_root,
-    )
+    log_path = resolve_within(args.log, log_root, "log path")
+    state = ProxyState(args.upstream, parse_map(args.map), upstream_key, log_path)
     server = ProxyServer((args.listen_host, args.port), ProxyHandler, state)
     actual_port = server.server_address[1]
     print(f"PROXY_LISTENING {actual_port}", flush=True)
