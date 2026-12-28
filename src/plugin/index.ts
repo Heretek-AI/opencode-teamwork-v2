@@ -12279,8 +12279,68 @@ const VERIFIER_STDIN_SCRIPT_PATHS: ReadonlySet<string> = new Set([
   "/proc/self/fd/0",
 ]);
 
+function verifierNormalizeShellPath(word: string): string {
+  const text = word.trim();
+  if (text === "") return text;
+  const absolute = text.startsWith("/");
+  const stack: string[] = [];
+  for (const part of text.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") {
+      if (stack.length > 0 && stack[stack.length - 1] !== "..") stack.pop();
+      else if (!absolute) stack.push("..");
+      continue;
+    }
+    stack.push(part);
+  }
+  if (absolute) return `/${stack.join("/")}`;
+  return stack.length > 0 ? stack.join("/") : ".";
+}
+
+function verifierResolveStaticCommandSubstitutions(word: string): string | null {
+  let out = "";
+  let index = 0;
+  while (index < word.length) {
+    const ch = word.charAt(index);
+    if (ch === "\\" && index + 1 < word.length) {
+      out += ch + word.charAt(index + 1);
+      index += 2;
+      continue;
+    }
+    if (ch === "$" && word.charAt(index + 1) === "(") {
+      if (word.charAt(index + 2) === "(") return null;
+      const scan = verifierReadDollarParen(word, index, 0);
+      const output = verifierShellOutputScript(scan.body);
+      if (output === null) return null;
+      out += output.replace(/\n+$/g, "");
+      index = scan.next;
+      continue;
+    }
+    if (ch === "`") {
+      const scan = verifierReadBacktick(word, index);
+      const output = verifierShellOutputScript(scan.body);
+      if (output === null) return null;
+      out += output.replace(/\n+$/g, "");
+      index = scan.next;
+      continue;
+    }
+    out += ch;
+    index += 1;
+  }
+  return out;
+}
+
 function verifierIsStdinScriptOperand(word: string): boolean {
-  return word === "-" || VERIFIER_STDIN_SCRIPT_PATHS.has(word);
+  if (word === "-") return true;
+  const resolved = verifierResolveStaticCommandSubstitutions(word);
+  if (resolved === null) return false;
+  return VERIFIER_STDIN_SCRIPT_PATHS.has(verifierNormalizeShellPath(resolved));
+}
+
+function verifierSourceOperandConsumesStdin(word: string): boolean {
+  const resolved = verifierResolveStaticCommandSubstitutions(word);
+  if (resolved === null) return word.includes("$(") || word.includes("`");
+  return resolved === "-" || VERIFIER_STDIN_SCRIPT_PATHS.has(verifierNormalizeShellPath(resolved));
 }
 
 function verifierScanShellOptions(args: string[]): VerifierShellOptionScan {
@@ -12369,7 +12429,160 @@ function verifierDecodePrintfEscapes(text: string): string {
   return out;
 }
 
-function verifierPrintfFormatOutput(format: string, args: string[]): string {
+interface VerifierPrintfSpec {
+  leftAlign: boolean;
+  plus: boolean;
+  space: boolean;
+  zeroPad: boolean;
+  alternate: boolean;
+  width: number | null;
+  precision: number | null;
+}
+
+function verifierParsePrintfSpec(spec: string): VerifierPrintfSpec | null {
+  const parsed: VerifierPrintfSpec = {
+    leftAlign: false,
+    plus: false,
+    space: false,
+    zeroPad: false,
+    alternate: false,
+    width: null,
+    precision: null,
+  };
+  let index = 0;
+  while (index < spec.length) {
+    const flag = spec.charAt(index);
+    if (flag === "-") parsed.leftAlign = true;
+    else if (flag === "+") parsed.plus = true;
+    else if (flag === " ") parsed.space = true;
+    else if (flag === "0") parsed.zeroPad = true;
+    else if (flag === "#") parsed.alternate = true;
+    else break;
+    index += 1;
+  }
+  if (spec.charAt(index) === "*") return null;
+  let width = 0;
+  let widthSeen = false;
+  while (index < spec.length && /[0-9]/.test(spec.charAt(index))) {
+    width = width * 10 + (spec.charCodeAt(index) - 48);
+    widthSeen = true;
+    index += 1;
+  }
+  parsed.width = widthSeen ? width : null;
+  if (spec.charAt(index) === ".") {
+    index += 1;
+    if (spec.charAt(index) === "*") return null;
+    let precision = 0;
+    let precisionSeen = false;
+    while (index < spec.length && /[0-9]/.test(spec.charAt(index))) {
+      precision = precision * 10 + (spec.charCodeAt(index) - 48);
+      precisionSeen = true;
+      index += 1;
+    }
+    parsed.precision = precisionSeen ? precision : 0;
+  }
+  if (index !== spec.length) return null;
+  return parsed;
+}
+
+function verifierParsePrintfInteger(raw: string): bigint | null {
+  const text = raw.trim();
+  if (text === "") return null;
+  let sign = 1n;
+  let body = text;
+  if (body.startsWith("+") || body.startsWith("-")) {
+    if (body.startsWith("-")) sign = -1n;
+    body = body.slice(1);
+  }
+  if (body.startsWith("0x") || body.startsWith("0X")) {
+    const digits = body.slice(2);
+    if (!/^[0-9A-Fa-f]+$/.test(digits)) return null;
+    return sign * BigInt(`0x${digits}`);
+  }
+  if (/^0[0-7]+$/.test(body)) {
+    let value = 0n;
+    for (const digit of body.slice(1)) {
+      value = value * 8n + BigInt(Number(digit));
+    }
+    return sign * value;
+  }
+  if (!/^\d+$/.test(body)) return null;
+  return sign * BigInt(body);
+}
+
+function verifierApplyPrintfNumericPlan(
+  digits: string,
+  negative: boolean,
+  prefix: string,
+  spec: VerifierPrintfSpec,
+): string {
+  let adjustedDigits = digits;
+  if (spec.precision !== null) {
+    if (spec.precision === 0 && adjustedDigits === "0") adjustedDigits = "";
+    else if (adjustedDigits.length < spec.precision) {
+      adjustedDigits = "0".repeat(spec.precision - adjustedDigits.length) + adjustedDigits;
+    }
+  }
+  const sign = negative ? "-" : spec.plus ? "+" : spec.space ? " " : "";
+  const combined = sign + prefix + adjustedDigits;
+  if (spec.width === null || combined.length >= spec.width) return combined;
+  const padding = spec.width - combined.length;
+  if (spec.leftAlign) return combined + " ".repeat(padding);
+  if (spec.zeroPad && spec.precision === null) {
+    return sign + prefix + "0".repeat(padding) + adjustedDigits;
+  }
+  return " ".repeat(padding) + combined;
+}
+
+function verifierApplyPrintfTextPlan(text: string, spec: VerifierPrintfSpec): string {
+  let adjusted = text;
+  if (spec.precision !== null) adjusted = adjusted.slice(0, spec.precision);
+  if (spec.width === null || adjusted.length >= spec.width) return adjusted;
+  const padding = spec.width - adjusted.length;
+  return spec.leftAlign ? adjusted + " ".repeat(padding) : " ".repeat(padding) + adjusted;
+}
+
+function verifierFormatPrintfConversion(
+  conversion: string,
+  rawValue: string | undefined,
+  spec: VerifierPrintfSpec,
+): string | null {
+  if (conversion === "s") return verifierApplyPrintfTextPlan(rawValue ?? "", spec);
+  if (conversion === "q") return rawValue ?? "";
+  if (conversion === "b") return verifierDecodePrintfEscapes(rawValue ?? "");
+  if (conversion === "c") return verifierApplyPrintfTextPlan((rawValue ?? "").charAt(0), spec);
+  if (
+    conversion !== "d" &&
+    conversion !== "i" &&
+    conversion !== "u" &&
+    conversion !== "o" &&
+    conversion !== "x" &&
+    conversion !== "X"
+  ) {
+    return null;
+  }
+  if (rawValue === undefined) return null;
+  const parsed = verifierParsePrintfInteger(rawValue);
+  if (parsed === null) return null;
+  if (conversion === "d" || conversion === "i") {
+    return verifierApplyPrintfNumericPlan(parsed.toString(10), parsed < 0n, "", spec);
+  }
+  const unsigned = parsed < 0n ? BigInt.asUintN(64, parsed) : parsed;
+  if (conversion === "u") {
+    return verifierApplyPrintfNumericPlan(unsigned.toString(10), false, "", spec);
+  }
+  if (conversion === "o") {
+    const digits = unsigned.toString(8);
+    const prefix = spec.alternate && !digits.startsWith("0") ? "0" : "";
+    return verifierApplyPrintfNumericPlan(digits, false, prefix, spec);
+  }
+  const digits = unsigned.toString(16);
+  const formatted = conversion === "X" ? digits.toUpperCase() : digits;
+  const prefix = spec.alternate && unsigned !== 0n ? (conversion === "X" ? "0X" : "0x") : "";
+  return verifierApplyPrintfNumericPlan(formatted, false, prefix, spec);
+}
+
+function verifierPrintfFormatOutput(format: string, args: string[]): string | null {
   let out = "";
   let argIndex = 0;
   let conversionSeen = false;
@@ -12394,21 +12607,20 @@ function verifierPrintfFormatOutput(format: string, args: string[]): string {
         while (position < format.length && !/[A-Za-z%]/.test(format.charAt(position))) {
           position += 1;
         }
-        if (position >= format.length) {
-          out += format.slice(index);
-          index = format.length;
-          continue;
-        }
-        conversionSeen = true;
+        if (position >= format.length) return null;
         const conversion = format.charAt(position);
+        if (conversion === "%") return null;
+        const spec = verifierParsePrintfSpec(format.slice(index + 1, position));
+        if (spec === null) return null;
+        conversionSeen = true;
         const value = args[argIndex];
         if (value !== undefined) {
           argIndex += 1;
           advancedArg = true;
         }
-        if (conversion === "s" || conversion === "q") out += value ?? "";
-        else if (conversion === "b") out += verifierDecodePrintfEscapes(value ?? "");
-        else if (conversion === "c") out += (value ?? "").charAt(0);
+        const formatted = verifierFormatPrintfConversion(conversion, value, spec);
+        if (formatted === null) return null;
+        out += formatted;
         index = position + 1;
         continue;
       }
@@ -12522,7 +12734,7 @@ function verifierSegmentReadsStdinShell(
   if (command === undefined) return false;
   const commandName = verifierShellBasename(command);
   if (commandName === "source" || commandName === ".") {
-    return resolved.slice(1).some((arg) => verifierIsStdinScriptOperand(arg));
+    return resolved.slice(1).some((arg) => verifierSourceOperandConsumesStdin(arg));
   }
   if (!VERIFIER_SHELL_INTERPRETERS.has(commandName)) return false;
   const args = resolved.slice(1);
@@ -13039,6 +13251,108 @@ function verifierScriptIfsAssignmentValue(script: string, equalsIndex: number): 
   return value;
 }
 
+interface VerifierPrintfVAssignment {
+  target: string;
+  formatIndex: number;
+}
+
+function verifierUnwrapCommandPrefixWords(words: readonly string[]): string[] {
+  let index = 0;
+  while (index < words.length) {
+    const word = words[index] ?? "";
+    if (word === "builtin") {
+      index += 1;
+      continue;
+    }
+    if (word === "command") {
+      index += 1;
+      while (index < words.length) {
+        const option = words[index] ?? "";
+        if (option === "--") {
+          index += 1;
+          break;
+        }
+        if (/^-[pvV]+$/.test(option)) {
+          if (option.includes("v") || option.includes("V")) return [];
+          index += 1;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    break;
+  }
+  return words.slice(index);
+}
+
+function verifierParsePrintfVWords(words: readonly string[]): VerifierPrintfVAssignment | null {
+  const commandWords = verifierUnwrapCommandPrefixWords(words);
+  if (commandWords.length === 0) return null;
+  if (verifierShellBasename(commandWords[0] ?? "") !== "printf") return null;
+  let index = 1;
+  let target: string | null = null;
+  while (index < commandWords.length) {
+    const arg = commandWords[index] ?? "";
+    if (arg === "--") {
+      index += 1;
+      break;
+    }
+    if (arg === "-v") {
+      target = commandWords[index + 1] ?? null;
+      index += 2;
+      continue;
+    }
+    if (arg.startsWith("-v") && arg.length > 2) {
+      target = arg.slice(2);
+      index += 1;
+      continue;
+    }
+    break;
+  }
+  if (target === null || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(target)) return null;
+  const offset = words.length - commandWords.length;
+  return { target, formatIndex: offset + index };
+}
+
+function verifierScriptCommandWordsFrom(script: string, start: number): string[] {
+  const words: string[] = [];
+  let cursor = start;
+  while (cursor < script.length && words.length < 32) {
+    while (
+      cursor < script.length &&
+      (script.charAt(cursor) === " " || script.charAt(cursor) === "\t")
+    ) {
+      cursor += 1;
+    }
+    if (cursor >= script.length) break;
+    const ch = script.charAt(cursor);
+    if (
+      ch === "\n" ||
+      ch === ";" ||
+      ch === "&" ||
+      ch === "|" ||
+      ch === "(" ||
+      ch === ")" ||
+      ch === "<" ||
+      ch === ">" ||
+      ch === "#"
+    ) {
+      break;
+    }
+    const word = verifierLexShellWord(script, cursor);
+    if (word.end <= cursor) break;
+    if (word.sawContent) words.push(word.value);
+    cursor = word.end;
+  }
+  return words;
+}
+
+function verifierScriptPrintfsIfsAssignmentAt(script: string, start: number): boolean {
+  const parsed = verifierParsePrintfVWords(verifierScriptCommandWordsFrom(script, start));
+  return parsed !== null && parsed.target === "IFS";
+}
+
 function verifierIsAssignmentBoundary(script: string, index: number): boolean {
   if (index === 0) return true;
   const previous = script.charAt(index - 1);
@@ -13106,10 +13420,9 @@ function verifierExpandShellPositionals(
       currentIfs = verifierScriptIfsAssignmentValue(script, index + 3);
     }
     if (
-      ch === "p" &&
-      script.startsWith("printf", index) &&
       verifierIsAssignmentBoundary(script, index) &&
-      /^printf[ \t]+-v[ \t]+IFS(?:[ \t;|&()<>]|$)/.test(script.slice(index))
+      (ch === "p" || ch === "c" || ch === "b") &&
+      verifierScriptPrintfsIfsAssignmentAt(script, index)
     ) {
       currentIfs = null;
     }
@@ -13231,7 +13544,7 @@ function verifierScriptSourcesStdin(script: string): boolean {
     if (command === undefined) continue;
     const commandName = verifierShellBasename(command);
     if (commandName !== "source" && commandName !== ".") continue;
-    if (resolved.slice(1).some((arg) => verifierIsStdinScriptOperand(arg))) return true;
+    if (resolved.slice(1).some((arg) => verifierSourceOperandConsumesStdin(arg))) return true;
   }
   return false;
 }
@@ -13620,33 +13933,10 @@ function verifierRecordPrintfAssignment(
   words: string[],
   variables: VerifierShellVariables,
 ): void {
-  let commandIndex = 0;
-  if (words[commandIndex] === "command") {
-    commandIndex += 1;
-    while ((words[commandIndex] ?? "").startsWith("-")) commandIndex += 1;
-  }
-  if (verifierShellBasename(words[commandIndex] ?? "") !== "printf") return;
-  let index = commandIndex + 1;
-  let target: string | null = null;
-  while (index < words.length) {
-    const arg = words[index] ?? "";
-    if (arg === "--") {
-      index += 1;
-      break;
-    }
-    if (arg === "-v") {
-      target = words[index + 1] ?? null;
-      index += 2;
-      continue;
-    }
-    if (arg.startsWith("-v") && arg.length > 2) {
-      target = arg.slice(2);
-      index += 1;
-      continue;
-    }
-    break;
-  }
-  if (target === null || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(target)) return;
+  const parsed = verifierParsePrintfVWords(words);
+  if (parsed === null) return;
+  const target = parsed.target;
+  const index = parsed.formatIndex;
   const formatRaw = words[index];
   if (formatRaw === undefined) {
     variables.set(target, "");
@@ -13914,7 +14204,7 @@ function verifierInspectCommand(
       variables,
     );
     if (processSubLabel !== null) return processSubLabel;
-    if (args.some((arg) => verifierIsStdinScriptOperand(arg))) {
+    if (args.some((arg) => verifierSourceOperandConsumesStdin(arg))) {
       return verifierInspectInterpreterInputScripts(
         [],
         stdinScripts,
