@@ -996,7 +996,7 @@ function readSubagentDepthFromConfigText(content: string, sourceLabel: string): 
   const experimental = Object.hasOwn(parsed, "experimental") ? parsed["experimental"] : undefined;
   if (experimental === undefined) return { hasExperimental: false, depth: undefined };
   if (!isRecord(experimental)) throw new Error(`config experimental is not an object: ${boundedEcho(sourceLabel)}`);
-  const depth = experimental["subagent_depth"];
+  const depth = Object.hasOwn(experimental, "subagent_depth") ? experimental["subagent_depth"] : undefined;
   if (depth === undefined) return { hasExperimental: true, depth: undefined };
   if (typeof depth !== "number" || !Number.isFinite(depth) || !Number.isInteger(depth) || depth < 0) throw new Error(`config experimental.subagent_depth is invalid: ${boundedEcho(depth)} in ${boundedEcho(sourceLabel)}`);
   return { hasExperimental: true, depth };
@@ -1701,7 +1701,7 @@ async function applyEffortVariant(
   effort: string,
   tool: string,
 ): Promise<MemberModelRef> {
-  if (base.variant !== undefined && base.variant !== effort) {
+  if (Object.hasOwn(base, "variant") && base.variant !== undefined && base.variant !== effort) {
     throw new InputError(
       `${tool} effort conflict: model variant ${boundedEcho(base.variant)} differs from effort ${boundedEcho(effort)}; pass one or the other`,
     );
@@ -15330,12 +15330,15 @@ function foreignWorkflowRecordExists(ownState: PluginSetupState, workflowId: str
 
 /** Exact model-pin equality (#772): id, providerID and variant must all match. */
 function sameMemberModelRef(a: MemberModelRef, b: MemberModelRef): boolean {
-  return a.id === b.id && a.providerID === b.providerID && a.variant === b.variant;
+  const av = Object.hasOwn(a, "variant") ? a.variant : undefined;
+  const bv = Object.hasOwn(b, "variant") ? b.variant : undefined;
+  return a.id === b.id && a.providerID === b.providerID && av === bv;
 }
 
 /** Human-readable model ref for conflict errors (`providerID/id#variant`). */
 function memberModelRefLabel(ref: MemberModelRef): string {
-  return `${ref.providerID}/${ref.id}${ref.variant !== undefined ? `#${ref.variant}` : ""}`;
+  const variant = Object.hasOwn(ref, "variant") ? ref.variant : undefined;
+  return `${ref.providerID}/${ref.id}${variant !== undefined ? `#${variant}` : ""}`;
 }
 
 /**
