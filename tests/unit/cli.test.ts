@@ -1326,6 +1326,7 @@ describe("Tier 2C #219: CLI board over the real core store asserts exact lines",
     const handle = createRun(xdg, { goal: "real board lines", xdgDataHome: xdg });
     // #312: core appends require a registered author (alice seed below).
     addMember(handle.runDir, { name: "alice" }, { xdgDataHome: xdg });
+    addMember(handle.runDir, { name: "bob" }, { xdgDataHome: xdg });
     const seed: Array<[string, string]> = [
       ["coordinator", "@alice brief one"],
       ["coordinator", "@bob brief two"],
@@ -2252,6 +2253,7 @@ describe("P2 #334: CLI status title/head/open_board parity", () => {
     try {
       const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
       const handle = createRun(xdg, { goal: "cli334", xdgDataHome: xdg });
+      addMember(handle.runDir, { name: "alpha" }, { xdgDataHome: xdg });
       appendBoardMessage(handle.runDir, { from: "coordinator", text: "@alpha hi" }, { xdgDataHome: xdg });
       // Persist a title the way the plugin's swarm_title now does (run.json field).
       const runJson = JSON.parse(readFileSync(join(handle.runDir, "run.json"), "utf8")) as Record<string, unknown>;

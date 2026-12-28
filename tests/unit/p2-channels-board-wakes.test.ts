@@ -3,13 +3,13 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  RunError,
   addMember,
   appendBoardMessage,
   archiveChannel,
   createChannel,
   createRun,
   messagesFor,
+  readBoard,
   wakesMember,
 } from "../../src/core/index.ts";
 
@@ -96,12 +96,15 @@ describe("P2 #587: @#channel wake semantics", () => {
       ),
     ).toBe(false);
 
-    const posted = appendBoardMessage(
-      runDir,
-      { from: "coordinator", text: "@#main broadcast", channel: "main" },
-      opts,
-    );
-    expect(posted.seq).toBe(1);
+    expect(
+      () =>
+        appendBoardMessage(
+          runDir,
+          { from: "coordinator", text: "@#main broadcast", channel: "main" },
+          opts,
+        ),
+    ).toThrow("@#main is everyone; write @all");
+    expect(readBoard(runDir, 0, opts)).toEqual([]);
     expect(messagesFor("worker-1", runDir, 0, opts)).toEqual([]);
   });
 
@@ -142,30 +145,23 @@ describe("P2 #587: @#channel wake semantics", () => {
     expect(history.seq).toBe(1);
     archiveChannel(runDir, "archived-ch", opts);
 
-    const ghost = appendBoardMessage(
-      runDir,
-      { from: "coordinator", text: "@#ghost call", channel: "main" },
-      opts,
-    );
-    let archivedSeq: number | undefined;
-    try {
-      archivedSeq = appendBoardMessage(
-        runDir,
-        { from: "coordinator", text: "@#archived-ch ping", channel: "main" },
-        opts,
-      ).seq;
-    } catch (error) {
-      // #634 may refuse addressing an archived channel outright; that also
-      // satisfies "calls nobody" because no post exists.
-      if (!(error instanceof RunError)) throw error;
-    }
+    expect(
+      () => appendBoardMessage(runDir, { from: "coordinator", text: "@#ghost call", channel: "main" }, opts),
+    ).toThrow("unknown channel");
+    expect(
+      () =>
+        appendBoardMessage(
+          runDir,
+          { from: "coordinator", text: "@#archived-ch ping", channel: "main" },
+          opts,
+        ),
+    ).toThrow("archived channel");
+    // Both refused before writing: only the archived history line exists.
+    expect(readBoard(runDir, 0, opts).map((message) => message.seq)).toEqual([1]);
 
     for (const name of ["bob", "monitor", "narrator-1", "coordinator"]) {
       const wokenSeqs = messagesFor(name, runDir, 0, opts).map((message) => message.seq);
-      expect(wokenSeqs).not.toContain(ghost.seq);
-      if (archivedSeq !== undefined) {
-        expect(wokenSeqs).not.toContain(archivedSeq);
-      }
+      expect(wokenSeqs).not.toContain(2);
     }
   });
 });

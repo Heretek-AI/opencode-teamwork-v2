@@ -376,6 +376,7 @@ describe("#606 verifier report author addressing", () => {
     const project = makeProject("verifier-author");
     const handle = createRun(project, { goal: "p3-verifier-author" });
     addMember(handle.runDir, { name: "verifier", role: "verifier", workspace: { mode: "inherit" } });
+    addMember(handle.runDir, { name: "alice", role: "worker" });
 
     const cleanText =
       "[done] brief=#1 verifier: PASS bun test exit=0 evidence=#2 author=alice";

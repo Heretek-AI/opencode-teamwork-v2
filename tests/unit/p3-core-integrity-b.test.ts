@@ -127,10 +127,10 @@ describe("P3 core integrity B regressions", () => {
     // A small mention list still appends normally.
     const ok = appendBoardMessage(
       run.runDir,
-      { from: "coordinator", text: "hi", mentions: ["alice"] },
+      { from: "coordinator", text: "hi", mentions: ["coordinator"] },
       { dataDir: xdg },
     );
-    expect(ok.mentions).toEqual(["alice"]);
+    expect(ok.mentions).toEqual(["coordinator"]);
   });
 
   test("validatePlan measures the written pretty form so an accepted compact plan is not unwritable (#614)", () => {

@@ -851,6 +851,7 @@ describe("board append/read and wake rule", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
     addMember(run.runDir, { name: "alpha-1" }, { dataDir: xdg });
+    addMember(run.runDir, { name: "beta-1" }, { dataDir: xdg });
     appendBoardMessage(run.runDir, { from: "coordinator", text: "@all standup" }, { dataDir: xdg }); // 1
     appendBoardMessage(run.runDir, { from: "coordinator", text: "@alpha go" }, { dataDir: xdg }); // 2 prefix
     appendBoardMessage(run.runDir, { from: "coordinator", text: "@alpha-1 only you" }, { dataDir: xdg }); // 3 own
@@ -879,6 +880,7 @@ describe("board append/read and wake rule", () => {
   test("messagesFor supports (member, messages, sinceSeq) and (member, sinceSeq, runDir)", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "alpha-1" }, { dataDir: xdg });
     appendBoardMessage(run.runDir, { from: "coordinator", text: "@all one" }, { dataDir: xdg });
     appendBoardMessage(run.runDir, { from: "coordinator", text: "@alpha-1 two" }, { dataDir: xdg });
     const all = readBoard(run.runDir, 0, { dataDir: xdg });
@@ -892,6 +894,8 @@ describe("board append/read and wake rule", () => {
   test("visibility split (#251): beta reads alpha's brief by seq without waking on it", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
+    addMember(run.runDir, { name: "alpha" }, { dataDir: xdg });
+    addMember(run.runDir, { name: "beta" }, { dataDir: xdg });
     appendBoardMessage(run.runDir, { from: "coordinator", text: "@alpha alpha brief" }, { dataDir: xdg }); // 1
     appendBoardMessage(run.runDir, { from: "coordinator", text: "@beta beta brief" }, { dataDir: xdg }); // 2
     appendBoardMessage(run.runDir, { from: "coordinator", text: "plain context" }, { dataDir: xdg }); // 3
@@ -955,45 +959,42 @@ describe("board append/read and wake rule", () => {
     const { xdg, project } = makeTemp();
     const run = createRun(project, { dataDir: xdg, runId: "run-1" });
     createChannel(run.runDir, { name: "parser" }, { dataDir: xdg });
-    const addressedMain = appendBoardMessage(
-      run.runDir,
-      { from: "coordinator", text: "@#main channel news" },
-      { dataDir: xdg },
-    ); // 1
+    const mainRefused = catchRunError(() =>
+      appendBoardMessage(run.runDir, { from: "coordinator", text: "@#main channel news" }, { dataDir: xdg }),
+    );
+    expect(mainRefused.code).toBe("invalid_board_message");
+    expect(mainRefused.message).toContain("@all");
     const parserPost = appendBoardMessage(
       run.runDir,
       { from: "coordinator", text: "@#parser parse this", channel: "parser" },
       { dataDir: xdg },
-    ); // 2
-    appendBoardMessage(run.runDir, { from: "coordinator", text: "plain parser post", channel: "parser" }, { dataDir: xdg }); // 3
+    ); // 1
+    appendBoardMessage(run.runDir, { from: "coordinator", text: "plain parser post", channel: "parser" }, { dataDir: xdg }); // 2
     const routed = appendBoardMessage(
       run.runDir,
       { from: "coordinator", text: "look here", mentions: ["@#parser"] },
       { dataDir: xdg },
-    ); // 4 (home main, addressed to parser)
-    expect(addressedMain).toMatchObject({ channel: "main", channels: ["main"], mentions: [] });
+    ); // 3 (home main, addressed to parser)
     expect(parserPost).toMatchObject({ channel: "parser", channels: ["parser"], mentions: [] });
     // Explicit "@#parser" in mentions routes to channels, not member mentions.
     expect(routed).toMatchObject({ channel: "main", channels: ["parser"], mentions: [] });
 
     const all = readBoard(run.runDir, 0, { dataDir: xdg });
-    // #587: @#main is refused as a channel address, so the default
+    // #587/#1112: @#main is refused before writing; default
     // (mentionsOnly=true, subscribed=["main"]) wakes on none of these.
     expect(messagesFor("alice", all, 0).map((m) => m.seq)).toEqual([]);
     // mentionsOnly:false + default subscribed ["main"]: any main-home post
-    // wakes (seq 1 and seq 4; @#main being refused only removes the address
-    // leg, seq 1 is still a plain post in subscribed main); parser-home
-    // posts still do not wake.
-    expect(messagesFor("alice", all, 0, undefined, { mentionsOnly: false }).map((m) => m.seq)).toEqual([1, 4]);
-    // Subscribed to parser: @#parser wakes from ANY home channel (seq 2
-    // home+addressed, seq 4 addressed from main); @#main never does; plain
-    // parser post wakes only with mentionsOnly:false.
+    // wakes (only seq 3, routed home main); parser-home posts still do not wake.
+    expect(messagesFor("alice", all, 0, undefined, { mentionsOnly: false }).map((m) => m.seq)).toEqual([3]);
+    // Subscribed to parser: @#parser wakes from ANY home channel (seq 1
+    // home+addressed, seq 3 addressed from main); plain parser post wakes
+    // only with mentionsOnly:false.
     expect(
       messagesFor("alice", all, 0, undefined, { subscribedChannels: ["parser"] }).map((m) => m.seq),
-    ).toEqual([2, 4]);
+    ).toEqual([1, 3]);
     expect(
       messagesFor("alice", all, 0, undefined, { mentionsOnly: false, subscribedChannels: ["parser"] }).map((m) => m.seq),
-    ).toEqual([2, 3, 4]);
+    ).toEqual([1, 2, 3]);
     // Direct predicate parity on partial messages (no stored fields).
     expect(wakesMember({ from: "coordinator", text: "@#main hi", mentions: [] }, "alice")).toBe(false);
     expect(wakesMember({ from: "coordinator", text: "@#parser hi", mentions: [] }, "alice")).toBe(false);
@@ -1366,6 +1367,8 @@ describe("Tier 2B payload bounds, artifact strictness, error reflection", () => 
     // Nothing was persisted by the refused posts.
     expect(readBoard(run.runDir, 0, { dataDir: xdg })).toEqual([]);
     // Correctly-typed mentions (member + @#channel routing) still work.
+    createChannel(run.runDir, { name: "ops" }, { dataDir: xdg });
+    addMember(run.runDir, { name: "bob" }, { dataDir: xdg });
     const ok = appendBoardMessage(
       run.runDir,
       { from: "alice", text: "hi", mentions: ["bob", "@#ops"] },
@@ -3385,6 +3388,7 @@ describe("member registry (Tier 3A, §3.1)", () => {
 
   test("missing members.json fails not_found everywhere, never healthy-empty (#448, mirrors #434 board rule)", () => {
     const { run, opts } = setupRun();
+    addMember(run.runDir, { name: "alice" }, opts);
     appendBoardMessage(run.runDir, { from: "coordinator", text: "@alice hi" }, opts);
     rmSync(join(run.runDir, "members.json"));
     expectCode(() => loadMembers(run.runDir, opts), "not_found");
@@ -3425,6 +3429,7 @@ describe("member registry (Tier 3A, §3.1)", () => {
 
   test("corrupt members.json fails closed on load, messagesFor(runDir), and undeliveredFor", () => {
     const { run, opts } = setupRun();
+    addMember(run.runDir, { name: "alice" }, opts);
     appendBoardMessage(run.runDir, { from: "coordinator", text: "@alice hi" }, opts);
     const membersPath = join(run.runDir, "members.json");
     writeFileSync(membersPath, "{not json\n");
