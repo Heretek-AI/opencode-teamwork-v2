@@ -146,6 +146,7 @@ import {
   MAX_BOARD_TEXT_BYTES,
   MAX_CHANNEL_TOPIC_BYTES,
   MAX_GOAL_BYTES,
+  MAX_MEMBER_CHANNELS,
   MAX_PLAN_BYTES,
   MAX_REGISTRY_STRING_BYTES,
   MEMBER_PATTERN,
@@ -522,13 +523,6 @@ function requireValidMemberName(value: string, field: string): string {
   return value;
 }
 
-function optionalString(input: Record<string, unknown>, field: string): string | undefined {
-  if (!Object.hasOwn(input, field)) return undefined;
-  const value = input[field];
-  if (value === undefined) return undefined;
-  if (typeof value !== "string") throw new InputError(`${field} must be a string`);
-  return value;
-}
 
 function requireSinceSeq(input: Record<string, unknown>, field = "sinceSeq"): number {
   const value = Object.hasOwn(input, field) ? input[field] : undefined;
@@ -2248,201 +2242,6 @@ function assertSpawnAllowed(
     );
   }
   return depth;
-}
-
-/** Model ref validation shared by `swarm_add`/`swarm_model` (core `parseModelRef` mirror). */
-function validateModelRef(value: unknown, field = "model"): MemberModelRef {
-  if (!isRecord(value)) throw new InputError(`${field} must be an object with id and providerID`);
-  // #842: nested typed objects enforce the same plain-prototype boundary as
-  // top-level tool inputs (#699).
-  if (!isPlainObjectPrototype(value)) throw new InputError(`${field} must be a plain object`);
-  assertAllowedKeys(value, ["id", "providerID", "variant"]);
-  // #412: id/providerID/variant render into single-line swarm_status
-  // output and flow to host session.create — CR/LF/control chars refused.
-  // #621/#839: mirror core requireRegistryString's persisted JSON string
-  // byte cap (#410/#752) so an oversized escaped ref fails before host calls.
-  const cleanField = (name: string): string => {
-    const text = requireNonEmptyString(value, name);
-    if (hasControlChars(text)) {
-      throw new InputError(`${field}.${name} must not contain control characters: ${boundedEcho(text)}`);
-    }
-    const bytes = persistedJsonStringBytes(text);
-    if (bytes > MAX_REGISTRY_STRING_BYTES) {
-      throw new InputError(
-        `${field}.${name} must be at most ${MAX_REGISTRY_STRING_BYTES} bytes (persisted JSON string bytes, got ${bytes})`,
-      );
-    }
-    return text;
-  };
-  const id = cleanField("id");
-  const providerID = cleanField("providerID");
-  const out: MemberModelRef = { id, providerID };
-  if (Object.hasOwn(value, "variant") && value["variant"] !== undefined) out.variant = cleanField("variant");
-  return out;
-}
-
-function optionalModelRef(input: Record<string, unknown>): MemberModelRef | undefined {
-  if (!Object.hasOwn(input, "model") || input["model"] === undefined) return undefined;
-  return validateModelRef(input["model"]);
-}
-
-/** Workspace mode: `"inherit"|"share"|"branch"` string or `{mode}` object; default inherit. */
-function parseWorkspaceMode(value: unknown): WorkspaceMode {
-  if (value === undefined) return "inherit";
-  let rawMode: unknown;
-  if (typeof value === "string") {
-    rawMode = value;
-  } else if (isRecord(value)) {
-    // #842: a custom prototype could expose an inherited mode past
-    // assertAllowedKeys (own-key check); read `mode` own-key only.
-    if (!isPlainObjectPrototype(value)) throw new InputError("workspace must be a plain object");
-    assertAllowedKeys(value, ["mode"]);
-    rawMode = Object.hasOwn(value, "mode") ? value["mode"] : undefined;
-  } else {
-    // null/number/boolean/array are input errors, never a silent default.
-    throw new InputError(`workspace must be a mode string or a {mode} object: ${boundedEcho(value)}`);
-  }
-  if (rawMode === undefined) return "inherit";
-  if (rawMode === "inherit" || rawMode === "share" || rawMode === "branch") return rawMode;
-  throw new InputError(`workspace mode must be inherit, share, or branch: ${boundedEcho(rawMode)}`);
-}
-
-function optionalChannels(input: Record<string, unknown>): string[] | undefined {
-  const value = Object.hasOwn(input, "channels") ? input["channels"] : undefined;
-  if (value === undefined) return undefined;
-  if (!Array.isArray(value)) throw new InputError("channels must be an array of channel names");
-  const out: string[] = [];
-  for (const entry of value) {
-    if (typeof entry !== "string" || !CHANNEL_PATTERN.test(entry)) {
-      throw new InputError(`channels entries must match ${CHANNEL_PATTERN.source}: ${boundedEcho(entry)}`);
-    }
-    if (!out.includes(entry)) out.push(entry);
-  }
-  return out;
-}
-
-/**
- * Channel-scoped data plane (#318) input parsing. Write side
- * (`optionalHomeChannel`): a strict channel name (optional `@#` prefix
- * stripped, pattern-checked — core re-validates on append). Read side
- * (`optionalChannelFilter`): `"*"` (all channels) or a comparison-normalized
- * name (lowercased like core's read path). Both return undefined when the
- * field is absent (historical defaults: home `"main"`, reads unfiltered).
- */
-function optionalHomeChannel(input: Record<string, unknown>): string | undefined {
-  const raw = optionalString(input, "channel");
-  if (raw === undefined) return undefined;
-  const name = raw.trim().replace(/^@#/, "");
-  if (!CHANNEL_PATTERN.test(name)) {
-    throw new InputError(`channel is not a valid channel name: ${boundedEcho(raw)}`);
-  }
-  return name;
-}
-
-function optionalChannelFilter(input: Record<string, unknown>): string | undefined {
-  const raw = optionalString(input, "channel");
-  if (raw === undefined) return undefined;
-  const trimmed = raw.trim();
-  if (trimmed === "*") return "*";
-  const name = trimmed.replace(/^@#/, "").toLowerCase();
-  if (!CHANNEL_PATTERN.test(name)) {
-    throw new InputError(`channel is not a valid channel name: ${boundedEcho(raw)}`);
-  }
-  return name;
-}
-
-/** Comparison key for channel names (same normalization as core's normalizeChannelForCompare). */
-function normalizeChannelKey(raw: string): string {
-  return raw.trim().replace(/^@+#/, "").replace(/^[@#]/, "").toLowerCase();
-}
-
-/**
- * #588 board_read default visibility: an explicit channel filter wins; with
- * no channel, a registered member reads its own view (`main` plus its
- * subscribed channels), standing roles (coordinator/narrator/monitor) see
- * every channel, and callers with no member record keep the legacy
- * all-channels view. Archived channel history stays readable through this
- * own-view/standing visibility.
- */
-function readBoardForMemberView(
-  runDir: string,
-  channelFilter: string | undefined,
-  sinceSeq: number,
-  member: MemberRecord | null,
-): BoardMessage[] {
-  if (channelFilter !== undefined) {
-    return readBoardForChannel(runDir, channelFilter, sinceSeq);
-  }
-  if (member === null || isAllChannelMember(member)) {
-    return readBoardForChannel(runDir, "*", sinceSeq);
-  }
-  const visible = new Set<string>(["main"]);
-  for (const channel of member.channels) {
-    const key = normalizeChannelKey(channel);
-    if (key !== "") visible.add(key);
-  }
-  return readBoard(runDir, sinceSeq).filter((message) =>
-    visible.has(normalizeChannelKey(message.channel ?? "main")),
-  );
-}
-
-interface FanoutPlan {
-  count: number;
-  /** Per-worker task slices for string-array `tasks` (sharded group); null for integer `tasks`/`n`. */
-  slices: string[] | null;
-}
-
-/**
- * Fan-out plan: integer `tasks`/`n` aliases in [1, 16] (both present must
- * agree), or `tasks` as a 1..16 string-array of per-worker brief slices
- * (#632; `n`, when both given, must equal the slice count).
- */
-function parseFanoutPlan(input: Record<string, unknown>): FanoutPlan {
-  let count = 1;
-  let seen = false;
-  let slices: string[] | null = null;
-  const rawTasks = Object.hasOwn(input, "tasks") ? input["tasks"] : undefined;
-  if (rawTasks !== undefined) {
-    if (Array.isArray(rawTasks)) {
-      if (rawTasks.length < 1 || rawTasks.length > 16) {
-        throw new InputError(`tasks must contain between 1 and 16 slices (got ${rawTasks.length})`);
-      }
-      const parsed: string[] = [];
-      for (const entry of rawTasks) {
-        if (typeof entry !== "string" || entry.trim() === "") {
-          throw new InputError(`tasks slices must be non-empty strings: ${boundedEcho(entry)}`);
-        }
-        parsed.push(entry);
-      }
-      slices = parsed;
-      count = parsed.length;
-      seen = true;
-    } else {
-      if (typeof rawTasks !== "number" || !Number.isInteger(rawTasks) || rawTasks < 1 || rawTasks > 16) {
-        throw new InputError(
-          `tasks must be an integer between 1 and 16 or an array of 1..16 non-empty strings: ${boundedEcho(rawTasks)}`,
-        );
-      }
-      count = rawTasks;
-      seen = true;
-    }
-  }
-  const rawN = Object.hasOwn(input, "n") ? input["n"] : undefined;
-  if (rawN !== undefined) {
-    if (typeof rawN !== "number" || !Number.isInteger(rawN) || rawN < 1 || rawN > 16) {
-      throw new InputError(`n must be an integer between 1 and 16: ${boundedEcho(rawN)}`);
-    }
-    if (seen && rawN !== count) throw new InputError("tasks and n must agree when both are given");
-    count = rawN;
-  }
-  return { count, slices };
-}
-
-const ROLE_NAME_PATTERN = /^[a-z][a-z0-9-]*$/;
-
-/** Role agent for `session.create`: same-named agents pass through unchanged (host validates loudly). */
-function roleAgentForRole(role: string): string {
-  return role;
 }
 
 /** Text of one host `context()` message across the proven shapes (string / text / payload / content parts). */
@@ -6045,8 +5844,10 @@ function recordCloseFailure(error: unknown): void {
 /** Host schema fragments for swarm tools (model object, channel/member names). */
 function modelSchema(): ToolInputSchema {
   return {
-    type: "object",
-    description: "Model reference: {id, providerID} required strings, optional variant. Never hardcoded by the plugin.",
+    type: ["string", "object"],
+    maxLength: MAX_REGISTRY_STRING_BYTES,
+    description:
+      "Model selector: a model name/display name listed by the live model roster, or a ref object {id, providerID} with optional variant. Never hardcoded by the plugin.",
     required: ["id", "providerID"],
     properties: {
       id: {
@@ -6178,7 +5979,11 @@ function standingRoleOfAuthor(author: string): string | null {
  * Integrity hygiene against confused-model authorship, not a security
  * boundary — board.jsonl remains directly FS-writable.
  */
-function assertBoardPostIdentity(from: string, source: unknown): void {
+function assertBoardPostIdentity(
+  from: string,
+  source: unknown,
+  boundCoordinatorMemberAuthor?: (author: string) => boolean,
+): void {
   const raw = rawAgentValue(source);
   if (typeof raw !== "string" || raw.trim() === "") {
     throw new InputError("board_post denied: unknown agent identity");
@@ -6212,7 +6017,10 @@ function assertBoardPostIdentity(from: string, source: unknown): void {
     const role = roleToken ?? lower;
     const authorOk =
       author === lower ||
-      ((role === "verifier" || role === "monitor") && new RegExp(`^${role}(-\\d+)?$`).test(author));
+      ((role === "verifier" || role === "monitor") && new RegExp(`^${role}(-\\d+)?$`).test(author)) ||
+      (lower === "coordinator" &&
+        standingRoleOfAuthor(author) === null &&
+        boundCoordinatorMemberAuthor?.(author) === true);
     if (!authorOk) {
       throw new InputError(
         `board_post denied: agent ${lower} must post as ${lower}, not ${author === "" ? "<empty>" : boundedEcho(author)}`,
@@ -6778,7 +6586,17 @@ function registerTools(
             `${label} must be at most ${MAX_BOARD_TEXT_BYTES} bytes (persisted JSON string bytes, got ${persistedBytes})`,
           );
         }
-        assertBoardPostIdentity(from, callCtx);
+        // #1137: a coordinator-role swarm member spawned under its own
+        // non-reserved name (wire-consistently path; existing spawn-denial
+        // contract keeps role coordinator creatable) may author as itself
+        // when bound to this session.
+        assertBoardPostIdentity(from, callCtx, (author) => {
+          const entry = registryMemberEntry(runDirFor(ctx, runId), author).member;
+          if (entry === null || entry.role.trim().toLowerCase() !== "coordinator") return false;
+          const sessionID = callSessionID(callCtx);
+          if (entry.sessionID !== null) return sameSessionID(entry.sessionID, sessionID);
+          return sessionID !== null;
+        });
         const runDir = runDirFor(ctx, runId);
         assertBoardPostStandingRoleBinding(setupState, runDir, from, callCtx, resolveCwd(ctx));
         // #588: absent channel defaults to author channels[0]; explicit wins.
@@ -6787,18 +6605,22 @@ function registerTools(
         if (authorEntry.member?.role.trim().toLowerCase() === "narrator") {
           throw new InputError("board_post denied: narrator is files-only and must never post to the board");
         }
-        // Tier 3C first-touch binding (§Q3): bind/verify before append; different session or killed errors.
-        applyFirstTouchBinding(setupState, runDir, from, callCtx, "error");
+        // Tier 3C first-touch binding (§Q3): preflight/verify before append
+        // (different session or killed errors), but persist the binding only
+        // AFTER appendBoardMessage succeeds (#1270) so a failed board write
+        // leaves no member/session side effect.
+        const bindingPlan = planFirstTouchBinding(runDir, from, callCtx, "error", resolveCwd(ctx));
         // Tier 3E-A (#213): kind "done" reaches core's structured done post
         // end-to-end (author rules above apply unchanged — identity and
-        // first-touch binding run before either append). Both message and
-        // done forms carry the resolved home channel.
+        // first-touch binding preflight run before either append). Both
+        // message and done forms carry the resolved home channel.
         const message = appendBoardMessage(
           runDir,
           kind === "done"
             ? doneMessage(text, from, resolvedHomeChannel)
             : { from, text, channel: resolvedHomeChannel },
         );
+        commitFirstTouchBindingPlan(setupState, runDir, bindingPlan);
         // Best-effort author receipt: the post already landed, so a
         // registry write failure never fails it (board is truth).
         const postReceiptFailures: string[] = [];
@@ -6817,12 +6639,29 @@ function registerTools(
   addAndRegister({
     name: "board_read",
     description:
-      "Read board messages after sinceSeq (default 0 = all) as JSON. Visibility is NOT wake-filtered (#251): peer briefs are returned by seq. With no channel, a member reads its own view — posts homed in main plus its subscribed channels (coordinator/narrator/monitor standing roles see every channel); callers with no member record keep the all-channels view. Explicit channel selects one home channel, and \"*\" reads every channel. With a non-empty member, each message additionally carries a boolean `wakes` field (does it wake that member, §4.1 doorbell?). An empty/whitespace-only member is treated as absent (#155 split). Tier 3C: reads never bind a session, but a member-filtered read by the bound (or an unbound) session best-effort advances that member's lastReadSeq receipt (explicit channel-filtered reads do not).",
+      "Read board messages as JSON. Visibility is NOT wake-filtered (#251): peer briefs are returned by seq. agy read_board params: limit (default 20) bounds results; since returns the oldest messages after that seq; seqs returns exactly those seqs ignoring since/limit (missing seqs omitted); status returns the member roster instead of messages. Legacy sinceSeq is an alias of since. Without since/sinceSeq the most recent `limit` messages are returned; with one, the oldest `limit` after it. With no channel, a member reads its own view — posts homed in main plus its subscribed channels (coordinator/narrator/monitor standing roles see every channel); callers with no member record keep the all-channels view. Explicit channel selects one home channel, and \"*\" reads every channel. With a non-empty member, each message additionally carries a boolean `wakes` field (does it wake that member, §4.1 doorbell?). An empty/whitespace-only member is treated as absent (#155 split). Tier 3C: reads never bind a session, but a member-filtered read by the bound (or an unbound) session best-effort advances that member's lastReadSeq receipt (explicit channel-filtered/seqs/status reads do not).",
     input: {
       type: "object",
       properties: {
         runId: runIdSchema(),
-        sinceSeq: sinceSeqSchema("Only messages with seq > sinceSeq."),
+        sinceSeq: sinceSeqSchema("Legacy alias of since: only messages with seq > sinceSeq."),
+        since: sinceSeqSchema("Return the oldest messages after this sequence number, rather than the most recent ones."),
+        limit: {
+          type: "integer",
+          minimum: 0,
+          description: "Most messages to return. Default: 20.",
+        },
+        seqs: {
+          type: "array",
+          items: { type: "integer", minimum: 0 },
+          description:
+            "Return exactly these messages, by sequence number, ignoring since and limit. A number that names no message is left out.",
+        },
+        status: {
+          type: "boolean",
+          description:
+            "Return the roster instead of messages: each member's state, what it is parked on, and its last post. Only for a member whose instructions say to use it.",
+        },
         member: memberOrBlankSchema(
           "Optional member name; when present, annotate each message with `wakes` for that member and use that member's default channel view. Omit to use the caller's bound member view when available, else every channel. Empty/whitespace-only is treated as absent.",
         ),
@@ -6839,9 +6678,29 @@ function registerTools(
     execute: (input, callCtx) =>
       guard(async () => {
         const record = requireInputObject(input);
-        assertAllowedKeys(record, ["runId", "sinceSeq", "member", "channel"]);
+        assertAllowedKeys(record, [
+          "runId",
+          "sinceSeq",
+          "since",
+          "limit",
+          "seqs",
+          "status",
+          "member",
+          "channel",
+        ]);
         const runId = requireRunId(record);
-        const sinceSeq = optionalSinceSeq(record) ?? 0;
+        const sinceSeq = optionalSinceSeq(record);
+        const since =
+          Object.hasOwn(record, "since") && record["since"] !== undefined
+            ? requireSinceSeq(record, "since")
+            : undefined;
+        if (sinceSeq !== undefined && since !== undefined && sinceSeq !== since) {
+          throw new InputError("since and sinceSeq must agree when both are given");
+        }
+        const cursor = since ?? sinceSeq;
+        const limit = optionalBoardReadLimit(record);
+        const seqs = optionalBoardReadSeqs(record);
+        const statusMode = optionalBooleanField(record, "status") ?? false;
         const member = optionalString(record, "member");
         // #318/#588: optional home-channel selection ("*" = every channel;
         // absent = member own view / legacy all-channels without a record).
@@ -6853,17 +6712,41 @@ function registerTools(
         // a member, no filtering by that blank value. With no explicit
         // member, a caller session bound to a member still gets that
         // member's own view (#588); unbound/anonymous callers keep "*".
-        if (member === undefined || member.trim() === "") {
-          const boundMember = callerBoundMember(runDir, callCtx);
-          return jsonResult(readBoardForMemberView(runDir, channelFilter, sinceSeq, boundMember));
+        const explicitMember = member !== undefined && member.trim() !== "";
+        let memberEntry: ReturnType<typeof registryMemberEntry> | null = null;
+        if (explicitMember) {
+          requireValidMemberName(member, "member");
+          // Core validates the wake member even on an empty filtered result
+          // ("@" -> invalid_input -> ERROR), matching the pre-#318 contract.
+          wakesMember({ text: "" }, member);
+          memberEntry = registryMemberEntry(runDir, member);
+          assertCoordinatorReceiptBindingVeto(setupState, runDir, member, callCtx, resolveCwd(ctx));
         }
-        requireValidMemberName(member, "member");
-        // Core validates the wake member even on an empty filtered result
-        // ("@" -> invalid_input -> ERROR), matching the pre-#318 contract.
-        wakesMember({ text: "" }, member);
-        const memberEntry = registryMemberEntry(runDir, member);
-        assertCoordinatorReceiptBindingVeto(setupState, runDir, member, callCtx, resolveCwd(ctx));
-        const messages = readBoardForMemberView(runDir, channelFilter, sinceSeq, memberEntry.member);
+        // #1160: status returns the roster instead of messages.
+        if (statusMode) {
+          return jsonResult(boardReadRoster(runDir));
+        }
+        const viewMember = explicitMember
+          ? (memberEntry?.member ?? null)
+          : callerBoundMember(runDir, callCtx);
+        let messages;
+        if (seqs !== undefined) {
+          // Exact sequence pulls ignore since/limit.
+          const wanted = new Set(seqs);
+          const all = readBoardForMemberView(runDir, channelFilter, 0, viewMember);
+          messages = all.filter((message) => wanted.has(message.seq));
+        } else if (cursor !== undefined) {
+          // since/sinceSeq: oldest messages after the cursor, bounded by limit.
+          const read = readBoardForMemberView(runDir, channelFilter, cursor, viewMember);
+          messages = read.slice(0, limit);
+        } else {
+          // Default: the most recent `limit` messages (default 20).
+          const read = readBoardForMemberView(runDir, channelFilter, 0, viewMember);
+          messages = limit === 0 ? [] : read.slice(-limit);
+        }
+        if (!explicitMember) {
+          return jsonResult(messages);
+        }
         // Tier 3C read receipt (best-effort, never gates visibility and
         // never binds): advance lastReadSeq only when this session is the
         // member's bound session or the member is still unbound — a read
@@ -6871,9 +6754,14 @@ function registerTools(
         const readReceiptFailures: string[] = [];
         try {
           // #318: a channel-filtered read must not advance the global
-          // lastReadSeq receipt past unreturned channels' messages.
-          if (messages.length > 0 && (channelFilter === undefined || channelFilter === "*")) {
-            const current = memberEntry.member;
+          // lastReadSeq receipt past unreturned channels' messages; exact
+          // seqs pulls likewise must not skip unrelated messages (#1160).
+          if (
+            seqs === undefined &&
+            messages.length > 0 &&
+            (channelFilter === undefined || channelFilter === "*")
+          ) {
+            const current = memberEntry?.member ?? null;
             const sessionID = callSessionID(callCtx);
             const sessionMatches =
               current !== null &&
@@ -6904,7 +6792,7 @@ function registerTools(
         reportBestEffortFailures(ctx, "board_read receipt", readReceiptFailures);
         // Wake annotation uses the member's registry-derived options (the
         // same derivation board_wait parks on), not the legacy defaults.
-        const wakeOptions = wakeOptionsOfMember(memberEntry.member, memberEntry.channels);
+        const wakeOptions = wakeOptionsOfMember(memberEntry?.member ?? null, memberEntry?.channels);
         return jsonResult(
           messages.map((message) => ({ ...message, wakes: wakesMember(message, member, wakeOptions) })),
         );
@@ -7012,11 +6900,14 @@ function registerTools(
         if (callAborted(callCtx)) {
           return jsonResult({ outcome: "aborted", messages: [], headSeq: sinceSeq });
         }
-        // Tier 3C first-touch binding (§Q3 fallback), before the loop: an
-        // unbound registered member binds to this session; a different
-        // live session is a hard ERROR. A killed member is NOT an error
-        // here — the loop answers with the killed outcome below.
-        const binding = applyFirstTouchBinding(setupState, runDir, member, callCtx, "outcome");
+        // Tier 3C first-touch binding (§Q3 fallback): an unbound registered
+        // member binds to this session; a different live session is a hard
+        // ERROR. A killed member is NOT an error here — the loop answers
+        // with the killed outcome below. #1270: binding and the waiting
+        // park receipt are applied only AFTER the first board snapshot read
+        // succeeds, so a corrupt/missing board returns ERROR without
+        // persisting a binding or bogus parkedSinceSeq receipt.
+        let binding: { member: MemberRecord | null; killed: boolean } | null = null;
         const receiptFailures: string[] = [];
         // #440: collected receipt failures are reported (loud signal)
         // before every outcome return below — previously the array was
@@ -7026,12 +6917,6 @@ function registerTools(
           reportBestEffortFailures(ctx, "board_wait receipt", receiptFailures);
           receiptFailures.length = 0;
         };
-        // Park entry (best-effort): a registered member is now `waiting`,
-        // parked at the sinceSeq it is waiting past. Receipt write
-        // failures never fail the wait — the board is the source of truth.
-        if (binding.member !== null && !binding.killed) {
-          bestEffortUpdateMember(runDir, member, { state: "waiting", parkedSinceSeq: sinceSeq }, receiptFailures);
-        }
         // Long-poll loop (§3.3): first check is immediate (timeoutMs=0 is
         // exactly one snapshot), then every 250ms until the deadline.
         // Outcome precedence per poll: aborted > killed > wake > timeout.
@@ -7075,6 +6960,26 @@ function registerTools(
           // could otherwise be skipped forever by the exclusive timeout
           // cursor (`sinceSeq=headSeq` on re-call).
           const snapshot = readBoard(runDir, sinceSeq);
+          if (binding === null) {
+            // #1270: first successful board read precedes any persisted
+            // binding/receipt side effect.
+            binding = applyFirstTouchBinding(setupState, runDir, member, callCtx, "outcome");
+            if (binding.killed) {
+              reportReceipts();
+              return jsonResult({ outcome: "killed", messages: [], headSeq: sinceSeq });
+            }
+            // Park entry (best-effort): a registered member is now
+            // `waiting`, parked at the sinceSeq it is waiting past. Receipt
+            // write failures never fail the wait — the board is truth.
+            if (binding.member !== null) {
+              bestEffortUpdateMember(
+                runDir,
+                member,
+                { state: "waiting", parkedSinceSeq: sinceSeq },
+                receiptFailures,
+              );
+            }
+          }
           // #318: optional home-channel scope over the SAME snapshot (the
           // timeout headSeq below still derives from the full snapshot, so
           // the re-call cursor invariant holds for filtered waits too).
@@ -7246,13 +7151,22 @@ function registerTools(
         name: memberSchema("Base member name (fan-out appends -1..-n)."),
         brief: { type: "string", minLength: 1, maxLength: MAX_BOARD_TEXT_BYTES, description: "Brief text posted as `@name <brief>` and prompted to the new session (the posted form is byte-capped; enforced in the tool body, #400)." },
         role: { type: "string", pattern: ROLE_NAME_PATTERN.source, minLength: 1, maxLength: 32, description: "Agent/role name (default worker; at most 32 characters, mirroring core ROLE_PATTERN); host validates custom agents loudly." },
-        model: modelSchema(),
+        model: {
+          ...modelSchema(),
+          description:
+            "Model pin/selector: a model name listed by the live models action (or its display name), or {id, providerID, variant?}. Leave unset to use the caller/coordinator model.",
+        },
         effort: { type: "string", minLength: 1, description: "Effort level resolved to a verified model variant for the resolved model (explicit model, else caller/coordinator model, else ctx.model.default()); requires a resolvable model and a live model list (#235)." },
         quotaRemaining: { type: "number", minimum: 0, description: "Caller-supplied allowance number (#337 degraded gate + #383 declared total): as a gate input it is the caller-REPORTED remaining allowance (0 refuses unless useCredits/creditsAvailable); the same value is stored on the member as its operator-declared TOTAL token allowance (monitor_wait posts `@member [quota]` when cumulative spend reaches it; not host quota — no host surface exists, and no number is fabricated). Omit when unknown." },
         useCredits: { type: "boolean", description: "Permit proceeding on credits when quotaRemaining is exhausted (#337)." },
         creditsAvailable: { type: "boolean", description: "Alias permit: credits are available when quotaRemaining is exhausted (#337)." },
         workspace: workspaceModeSchema(),
-        channels: { type: "array", items: channelNameSchema("Subscribed channel name."), description: "Explicit channel subscriptions." },
+        channels: {
+          type: "array",
+          items: channelNameSchema("Subscribed channel name."),
+          maxItems: MAX_MEMBER_CHANNELS,
+          description: `Explicit channel subscriptions (at most ${MAX_MEMBER_CHANNELS} channels, mirroring core MAX_MEMBER_CHANNELS).`,
+        },
         tasks: {
           description:
             "Fan-out: integer count 1..16 (names name-1..name-n only when above 1), or a string array of 1..16 per-worker task slices (names name-1..name-L always; each shard brief gets a blank line plus its slice). When both tasks and n are given they must agree.",
@@ -7325,7 +7239,7 @@ function registerTools(
         if (roleOpt !== undefined && (!ROLE_NAME_PATTERN.test(roleOpt) || roleOpt.length > 32)) {
           throw new InputError(`role is not a valid role name: ${boundedEcho(roleOpt)}`);
         }
-        const modelRef = optionalModelRef(record);
+        const modelRef = await optionalModelInput(ctx, record);
         const effort = optionalEffort(record);
         const workspaceRaw = Object.hasOwn(record, "workspace") ? record["workspace"] : undefined;
         const workspaceProvided = workspaceRaw !== undefined;
@@ -7425,7 +7339,7 @@ function registerTools(
           unregisterBoundSessionID(setupState, lateSessionID);
           return throwSwarmAddWorkflowTripped();
         };
-        const resolvedPlans = await resolveSwarmAddPlans(ctx, runDir, memberPlans, callCtx, modelRef, effort, workspaceProvided, workspaceMode);
+        const resolvedPlans = await resolveSwarmAddPlans(ctx, runDir, memberPlans, callCtx, roleOpt, modelRef, effort, workspaceProvided, workspaceMode);
         // #1087: preflight every bound-resume member's brief against the
         // board BEFORE any member/workspace/session/binding/board/prompt
         // side effect. A bound member whose addressed coordinator post
@@ -7482,6 +7396,43 @@ function registerTools(
               } catch (error) {
                 throw new InputError(
                   `swarm_add channels update failed for member ${memberName}: ${detailText(error)}`,
+                );
+              }
+            }
+            // #1129: an explicit model/effort declaration is applied to the
+            // bound session (switchModel + registry update) after the
+            // existing busy check, never silently discarded.
+            if (plan.updateModel && plan.effectiveModelRef !== undefined) {
+              assertSwarmWorkflowActive();
+              const getFn = requireHostSessionFn(ctx, "get");
+              let parsedGet: ParsedSessionGet;
+              try {
+                parsedGet = parseSessionGet(await getFn({ sessionID: existing.sessionID }));
+              } catch (error) {
+                throw new InputError(
+                  `swarm_add cannot verify member ${memberName} is not busy before model switch (session.get failed): ${detailText(error)}`,
+                );
+              }
+              assertSwarmWorkflowActive();
+              if (parsedGet.busy === true && parsedGet.idle !== true) {
+                throw new InputError(
+                  `swarm_add model switch refused for member ${memberName}: member is busy; wait for it to stop`,
+                );
+              }
+              const switchFn = requireHostSessionFn(ctx, "switchModel");
+              try {
+                await switchFn({ sessionID: existing.sessionID, model: plan.effectiveModelRef });
+              } catch (error) {
+                throw new InputError(
+                  `swarm_add switchModel failed for member ${memberName} session ${boundedEcho(existing.sessionID)}: ${detailText(error)}`,
+                );
+              }
+              assertSwarmWorkflowActive();
+              try {
+                updateMember(runDir, memberName, { model: plan.effectiveModelRef });
+              } catch (error) {
+                throw new InputError(
+                  `swarm_add model update failed for member ${memberName}: ${detailText(error)}`,
                 );
               }
             }
@@ -7551,15 +7502,16 @@ function registerTools(
               }
               setupState.completedSwarmAddKeys.add(completionKey);
             }
+            const updatedExisting = registryMember(runDir, memberName) ?? existing;
             membersOut.push({
               name: memberName,
               sessionID: existing.sessionID,
-              workspace: existing.workspace.path ?? projectDir,
-              workspaceMode: existing.workspace.mode,
-              role: existing.role,
+              workspace: updatedExisting.workspace.path ?? projectDir,
+              workspaceMode: updatedExisting.workspace.mode,
+              role: updatedExisting.role,
               createdSeq: briefPost.seq,
               resumed: true,
-              ...(existing.model !== null ? { model: existing.model } : {}),
+              ...(updatedExisting.model !== null ? { model: updatedExisting.model } : {}),
             });
             continue;
           }
@@ -7901,7 +7853,9 @@ function registerTools(
           // #412 defense in depth at the render sink: registry model ids
           // are control-free by construction now, but a host-derived
           // parsedGet modelID must never forge status lines either.
-          const modelText = boundedEcho(member.model?.id ?? parsedGet?.modelID ?? "unknown");
+          const modelText = boundedEcho(
+            escapeControlChars(member.model?.id ?? parsedGet?.modelID ?? "unknown"),
+          );
           const workspaceText = member.workspace.path ?? member.workspace.mode;
           const channelsText = member.channels.length > 0 ? member.channels.join(",") : "-";
           const parkedText = member.parkedSinceSeq === null ? "-" : String(member.parkedSinceSeq);
@@ -7949,12 +7903,35 @@ function registerTools(
           throw new InputError(`force must be a boolean: ${boundedEcho(force)}`);
         }
         const runDir = runDirFor(ctx, runId);
-        const target = getMember(runDir, name);
-        // The trusted coordinator record is not a swarm member and can
-        // never be killed through this tool.
-        if (target.name === "coordinator") {
-          throw new InputError("swarm_kill denied: the coordinator cannot be killed");
+        // #1135: base-name group addressing — exact member name wins; when
+        // no exact record exists, `${name}-<k>` shards are the sharded group
+        // created by fan-out tasks/n and are killed together.
+        const allMembers = listMembers(runDir);
+        const exactTarget = allMembers.find((member) => member.name === name);
+        let targets: MemberRecord[];
+        if (exactTarget !== undefined) {
+          targets = [exactTarget];
+        } else {
+          const prefix = `${name}-`;
+          const shards = allMembers
+            .filter((member) => {
+              if (!member.name.startsWith(prefix)) return false;
+              return /^[1-9]\d*$/.test(member.name.slice(prefix.length));
+            })
+            .sort((left, right) => {
+              const leftNum = Number(left.name.slice(prefix.length));
+              const rightNum = Number(right.name.slice(prefix.length));
+              return leftNum - rightNum;
+            });
+          if (shards.length === 0) {
+            // Preserve the standard unknown-member error shape.
+            targets = [getMember(runDir, name)];
+          } else {
+            targets = shards;
+          }
         }
+        const groupMode = exactTarget === undefined && targets.length > 0 && targets[0]?.name !== name;
+        const targetNames = new Set(targets.map((member) => member.name));
         const callerMember = effectiveBoundMember(setupState, runDir, callCtx, resolveCwd(ctx));
         const parentCaller = targetRunBoundMember(runDir, callCtx);
         // #655: binding over claim — a bound non-coordinator member's
@@ -7966,19 +7943,26 @@ function registerTools(
         // coordinator-claim veto stays project-wide (callerMember).
         const coordinatorClaimVetoed =
           isCoordinatorAgent(callCtx) && callerMember !== null && callerMember.name !== "coordinator";
-        const killedParentClaim =
-          parentCaller !== null && parentCaller.state === "killed" && target.parentMember === parentCaller.name;
-        const authorized =
-          (isCoordinatorAgent(callCtx) && !coordinatorClaimVetoed) ||
-          (parentCaller !== null && parentCaller.state !== "killed" && target.parentMember === parentCaller.name);
-        if (!authorized) {
-          throw new InputError(
-            killedParentClaim && parentCaller !== null
-              ? `swarm_kill denied: bound member ${parentCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) is killed; the binding is the authority — a killed member retains no parent authority; only the coordinator or the live parent member (${target.parentMember ?? "<none>"}) may kill ${target.name}`
-              : coordinatorClaimVetoed && callerMember !== null
-                ? `swarm_kill denied: bound member ${callerMember.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not kill ${target.name} as coordinator; the binding is the authority — only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may kill ${target.name}`
-                : `swarm_kill denied: only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may kill ${target.name}`,
-          );
+        for (const target of targets) {
+          // The trusted coordinator record is not a swarm member and can
+          // never be killed through this tool.
+          if (target.name === "coordinator") {
+            throw new InputError("swarm_kill denied: the coordinator cannot be killed");
+          }
+          const killedParentClaim =
+            parentCaller !== null && parentCaller.state === "killed" && target.parentMember === parentCaller.name;
+          const authorized =
+            (isCoordinatorAgent(callCtx) && !coordinatorClaimVetoed) ||
+            (parentCaller !== null && parentCaller.state !== "killed" && target.parentMember === parentCaller.name);
+          if (!authorized) {
+            throw new InputError(
+              killedParentClaim && parentCaller !== null
+                ? `swarm_kill denied: bound member ${parentCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) is killed; the binding is the authority — a killed member retains no parent authority; only the coordinator or the live parent member (${target.parentMember ?? "<none>"}) may kill ${target.name}`
+                : coordinatorClaimVetoed && callerMember !== null
+                  ? `swarm_kill denied: bound member ${callerMember.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not kill ${target.name} as coordinator; the binding is the authority — only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may kill ${target.name}`
+                  : `swarm_kill denied: only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may kill ${target.name}`,
+            );
+          }
         }
         // #336 subtree: collect the target's parentMember descendants
         // (post-order, deepest first, cycle-guarded) and preflight the
@@ -7987,23 +7971,38 @@ function registerTools(
         // (unless force) with no partial marking; already-killed members
         // with a leftover workspace still pass the guard (#552).
         const subtreePostOrder: MemberRecord[] = [];
+        const subtreeByTarget = new Map<string, MemberRecord[]>();
         {
           const childrenByParent = new Map<string, MemberRecord[]>();
-          for (const member of listMembers(runDir)) {
+          for (const member of allMembers) {
             if (member.parentMember !== null) {
               const siblings = childrenByParent.get(member.parentMember) ?? [];
               siblings.push(member);
               childrenByParent.set(member.parentMember, siblings);
             }
           }
-          const visited = new Set<string>();
-          const visit = (rec: MemberRecord): void => {
-            if (visited.has(rec.name)) return;
-            visited.add(rec.name);
-            for (const child of childrenByParent.get(rec.name) ?? []) visit(child);
-            subtreePostOrder.push(rec);
+          const collect = (root: MemberRecord): MemberRecord[] => {
+            const out: MemberRecord[] = [];
+            const visited = new Set<string>();
+            const visit = (rec: MemberRecord): void => {
+              if (visited.has(rec.name)) return;
+              visited.add(rec.name);
+              for (const child of childrenByParent.get(rec.name) ?? []) visit(child);
+              out.push(rec);
+            };
+            visit(root);
+            return out;
           };
-          visit(target);
+          const seen = new Set<string>();
+          for (const target of targets) {
+            const local = collect(target);
+            subtreeByTarget.set(target.name, local);
+            for (const rec of local) {
+              if (seen.has(rec.name)) continue;
+              seen.add(rec.name);
+              subtreePostOrder.push(rec);
+            }
+          }
         }
         for (const rec of subtreePostOrder) {
           // #532: force:true overrides the land guard entirely, so do not
@@ -8034,8 +8033,7 @@ function registerTools(
             );
           }
         }
-        const descendantNames = subtreePostOrder.filter((rec) => rec.name !== target.name).map((rec) => rec.name);
-        const alreadyKilled = target.state === "killed";
+        const descendantNames = subtreePostOrder.filter((rec) => !targetNames.has(rec.name)).map((rec) => rec.name);
         const details: string[] = [];
         assertWorkflowToolCallActive(activeWorkflow);
         // #488 #15: stop the ENTIRE subtree first — mark -> interrupt -> wait
@@ -8053,12 +8051,12 @@ function registerTools(
         const stopOutcomes = await Promise.all(
           subtreePostOrder.map(async (rec) => {
             const marked = stoppedMembers.get(rec.name) ?? rec;
-            const isTarget = rec.name === target.name;
-            const prefix = isTarget ? "" : `${rec.name}: `;
+            const isTarget = targetNames.has(rec.name);
+            const prefix = groupMode ? `${rec.name}: ` : isTarget ? "" : `${rec.name}: `;
             const outcomeDetails: string[] = [];
             let targetInterrupted = false;
             const sid = marked.sessionID;
-            if (sid === null) return { outcomeDetails, targetInterrupted };
+            if (sid === null) return { recName: rec.name, outcomeDetails, targetInterrupted };
             if (interruptFn === undefined) {
               outcomeDetails.push(`${prefix}interrupt: host session API unavailable`);
             } else {
@@ -8079,13 +8077,13 @@ function registerTools(
                 outcomeDetails.push(`${prefix}wait: ${detailText(error)}`);
               }
             }
-            return { outcomeDetails, targetInterrupted };
+            return { recName: rec.name, outcomeDetails, targetInterrupted };
           }),
         );
-        let interrupted = false;
+        const interruptedByTarget = new Map<string, boolean>();
         for (const outcome of stopOutcomes) {
           details.push(...outcome.outcomeDetails);
-          if (outcome.targetInterrupted) interrupted = true;
+          if (outcome.targetInterrupted) interruptedByTarget.set(outcome.recName, true);
         }
         // #1127: a workflow cancel/budget deadline that elapsed during the
         // subtree wait must abort before workspace/session/board mutations.
@@ -8097,8 +8095,8 @@ function registerTools(
         const removeWorkspace = new Map<string, boolean>();
         for (const rec of subtreePostOrder) {
           const stopped = stoppedMembers.get(rec.name) ?? rec;
-          const isTarget = rec.name === target.name;
-          const prefix = isTarget ? "" : `${rec.name}: `;
+          const isTarget = targetNames.has(rec.name);
+          const prefix = groupMode ? `${rec.name}: ` : isTarget ? "" : `${rec.name}: `;
           const workspace = stopped.workspace;
           if (workspace.mode === "inherit" || workspace.path === undefined) continue;
           if (force === true) {
@@ -8131,27 +8129,29 @@ function registerTools(
         // workspaces, remove sessions (unregistering locally), post one
         // idempotent [killed] notice per member. Failures are details, never
         // abort the remaining safe cleanup.
-        let targetWorkspaceRemoved = true;
+        const workspaceRemovedByTarget = new Map<string, boolean>(
+          targets.map((member) => [member.name, true]),
+        );
         for (const rec of subtreePostOrder) {
           assertWorkflowToolCallActive(activeWorkflow);
           const stopped = stoppedMembers.get(rec.name) ?? rec;
-          const isTarget = rec.name === target.name;
-          const prefix = isTarget ? "" : `${rec.name}: `;
+          const isTarget = targetNames.has(rec.name);
+          const prefix = groupMode ? `${rec.name}: ` : isTarget ? "" : `${rec.name}: `;
           const workspace = stopped.workspace;
           const hasRemovableWorkspace = workspace.mode !== "inherit" && workspace.path !== undefined;
           const shouldRemoveWorkspace = removeWorkspace.get(rec.name) === true;
           if (hasRemovableWorkspace && !shouldRemoveWorkspace) {
-            if (isTarget) targetWorkspaceRemoved = false;
+            if (isTarget) workspaceRemovedByTarget.set(rec.name, false);
           } else if (shouldRemoveWorkspace) {
             try {
               removeMemberWorkspace(runDir, rec.name);
               if (getMember(runDir, rec.name).workspace.path !== undefined) {
                 details.push(`${prefix}workspace: path remains after removal`);
-                if (isTarget) targetWorkspaceRemoved = false;
+                if (isTarget) workspaceRemovedByTarget.set(rec.name, false);
               }
             } catch (error) {
               details.push(`${prefix}workspace: ${detailText(error)}`);
-              if (isTarget) targetWorkspaceRemoved = false;
+              if (isTarget) workspaceRemovedByTarget.set(rec.name, false);
             }
           }
           const sid = stopped.sessionID;
@@ -8164,6 +8164,10 @@ function registerTools(
               try {
                 await removeFn({ sessionID: sid });
                 sessionRemoved = true;
+                // #1131: a confirmed remove is global truth (#881) — clear
+                // workflow tracking immediately so settle cleanup never
+                // re-removes the gone session (404 loop).
+                markWorkflowSessionRemovedEverywhere(setupState, sid);
               } catch (error) {
                 details.push(`${prefix}session.remove: ${detailText(error)}`);
               }
@@ -8186,21 +8190,46 @@ function registerTools(
             details.push(`${prefix}board notice: ${detailText(error)}`);
           }
         }
-        const stoppedTarget = stoppedMembers.get(target.name) ?? target;
-        const sessionID = stoppedTarget.sessionID;
-        const payload: Record<string, unknown> = {
-          outcome: "killed",
-          ...(alreadyKilled ? { alreadyKilled: true } : {}),
-          name: target.name,
-          interrupted,
-          workspaceRemoved: targetWorkspaceRemoved,
-          descendants: descendantNames,
-        };
-        if (alreadyKilled) {
-          if (sessionID !== null) payload["sessionID"] = sessionID;
-        } else {
-          payload["sessionID"] = sessionID;
+        const memberPayloads = targets.map((target) => {
+          const stoppedTarget = stoppedMembers.get(target.name) ?? target;
+          const sessionID = stoppedTarget.sessionID;
+          const alreadyKilled = target.state === "killed";
+          const memberPayload: Record<string, unknown> = {
+            outcome: "killed",
+            ...(alreadyKilled ? { alreadyKilled: true } : {}),
+            name: target.name,
+            interrupted: interruptedByTarget.get(target.name) ?? false,
+            workspaceRemoved: workspaceRemovedByTarget.get(target.name) ?? true,
+            descendants: (subtreeByTarget.get(target.name) ?? [])
+              .filter((rec) => rec.name !== target.name)
+              .map((rec) => rec.name),
+          };
+          if (alreadyKilled) {
+            if (sessionID !== null) memberPayload["sessionID"] = sessionID;
+          } else {
+            memberPayload["sessionID"] = sessionID;
+          }
+          return memberPayload;
+        });
+        if (groupMode) {
+          const payload: Record<string, unknown> = {
+            outcome: "killed",
+            name,
+            group: true,
+            members: memberPayloads,
+            descendants: descendantNames,
+          };
+          if (details.length > 0) payload["detail"] = details.join("; ");
+          return jsonResult(payload);
         }
+        const payload = memberPayloads[0] ?? {
+          outcome: "killed",
+          name,
+          interrupted: false,
+          workspaceRemoved: true,
+          descendants: descendantNames,
+          sessionID: null,
+        };
         if (details.length > 0) payload["detail"] = details.join("; ");
         return jsonResult(payload);
       }),
@@ -8324,7 +8353,8 @@ function registerTools(
         const runId = requireRunId(record);
         const effort = optionalEffort(record);
         const explicitModelRaw = Object.hasOwn(record, "model") ? record["model"] : undefined;
-        const explicitRef = explicitModelRaw === undefined ? undefined : validateModelRef(explicitModelRaw);
+        const explicitRef =
+          explicitModelRaw === undefined ? undefined : await resolveModelInput(ctx, explicitModelRaw);
         if (explicitRef === undefined && effort === undefined) throw new InputError("model is required");
         // #337 quota gate (caller-supplied only) before any switch/read.
         assertQuotaGate(optionalQuotaGate(record), "swarm_model");
@@ -8333,7 +8363,10 @@ function registerTools(
           if (nameOpt.trim() === "") {
             throw new InputError("name must be a non-empty string");
           }
-          requireValidMemberName(nameOpt, "name");
+          // #1135: "all" is the agy whole-live-roster selector for model
+          // (never a registrable member name); base shard names validate
+          // through the normal member pattern.
+          if (nameOpt !== "all") requireValidMemberName(nameOpt, "name");
         }
         const runDir = runDirFor(ctx, runId);
         // #655: effective (project-wide) binding, so a bound
@@ -8381,9 +8414,50 @@ function registerTools(
           }
           return jsonResult({ switched: "coordinator-self", model: modelRef });
         }
-        const target = getMember(runDir, targetName);
-        if (target.state === "killed") {
-          throw new InputError(`swarm_model denied: member ${target.name} is killed`);
+        // #1135: resolve the target set. "all" selects every live
+        // non-coordinator member; an exact member name wins; otherwise a
+        // base name selects its `${name}-<k>` sharded group members.
+        const allMembers = listMembers(runDir);
+        let targets: MemberRecord[];
+        let groupMode = false;
+        const allMode = targetName === "all";
+        if (allMode) {
+          targets = allMembers.filter(
+            (member) => member.name !== "coordinator" && member.state !== "killed",
+          );
+          if (targets.length === 0) {
+            throw new InputError('swarm_model denied: name "all" matches no live members');
+          }
+        } else {
+          const exactTarget = allMembers.find((member) => member.name === targetName);
+          if (exactTarget !== undefined) {
+            if (exactTarget.state === "killed") {
+              throw new InputError(`swarm_model denied: member ${exactTarget.name} is killed`);
+            }
+            targets = [exactTarget];
+          } else {
+            const prefix = `${targetName}-`;
+            const shards = allMembers
+              .filter((member) => {
+                if (!member.name.startsWith(prefix)) return false;
+                return /^[1-9]\d*$/.test(member.name.slice(prefix.length));
+              })
+              .sort((left, right) => {
+                const leftNum = Number(left.name.slice(prefix.length));
+                const rightNum = Number(right.name.slice(prefix.length));
+                return leftNum - rightNum;
+              });
+            if (shards.length === 0) {
+              const missing = getMember(runDir, targetName);
+              targets = [missing];
+            } else {
+              groupMode = true;
+              targets = shards.filter((member) => member.state !== "killed");
+              if (targets.length === 0) {
+                throw new InputError(`swarm_model denied: member ${targetName} group is killed`);
+              }
+            }
+          }
         }
         // #378/#352 caller gate on the named-target path (the no-target
         // coordinator-self branch above was already gated): only the
@@ -8397,43 +8471,53 @@ function registerTools(
         // coordinator-record / parentMember authority is unaffected.
         const coordinatorClaimVetoed =
           isCoordinatorAgent(callCtx) && callerMember !== null && callerMember.name !== "coordinator";
-        // #655 P3: a killed parent's parentMember authority lapses with
-        // its state; the coordinator-record leg above is unaffected.
-        const killedParentClaim =
-          parentCaller !== null && parentCaller.state === "killed" && target.parentMember === parentCaller.name;
-        const modelAuthorized =
-          (isCoordinatorAgent(callCtx) && !coordinatorClaimVetoed) ||
-          parentCaller?.name === "coordinator" ||
-          (parentCaller !== null && parentCaller.state !== "killed" && target.parentMember === parentCaller.name);
-        if (!modelAuthorized) {
-          throw new InputError(
-            killedParentClaim && parentCaller !== null
-              ? `swarm_model denied: bound member ${parentCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) is killed; the binding is the authority — a killed member retains no parent authority; only the coordinator or the live parent member (${target.parentMember ?? "<none>"}) may switch ${target.name}'s model`
-              : coordinatorClaimVetoed && callerMember !== null
-                ? `swarm_model denied: bound member ${callerMember.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not switch ${target.name}'s model as coordinator; the binding is the authority — only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may switch ${target.name}'s model`
-                : `swarm_model denied: only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may switch ${target.name}'s model`,
-          );
+        for (const target of targets) {
+          // #655 P3: a killed parent's parentMember authority lapses with
+          // its state; the coordinator-record leg above is unaffected.
+          const killedParentClaim =
+            parentCaller !== null && parentCaller.state === "killed" && target.parentMember === parentCaller.name;
+          const modelAuthorized =
+            (isCoordinatorAgent(callCtx) && !coordinatorClaimVetoed) ||
+            parentCaller?.name === "coordinator" ||
+            (parentCaller !== null && parentCaller.state !== "killed" && target.parentMember === parentCaller.name);
+          if (!modelAuthorized) {
+            throw new InputError(
+              killedParentClaim && parentCaller !== null
+                ? `swarm_model denied: bound member ${parentCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) is killed; the binding is the authority — a killed member retains no parent authority; only the coordinator or the live parent member (${target.parentMember ?? "<none>"}) may switch ${target.name}'s model`
+                : coordinatorClaimVetoed && callerMember !== null
+                  ? `swarm_model denied: bound member ${callerMember.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not switch ${target.name}'s model as coordinator; the binding is the authority — only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may switch ${target.name}'s model`
+                  : `swarm_model denied: only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may switch ${target.name}'s model`,
+            );
+          }
         }
         // Effort-only switch resolves against the target's declared model,
         // else the host default (#235); explicit model always wins. Any
         // non-explicit base variant (inherited/declared/default) is
         // discarded when effort overrides it — the caller supplied no
         // conflicting input; conflict rejection stays for an explicitly
-        // supplied model.variant ≠ effort (#488 #14).
-        const resolvedBase = explicitRef ?? target.model ?? (await defaultModelRef(ctx));
-        const targetBase =
-          effort !== undefined && resolvedBase !== null
-            ? effortBaseRef(resolvedBase, explicitRef !== undefined)
-            : resolvedBase;
-        if (targetBase === null) {
-          throw new InputError(
-            "swarm_model effort given without any resolvable model: pass model, declare a model for the target, or ensure ctx.model.default() resolves a model",
-          );
+        // supplied model.variant ≠ effort (#488 #14). Resolve every target
+        // first so a resolution failure leaves zero side effects.
+        const planned: Array<{ target: MemberRecord; modelRef: MemberModelRef }> = [];
+        for (const target of targets) {
+          const resolvedBase = explicitRef ?? target.model ?? (await defaultModelRef(ctx));
+          const targetBase =
+            effort !== undefined && resolvedBase !== null
+              ? effortBaseRef(resolvedBase, explicitRef !== undefined)
+              : resolvedBase;
+          if (targetBase === null) {
+            throw new InputError(
+              "swarm_model effort given without any resolvable model: pass model, declare a model for the target, or ensure ctx.model.default() resolves a model",
+            );
+          }
+          const modelRef =
+            effort !== undefined ? await applyEffortVariant(ctx, targetBase, effort, "swarm_model") : targetBase;
+          planned.push({ target, modelRef });
         }
-        const modelRef =
-          effort !== undefined ? await applyEffortVariant(ctx, targetBase, effort, "swarm_model") : targetBase;
         assertWorkflowToolCallActive(activeWorkflow);
-        if (target.sessionID !== null) {
+        // Preflight every bound target's busy state before switching any.
+        for (const entry of planned) {
+          const target = entry.target;
+          if (target.sessionID === null) continue;
           const getFn = requireHostSessionFn(ctx, "get");
           let parsedGet: ParsedSessionGet;
           try {
@@ -8449,26 +8533,70 @@ function registerTools(
           if (parsedGet.busy === true && parsedGet.idle !== true) {
             throw new InputError(`swarm_model refused: member ${target.name} is busy; wait for it to stop`);
           }
-          const switchFn = requireHostSessionFn(ctx, "switchModel");
-          try {
-            await switchFn({ sessionID: target.sessionID, model: modelRef });
-          } catch (error) {
-            throw new InputError(
-              `swarm_model switchModel failed for member ${target.name} session ${boundedEcho(target.sessionID)}: ${detailText(error)}`,
-            );
-          }
-          assertWorkflowToolCallActive(activeWorkflow);
-          try {
-            updateMember(runDir, target.name, { model: modelRef });
-          } catch (error) {
-            throw new InputError(
-              `swarm_model switched session ${boundedEcho(target.sessionID)} for member ${target.name} but the registry update failed: ${detailText(error)}`,
-            );
-          }
-          return jsonResult({ switched: target.name, name: target.name, model: modelRef, sessionID: target.sessionID });
         }
-        updateMember(runDir, target.name, { model: modelRef });
-        return jsonResult({ switched: target.name, name: target.name, model: modelRef, sessionID: null });
+        const switchedMembers: Array<Record<string, unknown>> = [];
+        for (const entry of planned) {
+          const target = entry.target;
+          const modelRef = entry.modelRef;
+          assertWorkflowToolCallActive(activeWorkflow);
+          if (target.sessionID !== null) {
+            const switchFn = requireHostSessionFn(ctx, "switchModel");
+            try {
+              await switchFn({ sessionID: target.sessionID, model: modelRef });
+            } catch (error) {
+              throw new InputError(
+                `swarm_model switchModel failed for member ${target.name} session ${boundedEcho(target.sessionID)}: ${detailText(error)}`,
+              );
+            }
+            assertWorkflowToolCallActive(activeWorkflow);
+            try {
+              updateMember(runDir, target.name, { model: modelRef });
+            } catch (error) {
+              throw new InputError(
+                `swarm_model switched session ${boundedEcho(target.sessionID)} for member ${target.name} but the registry update failed: ${detailText(error)}`,
+              );
+            }
+            switchedMembers.push({
+              name: target.name,
+              sessionID: target.sessionID,
+              model: modelRef,
+              switched: target.name,
+            });
+          } else {
+            updateMember(runDir, target.name, { model: modelRef });
+            switchedMembers.push({
+              name: target.name,
+              sessionID: null,
+              model: modelRef,
+              switched: target.name,
+            });
+          }
+        }
+        if (allMode || groupMode) {
+          const first = switchedMembers[0];
+          const firstModel = planned[0]?.modelRef;
+          const sameModel =
+            firstModel !== undefined &&
+            planned.every((entry) => sameMemberModelRef(entry.modelRef, firstModel));
+          const payload: Record<string, unknown> = {
+            switched: allMode ? "all" : targetName,
+            name: allMode ? "all" : targetName,
+            members: switchedMembers,
+            ...(sameModel ? { model: firstModel } : {}),
+          };
+          if (first === undefined) payload["sessionID"] = null;
+          return jsonResult(payload);
+        }
+        const single = switchedMembers[0];
+        if (single === undefined) {
+          throw new InputError("swarm_model denied: no target member to switch");
+        }
+        return jsonResult({
+          switched: single["switched"],
+          name: single["name"],
+          model: single["model"],
+          sessionID: single["sessionID"],
+        });
       }),
   });
 
@@ -8625,10 +8753,28 @@ function registerTools(
         // persisted `[title] <title>` post BEFORE setRunTitle so a rejected
         // title never leaves a partial run.json mutation with no board post.
         assertBoardPostMentionAndChannelCaps(boardText);
+        // #1138: preflight board health BEFORE any run.json mutation and keep
+        // the previous title for rollback if the append itself fails later
+        // (corrupt/missing board, lock/IO error): a failed title call must
+        // never leave run.json mutated with no [title] post.
+        const previousTitle = loadRun(runDir).title;
+        readBoard(runDir, 0);
         // #334: persist first (fails closed on a corrupt run) so the title
         // is queryable state; the [title] post remains for board readers.
         setRunTitle(runDir, title);
-        const message = appendCoordinatorBoardMessage(ctx, runDir, { text: boardText });
+        let message;
+        try {
+          message = appendCoordinatorBoardMessage(ctx, runDir, { text: boardText });
+        } catch (error) {
+          try {
+            setRunTitle(runDir, previousTitle ?? null);
+          } catch (rollbackError) {
+            throw new Error(
+              `swarm_title board append failed and run.json title rollback failed: ${detailText(error)}; rollback: ${detailText(rollbackError)}`,
+            );
+          }
+          throw error;
+        }
         return jsonResult({ seq: message.seq, title, open_board: join(runDir, "board.jsonl") });
       }),
   });
@@ -9578,19 +9724,21 @@ function monitorCallAborted(callCtx: unknown): boolean {
 }
 
 /** #881: a confirmed session.remove is global truth — every record tracking the ID clears pending/inFlight/provenance without losing createdSessions budget counts (#553). */
-function markWorkflowSessionRemoved(
-  rt: WorkflowRuntime,
-  record: WorkflowRecord,
+function markWorkflowSessionRemovedEverywhere(
+  setupState: PluginSetupState,
   sessionID: string,
+  extraRecord?: WorkflowRecord,
 ): void {
-  unregisterBoundSessionID(rt.setupState, sessionID);
-  const owners = new Set<WorkflowRecord>([record]);
-  for (const candidate of rt.setupState.workflowRecords.values()) {
+  unregisterBoundSessionID(setupState, sessionID);
+  const owners = new Set<WorkflowRecord>();
+  if (extraRecord !== undefined) owners.add(extraRecord);
+  for (const candidate of setupState.workflowRecords.values()) {
     if (
       candidate.createdSessions.has(sessionID) ||
       candidate.pendingSessionRemovals.has(sessionID) ||
       candidate.sessions.has(sessionID) ||
-      candidate.inFlight.has(sessionID)
+      candidate.inFlight.has(sessionID) ||
+      candidate.removedSessions.has(sessionID)
     ) {
       owners.add(candidate);
     }
@@ -9600,6 +9748,14 @@ function markWorkflowSessionRemoved(
     owner.inFlight.delete(sessionID);
     owner.removedSessions.add(sessionID);
   }
+}
+
+function markWorkflowSessionRemoved(
+  rt: WorkflowRuntime,
+  record: WorkflowRecord,
+  sessionID: string,
+): void {
+  markWorkflowSessionRemovedEverywhere(rt.setupState, sessionID, record);
 }
 
 /** #882: retry targets include corrupt runs (their runDir can still hold a readable pending-session-removals.json). */
@@ -15245,11 +15401,30 @@ interface ResolvedSwarmAddPlan {
  * mirrors the historical caller-model/default fallback for unpinned/new
  * members and bases on the stored pin when one exists.
  */
+/**
+ * #1137: refuse swarm_add identities the runtime gates make unusable: a
+ * standing-role member name (`narrator`/`monitor`/`verifier`/`coordinator`
+ * exact or `-N` shard) requires the matching role — otherwise the session's
+ * agent cannot author under its own name and monitor-N worker shards are
+ * silently excluded from stall detection. A coordinator-role member under a
+ * non-reserved name stays creatable (existing spawn-denial coverage relies on
+ * it) and board_post wires that bound member to author as itself.
+ */
+function assertSwarmAddMemberIdentity(memberName: string, role: string): void {
+  const standing = standingRoleOfAuthor(memberName);
+  if (standing !== null && standing !== role) {
+    throw new InputError(
+      `swarm_add name ${boundedEcho(memberName)} conflicts with role ${boundedEcho(role)}: standing-role member names require the matching role (${standing})`,
+    );
+  }
+}
+
 async function resolveSwarmAddPlans(
   ctx: unknown,
   runDir: string,
   memberPlans: Array<{ name: string; brief: string }>,
   callCtx: unknown,
+  roleOpt: string | undefined,
   modelRef: MemberModelRef | undefined,
   effort: string | undefined,
   workspaceProvided: boolean,
@@ -15303,6 +15478,59 @@ async function resolveSwarmAddPlans(
       // #1087: killed member names are permanent refusals (tombstones cannot
       // be reused), so fail this preflight before any plan side effect.
       throw new InputError(`member ${plan.name} is killed and its name cannot be reused`);
+    }
+    const intendedRole = roleOpt ?? existing?.role ?? "worker";
+    assertSwarmAddMemberIdentity(plan.name, intendedRole);
+    if (existing !== null && existing.sessionID !== null) {
+      // #1129: explicit role/model/effort declarations on a bound-resume
+      // must never be silently dropped. A role change needs a fresh host
+      // agent/session (refuse loudly naming stored + requested), while an
+      // explicit model/effort change is applied to the bound session via
+      // switchModel + registry update in the bound-resume branch below.
+      if (roleOpt !== undefined && roleOpt !== existing.role) {
+        throw new InputError(
+          `swarm_add role conflict for member ${plan.name}: bound member stored role ${existing.role} differs from requested role ${roleOpt}; kill and re-add the member to change its role`,
+        );
+      }
+      const requestedModel = modelRef !== undefined || effort !== undefined;
+      let desiredModel: MemberModelRef | undefined;
+      if (requestedModel) {
+        if (modelRef !== undefined) {
+          desiredModel =
+            effort !== undefined
+              ? await applyEffortVariant(ctx, effortBaseRef(modelRef, true), effort, "swarm_add")
+              : modelRef;
+        } else if (existing.model !== null) {
+          desiredModel =
+            effort !== undefined
+              ? await applyEffortVariant(ctx, effortBaseRef(existing.model, false), effort, "swarm_add")
+              : existing.model;
+        } else {
+          desiredModel = await resolveFallbackModel();
+        }
+      } else {
+        desiredModel = existing.model ?? undefined;
+      }
+      const updateModel =
+        requestedModel &&
+        desiredModel !== undefined &&
+        (existing.model === null || !sameMemberModelRef(desiredModel, existing.model));
+      let planWorkspaceMode: WorkspaceMode;
+      if (workspaceProvided && workspaceMode !== existing.workspace.mode) {
+        throw new InputError(
+          `swarm_add workspace conflict for member ${plan.name}: bound member workspace mode ${existing.workspace.mode} differs from requested mode ${workspaceMode}; the binding and stored workspace are authoritative`,
+        );
+      }
+      planWorkspaceMode = existing.workspace.mode;
+      resolvedPlans.push({
+        name: plan.name,
+        brief: plan.brief,
+        existing,
+        effectiveModelRef: desiredModel,
+        effectiveWorkspaceMode: planWorkspaceMode,
+        updateModel,
+      });
+      continue;
     }
     let planModelRef: MemberModelRef | undefined;
     let updateModel = false;
@@ -15945,6 +16173,472 @@ async function checkBudgets(
     await interruptInFlight(rt, record);
     throw new BudgetExceeded(`workflow budget exceeded: ${breaches.join("; ")}`);
   }
+}
+
+const BOARD_READ_DEFAULT_LIMIT = 20;
+const BOARD_READ_MAX_SEQS = 1024;
+
+/** #1160: agy read_board limit — non-negative safe integer, default 20. */
+function optionalBoardReadLimit(input: Record<string, unknown>): number {
+  if (!Object.hasOwn(input, "limit") || input["limit"] === undefined) return BOARD_READ_DEFAULT_LIMIT;
+  const value = input["limit"];
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    throw new InputError(`limit must be a non-negative safe integer: ${boundedEcho(value)}`);
+  }
+  return value;
+}
+
+/** #1160: agy read_board seqs — exact sequence pulls (bounded array). */
+function optionalBoardReadSeqs(input: Record<string, unknown>): number[] | undefined {
+  if (!Object.hasOwn(input, "seqs") || input["seqs"] === undefined) return undefined;
+  const value = input["seqs"];
+  if (!Array.isArray(value)) throw new InputError("seqs must be an array of sequence numbers");
+  if (value.length > BOARD_READ_MAX_SEQS) {
+    throw new InputError(`seqs must contain at most ${BOARD_READ_MAX_SEQS} entries (got ${value.length})`);
+  }
+  const out: number[] = [];
+  for (const entry of value) {
+    if (typeof entry !== "number" || !Number.isSafeInteger(entry) || entry < 0) {
+      throw new InputError(`seqs entries must be non-negative safe integers: ${boundedEcho(entry)}`);
+    }
+    out.push(entry);
+  }
+  return out;
+}
+
+function optionalBooleanField(input: Record<string, unknown>, field: string): boolean | undefined {
+  if (!Object.hasOwn(input, field) || input[field] === undefined) return undefined;
+  const value = input[field];
+  if (typeof value !== "boolean") throw new InputError(`${field} must be a boolean: ${boundedEcho(value)}`);
+  return value;
+}
+
+function boardReadRoster(runDir: string): Array<Record<string, unknown>> {
+  return listMembers(runDir).map((member) => ({
+    name: member.name,
+    role: member.role,
+    state: member.state,
+    parkedSinceSeq: member.parkedSinceSeq,
+    lastPostSeq: member.lastPostSeq,
+    lastReadSeq: member.lastReadSeq,
+    lastPostTime: member.lastPostSeq === null ? null : member.updatedAt,
+    session: member.sessionID === null ? "unbound" : "bound",
+  }));
+}
+
+
+interface FirstTouchBindingPlan {
+  member: MemberRecord | null;
+  killed: boolean;
+  action: "none" | "bind" | "refresh" | "register";
+  sessionID: string | null;
+  agent: string | undefined;
+}
+
+/**
+ * #1270: side-effect-free first-touch binding preflight for board_post so a
+ * failed board append (corrupt/missing board, read-only file, lock/IO
+ * failure) never leaves a persisted member binding. Mirrors the exact
+ * refusal rules of applyFirstTouchBinding/bindMemberSession.
+ */
+function planFirstTouchBinding(
+  runDir: string,
+  memberRaw: string,
+  callCtx: unknown,
+  killedPolicy: "error" | "outcome",
+  projectDir: string,
+): FirstTouchBindingPlan {
+  const member = registryMember(runDir, memberRaw);
+  if (member === null) {
+    return { member: null, killed: false, action: "none", sessionID: null, agent: undefined };
+  }
+  if (member.state === "killed") {
+    if (killedPolicy === "error") {
+      throw new InputError(`member ${boundedEcho(member.name)} is killed`);
+    }
+    return { member, killed: true, action: "none", sessionID: null, agent: undefined };
+  }
+  if (member.name === "coordinator") {
+    return { member, killed: false, action: "none", sessionID: null, agent: undefined };
+  }
+  const sessionID = callSessionID(callCtx);
+  if (sessionID === null) {
+    return { member, killed: false, action: "none", sessionID: null, agent: undefined };
+  }
+  if (member.sessionID === null) {
+    const registry = loadMembers(runDir);
+    const takenInRun = registry.members.some(
+      (other) =>
+        other.name !== member.name &&
+        other.sessionID !== null &&
+        other.sessionID.trim() === sessionID,
+    );
+    if (takenInRun || boundMemberInAnyRun(projectDir, sessionID) !== null) {
+      throw new InputError(`session ${boundedEcho(sessionID)} is already bound to another member`);
+    }
+    return {
+      member,
+      killed: false,
+      action: "bind",
+      sessionID,
+      agent: callAgentName(callCtx),
+    };
+  }
+  if (!sameSessionID(member.sessionID, sessionID)) {
+    throw new InputError(
+      `member ${member.name} is bound to a different session; revive the bound session or kill/re-add via coordinator (Tier 3D1)`,
+    );
+  }
+  if (member.agent === null) {
+    const agent = callAgentName(callCtx);
+    if (agent !== undefined) {
+      return { member, killed: false, action: "refresh", sessionID, agent };
+    }
+  }
+  return { member, killed: false, action: "register", sessionID, agent: undefined };
+}
+
+/** Commit a planned first-touch binding AFTER the board append succeeds (#1270). */
+function commitFirstTouchBindingPlan(
+  setupState: PluginSetupState,
+  runDir: string,
+  plan: FirstTouchBindingPlan,
+): MemberRecord | null {
+  if (plan.member === null || plan.killed) return plan.member;
+  if (plan.action === "bind" || plan.action === "refresh") {
+    const sessionID = plan.sessionID ?? "";
+    const bound = bindMemberSession(runDir, plan.member.name, sessionID, plan.agent);
+    registerBoundSessionID(setupState, bound.sessionID, bound.name);
+    return bound;
+  }
+  if (plan.action === "register" && plan.sessionID !== null) {
+    registerBoundSessionID(setupState, plan.sessionID, plan.member.name);
+  }
+  return plan.member;
+}
+
+
+/**
+ * #1136: agy's `model` selector is a string naming a model listed by the
+ * live models action (or its display name); the repo additionally accepts
+ * the structured `{id,providerID,variant?}` ref. Resolve a selector string
+ * against the live ctx.model.list() roster; ambiguity/absence fail loudly.
+ */
+async function resolveModelSelector(
+  ctx: unknown,
+  raw: string,
+  field: string,
+): Promise<MemberModelRef> {
+  const selector = raw.trim();
+  if (selector === "") throw new InputError(`${field} must be a non-empty model name`);
+  if (hasControlChars(selector)) {
+    throw new InputError(`${field} must not contain control characters: ${boundedEcho(raw)}`);
+  }
+  if (persistedJsonStringBytes(selector) > MAX_REGISTRY_STRING_BYTES) {
+    throw new InputError(
+      `${field} must be at most ${MAX_REGISTRY_STRING_BYTES} bytes (persisted JSON string bytes)`,
+    );
+  }
+  const listFn = hostFn(ctx, "model", "list");
+  if (listFn === undefined) {
+    throw new InputError(
+      `${field} selector "${boundedEcho(selector)}" cannot be resolved: host model API unavailable (ctx.model.list is not a function)`,
+    );
+  }
+  let rawList: unknown;
+  try {
+    rawList = await listFn(undefined);
+  } catch (error) {
+    throw new InputError(
+      `${field} selector "${boundedEcho(selector)}" cannot be resolved: ctx.model.list failed: ${detailText(error)}`,
+    );
+  }
+  const entries = modelListEntries(rawList);
+  if (entries.length === 0) {
+    throw new InputError(
+      `${field} selector "${boundedEcho(selector)}" cannot be resolved: ctx.model.list returned no model records`,
+    );
+  }
+  interface SelectorMatch {
+    id: string;
+    providerID: string;
+  }
+  const matches: SelectorMatch[] = [];
+  const seen = new Set<string>();
+  let lowerMatch: SelectorMatch | null = null;
+  const selectorLower = selector.toLowerCase();
+  for (const entry of entries) {
+    if (!isRecord(entry)) continue;
+    const providerRaw = safeGet(entry, "providerID");
+    const idRaw = safeGet(entry, "id") ?? safeGet(entry, "modelID");
+    if (typeof providerRaw !== "string" || providerRaw.trim() === "") continue;
+    if (typeof idRaw !== "string" || idRaw.trim() === "") continue;
+    const providerID = providerRaw.trim();
+    const id = idRaw.trim();
+    const key = `${providerID}\u0000${id}`;
+    if (seen.has(key)) continue;
+    const candidates: string[] = [id, `${providerID}/${id}`];
+    for (const nameKey of ["name", "displayName", "display_name", "label"]) {
+      const value = safeGet(entry, nameKey);
+      if (typeof value === "string" && value.trim() !== "") candidates.push(value.trim());
+    }
+    let exact = false;
+    let ci = false;
+    for (const candidate of candidates) {
+      if (candidate === selector) exact = true;
+      else if (candidate.toLowerCase() === selectorLower) ci = true;
+    }
+    if (exact) {
+      seen.add(key);
+      matches.push({ id, providerID });
+    } else if (ci && lowerMatch === null) {
+      seen.add(key);
+      lowerMatch = { id, providerID };
+    }
+  }
+  const chosen = matches.length > 0 ? matches : lowerMatch === null ? [] : [lowerMatch];
+  if (chosen.length === 0) {
+    throw new InputError(
+      `${field} selector "${boundedEcho(selector)}" is not a model listed by ctx.model.list`,
+    );
+  }
+  if (chosen.length > 1) {
+    throw new InputError(
+      `${field} selector "${boundedEcho(selector)}" is ambiguous across ${chosen.length} listed models`,
+    );
+  }
+  const match = chosen[0] as SelectorMatch;
+  return validateModelRef({ id: match.id, providerID: match.providerID }, field);
+}
+
+async function resolveModelInput(
+  ctx: unknown,
+  value: unknown,
+  field = "model",
+): Promise<MemberModelRef> {
+  if (typeof value === "string") return await resolveModelSelector(ctx, value, field);
+  return validateModelRef(value, field);
+}
+
+async function optionalModelInput(
+  ctx: unknown,
+  input: Record<string, unknown>,
+): Promise<MemberModelRef | undefined> {
+  if (!Object.hasOwn(input, "model") || input["model"] === undefined) return undefined;
+  return await resolveModelInput(ctx, input["model"]);
+}
+
+
+
+/** Model ref validation shared by `swarm_add`/`swarm_model` (core `parseModelRef` mirror). */
+function validateModelRef(value: unknown, field = "model"): MemberModelRef {
+  if (!isRecord(value)) throw new InputError(`${field} must be an object with id and providerID`);
+  // #842: nested typed objects enforce the same plain-prototype boundary as
+  // top-level tool inputs (#699).
+  if (!isPlainObjectPrototype(value)) throw new InputError(`${field} must be a plain object`);
+  assertAllowedKeys(value, ["id", "providerID", "variant"]);
+  // #412: id/providerID/variant render into single-line swarm_status
+  // output and flow to host session.create — CR/LF/control chars refused.
+  // #621/#839: mirror core requireRegistryString's persisted JSON string
+  // byte cap (#410/#752) so an oversized escaped ref fails before host calls.
+  const cleanField = (name: string): string => {
+    const text = requireNonEmptyString(value, name);
+    if (hasControlChars(text)) {
+      throw new InputError(`${field}.${name} must not contain control characters: ${boundedEcho(text)}`);
+    }
+    const bytes = persistedJsonStringBytes(text);
+    if (bytes > MAX_REGISTRY_STRING_BYTES) {
+      throw new InputError(
+        `${field}.${name} must be at most ${MAX_REGISTRY_STRING_BYTES} bytes (persisted JSON string bytes, got ${bytes})`,
+      );
+    }
+    return text;
+  };
+  const id = cleanField("id");
+  const providerID = cleanField("providerID");
+  const out: MemberModelRef = { id, providerID };
+  if (Object.hasOwn(value, "variant") && value["variant"] !== undefined) out.variant = cleanField("variant");
+  return out;
+}
+
+/** Workspace mode: `"inherit"|"share"|"branch"` string or `{mode}` object; default inherit. */
+function parseWorkspaceMode(value: unknown): WorkspaceMode {
+  if (value === undefined) return "inherit";
+  let rawMode: unknown;
+  if (typeof value === "string") {
+    rawMode = value;
+  } else if (isRecord(value)) {
+    // #842: a custom prototype could expose an inherited mode past
+    // assertAllowedKeys (own-key check); read `mode` own-key only.
+    if (!isPlainObjectPrototype(value)) throw new InputError("workspace must be a plain object");
+    assertAllowedKeys(value, ["mode"]);
+    rawMode = Object.hasOwn(value, "mode") ? value["mode"] : undefined;
+  } else {
+    // null/number/boolean/array are input errors, never a silent default.
+    throw new InputError(`workspace must be a mode string or a {mode} object: ${boundedEcho(value)}`);
+  }
+  if (rawMode === undefined) return "inherit";
+  if (rawMode === "inherit" || rawMode === "share" || rawMode === "branch") return rawMode;
+  throw new InputError(`workspace mode must be inherit, share, or branch: ${boundedEcho(rawMode)}`);
+}
+
+function optionalChannels(input: Record<string, unknown>): string[] | undefined {
+  const value = Object.hasOwn(input, "channels") ? input["channels"] : undefined;
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) throw new InputError("channels must be an array of channel names");
+  // #1156: mirror core MAX_MEMBER_CHANNELS before iterating/deduping so an
+  // arbitrarily large array fails bounded (Set lookup below is O(n)).
+  if (value.length > MAX_MEMBER_CHANNELS) {
+    throw new InputError(
+      `channels must contain at most ${MAX_MEMBER_CHANNELS} channels (got ${value.length})`,
+    );
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const entry of value) {
+    if (typeof entry !== "string" || !CHANNEL_PATTERN.test(entry)) {
+      throw new InputError(`channels entries must match ${CHANNEL_PATTERN.source}: ${boundedEcho(entry)}`);
+    }
+    if (!seen.has(entry)) {
+      seen.add(entry);
+      out.push(entry);
+    }
+  }
+  return out;
+}
+
+/**
+ * Channel-scoped data plane (#318) input parsing. Write side
+ * (`optionalHomeChannel`): a strict channel name (optional `@#` prefix
+ * stripped, pattern-checked — core re-validates on append). Read side
+ * (`optionalChannelFilter`): `"*"` (all channels) or a comparison-normalized
+ * name (lowercased like core's read path). Both return undefined when the
+ * field is absent (historical defaults: home `"main"`, reads unfiltered).
+ */
+function optionalHomeChannel(input: Record<string, unknown>): string | undefined {
+  const raw = optionalString(input, "channel");
+  if (raw === undefined) return undefined;
+  const name = raw.trim().replace(/^@#/, "");
+  if (!CHANNEL_PATTERN.test(name)) {
+    throw new InputError(`channel is not a valid channel name: ${boundedEcho(raw)}`);
+  }
+  return name;
+}
+
+function optionalChannelFilter(input: Record<string, unknown>): string | undefined {
+  const raw = optionalString(input, "channel");
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (trimmed === "*") return "*";
+  // #1119: mirror core readBoardForChannel normalization (trim, strip any
+  // leading @+#, one [@#], lowercase) so #ops/@@#ops match core/CLI.
+  const name = normalizeChannelKey(trimmed);
+  if (!CHANNEL_PATTERN.test(name)) {
+    throw new InputError(`channel is not a valid channel name: ${boundedEcho(raw)}`);
+  }
+  return name;
+}
+
+/** Comparison key for channel names (same normalization as core's normalizeChannelForCompare). */
+function normalizeChannelKey(raw: string): string {
+  return raw.trim().replace(/^@+#/, "").replace(/^[@#]/, "").toLowerCase();
+}
+
+/**
+ * #588 board_read default visibility: an explicit channel filter wins; with
+ * no channel, a registered member reads its own view (`main` plus its
+ * subscribed channels), standing roles (coordinator/narrator/monitor) see
+ * every channel, and callers with no member record keep the legacy
+ * all-channels view. Archived channel history stays readable through this
+ * own-view/standing visibility.
+ */
+function readBoardForMemberView(
+  runDir: string,
+  channelFilter: string | undefined,
+  sinceSeq: number,
+  member: MemberRecord | null,
+): BoardMessage[] {
+  if (channelFilter !== undefined) {
+    return readBoardForChannel(runDir, channelFilter, sinceSeq);
+  }
+  if (member === null || isAllChannelMember(member)) {
+    return readBoardForChannel(runDir, "*", sinceSeq);
+  }
+  const visible = new Set<string>(["main"]);
+  for (const channel of member.channels) {
+    const key = normalizeChannelKey(channel);
+    if (key !== "") visible.add(key);
+  }
+  return readBoard(runDir, sinceSeq).filter((message) =>
+    visible.has(normalizeChannelKey(message.channel ?? "main")),
+  );
+}
+
+interface FanoutPlan {
+  count: number;
+  /** Per-worker task slices for string-array `tasks` (sharded group); null for integer `tasks`/`n`. */
+  slices: string[] | null;
+}
+
+/**
+ * Fan-out plan: integer `tasks`/`n` aliases in [1, 16] (both present must
+ * agree), or `tasks` as a 1..16 string-array of per-worker brief slices
+ * (#632; `n`, when both given, must equal the slice count).
+ */
+function parseFanoutPlan(input: Record<string, unknown>): FanoutPlan {
+  let count = 1;
+  let seen = false;
+  let slices: string[] | null = null;
+  const rawTasks = Object.hasOwn(input, "tasks") ? input["tasks"] : undefined;
+  if (rawTasks !== undefined) {
+    if (Array.isArray(rawTasks)) {
+      if (rawTasks.length < 1 || rawTasks.length > 16) {
+        throw new InputError(`tasks must contain between 1 and 16 slices (got ${rawTasks.length})`);
+      }
+      const parsed: string[] = [];
+      for (const entry of rawTasks) {
+        if (typeof entry !== "string" || entry.trim() === "") {
+          throw new InputError(`tasks slices must be non-empty strings: ${boundedEcho(entry)}`);
+        }
+        parsed.push(entry);
+      }
+      slices = parsed;
+      count = parsed.length;
+      seen = true;
+    } else {
+      if (typeof rawTasks !== "number" || !Number.isInteger(rawTasks) || rawTasks < 1 || rawTasks > 16) {
+        throw new InputError(
+          `tasks must be an integer between 1 and 16 or an array of 1..16 non-empty strings: ${boundedEcho(rawTasks)}`,
+        );
+      }
+      count = rawTasks;
+      seen = true;
+    }
+  }
+  const rawN = Object.hasOwn(input, "n") ? input["n"] : undefined;
+  if (rawN !== undefined) {
+    if (typeof rawN !== "number" || !Number.isInteger(rawN) || rawN < 1 || rawN > 16) {
+      throw new InputError(`n must be an integer between 1 and 16: ${boundedEcho(rawN)}`);
+    }
+    if (seen && rawN !== count) throw new InputError("tasks and n must agree when both are given");
+    count = rawN;
+  }
+  return { count, slices };
+}
+
+const ROLE_NAME_PATTERN = /^[a-z][a-z0-9-]*$/;
+
+/** Role agent for `session.create`: same-named agents pass through unchanged (host validates loudly). */
+function roleAgentForRole(role: string): string {
+  return role;
+}
+
+function optionalString(input: Record<string, unknown>, field: string): string | undefined {
+  if (!Object.hasOwn(input, field)) return undefined;
+  const value = input[field];
+  if (value === undefined) return undefined;
+  if (typeof value !== "string") throw new InputError(`${field} must be a string`);
+  return value;
 }
 
 export default plugin;
