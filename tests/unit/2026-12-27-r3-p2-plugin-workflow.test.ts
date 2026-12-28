@@ -608,13 +608,11 @@ describe("#1263 parallel BudgetExceeded cancels reserved siblings", () => {
   test("budget-failed parallel agentMany never prompts, waits, or pulls context for the sibling", async () => {
     const projectDir = freshProjectDir("1263");
     const events: string[] = [];
-    let creates = 0;
     const captured = setupPlugin(projectDir, {
-      create: async () => {
-        creates += 1;
-        const sid = `s_${creates}`;
+      create: async (arg?: unknown) => {
+        const sid = String(asRecord(arg)["agent"] ?? "s");
         events.push(`create:${sid}`);
-        return { id: sid };
+        return { id: "s_1" };
       },
       prompt: async (arg?: unknown) => {
         events.push(`prompt:${String(asRecord(arg)["sessionID"] ?? "")}`);
@@ -662,10 +660,11 @@ describe("#1263 parallel BudgetExceeded cancels reserved siblings", () => {
       const out = await runSpec(captured, spec);
       expect(out["status"]).toBe("failed");
       expect(errorOf(out)["name"]).toBe("BudgetExceeded");
+      expect(events.filter((event) => event.startsWith("create:"))).toEqual([]);
       expect(events.filter((event) => event.startsWith("prompt:"))).toEqual([]);
       expect(events.filter((event) => event.startsWith("wait:"))).toEqual([]);
       expect(events.filter((event) => event.startsWith("context:"))).toEqual([]);
-      if (creates > 0) expect(events).toContain("remove:s_1");
+      expect(out["sessions"]).toEqual([]);
     } finally {
       captured.cleanup();
     }

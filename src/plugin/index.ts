@@ -2778,6 +2778,17 @@ interface BudgetScopeState {
 
 const workflowBudgetScope = new AsyncLocalStorage<BudgetScopeState>();
 
+/** Active budget scopes from innermost outward. */
+function activeBudgetScopes(): BudgetScopeState[] {
+  const scopes: BudgetScopeState[] = [];
+  let scope = workflowBudgetScope.getStore();
+  while (scope !== undefined) {
+    scopes.push(scope);
+    scope = scope.parent;
+  }
+  return scopes;
+}
+
 /**
  * Non-throwing probe for an expired/cancelled budget scope (#556/#961):
  * checks the innermost scope and every enclosing scope so an outer
@@ -2820,8 +2831,6 @@ interface ParallelScopeState {
   children: Set<ParallelScopeState>;
   /** Originating failure captured before sibling-cancellation errors can race it (#1263). */
   primaryError: { value: unknown } | null;
-  /** Set when this parallel scope was cancelled by a budget breach rather than another failure. */
-  budgetExceeded: boolean;
 }
 
 const workflowParallelScope = new AsyncLocalStorage<ParallelScopeState>();
@@ -2843,6 +2852,13 @@ function notifyParallelScopeCancelled(state: ParallelScopeState): void {
   state.children.clear();
   for (const wake of waiters) wake();
   for (const child of children) notifyParallelScopeCancelled(child);
+}
+
+/** #1263: cancel the current parallel sibling scope at the instant a budget breach is detected. */
+function notifyActiveParallelScopeCancelled(): void {
+  const scope = workflowParallelScope.getStore();
+  if (scope === undefined) return;
+  notifyParallelScopeCancelled(scope);
 }
 
 /** Script size cap for `workflow_run` (inline `script` and `scriptPath` reads). */
@@ -4989,16 +5005,6 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     const requestedType = opts.typeName ?? opts.role;
     const agentName =
       requestedType === undefined || requestedType === "self" ? (rt.callerAgent ?? "general") : requestedType;
-    // #1263: a sibling holding an atomic slot reservation when a parallel
-    // BudgetExceeded lands must finish creating/committing its already-
-    // reserved session for tracking/cleanup but still abort before prompting
-    // (the post-commit assertNotCancelled stops the agent turn).
-    const reservedUnderBudgetParallelAbort = (): boolean =>
-      slotReservation !== null &&
-      parallelScopeCancelledByBudget() &&
-      !record.cancelled &&
-      !record.settled &&
-      !budgetScopeCancelled();
 
     let sessionID: string;
     try {
@@ -5011,10 +5017,10 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     } else {
       const modelRef = await resolveTier(rt, opts.model);
       assertBudgetScopeActive();
-      if (!reservedUnderBudgetParallelAbort()) assertNotCancelled(record);
+      assertNotCancelled(record);
       const resolved = await resolveWorkspace(opts, agentName);
       assertBudgetScopeActive();
-      if (!reservedUnderBudgetParallelAbort()) assertNotCancelled(record);
+      assertNotCancelled(record);
       const createFn = wfSessionFn(rt, "create", async (created) => {
         const lateID = createdSessionID(created);
         if (lateID === null) {
@@ -5039,12 +5045,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       // must never commit a slot, enter record.sessions/createdSessions, or
       // prompt; remove the late session immediately (failed remove stays
       // pending on the record for retry).
-      if (
-        record.cancelled ||
-        record.settled ||
-        budgetScopeCancelled() ||
-        (parallelScopeCancelled() && !reservedUnderBudgetParallelAbort())
-      ) {
+      if (record.cancelled || record.settled || budgetScopeCancelled() || parallelScopeCancelled()) {
         if (slotReservation !== null) {
           releaseAgentSlot(slotReservation);
           slotReservation = null;
@@ -5244,7 +5245,6 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       waiters: new Set(),
       children: new Set(),
       primaryError: null,
-      budgetExceeded: false,
     };
     if (parentParallelScope !== undefined) {
       parentParallelScope.children.add(parallelState);
@@ -13883,39 +13883,6 @@ const plugin = {
 // citation at src/plugin/index.ts:8141 while keeping scope-local accounting
 // and guards in one cohesive section.
 // ---------------------------------------------------------------------------
-
-/** Active budget scopes from innermost outward. */
-function activeBudgetScopes(): BudgetScopeState[] {
-  const scopes: BudgetScopeState[] = [];
-  let scope = workflowBudgetScope.getStore();
-  while (scope !== undefined) {
-    scopes.push(scope);
-    scope = scope.parent;
-  }
-  return scopes;
-}
-
-/** #1263: cancel the current parallel sibling scope at the instant a budget breach is detected. */
-function notifyActiveParallelScopeCancelled(): void {
-  const scope = workflowParallelScope.getStore();
-  if (scope === undefined) return;
-  scope.budgetExceeded = true;
-  notifyParallelScopeCancelled(scope);
-}
-
-/** True when the active parallel scope chain is cancelled only by a budget breach (#1263). */
-function parallelScopeCancelledByBudget(): boolean {
-  let scope = workflowParallelScope.getStore();
-  let budgetCancelled = false;
-  while (scope !== undefined) {
-    if (scope.cancelled) {
-      if (!scope.budgetExceeded) return false;
-      budgetCancelled = true;
-    }
-    scope = scope.parent;
-  }
-  return budgetCancelled;
-}
 
 /** Sibling abort error thrown after another item in the same parallel scope already failed. */
 function isParallelSiblingCancelledError(error: unknown): boolean {
