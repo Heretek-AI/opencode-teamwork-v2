@@ -4489,8 +4489,10 @@ function acquireBoardLock(lockPath: string, noFollow: number): BoardLock {
         FILE_MODE,
       );
       try {
-        fchmodSync(fd, FILE_MODE);
+        // Write the ownership token immediately after O_EXCL create, before
+        // other syscalls widen the empty-lock window under CPU contention.
         writeAllSync(fd, Buffer.from(token, "utf8"));
+        fchmodSync(fd, FILE_MODE);
         // #304: a power loss must not leave an empty lock token behind a
         // supposedly-held lock; sync the token before publishing it.
         fsyncSync(fd);

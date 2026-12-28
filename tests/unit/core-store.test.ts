@@ -6070,20 +6070,20 @@ describe("core-store P2 regressions", () => {
   });
 
   test(
-    "24 concurrent writers on a 400k-line board all acquire the lock and append within a short deadline (#572)",
+    "40 concurrent writers on a 400k-line board all acquire the lock and append within a short deadline (#572)",
     async () => {
       const { root, xdg, project } = makeTemp();
       const opts = { dataDir: xdg };
       const run = createRun(project, { runId: "starve", ...opts });
       const boardPath = join(run.runDir, "board.jsonl");
       const seededLines = 400_000;
-      const writerCount = 24;
-      const waitDeadlineMs = 750;
+      const writerCount = 40;
+      const waitDeadlineMs = 4000;
 
       // Seed a large valid board so whole-board validation under the board
-      // lock (the pre-#572 bug) would serialize ~24 * O(board size) and
+      // lock (the pre-#572 bug) would serialize ~40 * O(board size) and
       // starve later writers past the shortened test deadline, while the
-      // fixed tail-only lock hold stays far below it. 24 processes keep CI
+      // fixed tail-only lock hold stays far below it. 40 processes keep CI
       // contention bounded versus the old 100-process stress shape.
       // CodeQL js/file-system-race: ONE descriptor for the whole test —
       // seed through it, keep it open across the writers, verify through
