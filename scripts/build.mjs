@@ -615,56 +615,57 @@ function isExportClauseStart(text, k) {
 }
 
 class SpecifierScanner {
+  /** @type {ScannedLiteral[]} */
+  specifiers = [];
+  /** @type {TemplateFrame[]} */
+  stack = [];
+  /** @type {TokenKind} */
+  lastToken = "none";
+  lastKeyword = "";
+  lastKeywordWasForDeclaration = false;
+  inModuleClause = false;
+  /** @type {ParenFrame[]} */
+  parenContext = [];
+  /** @type {boolean[]} */
+  braceContext = [];
+  lastClosedControl = false;
+  /** @type {string | null} */
+  lastClosedControlKeyword = null;
+  lastWasArrow = false;
+  lastWasOptionalChain = false;
+  inStatementStart = true;
+  pendingFuncExpr = false;
+  lastClosedFuncExpr = false;
+  /** @type {ClassExprDepth[]} */
+  pendingClassExprDepths = [];
+  /** @type {number[]} */
+  switchBodyDepths = [];
+  /** @type {LabelCandidate[]} */
+  pendingSwitchLabels = [];
+  /** @type {LabelCandidate | null} */
+  pendingLabelCandidate = null;
+  /** @type {TernaryDepth[]} */
+  ternaryDepths = [];
+  lineBreakBeforeToken = false;
+  i = 0;
+  /** @type {TokenContext} */
+  tok = {
+    lineBreakBefore: false,
+    asiAfterRestricted: false,
+    afterControlParen: false,
+    afterControlKeyword: null,
+    afterArrow: false,
+    afterOptionalChain: false,
+    afterFuncExprParen: false,
+    pendingLabelBefore: null,
+  };
+
   /**
    * @param {string} text
    */
   constructor(text) {
     this.text = text;
     this.n = text.length;
-    this.i = 0;
-    /** @type {ScannedLiteral[]} */
-    this.specifiers = [];
-    /** @type {TemplateFrame[]} */
-    this.stack = [];
-    /** @type {TokenKind} */
-    this.lastToken = "none";
-    this.lastKeyword = "";
-    this.lastKeywordWasForDeclaration = false;
-    this.inModuleClause = false;
-    /** @type {ParenFrame[]} */
-    this.parenContext = [];
-    /** @type {boolean[]} */
-    this.braceContext = [];
-    this.lastClosedControl = false;
-    /** @type {string | null} */
-    this.lastClosedControlKeyword = null;
-    this.lastWasArrow = false;
-    this.lastWasOptionalChain = false;
-    this.inStatementStart = true;
-    this.pendingFuncExpr = false;
-    this.lastClosedFuncExpr = false;
-    /** @type {ClassExprDepth[]} */
-    this.pendingClassExprDepths = [];
-    /** @type {number[]} */
-    this.switchBodyDepths = [];
-    /** @type {LabelCandidate[]} */
-    this.pendingSwitchLabels = [];
-    /** @type {LabelCandidate | null} */
-    this.pendingLabelCandidate = null;
-    /** @type {TernaryDepth[]} */
-    this.ternaryDepths = [];
-    this.lineBreakBeforeToken = false;
-    /** @type {TokenContext} */
-    this.tok = {
-      lineBreakBefore: false,
-      asiAfterRestricted: false,
-      afterControlParen: false,
-      afterControlKeyword: null,
-      afterArrow: false,
-      afterOptionalChain: false,
-      afterFuncExprParen: false,
-      pendingLabelBefore: null,
-    };
   }
 
   collect() {
@@ -1349,8 +1350,8 @@ class SpecifierScanner {
   consumePendingClassExprBrace() {
     if (this.tok.afterFuncExprParen) return false;
     const pending = this.pendingClassExprDepths.at(-1);
+    if (pending === undefined) return false;
     if (
-      pending === undefined ||
       pending.parenDepth !== this.parenContext.length ||
       pending.braceDepth !== this.braceContext.length
     ) {
