@@ -1712,6 +1712,55 @@ async function defaultModelRef(ctx: unknown): Promise<MemberModelRef | null> {
  * caller then falls back to the host default explicitly, never silently.
  * `extractModelRef` is declared below (function hoisting).
  */
+async function callerRefFromSessionGet(
+  ctx: unknown,
+  sessionID: string,
+  failures: string[],
+): Promise<MemberModelRef | null> {
+  const getFn = hostFn(ctx, "session", "get");
+  if (getFn === undefined) return null;
+  try {
+    const raw = await getFn({ sessionID });
+    return extractModelRef(isRecord(raw) ? safeGet(raw, "model") : undefined);
+  } catch (error) {
+    failures.push(`session.get: ${detailText(error)}`);
+    return null;
+  }
+}
+
+function callerRefFromContextMessages(rawContext: unknown): MemberModelRef | null {
+  if (!Array.isArray(rawContext)) return null;
+  for (let index = rawContext.length - 1; index >= 0; index -= 1) {
+    const message = rawContext[index];
+    if (!isRecord(message)) continue;
+    const ref = extractModelRef(safeGet(message, "model"));
+    if (ref !== null) return ref;
+  }
+  return null;
+}
+
+async function callerRefFromSessionContext(
+  ctx: unknown,
+  sessionID: string,
+  failures: string[],
+): Promise<MemberModelRef | null> {
+  const contextFn = hostFn(ctx, "session", "context");
+  if (contextFn === undefined) return null;
+  let rawContext: unknown;
+  try {
+    rawContext = await contextFn({ sessionID });
+  } catch (error) {
+    failures.push(`session.context: ${detailText(error)}`);
+    rawContext = undefined;
+  }
+  try {
+    return callerRefFromContextMessages(rawContext);
+  } catch (error) {
+    failures.push(`session.context shape: ${detailText(error)}`);
+    return null;
+  }
+}
+
 async function callerModelRef(ctx: unknown, callCtx: unknown): Promise<MemberModelRef | null> {
   const sessionID = callSessionID(callCtx);
   if (sessionID === null) return null;
@@ -1722,40 +1771,10 @@ async function callerModelRef(ctx: unknown, callCtx: unknown): Promise<MemberMod
   // doc promise above ("explicitly, never silently"). A successful
   // inherit (including via the context fallback) stays silent.
   const failures: string[] = [];
-  const getFn = hostFn(ctx, "session", "get");
-  if (getFn !== undefined) {
-    let ref: MemberModelRef | null = null;
-    try {
-      const raw = await getFn({ sessionID });
-      ref = extractModelRef(isRecord(raw) ? safeGet(raw, "model") : undefined);
-    } catch (error) {
-      failures.push(`session.get: ${detailText(error)}`);
-      ref = null;
-    }
-    if (ref !== null) return ref;
-  }
-  const contextFn = hostFn(ctx, "session", "context");
-  if (contextFn !== undefined) {
-    let rawContext: unknown;
-    try {
-      rawContext = await contextFn({ sessionID });
-    } catch (error) {
-      failures.push(`session.context: ${detailText(error)}`);
-      rawContext = undefined;
-    }
-    try {
-      if (Array.isArray(rawContext)) {
-        for (let index = rawContext.length - 1; index >= 0; index -= 1) {
-          const message = rawContext[index];
-          if (!isRecord(message)) continue;
-          const ref = extractModelRef(safeGet(message, "model"));
-          if (ref !== null) return ref;
-        }
-      }
-    } catch (error) {
-      failures.push(`session.context shape: ${detailText(error)}`);
-    }
-  }
+  const getRef = await callerRefFromSessionGet(ctx, sessionID, failures);
+  if (getRef !== null) return getRef;
+  const contextRef = await callerRefFromSessionContext(ctx, sessionID, failures);
+  if (contextRef !== null) return contextRef;
   if (failures.length > 0) {
     loudSignal(
       ctx,
@@ -1777,17 +1796,15 @@ function effortBaseRef(base: MemberModelRef, explicitModel: boolean): MemberMode
   return explicitModel ? base : { id: base.id, providerID: base.providerID };
 }
 
-async function applyEffortVariant(
-  ctx: unknown,
-  base: MemberModelRef,
-  effort: string,
-  tool: string,
-): Promise<MemberModelRef> {
+function assertEffortConflict(base: MemberModelRef, effort: string, tool: string): void {
   if (Object.hasOwn(base, "variant") && base.variant !== undefined && base.variant !== effort) {
     throw new InputError(
       `${tool} effort conflict: model variant ${boundedEcho(base.variant)} differs from effort ${boundedEcho(effort)}; pass one or the other`,
     );
   }
+}
+
+async function readModelListEntries(ctx: unknown): Promise<unknown[]> {
   const listFn = hostFn(ctx, "model", "list");
   if (listFn === undefined) {
     throw new InputError("cannot verify effort variant without model list: ctx.model.list is not a function");
@@ -1802,19 +1819,35 @@ async function applyEffortVariant(
   if (entries.length === 0) {
     throw new InputError("cannot verify effort variant without model list: ctx.model.list returned no model records");
   }
+  return entries;
+}
+
+function modelEntryMatchesBase(entry: unknown, base: MemberModelRef, wantedID: string): boolean {
+  if (!isRecord(entry)) return false;
+  const providerID = safeGet(entry, "providerID");
+  if (typeof providerID === "string" && providerID.trim() !== "" && providerID !== base.providerID) return false;
+  const entryID = safeGet(entry, "id");
+  const entryModelID = safeGet(entry, "modelID");
+  return entryID === base.id || entryModelID === base.id || entryID === wantedID || entryModelID === wantedID;
+}
+
+function findModelListEntry(entries: unknown[], base: MemberModelRef): unknown {
   const wantedID = `${base.providerID}/${base.id}`;
-  let matched: unknown;
   for (const entry of entries) {
-    if (!isRecord(entry)) continue;
-    const providerID = safeGet(entry, "providerID");
-    if (typeof providerID === "string" && providerID.trim() !== "" && providerID !== base.providerID) continue;
-    const entryID = safeGet(entry, "id");
-    const entryModelID = safeGet(entry, "modelID");
-    if (entryID === base.id || entryModelID === base.id || entryID === wantedID || entryModelID === wantedID) {
-      matched = entry;
-      break;
-    }
+    if (modelEntryMatchesBase(entry, base, wantedID)) return entry;
   }
+  return undefined;
+}
+
+async function applyEffortVariant(
+  ctx: unknown,
+  base: MemberModelRef,
+  effort: string,
+  tool: string,
+): Promise<MemberModelRef> {
+  assertEffortConflict(base, effort, tool);
+  const entries = await readModelListEntries(ctx);
+  const matched = findModelListEntry(entries, base);
   const modelText = `${base.providerID}/${base.id}`;
   if (matched === undefined) {
     throw new InputError(
@@ -1823,8 +1856,9 @@ async function applyEffortVariant(
   }
   const available = variantIDsOfEntry(matched);
   if (!available.includes(effort)) {
+    const variantText = available.length > 0 ? available.join(",") : "none";
     throw new InputError(
-      `${tool} effort ${boundedEcho(effort)} is not a variant of model ${modelText} (available variants: ${available.length > 0 ? available.join(",") : "none"})`,
+      `${tool} effort ${boundedEcho(effort)} is not a variant of model ${modelText} (available variants: ${variantText})`,
     );
   }
   // #979: the effort-resolved variant is appended after explicit model-ref
@@ -2230,6 +2264,73 @@ function assertNotBoundMemberSession(
  * throws through to the surrounding guard (ERROR content) — fail closed,
  * never coordinator.
  */
+function spawnDeniedBoundMember(toolName: string, member: string, sessionText: string): never {
+  throw new InputError(
+    `${toolName} spawn denied: bound member ${member} (session ${sessionText}) must not spawn sessions; only the coordinator may spawn swarm/workflow sessions`,
+  );
+}
+
+function spawnDeniedBoundSession(toolName: string, sessionID: string): never {
+  throw new InputError(
+    `${toolName} spawn denied: bound member session ${boundedEcho(sessionID)} must not spawn sessions; only the coordinator may spawn swarm/workflow sessions`,
+  );
+}
+
+function runDirBindingMissed(
+  runDir: string | undefined,
+  callCtx: unknown,
+  toolName: string,
+  sessionID: string | null,
+): boolean {
+  if (runDir === undefined) return true;
+  const caller = callerBoundMember(runDir, callCtx);
+  if (caller === null) return true;
+  if (caller.name !== "coordinator") {
+    spawnDeniedBoundMember(toolName, caller.name, boundedEcho(sessionID ?? ""));
+  }
+  return false;
+}
+
+function assertNoForeignBoundMember(
+  setupState: PluginSetupState,
+  sessionID: string | null,
+  toolName: string,
+  projectDir: string,
+): void {
+  if (sessionID === null) return;
+  if (setupState.boundMemberSessionIDs.has(sessionID)) spawnDeniedBoundSession(toolName, sessionID);
+  // #325/#550: scan this project's registries so a binding made by
+  // another process (empty set in this process) still denies even when
+  // the caller supplied a runId for a different run. Scan failures
+  // propagate (corrupt registry = fail closed, exactly like
+  // callerBoundMember above).
+  const foreign = boundMemberInAnyRun(projectDir, sessionID);
+  if (foreign === null) return;
+  registerBoundSessionID(setupState, foreign.sessionID, foreign.name);
+  if (foreign.name !== "coordinator") spawnDeniedBoundMember(toolName, foreign.name, boundedEcho(sessionID));
+}
+
+function persistedSpawnDepth(sessionID: string | null, projectDir: string, toolName: string): number {
+  if (sessionID === null) return 0;
+  try {
+    return loadWorkflowSessionDepths(projectDir)[sessionID] ?? 0;
+  } catch (error) {
+    throw new InputError(
+      `${toolName} spawn denied: workflow depth registry unreadable for project: ${detailText(error)}`,
+    );
+  }
+}
+
+function resolvedSpawnDepthBudget(projectDir: string, toolName: string): number {
+  try {
+    return resolveSubagentDepthBudget(projectDir);
+  } catch (error) {
+    throw new InputError(
+      `${toolName} spawn denied: host subagent_depth config unreadable: ${detailText(error)}`,
+    );
+  }
+}
+
 function assertSpawnAllowed(
   setupState: PluginSetupState,
   runDir: string | undefined,
@@ -2238,44 +2339,11 @@ function assertSpawnAllowed(
   projectDir: string,
 ): number {
   const sessionID = callSessionID(callCtx);
-  let runDirBindingMissed = true;
-  if (runDir !== undefined) {
-    const caller = callerBoundMember(runDir, callCtx);
-    if (caller !== null) {
-      runDirBindingMissed = false;
-      if (caller.name !== "coordinator") {
-        throw new InputError(
-          `${toolName} spawn denied: bound member ${caller.name} (session ${boundedEcho(sessionID ?? "")}) must not spawn sessions; only the coordinator may spawn swarm/workflow sessions`,
-        );
-      }
-    }
-  }
+  const bindingMissed = runDirBindingMissed(runDir, callCtx, toolName, sessionID);
   // #550: a miss in the claimed run's registry must fall through to the
   // process-local bound set and the project-wide registry scan — a bound
   // member passing a different valid runId must still be denied.
-  if (runDirBindingMissed) {
-    if (sessionID !== null && setupState.boundMemberSessionIDs.has(sessionID)) {
-      throw new InputError(
-        `${toolName} spawn denied: bound member session ${boundedEcho(sessionID)} must not spawn sessions; only the coordinator may spawn swarm/workflow sessions`,
-      );
-    }
-    if (sessionID !== null) {
-      // #325/#550: scan this project's registries so a binding made by
-      // another process (empty set in this process) still denies even when
-      // the caller supplied a runId for a different run. Scan failures
-      // propagate (corrupt registry = fail closed, exactly like
-      // callerBoundMember above).
-      const foreign = boundMemberInAnyRun(projectDir, sessionID);
-      if (foreign !== null) {
-        registerBoundSessionID(setupState, foreign.sessionID, foreign.name);
-        if (foreign.name !== "coordinator") {
-          throw new InputError(
-            `${toolName} spawn denied: bound member ${foreign.name} (session ${boundedEcho(sessionID)}) must not spawn sessions; only the coordinator may spawn swarm/workflow sessions`,
-          );
-        }
-      }
-    }
-  }
+  if (bindingMissed) assertNoForeignBoundMember(setupState, sessionID, toolName, projectDir);
   if (isSwarmSubagentRoleAgent(callCtx)) {
     throw new InputError(
       `${toolName} spawn denied: swarm subagent role agent ${boundedEcho(agentOf(callCtx) || "<unknown>")} must not spawn sessions`,
@@ -2285,24 +2353,8 @@ function assertSpawnAllowed(
   // session depth, any inherited workflow nesting (call_tool recursion
   // reuses the caller session, so session depth alone reads 0 there), and
   // its per-project persisted depth provenance (#557, fresh-process gate).
-  let persistedDepth = 0;
-  if (sessionID !== null) {
-    try {
-      persistedDepth = loadWorkflowSessionDepths(projectDir)[sessionID] ?? 0;
-    } catch (error) {
-      throw new InputError(
-        `${toolName} spawn denied: workflow depth registry unreadable for project: ${detailText(error)}`,
-      );
-    }
-  }
-  let depthBudget: number;
-  try {
-    depthBudget = resolveSubagentDepthBudget(projectDir);
-  } catch (error) {
-    throw new InputError(
-      `${toolName} spawn denied: host subagent_depth config unreadable: ${detailText(error)}`,
-    );
-  }
+  const persistedDepth = persistedSpawnDepth(sessionID, projectDir, toolName);
+  const depthBudget = resolvedSpawnDepthBudget(projectDir, toolName);
   const depth = Math.max(spawnDepthOfSession(setupState, sessionID), persistedDepth, inheritedWorkflowDepth());
   if (depth >= depthBudget) {
     throw new InputError(
@@ -2400,41 +2452,35 @@ async function fetchForkPrefix(sourceSessionID: string | null, ctx: unknown): Pr
  * Resolve `swarm_add` fork input (#428 object form, #632 roster-string form)
  * to its prompt prefix BEFORE any member/workspace/session creation.
  */
-async function resolveForkPrefix(
-  forkRaw: unknown,
+async function resolveForkRosterPrefix(
+  rosterName: string,
   runDir: string,
   callCtx: unknown,
   ctx: unknown,
 ): Promise<string> {
-  if (typeof forkRaw === "string") {
-    const rosterName = forkRaw.trim();
-    if (rosterName === "") {
-      throw new InputError("swarm_add fork roster name is empty: pass coordinator or an existing bound member name");
-    }
-    if (rosterName === "coordinator") {
-      return await fetchForkPrefix(callSessionID(callCtx), ctx);
-    }
-    let sourceMember: MemberRecord | null = null;
-    try {
-      sourceMember = getMember(runDir, rosterName);
-    } catch (error) {
-      throw new InputError(
-        `swarm_add fork source member unresolvable: ${boundedEcho(rosterName)}: ${detailText(error)}`,
-      );
-    }
-    if (sourceMember.sessionID === null) {
-      throw new InputError(
-        `swarm_add fork source member unresolvable (member is unbound): ${boundedEcho(rosterName)}`,
-      );
-    }
-    return await fetchForkPrefix(sourceMember.sessionID, ctx);
+  if (rosterName === "") {
+    throw new InputError("swarm_add fork roster name is empty: pass coordinator or an existing bound member name");
   }
-  if (!isRecord(forkRaw)) {
+  if (rosterName === "coordinator") return await fetchForkPrefix(callSessionID(callCtx), ctx);
+  let sourceMember: MemberRecord | null = null;
+  try {
+    sourceMember = getMember(runDir, rosterName);
+  } catch (error) {
     throw new InputError(
-      `fork must be a roster name string or an object {fromMember?, sessionID?}: ${boundedEcho(forkRaw)}`,
+      `swarm_add fork source member unresolvable: ${boundedEcho(rosterName)}: ${detailText(error)}`,
     );
   }
-  const fork = forkRaw;
+  if (sourceMember.sessionID === null) {
+    throw new InputError(
+      `swarm_add fork source member unresolvable (member is unbound): ${boundedEcho(rosterName)}`,
+    );
+  }
+  return await fetchForkPrefix(sourceMember.sessionID, ctx);
+}
+
+function validateForkObjectFields(
+  fork: Record<string, unknown>,
+): { fromMember: string | undefined; forkSessionID: string | undefined } {
   assertAllowedKeys(fork, ["fromMember", "sessionID"]);
   const fromMember = optionalString(fork, "fromMember");
   const forkSessionID = optionalString(fork, "sessionID")?.trim();
@@ -2454,43 +2500,71 @@ async function resolveForkPrefix(
   }
   // #618: caller-supplied member names mirror the declared memberSchema
   // pattern in the tool body, before any host read/getMember normalization.
-  if (fromMember !== undefined) {
-    requireValidMemberName(fromMember, "swarm_add fork fromMember");
+  if (fromMember !== undefined) requireValidMemberName(fromMember, "swarm_add fork fromMember");
+  return { fromMember, forkSessionID };
+}
+
+function resolveExplicitForkSession(
+  forkSessionID: string,
+  runDir: string,
+  callCtx: unknown,
+): string {
+  // #377: an explicit fork source session must be the caller's
+  // own session or a session bound to a member of this run —
+  // never an arbitrary foreign session whose context tail would
+  // be copied into a member the caller controls.
+  const callerSessionID = callSessionID(callCtx);
+  if (forkSessionID === callerSessionID) return forkSessionID;
+  let boundSource: MemberRecord | null = null;
+  try {
+    boundSource = memberBySession(runDir, forkSessionID);
+  } catch (error) {
+    throw new InputError(
+      `swarm_add fork source unresolvable (session ${boundedEcho(forkSessionID)}): ${detailText(error)}`,
+    );
   }
+  if (boundSource === null) {
+    throw new InputError(
+      `swarm_add fork source session ${boundedEcho(forkSessionID)} is neither the caller session nor a bound member session of this run`,
+    );
+  }
+  return forkSessionID;
+}
+
+function resolveMemberForkSession(fromMember: string, runDir: string): string {
+  let sourceMember: MemberRecord | null = null;
+  try {
+    sourceMember = getMember(runDir, fromMember);
+  } catch (error) {
+    throw new InputError(`swarm_add fork source member unresolvable: ${boundedEcho(fromMember)}: ${detailText(error)}`);
+  }
+  const sourceSessionID = sourceMember.sessionID === null ? null : sourceMember.sessionID.trim();
+  if (sourceSessionID === null) {
+    throw new InputError(`swarm_add fork source member is unbound: ${boundedEcho(fromMember)}`);
+  }
+  return sourceSessionID;
+}
+
+async function resolveForkPrefix(
+  forkRaw: unknown,
+  runDir: string,
+  callCtx: unknown,
+  ctx: unknown,
+): Promise<string> {
+  if (typeof forkRaw === "string") {
+    return await resolveForkRosterPrefix(forkRaw.trim(), runDir, callCtx, ctx);
+  }
+  if (!isRecord(forkRaw)) {
+    throw new InputError(
+      `fork must be a roster name string or an object {fromMember?, sessionID?}: ${boundedEcho(forkRaw)}`,
+    );
+  }
+  const { fromMember, forkSessionID } = validateForkObjectFields(forkRaw);
   let sourceSessionID: string | null = null;
   if (forkSessionID !== undefined && forkSessionID.trim() !== "") {
-    // #377: an explicit fork source session must be the caller's
-    // own session or a session bound to a member of this run —
-    // never an arbitrary foreign session whose context tail would
-    // be copied into a member the caller controls.
-    const callerSessionID = callSessionID(callCtx);
-    let boundSource: MemberRecord | null = null;
-    if (forkSessionID !== callerSessionID) {
-      try {
-        boundSource = memberBySession(runDir, forkSessionID);
-      } catch (error) {
-        throw new InputError(
-          `swarm_add fork source unresolvable (session ${boundedEcho(forkSessionID)}): ${detailText(error)}`,
-        );
-      }
-      if (boundSource === null) {
-        throw new InputError(
-          `swarm_add fork source session ${boundedEcho(forkSessionID)} is neither the caller session nor a bound member session of this run`,
-        );
-      }
-    }
-    sourceSessionID = forkSessionID;
+    sourceSessionID = resolveExplicitForkSession(forkSessionID, runDir, callCtx);
   } else if (fromMember !== undefined && fromMember.trim() !== "") {
-    let sourceMember: MemberRecord | null = null;
-    try {
-      sourceMember = getMember(runDir, fromMember);
-    } catch (error) {
-      throw new InputError(`swarm_add fork source member unresolvable: ${boundedEcho(fromMember)}: ${detailText(error)}`);
-    }
-    sourceSessionID = sourceMember.sessionID === null ? null : sourceMember.sessionID.trim();
-    if (sourceSessionID === null) {
-      throw new InputError(`swarm_add fork source member is unbound: ${boundedEcho(fromMember)}`);
-    }
+    sourceSessionID = resolveMemberForkSession(fromMember, runDir);
   } else {
     sourceSessionID = callSessionID(callCtx);
   }
@@ -2513,6 +2587,24 @@ interface ParsedSessionGet {
 }
 
 /** Defensive parse of a `session.get` record; misshapen fields degrade to null, never throw. */
+function parseSessionTokensTotal(tokens: unknown): number | null {
+  if (typeof tokens === "number" && Number.isFinite(tokens)) return tokens;
+  if (!isRecord(tokens)) return null;
+  let total: number | null = null;
+  for (const key of ["input", "output", "reasoning"]) {
+    const value = safeGet(tokens, key);
+    if (typeof value === "number" && Number.isFinite(value)) total = (total ?? 0) + value;
+  }
+  return total;
+}
+
+function parseSessionModelID(model: unknown): string | null {
+  if (typeof model === "string" && model.trim() !== "") return model;
+  if (!isRecord(model)) return null;
+  const modelID = safeGet(model, "id");
+  return typeof modelID === "string" && modelID.trim() !== "" ? modelID : null;
+}
+
 function parseSessionGet(raw: unknown): ParsedSessionGet {
   const parsed: ParsedSessionGet = { busy: null, idle: null, tokensTotal: null, modelID: null, outcome: null };
   if (!isRecord(raw)) return parsed;
@@ -2521,24 +2613,8 @@ function parseSessionGet(raw: unknown): ParsedSessionGet {
     parsed.busy = hostTimeIsSet(safeGet(time, "busy"));
     parsed.idle = hostTimeIsSet(safeGet(time, "idle"));
   }
-  const tokens = safeGet(raw, "tokens");
-  if (typeof tokens === "number" && Number.isFinite(tokens)) {
-    parsed.tokensTotal = tokens;
-  } else if (isRecord(tokens)) {
-    let total: number | null = null;
-    for (const key of ["input", "output", "reasoning"]) {
-      const value = safeGet(tokens, key);
-      if (typeof value === "number" && Number.isFinite(value)) total = (total ?? 0) + value;
-    }
-    parsed.tokensTotal = total;
-  }
-  const model = safeGet(raw, "model");
-  if (typeof model === "string" && model.trim() !== "") {
-    parsed.modelID = model;
-  } else if (isRecord(model)) {
-    const modelID = safeGet(model, "id");
-    if (typeof modelID === "string" && modelID.trim() !== "") parsed.modelID = modelID;
-  }
+  parsed.tokensTotal = parseSessionTokensTotal(safeGet(raw, "tokens"));
+  parsed.modelID = parseSessionModelID(safeGet(raw, "model"));
   const outcome = safeGet(raw, "outcome");
   if (typeof outcome === "string" && outcome.trim() !== "") parsed.outcome = outcome;
   return parsed;
@@ -2765,19 +2841,156 @@ function workflowArgsPath(path: string, key: string): string {
  * snapshot itself (the value handed to the workflow), and #846 charges exact
  * compact-JSON bytes while walking so `maxBytes` aborts oversized DAGs.
  */
+type WorkflowArgsFrame =
+  | { kind: "enter"; value: unknown; path: string; assign: (next: unknown) => void }
+  | { kind: "exit"; value: object };
+
+function isJsonScalarValue(current: unknown): current is null | string | boolean | number {
+  return current === null || typeof current === "string" || typeof current === "boolean" || typeof current === "number";
+}
+
+function validateWorkflowArrayShape(
+  current: unknown[],
+  path: string,
+  notSerializable: (path: string, detail: string) => never,
+): void {
+  const arrayKeys = Object.keys(current);
+  for (const key of arrayKeys) {
+    const index = Number(key);
+    if (!Number.isInteger(index) || String(index) !== key || index < 0 || index >= current.length) {
+      notSerializable(path, "array with non-index properties");
+    }
+  }
+  // #965: every own property name except the standard non-enumerable
+  // `length` must be one of the enumerable index keys; otherwise a
+  // non-enumerable own property (named or indexed) would be silently
+  // dropped from the snapshot (mirrors the object branch below).
+  if (Object.getOwnPropertyNames(current).length !== arrayKeys.length + 1) {
+    notSerializable(path, "non-enumerable properties");
+  }
+}
+
+function workflowObjectKeysAndValidate(
+  obj: object,
+  path: string,
+  notSerializable: (path: string, detail: string) => never,
+): string[] {
+  const proto = Object.getPrototypeOf(obj) as unknown;
+  if (proto !== Object.prototype && proto !== null) notSerializable(path, "non-plain object");
+  const keys = Object.keys(obj);
+  if (Object.getOwnPropertyNames(obj).length !== keys.length) {
+    notSerializable(path, "non-enumerable properties");
+  }
+  return keys;
+}
+
+function pushWorkflowArrayChildren(
+  current: unknown[],
+  path: string,
+  out: unknown[],
+  obj: object,
+  stack: WorkflowArgsFrame[],
+  ancestors: Set<object>,
+  onPath: (path: string) => void,
+): void {
+  ancestors.add(obj);
+  stack.push({ kind: "exit", value: obj });
+  for (let index = current.length - 1; index >= 0; index -= 1) {
+    const childPath = `${path}[${index}]`;
+    onPath(childPath);
+    const childValue: unknown = current[index];
+    const slot = index;
+    stack.push({
+      kind: "enter",
+      value: childValue,
+      path: childPath,
+      assign: (next) => {
+        out[slot] = next;
+      },
+    });
+  }
+}
+
+function pushWorkflowObjectChildren(
+  obj: object,
+  keys: string[],
+  path: string,
+  out: Record<string, unknown>,
+  stack: WorkflowArgsFrame[],
+  ancestors: Set<object>,
+  onPath: (path: string) => void,
+): void {
+  ancestors.add(obj);
+  stack.push({ kind: "exit", value: obj });
+  for (let index = keys.length - 1; index >= 0; index -= 1) {
+    const key = keys[index] as string;
+    const childPath = workflowArgsPath(path, key);
+    onPath(childPath);
+    const childValue: unknown = (obj as Record<string, unknown>)[key];
+    stack.push({
+      kind: "enter",
+      value: childValue,
+      path: childPath,
+      assign: (next) => {
+        out[key] = next;
+      },
+    });
+  }
+}
+
+type WorkflowArgsEnterFrame = Extract<WorkflowArgsFrame, { kind: "enter" }>;
+
+function processWorkflowArgsFrame(
+  frame: WorkflowArgsEnterFrame,
+  state: { path: string },
+  stack: WorkflowArgsFrame[],
+  ancestors: Set<object>,
+  budget: { used: number; maxBytes: number },
+  notSerializable: (path: string, detail: string) => never,
+): void {
+  state.path = frame.path;
+  const current = frame.value;
+  if (isJsonScalarValue(current)) {
+    if (typeof current === "number" && !Number.isFinite(current)) notSerializable(frame.path, "non-finite number");
+    chargeWorkflowArgsBytes(budget, workflowArgsScalarBytes(current));
+    frame.assign(current);
+    return;
+  }
+  if (typeof current !== "object") notSerializable(frame.path, `unsupported type ${typeof current}`);
+  const obj = current as object;
+  if (ancestors.has(obj)) notSerializable(frame.path, "cyclic structure");
+  if (Object.getOwnPropertySymbols(current).length > 0) {
+    notSerializable(frame.path, "symbol-keyed properties");
+  }
+  if (Array.isArray(current)) {
+    validateWorkflowArrayShape(current, frame.path, notSerializable);
+    chargeWorkflowArgsBytes(budget, 2 + Math.max(0, current.length - 1));
+    const out: unknown[] = [];
+    frame.assign(out);
+    pushWorkflowArrayChildren(current, frame.path, out, obj, stack, ancestors, (path) => {
+      state.path = path;
+    });
+    return;
+  }
+  const keys = workflowObjectKeysAndValidate(obj, frame.path, notSerializable);
+  chargeWorkflowArgsBytes(budget, workflowArgsObjectOverhead(keys));
+  const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  frame.assign(out);
+  pushWorkflowObjectChildren(obj, keys, frame.path, out, stack, ancestors, (path) => {
+    state.path = path;
+  });
+}
+
 function snapshotWorkflowArgs(value: unknown, maxBytes: number): unknown {
   const notSerializable = (path: string, detail: string): never => {
     throw new InputError(`args must be a JSON-serializable value at ${path}: ${detail}`);
   };
   let cloned: unknown;
-  let currentPath = "args";
+  const state = { path: "args" };
   const budget = { used: 0, maxBytes };
   try {
     const ancestors = new Set<object>();
-    type ArgsFrame =
-      | { kind: "enter"; value: unknown; path: string; assign: (next: unknown) => void }
-      | { kind: "exit"; value: object };
-    const stack: ArgsFrame[] = [
+    const stack: WorkflowArgsFrame[] = [
       {
         kind: "enter",
         value,
@@ -2788,90 +3001,16 @@ function snapshotWorkflowArgs(value: unknown, maxBytes: number): unknown {
       },
     ];
     while (stack.length > 0) {
-      const frame = stack.pop() as ArgsFrame;
+      const frame = stack.pop() as WorkflowArgsFrame;
       if (frame.kind === "exit") {
         ancestors.delete(frame.value);
         continue;
       }
-      currentPath = frame.path;
-      const current = frame.value;
-      if (current === null || typeof current === "string" || typeof current === "boolean" || typeof current === "number") {
-        if (typeof current === "number" && !Number.isFinite(current)) notSerializable(frame.path, "non-finite number");
-        chargeWorkflowArgsBytes(budget, workflowArgsScalarBytes(current));
-        frame.assign(current);
-        continue;
-      }
-      if (typeof current !== "object") notSerializable(frame.path, `unsupported type ${typeof current}`);
-      const obj = current as object;
-      if (ancestors.has(obj)) notSerializable(frame.path, "cyclic structure");
-      if (Object.getOwnPropertySymbols(current).length > 0) {
-        notSerializable(frame.path, "symbol-keyed properties");
-      }
-      if (Array.isArray(current)) {
-        const arrayKeys = Object.keys(current);
-        for (const key of arrayKeys) {
-          const index = Number(key);
-          if (!Number.isInteger(index) || String(index) !== key || index < 0 || index >= current.length) {
-            notSerializable(frame.path, "array with non-index properties");
-          }
-        }
-        // #965: every own property name except the standard non-enumerable
-        // `length` must be one of the enumerable index keys; otherwise a
-        // non-enumerable own property (named or indexed) would be silently
-        // dropped from the snapshot (mirrors the object branch below).
-        if (Object.getOwnPropertyNames(current).length !== arrayKeys.length + 1) {
-          notSerializable(frame.path, "non-enumerable properties");
-        }
-        chargeWorkflowArgsBytes(budget, 2 + (current.length > 0 ? current.length - 1 : 0));
-        const out: unknown[] = [];
-        frame.assign(out);
-        ancestors.add(obj);
-        stack.push({ kind: "exit", value: obj });
-        for (let index = current.length - 1; index >= 0; index -= 1) {
-          const childPath = `${frame.path}[${index}]`;
-          currentPath = childPath;
-          const childValue: unknown = current[index];
-          const slot = index;
-          stack.push({
-            kind: "enter",
-            value: childValue,
-            path: childPath,
-            assign: (next) => {
-              out[slot] = next;
-            },
-          });
-        }
-      } else {
-        const proto = Object.getPrototypeOf(current) as unknown;
-        if (proto !== Object.prototype && proto !== null) notSerializable(frame.path, "non-plain object");
-        const keys = Object.keys(obj);
-        if (Object.getOwnPropertyNames(obj).length !== keys.length) {
-          notSerializable(frame.path, "non-enumerable properties");
-        }
-        chargeWorkflowArgsBytes(budget, workflowArgsObjectOverhead(keys));
-        const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
-        frame.assign(out);
-        ancestors.add(obj);
-        stack.push({ kind: "exit", value: obj });
-        for (let index = keys.length - 1; index >= 0; index -= 1) {
-          const key = keys[index] as string;
-          const childPath = workflowArgsPath(frame.path, key);
-          currentPath = childPath;
-          const childValue: unknown = (obj as Record<string, unknown>)[key];
-          stack.push({
-            kind: "enter",
-            value: childValue,
-            path: childPath,
-            assign: (next) => {
-              out[key] = next;
-            },
-          });
-        }
-      }
+      processWorkflowArgsFrame(frame, state, stack, ancestors, budget, notSerializable);
     }
   } catch (error) {
     if (error instanceof InputError) throw error;
-    throw new InputError(`args must be a JSON-serializable value at ${currentPath}: ${detailText(error)}`);
+    throw new InputError(`args must be a JSON-serializable value at ${state.path}: ${detailText(error)}`);
   }
   return cloned;
 }
@@ -2883,34 +3022,51 @@ function snapshotWorkflowArgs(value: unknown, maxBytes: number): unknown {
  * Iterative with cycle protection; returns a bounded-able `$.key[0]` path or
  * null when every number is finite.
  */
+type NonFiniteJsonFrame = { value: unknown; path: string };
+
+function pushNonFiniteArrayFrames(
+  current: unknown[],
+  path: string,
+  stack: NonFiniteJsonFrame[],
+  seen: Set<object>,
+): void {
+  if (seen.has(current)) return;
+  seen.add(current);
+  for (let index = current.length - 1; index >= 0; index -= 1) {
+    stack.push({ value: current[index], path: `${path}[${index}]` });
+  }
+}
+
+function pushNonFiniteObjectFrames(
+  current: Record<string, unknown>,
+  path: string,
+  stack: NonFiniteJsonFrame[],
+  seen: Set<object>,
+): void {
+  if (seen.has(current)) return;
+  seen.add(current);
+  const keys = Object.keys(current);
+  for (let index = keys.length - 1; index >= 0; index -= 1) {
+    const key = keys[index] as string;
+    stack.push({ value: current[key], path: workflowArgsPath(path, key) });
+  }
+}
+
 function findNonFiniteJsonNumber(value: unknown, rootPath = "$"): string | null {
-  type Frame = { value: unknown; path: string };
-  const stack: Frame[] = [{ value, path: rootPath }];
+  const stack: NonFiniteJsonFrame[] = [{ value, path: rootPath }];
   const seen = new Set<object>();
   while (stack.length > 0) {
-    const frame = stack.pop() as Frame;
+    const frame = stack.pop() as NonFiniteJsonFrame;
     const current = frame.value;
     if (typeof current === "number") {
       if (!Number.isFinite(current)) return frame.path;
       continue;
     }
     if (Array.isArray(current)) {
-      if (seen.has(current)) continue;
-      seen.add(current);
-      for (let index = current.length - 1; index >= 0; index -= 1) {
-        stack.push({ value: current[index], path: `${frame.path}[${index}]` });
-      }
+      pushNonFiniteArrayFrames(current, frame.path, stack, seen);
       continue;
     }
-    if (isRecord(current)) {
-      if (seen.has(current)) continue;
-      seen.add(current);
-      const keys = Object.keys(current);
-      for (let index = keys.length - 1; index >= 0; index -= 1) {
-        const key = keys[index] as string;
-        stack.push({ value: current[key], path: workflowArgsPath(frame.path, key) });
-      }
-    }
+    if (isRecord(current)) pushNonFiniteObjectFrames(current, frame.path, stack, seen);
   }
   return null;
 }
@@ -3069,6 +3225,27 @@ function markWorkflowCancelled(record: WorkflowRecord): void {
  * accounted, and everything tracked/pending on live workflow records.
  * Core adds registry-bound and durable-pending-removal IDs on top.
  */
+function addUnremovedSessionIDs(
+  protectedIDs: Set<string>,
+  ids: Iterable<string>,
+  removed: ReadonlySet<string>,
+): void {
+  for (const id of ids) {
+    if (!removed.has(id)) protectedIDs.add(id);
+  }
+}
+
+function addAllSessionIDs(protectedIDs: Set<string>, ids: Iterable<string>): void {
+  for (const id of ids) protectedIDs.add(id);
+}
+
+function addWorkflowRecordProtectedIDs(protectedIDs: Set<string>, record: WorkflowRecord): void {
+  addUnremovedSessionIDs(protectedIDs, record.sessions, record.removedSessions);
+  addUnremovedSessionIDs(protectedIDs, record.createdSessions, record.removedSessions);
+  addAllSessionIDs(protectedIDs, record.inFlight);
+  addAllSessionIDs(protectedIDs, record.pendingSessionRemovals);
+}
+
 function provenanceProtectedSessionIDs(
   setupState: PluginSetupState,
   extra: readonly string[] = [],
@@ -3076,10 +3253,7 @@ function provenanceProtectedSessionIDs(
   const protectedIDs = new Set<string>(setupState.boundMemberSessionIDs);
   for (const id of setupState.workflowSessionDepths.keys()) protectedIDs.add(id);
   for (const record of setupState.workflowRecords.values()) {
-    for (const id of record.sessions) if (!record.removedSessions.has(id)) protectedIDs.add(id);
-    for (const id of record.createdSessions) if (!record.removedSessions.has(id)) protectedIDs.add(id);
-    for (const id of record.inFlight) protectedIDs.add(id);
-    for (const id of record.pendingSessionRemovals) protectedIDs.add(id);
+    addWorkflowRecordProtectedIDs(protectedIDs, record);
   }
   for (const id of extra) {
     if (id !== "") protectedIDs.add(id);
@@ -3107,6 +3281,65 @@ function setWorkflowDepthActiveBestEffort(projectDir: string, sessionID: string,
  * success. Fire-and-forget from `setup` (host setup is synchronous);
  * failures stay queued and surface loudly, never silently.
  */
+async function retryPendingRemovalForSession(
+  hostCtx: unknown,
+  run: { runId: string; runDir: string },
+  sessionID: string,
+  removeFn: HostFn | undefined,
+): Promise<void> {
+  if (removeFn === undefined) {
+    loudSignal(
+      hostCtx,
+      "warn",
+      `[teamwork] WARN: pending session removal retry for ${boundedEcho(sessionID)} failed: host session.remove unavailable (queued durably in run ${boundedEcho(run.runId)})`,
+    );
+    return;
+  }
+  try {
+    await removeFn({ sessionID });
+  } catch (error) {
+    loudSignal(
+      hostCtx,
+      "warn",
+      `[teamwork] WARN: pending session removal retry for ${boundedEcho(sessionID)} failed: ${detailText(error)} (queued durably in run ${boundedEcho(run.runId)})`,
+    );
+    return;
+  }
+  try {
+    clearPendingSessionRemoval(run.runDir, sessionID);
+  } catch (error) {
+    loudSignal(
+      hostCtx,
+      "warn",
+      `[teamwork] WARN: pending session removal for ${boundedEcho(sessionID)} succeeded but clearing its durable record failed: ${detailText(error)}`,
+    );
+  }
+}
+
+async function retryPendingRemovalsForRun(
+  hostCtx: unknown,
+  run: { runId: string; runDir: string; corrupt?: { code: string; error: string } },
+  removeFn: HostFn | undefined,
+): Promise<void> {
+  let pending: string[];
+  try {
+    pending = listPendingSessionRemovals(run.runDir);
+  } catch (error) {
+    loudSignal(
+      hostCtx,
+      "warn",
+      `[teamwork] WARN: pending session removal retry for ${run.corrupt !== undefined ? "corrupt " : ""}run ${boundedEcho(run.runId)} failed to load (${detailText(error)})`,
+    );
+    return;
+  }
+  if (run.corrupt !== undefined && pending.length > 0) {
+    warnCorruptRunPendingRetry(hostCtx, run.runId, run.corrupt.code, run.corrupt.error, pending.length);
+  }
+  for (const sessionID of pending) {
+    await retryPendingRemovalForSession(hostCtx, run, sessionID, removeFn);
+  }
+}
+
 async function retryPendingSessionRemovals(hostCtx: unknown): Promise<void> {
   let projectDir: string;
   try {
@@ -3132,47 +3365,7 @@ async function retryPendingSessionRemovals(hostCtx: unknown): Promise<void> {
   }
   const removeFn = hostFn(hostCtx, "session", "remove");
   for (const run of pendingRemovalTargets(listing)) {
-    let pending: string[];
-    try {
-      pending = listPendingSessionRemovals(run.runDir);
-    } catch (error) {
-      loudSignal(
-        hostCtx,
-        "warn",
-        `[teamwork] WARN: pending session removal retry for ${run.corrupt !== undefined ? "corrupt " : ""}run ${boundedEcho(run.runId)} failed to load (${detailText(error)})`,
-      );
-      continue;
-    }
-    if (run.corrupt !== undefined && pending.length > 0) warnCorruptRunPendingRetry(hostCtx, run.runId, run.corrupt.code, run.corrupt.error, pending.length);
-    for (const sessionID of pending) {
-      if (removeFn === undefined) {
-        loudSignal(
-          hostCtx,
-          "warn",
-          `[teamwork] WARN: pending session removal retry for ${boundedEcho(sessionID)} failed: host session.remove unavailable (queued durably in run ${boundedEcho(run.runId)})`,
-        );
-        continue;
-      }
-      try {
-        await removeFn({ sessionID });
-      } catch (error) {
-        loudSignal(
-          hostCtx,
-          "warn",
-          `[teamwork] WARN: pending session removal retry for ${boundedEcho(sessionID)} failed: ${detailText(error)} (queued durably in run ${boundedEcho(run.runId)})`,
-        );
-        continue;
-      }
-      try {
-        clearPendingSessionRemoval(run.runDir, sessionID);
-      } catch (error) {
-        loudSignal(
-          hostCtx,
-          "warn",
-          `[teamwork] WARN: pending session removal for ${boundedEcho(sessionID)} succeeded but clearing its durable record failed: ${detailText(error)}`,
-        );
-      }
-    }
+    await retryPendingRemovalsForRun(hostCtx, run, removeFn);
   }
 }
 
@@ -3339,6 +3532,339 @@ const UNSUPPORTED_JSON_SCHEMA_KEYWORDS: readonly string[] = ["$ref", "$dynamicRe
  * the corresponding validation branch. Every known subschema position is
  * walked; booleans are valid schemas (`true` accepts, `false` rejects).
  */
+type ShapeWalkOps = {
+  failAt: (at: string, message: string) => void;
+  checkSubschema: (sub: unknown, at: string, label: string, depth: number) => void;
+  walk: (node: Record<string, unknown>, at: string, depth: number) => void;
+};
+
+function validateShapeUnsupportedKeywords(
+  node: Record<string, unknown>,
+  at: string,
+  failAt: ShapeWalkOps["failAt"],
+): void {
+  // #841: unsupported assertion keywords fail loudly in every walked subschema.
+  for (const keyword of UNSUPPORTED_JSON_SCHEMA_KEYWORDS) {
+    if (Object.hasOwn(node, keyword)) failAt(at, `unsupported JSON Schema keyword ${boundedEcho(keyword)}`);
+  }
+}
+
+function validateShapeTypeKeyword(
+  node: Record<string, unknown>,
+  at: string,
+  failAt: ShapeWalkOps["failAt"],
+): void {
+  if (!Object.hasOwn(node, "type")) return;
+  const rawType = node["type"];
+  if (typeof rawType === "string") {
+    if (!JSON_SCHEMA_TYPE_NAMES.has(rawType)) failAt(at, "type must be a valid JSON type name");
+    return;
+  }
+  if (Array.isArray(rawType)) {
+    if (
+      rawType.length === 0 ||
+      !rawType.every((entry) => typeof entry === "string" && JSON_SCHEMA_TYPE_NAMES.has(entry))
+    ) {
+      failAt(at, "type must be a non-empty array of valid JSON type names");
+    }
+    return;
+  }
+  failAt(at, "type must be a string or non-empty array of valid JSON type names");
+}
+
+function validateShapeEnumAndRequired(
+  node: Record<string, unknown>,
+  at: string,
+  failAt: ShapeWalkOps["failAt"],
+): void {
+  if (Object.hasOwn(node, "enum")) {
+    const enumValues = node["enum"];
+    if (!Array.isArray(enumValues) || enumValues.length === 0) {
+      failAt(at, "enum must be a non-empty array");
+    }
+  }
+  if (Object.hasOwn(node, "required")) {
+    const required = node["required"];
+    if (!Array.isArray(required) || !required.every((entry) => typeof entry === "string")) {
+      failAt(at, "required must be an array of strings");
+    }
+  }
+}
+
+function validateShapeCombinatorBranches(
+  node: Record<string, unknown>,
+  at: string,
+  depth: number,
+  ops: ShapeWalkOps,
+): void {
+  for (const keyword of ["allOf", "anyOf", "oneOf"]) {
+    if (!Object.hasOwn(node, keyword)) continue;
+    const branches = node[keyword];
+    if (!Array.isArray(branches) || branches.length === 0) {
+      ops.failAt(at, `${keyword} must be a non-empty array of schemas`);
+      continue;
+    }
+    for (const [index, sub] of branches.entries()) {
+      ops.checkSubschema(sub, `${at}.${keyword}[${index}]`, keyword, depth + 1);
+    }
+  }
+}
+
+function validateShapePatternKeyword(
+  node: Record<string, unknown>,
+  at: string,
+  failAt: ShapeWalkOps["failAt"],
+): void {
+  if (!Object.hasOwn(node, "pattern")) return;
+  const pattern = node["pattern"];
+  if (typeof pattern !== "string") {
+    failAt(at, "pattern must be a string");
+    return;
+  }
+  try {
+    new RegExp(pattern, "u");
+  } catch {
+    failAt(at, `invalid pattern ${boundedEcho(pattern)}`);
+  }
+}
+
+function validateShapeLengthBounds(
+  node: Record<string, unknown>,
+  at: string,
+  failAt: ShapeWalkOps["failAt"],
+): void {
+  for (const keyword of [
+    "minLength",
+    "maxLength",
+    "minItems",
+    "maxItems",
+    "minProperties",
+    "maxProperties",
+    "minContains",
+    "maxContains",
+  ]) {
+    if (!Object.hasOwn(node, keyword)) continue;
+    const bound = node[keyword];
+    if (typeof bound !== "number" || !Number.isSafeInteger(bound) || bound < 0) {
+      failAt(at, `${keyword} must be a non-negative safe integer`);
+    }
+  }
+}
+
+function validateShapeRangeBounds(
+  node: Record<string, unknown>,
+  at: string,
+  failAt: ShapeWalkOps["failAt"],
+): void {
+  for (const keyword of ["minimum", "maximum"]) {
+    if (!Object.hasOwn(node, keyword)) continue;
+    const bound = node[keyword];
+    if (typeof bound !== "number" || !Number.isFinite(bound)) {
+      failAt(at, `${keyword} must be a finite number`);
+    }
+  }
+}
+
+function validateShapeMultipleOfKeyword(
+  node: Record<string, unknown>,
+  at: string,
+  failAt: ShapeWalkOps["failAt"],
+): void {
+  if (!Object.hasOwn(node, "multipleOf")) return;
+  const multipleOf = node["multipleOf"];
+  if (typeof multipleOf !== "number" || !Number.isFinite(multipleOf) || multipleOf <= 0) {
+    failAt(at, "multipleOf must be a positive number");
+  }
+}
+
+function validateShapeExclusiveBounds(
+  node: Record<string, unknown>,
+  at: string,
+  failAt: ShapeWalkOps["failAt"],
+): void {
+  for (const keyword of ["exclusiveMinimum", "exclusiveMaximum"]) {
+    if (!Object.hasOwn(node, keyword)) continue;
+    const bound = node[keyword];
+    if (typeof bound !== "boolean" && (typeof bound !== "number" || !Number.isFinite(bound))) {
+      failAt(at, `${keyword} must be a finite number or boolean`);
+    }
+  }
+}
+
+function validateShapeBoundKeywords(
+  node: Record<string, unknown>,
+  at: string,
+  failAt: ShapeWalkOps["failAt"],
+): void {
+  validateShapeLengthBounds(node, at, failAt);
+  validateShapeRangeBounds(node, at, failAt);
+  validateShapeMultipleOfKeyword(node, at, failAt);
+  validateShapeExclusiveBounds(node, at, failAt);
+}
+
+function validateShapeItemsKeyword(
+  node: Record<string, unknown>,
+  at: string,
+  depth: number,
+  ops: ShapeWalkOps,
+): void {
+  if (!Object.hasOwn(node, "items")) return;
+  const items = node["items"];
+  if (Array.isArray(items)) {
+    for (const [index, sub] of items.entries()) {
+      ops.checkSubschema(sub, `${at}.items[${index}]`, "items", depth + 1);
+    }
+    return;
+  }
+  if (items === true || items === false) return;
+  if (isRecord(items)) {
+    ops.walk(items, `${at}.items`, depth + 1);
+    return;
+  }
+  ops.failAt(at, "items must be a schema or array of schemas");
+}
+
+function validateShapePrefixItemsKeyword(
+  node: Record<string, unknown>,
+  at: string,
+  depth: number,
+  ops: ShapeWalkOps,
+): void {
+  if (!Object.hasOwn(node, "prefixItems")) return;
+  const prefixItems = node["prefixItems"];
+  if (!Array.isArray(prefixItems)) {
+    ops.failAt(at, "prefixItems must be an array of schemas");
+    return;
+  }
+  for (const [index, sub] of prefixItems.entries()) {
+    ops.checkSubschema(sub, `${at}.prefixItems[${index}]`, "prefixItems", depth + 1);
+  }
+}
+
+function validateShapeSubschemaKeywords(
+  node: Record<string, unknown>,
+  at: string,
+  depth: number,
+  ops: ShapeWalkOps,
+): void {
+  for (const keyword of [
+    "additionalItems",
+    "contains",
+    "not",
+    "if",
+    "then",
+    "else",
+    "propertyNames",
+    "additionalProperties",
+  ]) {
+    if (!Object.hasOwn(node, keyword)) continue;
+    const candidate = node[keyword];
+    if (candidate === true || candidate === false) continue;
+    if (!isRecord(candidate)) {
+      ops.failAt(at, `${keyword} must be a boolean or schema`);
+    } else {
+      ops.walk(candidate, `${at}.${keyword}`, depth + 1);
+    }
+  }
+}
+
+function validateShapePropertiesKeyword(
+  node: Record<string, unknown>,
+  at: string,
+  depth: number,
+  ops: ShapeWalkOps,
+): void {
+  if (!Object.hasOwn(node, "properties")) return;
+  const properties = node["properties"];
+  if (!isRecord(properties)) {
+    ops.failAt(at, "properties must be an object of schemas");
+    return;
+  }
+  for (const [key, sub] of Object.entries(properties)) {
+    ops.checkSubschema(sub, `${at}.properties.${key}`, `properties.${key}`, depth + 1);
+  }
+}
+
+function validateShapePatternPropertiesKeyword(
+  node: Record<string, unknown>,
+  at: string,
+  depth: number,
+  ops: ShapeWalkOps,
+): void {
+  if (!Object.hasOwn(node, "patternProperties")) return;
+  const patternProperties = node["patternProperties"];
+  if (!isRecord(patternProperties)) {
+    ops.failAt(at, "patternProperties must be an object of schemas");
+    return;
+  }
+  for (const [pattern, sub] of Object.entries(patternProperties)) {
+    try {
+      new RegExp(pattern, "u");
+    } catch {
+      ops.failAt(at, `invalid patternProperties pattern ${boundedEcho(pattern)}`);
+    }
+    ops.checkSubschema(sub, `${at}.patternProperties[${JSON.stringify(pattern)}]`, "patternProperties", depth + 1);
+  }
+}
+
+function validateShapeDefsKeywords(
+  node: Record<string, unknown>,
+  at: string,
+  depth: number,
+  ops: ShapeWalkOps,
+): void {
+  for (const keyword of ["$defs", "definitions"]) {
+    if (!Object.hasOwn(node, keyword)) continue;
+    const defs = node[keyword];
+    if (!isRecord(defs)) {
+      ops.failAt(at, `${keyword} must be an object of schemas`);
+      continue;
+    }
+    for (const [key, sub] of Object.entries(defs)) {
+      ops.checkSubschema(sub, `${at}.${keyword}.${key}`, keyword, depth + 1);
+    }
+  }
+}
+
+function validateShapeUniqueItemsKeyword(
+  node: Record<string, unknown>,
+  at: string,
+  failAt: ShapeWalkOps["failAt"],
+): void {
+  if (!Object.hasOwn(node, "uniqueItems")) return;
+  if (typeof node["uniqueItems"] !== "boolean") failAt(at, "uniqueItems must be a boolean");
+}
+
+function validateJsonSchemaNodeShape(
+  node: Record<string, unknown>,
+  at: string,
+  depth: number,
+  seen: Set<object>,
+  maxDepth: number,
+  ops: ShapeWalkOps,
+): void {
+  if (seen.has(node)) return;
+  if (depth > maxDepth) {
+    const shortAt = at.length > 80 ? `${at.slice(0, 80)}…` : at;
+    ops.failAt(shortAt, `schema nesting exceeds maximum depth ${maxDepth}`);
+    return;
+  }
+  seen.add(node);
+  validateShapeUnsupportedKeywords(node, at, ops.failAt);
+  validateShapeTypeKeyword(node, at, ops.failAt);
+  validateShapeEnumAndRequired(node, at, ops.failAt);
+  validateShapeCombinatorBranches(node, at, depth, ops);
+  validateShapePatternKeyword(node, at, ops.failAt);
+  validateShapeBoundKeywords(node, at, ops.failAt);
+  validateShapeItemsKeyword(node, at, depth, ops);
+  validateShapePrefixItemsKeyword(node, at, depth, ops);
+  validateShapeSubschemaKeywords(node, at, depth, ops);
+  validateShapePropertiesKeyword(node, at, depth, ops);
+  validateShapePatternPropertiesKeyword(node, at, depth, ops);
+  validateShapeDefsKeywords(node, at, depth, ops);
+  validateShapeUniqueItemsKeyword(node, at, ops.failAt);
+}
+
 function validateJsonSchemaShape(schema: unknown, rootPath: string): string[] {
   const errors: string[] = [];
   const seen = new Set<object>();
@@ -3346,190 +3872,24 @@ function validateJsonSchemaShape(schema: unknown, rootPath: string): string[] {
   const failAt = (at: string, message: string): void => {
     errors.push(`${at}: ${message}`);
   };
-  function checkSubschema(sub: unknown, at: string, label: string, depth: number): void {
-    if (sub === true || sub === false) return;
-    if (!isRecord(sub)) {
-      failAt(at, `invalid ${label} schema`);
-      return;
-    }
-    walk(sub, at, depth);
-  }
+  const ops: ShapeWalkOps = {
+    failAt,
+    checkSubschema: (sub, at, label, depth) => {
+      if (sub === true || sub === false) return;
+      if (!isRecord(sub)) {
+        failAt(at, `invalid ${label} schema`);
+        return;
+      }
+      walk(sub, at, depth);
+    },
+    walk: (node, at, depth) => {
+      validateJsonSchemaNodeShape(node, at, depth, seen, maxDepth, ops);
+    },
+  };
   function walk(node: Record<string, unknown>, at: string, depth: number): void {
-    if (seen.has(node)) return;
-    if (depth > maxDepth) {
-      const shortAt = at.length > 80 ? `${at.slice(0, 80)}…` : at;
-      failAt(shortAt, `schema nesting exceeds maximum depth ${maxDepth}`);
-      return;
-    }
-    seen.add(node);
-    // #841: unsupported assertion keywords fail loudly in every walked subschema.
-    for (const keyword of UNSUPPORTED_JSON_SCHEMA_KEYWORDS) {
-      if (Object.hasOwn(node, keyword)) failAt(at, `unsupported JSON Schema keyword ${boundedEcho(keyword)}`);
-    }
-    if (Object.hasOwn(node, "type")) {
-      const rawType = node["type"];
-      if (typeof rawType === "string") {
-        if (!JSON_SCHEMA_TYPE_NAMES.has(rawType)) failAt(at, "type must be a valid JSON type name");
-      } else if (Array.isArray(rawType)) {
-        if (
-          rawType.length === 0 ||
-          !rawType.every((entry) => typeof entry === "string" && JSON_SCHEMA_TYPE_NAMES.has(entry))
-        ) {
-          failAt(at, "type must be a non-empty array of valid JSON type names");
-        }
-      } else {
-        failAt(at, "type must be a string or non-empty array of valid JSON type names");
-      }
-    }
-    if (Object.hasOwn(node, "enum")) {
-      const enumValues = node["enum"];
-      if (!Array.isArray(enumValues) || enumValues.length === 0) {
-        failAt(at, "enum must be a non-empty array");
-      }
-    }
-    if (Object.hasOwn(node, "required")) {
-      const required = node["required"];
-      if (!Array.isArray(required) || !required.every((entry) => typeof entry === "string")) {
-        failAt(at, "required must be an array of strings");
-      }
-    }
-    for (const keyword of ["allOf", "anyOf", "oneOf"]) {
-      if (!Object.hasOwn(node, keyword)) continue;
-      const branches = node[keyword];
-      if (!Array.isArray(branches) || branches.length === 0) {
-        failAt(at, `${keyword} must be a non-empty array of schemas`);
-        continue;
-      }
-      branches.forEach((sub, index) => checkSubschema(sub, `${at}.${keyword}[${index}]`, keyword, depth + 1));
-    }
-    if (Object.hasOwn(node, "pattern")) {
-      const pattern = node["pattern"];
-      if (typeof pattern !== "string") {
-        failAt(at, "pattern must be a string");
-      } else {
-        try {
-          new RegExp(pattern, "u");
-        } catch {
-          failAt(at, `invalid pattern ${boundedEcho(pattern)}`);
-        }
-      }
-    }
-    for (const keyword of [
-      "minLength",
-      "maxLength",
-      "minItems",
-      "maxItems",
-      "minProperties",
-      "maxProperties",
-      "minContains",
-      "maxContains",
-    ]) {
-      if (!Object.hasOwn(node, keyword)) continue;
-      const bound = node[keyword];
-      if (typeof bound !== "number" || !Number.isSafeInteger(bound) || bound < 0) {
-        failAt(at, `${keyword} must be a non-negative safe integer`);
-      }
-    }
-    for (const keyword of ["minimum", "maximum"]) {
-      if (!Object.hasOwn(node, keyword)) continue;
-      const bound = node[keyword];
-      if (typeof bound !== "number" || !Number.isFinite(bound)) {
-        failAt(at, `${keyword} must be a finite number`);
-      }
-    }
-    if (Object.hasOwn(node, "multipleOf")) {
-      const multipleOf = node["multipleOf"];
-      if (typeof multipleOf !== "number" || !Number.isFinite(multipleOf) || multipleOf <= 0) {
-        failAt(at, "multipleOf must be a positive number");
-      }
-    }
-    for (const keyword of ["exclusiveMinimum", "exclusiveMaximum"]) {
-      if (!Object.hasOwn(node, keyword)) continue;
-      const bound = node[keyword];
-      if (typeof bound !== "boolean" && (typeof bound !== "number" || !Number.isFinite(bound))) {
-        failAt(at, `${keyword} must be a finite number or boolean`);
-      }
-    }
-    if (Object.hasOwn(node, "items")) {
-      const items = node["items"];
-      if (Array.isArray(items)) {
-        items.forEach((sub, index) => checkSubschema(sub, `${at}.items[${index}]`, "items", depth + 1));
-      } else if (items === true || items === false) {
-        // boolean schema accepts/rejects uniformly
-      } else if (isRecord(items)) {
-        walk(items, `${at}.items`, depth + 1);
-      } else {
-        failAt(at, "items must be a schema or array of schemas");
-      }
-    }
-    if (Object.hasOwn(node, "prefixItems")) {
-      const prefixItems = node["prefixItems"];
-      if (!Array.isArray(prefixItems)) {
-        failAt(at, "prefixItems must be an array of schemas");
-      } else {
-        prefixItems.forEach((sub, index) => checkSubschema(sub, `${at}.prefixItems[${index}]`, "prefixItems", depth + 1));
-      }
-    }
-    for (const keyword of [
-      "additionalItems",
-      "contains",
-      "not",
-      "if",
-      "then",
-      "else",
-      "propertyNames",
-      "additionalProperties",
-    ]) {
-      if (!Object.hasOwn(node, keyword)) continue;
-      const candidate = node[keyword];
-      if (candidate === true || candidate === false) continue;
-      if (!isRecord(candidate)) {
-        failAt(at, `${keyword} must be a boolean or schema`);
-      } else {
-        walk(candidate, `${at}.${keyword}`, depth + 1);
-      }
-    }
-    if (Object.hasOwn(node, "properties")) {
-      const properties = node["properties"];
-      if (!isRecord(properties)) {
-        failAt(at, "properties must be an object of schemas");
-      } else {
-        for (const [key, sub] of Object.entries(properties)) {
-          checkSubschema(sub, `${at}.properties.${key}`, `properties.${key}`, depth + 1);
-        }
-      }
-    }
-    if (Object.hasOwn(node, "patternProperties")) {
-      const patternProperties = node["patternProperties"];
-      if (!isRecord(patternProperties)) {
-        failAt(at, "patternProperties must be an object of schemas");
-      } else {
-        for (const [pattern, sub] of Object.entries(patternProperties)) {
-          try {
-            new RegExp(pattern, "u");
-          } catch {
-            failAt(at, `invalid patternProperties pattern ${boundedEcho(pattern)}`);
-          }
-          checkSubschema(sub, `${at}.patternProperties[${JSON.stringify(pattern)}]`, "patternProperties", depth + 1);
-        }
-      }
-    }
-    for (const keyword of ["$defs", "definitions"]) {
-      if (!Object.hasOwn(node, keyword)) continue;
-      const defs = node[keyword];
-      if (!isRecord(defs)) {
-        failAt(at, `${keyword} must be an object of schemas`);
-      } else {
-        for (const [key, sub] of Object.entries(defs)) {
-          checkSubschema(sub, `${at}.${keyword}.${key}`, keyword, depth + 1);
-        }
-      }
-    }
-    if (Object.hasOwn(node, "uniqueItems")) {
-      if (typeof node["uniqueItems"] !== "boolean") failAt(at, "uniqueItems must be a boolean");
-    }
+    validateJsonSchemaNodeShape(node, at, depth, seen, maxDepth, ops);
   }
-  checkSubschema(schema, rootPath, "root", 0);
+  ops.checkSubschema(schema, rootPath, "root", 0);
   return errors;
 }
 
@@ -3551,6 +3911,556 @@ function validateJsonSchemaShape(schema: unknown, rootPath: string): string[] {
  * (title, format, ...) stay inert. Returns violation messages (empty =
  * valid).
  */
+type JsonSchemaValidatorContext = {
+  path: string;
+  errors: string[];
+  failAt: (message: string) => void;
+  own: (key: string) => unknown;
+  validateSubschema: (candidate: unknown, subSchema: unknown, subPath: string, label: string) => string[];
+};
+
+type JsonSchemaPatternState = {
+  regex: RegExp | undefined;
+  text: string | undefined;
+};
+
+type JsonSchemaArrayPrefixState = {
+  prefixSchemas: readonly unknown[] | undefined;
+  prefixLength: number;
+};
+
+type JsonSchemaPatternMatcher = { pattern: string; regex: RegExp | null };
+
+function jsonSchemaTypeOfValue(candidate: unknown): string {
+  if (candidate === null) return "null";
+  if (Array.isArray(candidate)) return "array";
+  if (typeof candidate === "number") return Number.isInteger(candidate) ? "integer" : "number";
+  return typeof candidate;
+}
+
+function validateSchemaTypeValue(value: unknown, ctx: JsonSchemaValidatorContext): void {
+  const expectedType = ctx.own("type");
+  if (typeof expectedType !== "string" && !Array.isArray(expectedType)) return;
+  const candidates = Array.isArray(expectedType) ? expectedType : [expectedType];
+  const wanted = candidates.filter((entry): entry is string => typeof entry === "string");
+  const actual = jsonSchemaTypeOfValue(value);
+  const matches = wanted.some((name) => name === actual || (name === "number" && actual === "integer"));
+  if (wanted.length > 0 && !matches) ctx.failAt(`expected type ${wanted.join("|")}, got ${actual}`);
+}
+
+function validateSchemaConstAndEnum(
+  value: unknown,
+  schema: Record<string, unknown>,
+  ctx: JsonSchemaValidatorContext,
+): void {
+  if (Object.hasOwn(schema, "const") && !jsonValueEqual(value, schema["const"])) {
+    ctx.failAt(`expected const ${boundedEcho(JSON.stringify(schema["const"]))}`);
+  }
+  const enumValues = ctx.own("enum");
+  if (Array.isArray(enumValues) && !enumValues.some((entry) => jsonValueEqual(entry, value))) {
+    ctx.failAt("value is not in enum");
+  }
+}
+
+function captureSchemaPatternState(
+  schema: Record<string, unknown>,
+  ctx: JsonSchemaValidatorContext,
+): JsonSchemaPatternState {
+  const rawPattern = ctx.own("pattern");
+  if (rawPattern === undefined) return { regex: undefined, text: undefined };
+  if (typeof rawPattern !== "string") {
+    ctx.failAt("pattern must be a string");
+    return { regex: undefined, text: undefined };
+  }
+  try {
+    // #996: JSON Schema regexes are Unicode-aware (code points, not UTF-16 units).
+    return { regex: new RegExp(rawPattern, "u"), text: rawPattern };
+  } catch {
+    ctx.failAt(`invalid pattern ${boundedEcho(rawPattern)}`);
+    return { regex: undefined, text: rawPattern };
+  }
+}
+
+function validateNumericMinimum(
+  value: number,
+  minimum: unknown,
+  exclusiveMinimum: unknown,
+  ctx: JsonSchemaValidatorContext,
+): void {
+  if (typeof minimum !== "number") return;
+  if (exclusiveMinimum === true) {
+    if (value <= minimum) ctx.failAt(`not above minimum ${minimum}`);
+    return;
+  }
+  if (value < minimum) ctx.failAt(`below minimum ${minimum}`);
+}
+
+function validateNumericMaximum(
+  value: number,
+  maximum: unknown,
+  exclusiveMaximum: unknown,
+  ctx: JsonSchemaValidatorContext,
+): void {
+  if (typeof maximum !== "number") return;
+  if (exclusiveMaximum === true) {
+    if (value >= maximum) ctx.failAt(`not below maximum ${maximum}`);
+    return;
+  }
+  if (value > maximum) ctx.failAt(`above maximum ${maximum}`);
+}
+
+function validateNumericMinMax(
+  value: number,
+  minimum: unknown,
+  maximum: unknown,
+  exclusiveMinimum: unknown,
+  exclusiveMaximum: unknown,
+  ctx: JsonSchemaValidatorContext,
+): void {
+  validateNumericMinimum(value, minimum, exclusiveMinimum, ctx);
+  validateNumericMaximum(value, maximum, exclusiveMaximum, ctx);
+}
+
+function validateNumericModernExclusiveBounds(
+  value: number,
+  exclusiveMinimum: unknown,
+  exclusiveMaximum: unknown,
+  ctx: JsonSchemaValidatorContext,
+): void {
+  if (typeof exclusiveMinimum === "number") {
+    if (value <= exclusiveMinimum) ctx.failAt(`not above exclusiveMinimum ${exclusiveMinimum}`);
+  } else if (exclusiveMinimum !== undefined && typeof exclusiveMinimum !== "boolean") {
+    ctx.failAt("exclusiveMinimum must be a number");
+  }
+  if (typeof exclusiveMaximum === "number") {
+    if (value >= exclusiveMaximum) ctx.failAt(`not below exclusiveMaximum ${exclusiveMaximum}`);
+  } else if (exclusiveMaximum !== undefined && typeof exclusiveMaximum !== "boolean") {
+    ctx.failAt("exclusiveMaximum must be a number");
+  }
+}
+
+function validateNumericMultipleOf(value: number, ctx: JsonSchemaValidatorContext): void {
+  const multipleOf = ctx.own("multipleOf");
+  if (multipleOf === undefined) return;
+  if (typeof multipleOf !== "number" || !Number.isFinite(multipleOf) || multipleOf <= 0) {
+    ctx.failAt("multipleOf must be a positive number");
+    return;
+  }
+  if (!isExactMultipleOf(value, multipleOf)) ctx.failAt(`not a multiple of ${multipleOf}`);
+}
+
+function validateNumericValueSchema(value: unknown, ctx: JsonSchemaValidatorContext): void {
+  if (typeof value !== "number") return;
+  const minimum = ctx.own("minimum");
+  const maximum = ctx.own("maximum");
+  const exclusiveMinimum = ctx.own("exclusiveMinimum");
+  const exclusiveMaximum = ctx.own("exclusiveMaximum");
+  validateNumericMinMax(value, minimum, maximum, exclusiveMinimum, exclusiveMaximum, ctx);
+  // Modern numeric form (#425).
+  validateNumericModernExclusiveBounds(value, exclusiveMinimum, exclusiveMaximum, ctx);
+  validateNumericMultipleOf(value, ctx);
+}
+
+function isValidSchemaLengthBound(bound: unknown): bound is number {
+  return typeof bound === "number" && Number.isInteger(bound) && bound >= 0;
+}
+
+function validateStringLengthBounds(
+  value: string,
+  minLength: unknown,
+  maxLength: unknown,
+  ctx: JsonSchemaValidatorContext,
+): void {
+  if (!isValidSchemaLengthBound(minLength) && !isValidSchemaLengthBound(maxLength)) return;
+  // #721: JSON Schema length counts Unicode code points, not UTF-16 code units.
+  const codePointLength = Array.from(value).length;
+  if (isValidSchemaLengthBound(minLength) && codePointLength < minLength) {
+    ctx.failAt(`shorter than minLength ${minLength}`);
+  }
+  if (isValidSchemaLengthBound(maxLength) && codePointLength > maxLength) {
+    ctx.failAt(`longer than maxLength ${maxLength}`);
+  }
+}
+
+function validateStringValueSchema(
+  value: unknown,
+  patternState: JsonSchemaPatternState,
+  ctx: JsonSchemaValidatorContext,
+): void {
+  if (typeof value !== "string") return;
+  const minLength = ctx.own("minLength");
+  const maxLength = ctx.own("maxLength");
+  validateStringLengthBounds(value, minLength, maxLength, ctx);
+  if (patternState.regex !== undefined && patternState.text !== undefined && !patternState.regex.test(value)) {
+    ctx.failAt(`does not match pattern ${boundedEcho(patternState.text)}`);
+  }
+}
+
+function validateArrayItemCounts(value: unknown[], ctx: JsonSchemaValidatorContext): void {
+  const minItems = ctx.own("minItems");
+  if (typeof minItems === "number" && value.length < minItems) ctx.failAt(`fewer than minItems ${minItems}`);
+  const maxItems = ctx.own("maxItems");
+  if (typeof maxItems === "number" && value.length > maxItems) ctx.failAt(`more than maxItems ${maxItems}`);
+}
+
+function validateArrayPrefixEntry(
+  entry: unknown,
+  index: number,
+  prefixSchemas: readonly unknown[],
+  ctx: JsonSchemaValidatorContext,
+): void {
+  const subSchema = prefixSchemas[index];
+  if (subSchema === undefined) return;
+  ctx.errors.push(...ctx.validateSubschema(entry, subSchema, `${ctx.path}[${index}]`, `items[${index}]`));
+}
+
+function validateArrayItemsSchema(
+  value: unknown[],
+  rawItems: unknown,
+  prefixLength: number,
+  ctx: JsonSchemaValidatorContext,
+): void {
+  if (Array.isArray(rawItems) || rawItems === undefined) return;
+  if (rawItems !== true && rawItems !== false && !isRecord(rawItems)) {
+    ctx.failAt("items must be a schema or array of schemas");
+    return;
+  }
+  value.forEach((entry, index) => {
+    if (index >= prefixLength) {
+      ctx.errors.push(
+        ...ctx.validateSubschema(entry, rawItems, `${ctx.path}[${index}]`, '"items"'),
+      );
+    }
+  });
+}
+
+function validateArrayPrefixAndItems(
+  value: unknown[],
+  ctx: JsonSchemaValidatorContext,
+): JsonSchemaArrayPrefixState {
+  // #425: prefixItems (2020-12) and tuple-form items (draft-07) pin the
+  // leading positions; a record-form items then applies beyond the prefix.
+  const rawPrefixItems = ctx.own("prefixItems");
+  if (rawPrefixItems !== undefined && !Array.isArray(rawPrefixItems)) {
+    ctx.failAt("prefixItems must be an array of schemas");
+  }
+  const rawItems = ctx.own("items");
+  let prefixSchemas: readonly unknown[] | undefined;
+  if (Array.isArray(rawPrefixItems)) prefixSchemas = rawPrefixItems;
+  else if (Array.isArray(rawItems)) prefixSchemas = rawItems;
+  const prefixLength = prefixSchemas?.length ?? 0;
+  if (prefixSchemas !== undefined) {
+    value.forEach((entry, index) => {
+      validateArrayPrefixEntry(entry, index, prefixSchemas, ctx);
+    });
+  }
+  validateArrayItemsSchema(value, rawItems, prefixLength, ctx);
+  return { prefixSchemas, prefixLength };
+}
+
+function validateArrayAdditionalItems(
+  value: unknown[],
+  state: JsonSchemaArrayPrefixState,
+  ctx: JsonSchemaValidatorContext,
+): void {
+  const additionalItems = ctx.own("additionalItems");
+  if (state.prefixSchemas === undefined || additionalItems === undefined) return;
+  if (additionalItems !== true && additionalItems !== false && !isRecord(additionalItems)) {
+    ctx.failAt("additionalItems must be a boolean or schema");
+    return;
+  }
+  if (additionalItems === true) return;
+  const beyond = value.slice(state.prefixLength);
+  beyond.forEach((entry, offset) => {
+    ctx.errors.push(
+      ...ctx.validateSubschema(
+        entry,
+        additionalItems,
+        `${ctx.path}[${state.prefixLength + offset}]`,
+        '"additionalItems"',
+      ),
+    );
+  });
+}
+
+function validateArrayContains(value: unknown[], ctx: JsonSchemaValidatorContext): void {
+  const containsSchema = ctx.own("contains");
+  if (containsSchema === undefined) return;
+  if (containsSchema !== true && containsSchema !== false && !isRecord(containsSchema)) {
+    ctx.failAt('invalid "contains" schema');
+    return;
+  }
+  const matches = value.filter(
+    (entry) => ctx.validateSubschema(entry, containsSchema, ctx.path, '"contains"').length === 0,
+  ).length;
+  const rawMinContains = ctx.own("minContains");
+  const minContains = typeof rawMinContains === "number" ? rawMinContains : 1;
+  if (matches < minContains) ctx.failAt(`fewer than minContains ${minContains} items match "contains"`);
+  const maxContains = ctx.own("maxContains");
+  if (typeof maxContains === "number" && matches > maxContains) {
+    ctx.failAt(`more than maxContains ${maxContains} items match "contains"`);
+  }
+}
+
+function findDuplicateIndexes(value: unknown[]): [number, number] | undefined {
+  for (let left = 0; left < value.length; left += 1) {
+    for (let right = left + 1; right < value.length; right += 1) {
+      if (jsonValueEqual(value[left], value[right])) return [left, right];
+    }
+  }
+  return undefined;
+}
+
+function validateArrayUniqueItems(value: unknown[], ctx: JsonSchemaValidatorContext): void {
+  const uniqueItems = ctx.own("uniqueItems");
+  if (uniqueItems === undefined) return;
+  if (typeof uniqueItems !== "boolean") {
+    ctx.failAt("uniqueItems must be a boolean");
+    return;
+  }
+  if (!uniqueItems) return;
+  const duplicate = findDuplicateIndexes(value);
+  if (duplicate !== undefined) {
+    ctx.failAt(`duplicate items at indexes ${duplicate[0]} and ${duplicate[1]} (uniqueItems)`);
+  }
+}
+
+function validateArrayValueSchema(value: unknown, ctx: JsonSchemaValidatorContext): void {
+  if (!Array.isArray(value)) return;
+  validateArrayItemCounts(value, ctx);
+  const state = validateArrayPrefixAndItems(value, ctx);
+  validateArrayAdditionalItems(value, state, ctx);
+  validateArrayContains(value, ctx);
+  validateArrayUniqueItems(value, ctx);
+}
+
+function validateObjectRequired(value: Record<string, unknown>, ctx: JsonSchemaValidatorContext): void {
+  const required = ctx.own("required");
+  if (!Array.isArray(required)) return;
+  for (const key of required) {
+    if (typeof key === "string" && !Object.hasOwn(value, key)) {
+      ctx.failAt(`missing required property ${boundedEcho(key)}`);
+    }
+  }
+}
+
+function validateObjectProperties(
+  value: Record<string, unknown>,
+  ctx: JsonSchemaValidatorContext,
+): Record<string, unknown> | undefined {
+  const rawProperties = ctx.own("properties");
+  let properties: Record<string, unknown> | undefined;
+  if (rawProperties !== undefined) {
+    if (!isRecord(rawProperties)) ctx.failAt("properties must be an object of schemas");
+    else properties = rawProperties;
+  }
+  if (properties === undefined) return undefined;
+  for (const [key, subSchema] of Object.entries(properties)) {
+    if (Object.hasOwn(value, key)) {
+      ctx.errors.push(...ctx.validateSubschema(value[key], subSchema, `${ctx.path}.${key}`, `properties.${key}`));
+    }
+  }
+  return properties;
+}
+
+function validateObjectPropertyCounts(value: Record<string, unknown>, ctx: JsonSchemaValidatorContext): void {
+  // #425: property-count bounds.
+  const propertyCount = Object.keys(value).length;
+  const minProperties = ctx.own("minProperties");
+  if (minProperties !== undefined) {
+    if (typeof minProperties !== "number" || !Number.isInteger(minProperties) || minProperties < 0) {
+      ctx.failAt("minProperties must be a non-negative integer");
+    } else if (propertyCount < minProperties) {
+      ctx.failAt(`fewer than minProperties ${minProperties}`);
+    }
+  }
+  const maxProperties = ctx.own("maxProperties");
+  if (maxProperties !== undefined) {
+    if (typeof maxProperties !== "number" || !Number.isInteger(maxProperties) || maxProperties < 0) {
+      ctx.failAt("maxProperties must be a non-negative integer");
+    } else if (propertyCount > maxProperties) {
+      ctx.failAt(`more than maxProperties ${maxProperties}`);
+    }
+  }
+}
+
+function validateObjectPropertyNames(value: Record<string, unknown>, ctx: JsonSchemaValidatorContext): void {
+  const propertyNames = ctx.own("propertyNames");
+  if (propertyNames === undefined) return;
+  if (propertyNames !== true && propertyNames !== false && !isRecord(propertyNames)) {
+    ctx.failAt("propertyNames must be a schema");
+    return;
+  }
+  for (const key of Object.keys(value)) {
+    if (ctx.validateSubschema(key, propertyNames, ctx.path, '"propertyNames"').length > 0) {
+      ctx.failAt(`property name ${boundedEcho(key)} is invalid`);
+    }
+  }
+}
+
+function compilePatternMatchers(
+  patternProperties: Record<string, unknown>,
+  ctx: JsonSchemaValidatorContext,
+): JsonSchemaPatternMatcher[] {
+  const patternMatchers: JsonSchemaPatternMatcher[] = [];
+  for (const pattern of Object.keys(patternProperties)) {
+    let regex: RegExp | null = null;
+    try {
+      regex = new RegExp(pattern, "u");
+    } catch {
+      ctx.failAt(`invalid patternProperties pattern ${boundedEcho(pattern)}`);
+    }
+    patternMatchers.push({ pattern, regex });
+  }
+  return patternMatchers;
+}
+
+function validatePatternPropertyEntries(
+  value: Record<string, unknown>,
+  patternProperties: Record<string, unknown>,
+  patternMatchers: JsonSchemaPatternMatcher[],
+  ctx: JsonSchemaValidatorContext,
+): void {
+  for (const [key, entry] of Object.entries(value)) {
+    for (const { pattern, regex } of patternMatchers) {
+      if (regex?.test(key)) {
+        const subSchema = patternProperties[pattern];
+        ctx.errors.push(
+          ...ctx.validateSubschema(entry, subSchema, `${ctx.path}.${key}`, `patternProperties ${boundedEcho(pattern)}`),
+        );
+      }
+    }
+  }
+}
+
+function validateObjectPatternProperties(
+  value: Record<string, unknown>,
+  ctx: JsonSchemaValidatorContext,
+): JsonSchemaPatternMatcher[] {
+  // #425: patternProperties — entries whose key matches a pattern are
+  // validated by that subschema, and are not "additional" properties.
+  const rawPatternProperties = ctx.own("patternProperties");
+  let patternProperties: Record<string, unknown> | undefined;
+  if (rawPatternProperties !== undefined) {
+    if (!isRecord(rawPatternProperties)) ctx.failAt("patternProperties must be an object of schemas");
+    else patternProperties = rawPatternProperties;
+  }
+  if (patternProperties === undefined) return [];
+  const patternMatchers = compilePatternMatchers(patternProperties, ctx);
+  validatePatternPropertyEntries(value, patternProperties, patternMatchers, ctx);
+  return patternMatchers;
+}
+
+function isAdditionalPropertyKey(
+  key: string,
+  properties: Record<string, unknown> | undefined,
+  patternMatchers: JsonSchemaPatternMatcher[],
+): boolean {
+  return (
+    (properties === undefined || !Object.hasOwn(properties, key)) &&
+    !patternMatchers.some(({ regex }) => regex?.test(key))
+  );
+}
+
+function validateObjectAdditionalProperties(
+  value: Record<string, unknown>,
+  properties: Record<string, unknown> | undefined,
+  patternMatchers: JsonSchemaPatternMatcher[],
+  ctx: JsonSchemaValidatorContext,
+): void {
+  const additional = ctx.own("additionalProperties");
+  if (additional !== undefined && additional !== true && additional !== false && !isRecord(additional)) {
+    ctx.failAt("additionalProperties must be a boolean or schema");
+    return;
+  }
+  if (additional === false) {
+    for (const key of Object.keys(value)) {
+      if (isAdditionalPropertyKey(key, properties, patternMatchers)) {
+        ctx.failAt(`additional property ${boundedEcho(key)} is not allowed`);
+      }
+    }
+    return;
+  }
+  if (!isRecord(additional)) return;
+  for (const [key, entry] of Object.entries(value)) {
+    if (isAdditionalPropertyKey(key, properties, patternMatchers)) {
+      ctx.errors.push(...ctx.validateSubschema(entry, additional, `${ctx.path}.${key}`, "additionalProperties"));
+    }
+  }
+}
+
+function validateObjectValueSchema(value: unknown, ctx: JsonSchemaValidatorContext): void {
+  if (!isRecord(value)) return;
+  validateObjectRequired(value, ctx);
+  const properties = validateObjectProperties(value, ctx);
+  validateObjectPropertyCounts(value, ctx);
+  validateObjectPropertyNames(value, ctx);
+  const patternMatchers = validateObjectPatternProperties(value, ctx);
+  validateObjectAdditionalProperties(value, properties, patternMatchers, ctx);
+}
+
+function validateSchemaAllOf(value: unknown, ctx: JsonSchemaValidatorContext): void {
+  const allOf = ctx.own("allOf");
+  if (!Array.isArray(allOf)) return;
+  for (const subSchema of allOf) {
+    ctx.errors.push(...ctx.validateSubschema(value, subSchema, ctx.path, "allOf"));
+  }
+}
+
+function validateSchemaAnyOf(value: unknown, ctx: JsonSchemaValidatorContext): void {
+  const anyOf = ctx.own("anyOf");
+  if (!Array.isArray(anyOf) || anyOf.length === 0) return;
+  const anyValid = anyOf.some(
+    (subSchema) => ctx.validateSubschema(value, subSchema, ctx.path, "anyOf").length === 0,
+  );
+  if (!anyValid) ctx.failAt("matches no anyOf schema");
+}
+
+function validateSchemaOneOf(value: unknown, ctx: JsonSchemaValidatorContext): void {
+  const oneOf = ctx.own("oneOf");
+  if (!Array.isArray(oneOf) || oneOf.length === 0) return;
+  let validCount = 0;
+  for (const subSchema of oneOf) {
+    if (ctx.validateSubschema(value, subSchema, ctx.path, "oneOf").length === 0) validCount += 1;
+  }
+  if (validCount !== 1) ctx.failAt(`matches ${validCount} oneOf schemas, expected exactly 1`);
+}
+
+function validateSchemaNot(value: unknown, ctx: JsonSchemaValidatorContext): void {
+  // #425: `not` — the value must NOT validate against the subschema.
+  const notSchema = ctx.own("not");
+  if (notSchema === undefined) return;
+  if (notSchema !== true && notSchema !== false && !isRecord(notSchema)) {
+    ctx.failAt('invalid "not" schema');
+    return;
+  }
+  if (ctx.validateSubschema(value, notSchema, ctx.path, '"not"').length === 0) {
+    ctx.failAt('matches schema in "not"');
+  }
+}
+
+function validateSchemaIfThenElse(value: unknown, ctx: JsonSchemaValidatorContext): void {
+  // #425: if/then/else — then applies when `if` matches, else when it does not.
+  const ifSchema = ctx.own("if");
+  if (ifSchema === undefined) return;
+  if (ifSchema !== true && ifSchema !== false && !isRecord(ifSchema)) {
+    ctx.failAt('invalid "if" schema');
+    return;
+  }
+  const matches = ctx.validateSubschema(value, ifSchema, ctx.path, '"if"').length === 0;
+  const branch = matches ? ctx.own("then") : ctx.own("else");
+  if (branch === undefined) return;
+  ctx.errors.push(...ctx.validateSubschema(value, branch, ctx.path, matches ? '"then"' : '"else"'));
+}
+
+function validateSchemaCombinators(value: unknown, ctx: JsonSchemaValidatorContext): void {
+  validateSchemaAllOf(value, ctx);
+  validateSchemaAnyOf(value, ctx);
+  validateSchemaOneOf(value, ctx);
+  validateSchemaNot(value, ctx);
+  validateSchemaIfThenElse(value, ctx);
+}
+
 function validateJsonSchema(
   value: unknown,
   schema: Record<string, unknown>,
@@ -3576,339 +4486,21 @@ function validateJsonSchema(
     if (isRecord(subSchema)) return validateJsonSchema(candidate, subSchema, subPath, true);
     return [`${subPath}: invalid ${label} schema`];
   };
-  const typeOf = (candidate: unknown): string => {
-    if (candidate === null) return "null";
-    if (Array.isArray(candidate)) return "array";
-    if (typeof candidate === "number") return Number.isInteger(candidate) ? "integer" : "number";
-    return typeof candidate;
-  };
   // #425/#841: unsupported assertion keywords are rejected for every node by
   // the root validateJsonSchemaShape walk above (exercised or not), so the
   // runtime evaluator does not duplicate the check here.
   // #914: read only own schema properties so Object.prototype pollution cannot
   // alter string-form (JSON.parse) finish-gate validation.
   const own = (key: string): unknown => (Object.hasOwn(schema, key) ? schema[key] : undefined);
-  const expectedType = own("type");
-  if (typeof expectedType === "string" || Array.isArray(expectedType)) {
-    const wanted = (Array.isArray(expectedType) ? expectedType : [expectedType]).filter(
-      (entry): entry is string => typeof entry === "string",
-    );
-    const actual = typeOf(value);
-    const matches = wanted.some((name) => name === actual || (name === "number" && actual === "integer"));
-    if (wanted.length > 0 && !matches) failAt(`expected type ${wanted.join("|")}, got ${actual}`);
-  }
-  if (Object.hasOwn(schema, "const") && !jsonValueEqual(value, schema["const"])) {
-    failAt(`expected const ${boundedEcho(JSON.stringify(schema["const"]))}`);
-  }
-  const enumValues = own("enum");
-  if (Array.isArray(enumValues) && !enumValues.some((entry) => jsonValueEqual(entry, value))) {
-    failAt("value is not in enum");
-  }
-  // #601: pattern syntax is validated whenever the keyword is present,
-  // regardless of the value type; an invalid regex is a malformed schema
-  // and fails the gate loudly instead of being silently ignored.
-  const rawPattern = own("pattern");
-  let patternRegex: RegExp | undefined;
-  let patternText: string | undefined;
-  if (rawPattern !== undefined) {
-    if (typeof rawPattern !== "string") {
-      failAt("pattern must be a string");
-    } else {
-      patternText = rawPattern;
-      try {
-        // #996: JSON Schema regexes are Unicode-aware (code points, not UTF-16 units).
-        patternRegex = new RegExp(rawPattern, "u");
-      } catch {
-        failAt(`invalid pattern ${boundedEcho(rawPattern)}`);
-      }
-    }
-  }
-  if (typeof value === "number") {
-    const minimum = own("minimum");
-    const maximum = own("maximum");
-    const exclusiveMinimum = own("exclusiveMinimum");
-    const exclusiveMaximum = own("exclusiveMaximum");
-    // Draft-07 boolean form: exclusiveMinimum:true tightens minimum.
-    if (typeof minimum === "number") {
-      if (exclusiveMinimum === true ? value <= minimum : value < minimum) {
-        failAt(exclusiveMinimum === true ? `not above minimum ${minimum}` : `below minimum ${minimum}`);
-      }
-    }
-    if (typeof maximum === "number") {
-      if (exclusiveMaximum === true ? value >= maximum : value > maximum) {
-        failAt(exclusiveMaximum === true ? `not below maximum ${maximum}` : `above maximum ${maximum}`);
-      }
-    }
-    // Modern numeric form (#425).
-    if (typeof exclusiveMinimum === "number") {
-      if (value <= exclusiveMinimum) failAt(`not above exclusiveMinimum ${exclusiveMinimum}`);
-    } else if (exclusiveMinimum !== undefined && typeof exclusiveMinimum !== "boolean") {
-      failAt("exclusiveMinimum must be a number");
-    }
-    if (typeof exclusiveMaximum === "number") {
-      if (value >= exclusiveMaximum) failAt(`not below exclusiveMaximum ${exclusiveMaximum}`);
-    } else if (exclusiveMaximum !== undefined && typeof exclusiveMaximum !== "boolean") {
-      failAt("exclusiveMaximum must be a number");
-    }
-    const multipleOf = own("multipleOf");
-    if (multipleOf !== undefined) {
-      if (typeof multipleOf !== "number" || !Number.isFinite(multipleOf) || multipleOf <= 0) {
-        failAt("multipleOf must be a positive number");
-      } else if (!isExactMultipleOf(value, multipleOf)) {
-        failAt(`not a multiple of ${multipleOf}`);
-      }
-    }
-  }
-  if (typeof value === "string") {
-    const minLength = own("minLength");
-    const maxLength = own("maxLength");
-    if (
-      (typeof minLength === "number" && Number.isInteger(minLength) && minLength >= 0) ||
-      (typeof maxLength === "number" && Number.isInteger(maxLength) && maxLength >= 0)
-    ) {
-      // #721: JSON Schema length counts Unicode code points, not UTF-16 code units.
-      const codePointLength = Array.from(value).length;
-      if (typeof minLength === "number" && Number.isInteger(minLength) && minLength >= 0 && codePointLength < minLength) {
-        failAt(`shorter than minLength ${minLength}`);
-      }
-      if (typeof maxLength === "number" && Number.isInteger(maxLength) && maxLength >= 0 && codePointLength > maxLength) {
-        failAt(`longer than maxLength ${maxLength}`);
-      }
-    }
-    if (patternRegex !== undefined && patternText !== undefined && !patternRegex.test(value)) {
-      failAt(`does not match pattern ${boundedEcho(patternText)}`);
-    }
-  }
-  if (Array.isArray(value)) {
-    const minItems = own("minItems");
-    if (typeof minItems === "number" && value.length < minItems) failAt(`fewer than minItems ${minItems}`);
-    const maxItems = own("maxItems");
-    if (typeof maxItems === "number" && value.length > maxItems) failAt(`more than maxItems ${maxItems}`);
-    // #425: prefixItems (2020-12) and tuple-form items (draft-07) pin the
-    // leading positions; a record-form items then applies beyond the prefix.
-    const rawPrefixItems = own("prefixItems");
-    if (rawPrefixItems !== undefined && !Array.isArray(rawPrefixItems)) {
-      failAt("prefixItems must be an array of schemas");
-    }
-    const rawItems = own("items");
-    let prefixSchemas: readonly unknown[] | undefined;
-    if (Array.isArray(rawPrefixItems)) prefixSchemas = rawPrefixItems;
-    else if (Array.isArray(rawItems)) prefixSchemas = rawItems;
-    const prefixLength = prefixSchemas?.length ?? 0;
-    if (prefixSchemas !== undefined) {
-      value.forEach((entry, index) => {
-        const subSchema = prefixSchemas[index];
-        if (subSchema !== undefined) {
-          errors.push(...validateSubschema(entry, subSchema, `${path}[${index}]`, `items[${index}]`));
-        }
-      });
-    }
-    const itemsSchema = rawItems;
-    if (!Array.isArray(itemsSchema) && itemsSchema !== undefined) {
-      if (itemsSchema !== true && itemsSchema !== false && !isRecord(itemsSchema)) {
-        failAt("items must be a schema or array of schemas");
-      } else {
-        value.forEach((entry, index) => {
-          if (index >= prefixLength) {
-            errors.push(...validateSubschema(entry, itemsSchema, `${path}[${index}]`, '"items"'));
-          }
-        });
-      }
-    }
-    const additionalItems = own("additionalItems");
-    if (prefixSchemas !== undefined && additionalItems !== undefined) {
-      if (additionalItems !== true && additionalItems !== false && !isRecord(additionalItems)) {
-        failAt("additionalItems must be a boolean or schema");
-      } else if (additionalItems !== true) {
-        const beyond = value.slice(prefixLength);
-        beyond.forEach((entry, offset) => {
-          errors.push(
-            ...validateSubschema(entry, additionalItems, `${path}[${prefixLength + offset}]`, '"additionalItems"'),
-          );
-        });
-      }
-    }
-    const containsSchema = own("contains");
-    if (containsSchema !== undefined) {
-      if (containsSchema !== true && containsSchema !== false && !isRecord(containsSchema)) {
-        failAt('invalid "contains" schema');
-      } else {
-        const matches = value.filter(
-          (entry) => validateSubschema(entry, containsSchema, path, '"contains"').length === 0,
-        ).length;
-        const rawMinContains = own("minContains");
-        const minContains = typeof rawMinContains === "number" ? rawMinContains : 1;
-        if (matches < minContains) failAt(`fewer than minContains ${minContains} items match "contains"`);
-        const maxContains = own("maxContains");
-        if (typeof maxContains === "number" && matches > maxContains) {
-          failAt(`more than maxContains ${maxContains} items match "contains"`);
-        }
-      }
-    }
-    const uniqueItems = own("uniqueItems");
-    if (uniqueItems !== undefined) {
-      if (typeof uniqueItems !== "boolean") {
-        failAt("uniqueItems must be a boolean");
-      } else if (uniqueItems) {
-        let duplicate: [number, number] | undefined;
-        for (let left = 0; left < value.length && duplicate === undefined; left += 1) {
-          for (let right = left + 1; right < value.length; right += 1) {
-            if (jsonValueEqual(value[left], value[right])) {
-              duplicate = [left, right];
-              break;
-            }
-          }
-        }
-        if (duplicate !== undefined) {
-          failAt(`duplicate items at indexes ${duplicate[0]} and ${duplicate[1]} (uniqueItems)`);
-        }
-      }
-    }
-  }
-  if (isRecord(value)) {
-    const required = own("required");
-    if (Array.isArray(required)) {
-      for (const key of required) {
-        if (typeof key === "string" && !Object.hasOwn(value, key)) {
-          failAt(`missing required property ${boundedEcho(key)}`);
-        }
-      }
-    }
-    const rawProperties = own("properties");
-    let properties: Record<string, unknown> | undefined;
-    if (rawProperties !== undefined) {
-      if (!isRecord(rawProperties)) failAt("properties must be an object of schemas");
-      else properties = rawProperties;
-    }
-    if (properties !== undefined) {
-      for (const [key, subSchema] of Object.entries(properties)) {
-        if (Object.hasOwn(value, key)) {
-          errors.push(...validateSubschema(value[key], subSchema, `${path}.${key}`, `properties.${key}`));
-        }
-      }
-    }
-    // #425: property-count bounds.
-    const propertyCount = Object.keys(value).length;
-    const minProperties = own("minProperties");
-    if (minProperties !== undefined) {
-      if (typeof minProperties !== "number" || !Number.isInteger(minProperties) || minProperties < 0) {
-        failAt("minProperties must be a non-negative integer");
-      } else if (propertyCount < minProperties) {
-        failAt(`fewer than minProperties ${minProperties}`);
-      }
-    }
-    const maxProperties = own("maxProperties");
-    if (maxProperties !== undefined) {
-      if (typeof maxProperties !== "number" || !Number.isInteger(maxProperties) || maxProperties < 0) {
-        failAt("maxProperties must be a non-negative integer");
-      } else if (propertyCount > maxProperties) {
-        failAt(`more than maxProperties ${maxProperties}`);
-      }
-    }
-    const propertyNames = own("propertyNames");
-    if (propertyNames !== undefined) {
-      if (propertyNames !== true && propertyNames !== false && !isRecord(propertyNames)) {
-        failAt("propertyNames must be a schema");
-      } else {
-        for (const key of Object.keys(value)) {
-          if (validateSubschema(key, propertyNames, path, '"propertyNames"').length > 0) {
-            failAt(`property name ${boundedEcho(key)} is invalid`);
-          }
-        }
-      }
-    }
-    // #425: patternProperties — entries whose key matches a pattern are
-    // validated by that subschema, and are not "additional" properties.
-    const rawPatternProperties = own("patternProperties");
-    let patternProperties: Record<string, unknown> | undefined;
-    if (rawPatternProperties !== undefined) {
-      if (!isRecord(rawPatternProperties)) failAt("patternProperties must be an object of schemas");
-      else patternProperties = rawPatternProperties;
-    }
-    const patternMatchers: Array<{ pattern: string; regex: RegExp | null }> = [];
-    if (patternProperties !== undefined) {
-      for (const pattern of Object.keys(patternProperties)) {
-        let regex: RegExp | null = null;
-        try {
-          regex = new RegExp(pattern, "u");
-        } catch {
-          failAt(`invalid patternProperties pattern ${boundedEcho(pattern)}`);
-        }
-        patternMatchers.push({ pattern, regex });
-      }
-      for (const [key, entry] of Object.entries(value)) {
-        for (const { pattern, regex } of patternMatchers) {
-          if (regex?.test(key)) {
-            const subSchema = patternProperties[pattern];
-            errors.push(
-              ...validateSubschema(entry, subSchema, `${path}.${key}`, `patternProperties ${boundedEcho(pattern)}`),
-            );
-          }
-        }
-      }
-    }
-    const isAdditionalKey = (key: string): boolean =>
-      (properties === undefined || !Object.hasOwn(properties, key)) &&
-      !patternMatchers.some(({ regex }) => regex?.test(key));
-    const additional = own("additionalProperties");
-    if (additional !== undefined && additional !== true && additional !== false && !isRecord(additional)) {
-      failAt("additionalProperties must be a boolean or schema");
-    } else if (additional === false) {
-      for (const key of Object.keys(value)) {
-        if (isAdditionalKey(key)) {
-          failAt(`additional property ${boundedEcho(key)} is not allowed`);
-        }
-      }
-    } else if (isRecord(additional)) {
-      for (const [key, entry] of Object.entries(value)) {
-        if (isAdditionalKey(key)) {
-          errors.push(...validateSubschema(entry, additional, `${path}.${key}`, "additionalProperties"));
-        }
-      }
-    }
-  }
-  const allOf = own("allOf");
-  if (Array.isArray(allOf)) {
-    for (const subSchema of allOf) {
-      errors.push(...validateSubschema(value, subSchema, path, "allOf"));
-    }
-  }
-  const anyOf = own("anyOf");
-  if (Array.isArray(anyOf) && anyOf.length > 0) {
-    const anyValid = anyOf.some(
-      (subSchema) => validateSubschema(value, subSchema, path, "anyOf").length === 0,
-    );
-    if (!anyValid) failAt("matches no anyOf schema");
-  }
-  const oneOf = own("oneOf");
-  if (Array.isArray(oneOf) && oneOf.length > 0) {
-    const validCount = oneOf.filter(
-      (subSchema) => validateSubschema(value, subSchema, path, "oneOf").length === 0,
-    ).length;
-    if (validCount !== 1) failAt(`matches ${validCount} oneOf schemas, expected exactly 1`);
-  }
-  // #425: `not` — the value must NOT validate against the subschema.
-  const notSchema = own("not");
-  if (notSchema !== undefined) {
-    if (notSchema !== true && notSchema !== false && !isRecord(notSchema)) {
-      failAt('invalid "not" schema');
-    } else if (validateSubschema(value, notSchema, path, '"not"').length === 0) {
-      failAt('matches schema in "not"');
-    }
-  }
-  // #425: if/then/else — then applies when `if` matches, else when it does not.
-  const ifSchema = own("if");
-  if (ifSchema !== undefined) {
-    if (ifSchema !== true && ifSchema !== false && !isRecord(ifSchema)) {
-      failAt('invalid "if" schema');
-    } else {
-      const matches = validateSubschema(value, ifSchema, path, '"if"').length === 0;
-      const branch = matches ? own("then") : own("else");
-      if (branch !== undefined) {
-        errors.push(...validateSubschema(value, branch, path, matches ? '"then"' : '"else"'));
-      }
-    }
-  }
+  const ctx: JsonSchemaValidatorContext = { path, errors, failAt, own, validateSubschema };
+  validateSchemaTypeValue(value, ctx);
+  validateSchemaConstAndEnum(value, schema, ctx);
+  const patternState = captureSchemaPatternState(schema, ctx);
+  validateNumericValueSchema(value, ctx);
+  validateStringValueSchema(value, patternState, ctx);
+  validateArrayValueSchema(value, ctx);
+  validateObjectValueSchema(value, ctx);
+  validateSchemaCombinators(value, ctx);
   return errors;
 }
 
@@ -3950,44 +4542,60 @@ function parseWorkflowSchema(raw: unknown): Record<string, unknown> | undefined 
  * read/write fields when present (clamped at 0), on the assumption an
  * additive total includes cache. A bare numeric tokens value is the total.
  */
+function firstFiniteTokenValue(rawTokens: unknown, ...keys: string[]): number | undefined {
+  if (!isRecord(rawTokens)) return undefined;
+  for (const key of keys) {
+    const value = safeGet(rawTokens, key);
+    if (typeof value === "number" && Number.isFinite(value)) return value;
+  }
+  return undefined;
+}
+
+function tokenBreakdownSnapshot(rawTokens: unknown): TokenSnapshot | null {
+  const inputValue = firstFiniteTokenValue(rawTokens, "input", "input_tokens");
+  const outputValue = firstFiniteTokenValue(rawTokens, "output", "output_tokens");
+  const reasoningValue = firstFiniteTokenValue(rawTokens, "reasoning", "reasoning_tokens");
+  const hasBreakdown =
+    firstFiniteTokenValue(rawTokens, "input", "input_tokens") !== undefined ||
+    firstFiniteTokenValue(rawTokens, "output", "output_tokens") !== undefined ||
+    firstFiniteTokenValue(rawTokens, "reasoning", "reasoning_tokens") !== undefined;
+  if (!hasBreakdown) return null;
+  const input = inputValue ?? 0;
+  const output = outputValue ?? 0;
+  const reasoning = reasoningValue ?? 0;
+  return { input, output, reasoning, total: input + output + reasoning };
+}
+
+function tokenCacheAmounts(rawTokens: unknown): { read: number; write: number } {
+  const cacheObj = isRecord(rawTokens) ? safeGet(rawTokens, "cache") : undefined;
+  let cacheRead = 0;
+  let cacheWrite = 0;
+  if (isRecord(cacheObj)) {
+    const read = safeGet(cacheObj, "read");
+    const write = safeGet(cacheObj, "write");
+    if (typeof read === "number" && Number.isFinite(read)) cacheRead = read;
+    if (typeof write === "number" && Number.isFinite(write)) cacheWrite = write;
+  }
+  cacheRead += firstFiniteTokenValue(rawTokens, "cache_read", "cache_read_tokens") ?? 0;
+  cacheWrite += firstFiniteTokenValue(rawTokens, "cache_write", "cache_write_tokens") ?? 0;
+  return { read: cacheRead, write: cacheWrite };
+}
+
 function tokenSnapshotOf(rawTokens: unknown): TokenSnapshot {
-  const numeric = (...keys: string[]): number | undefined => {
-    if (!isRecord(rawTokens)) return undefined;
-    for (const key of keys) {
-      const value = safeGet(rawTokens, key);
-      if (typeof value === "number" && Number.isFinite(value)) return value;
-    }
-    return undefined;
-  };
   if (typeof rawTokens === "number" && Number.isFinite(rawTokens)) {
     return { input: 0, output: 0, reasoning: 0, total: rawTokens };
   }
-  const input = numeric("input", "input_tokens") ?? 0;
-  const output = numeric("output", "output_tokens") ?? 0;
-  const reasoning = numeric("reasoning", "reasoning_tokens") ?? 0;
-  const hasBreakdown =
-    numeric("input", "input_tokens") !== undefined ||
-    numeric("output", "output_tokens") !== undefined ||
-    numeric("reasoning", "reasoning_tokens") !== undefined;
-  if (hasBreakdown) {
-    return { input, output, reasoning, total: input + output + reasoning };
-  }
-  const totalField = numeric("total", "total_tokens");
-  if (totalField !== undefined) {
-    const cacheObj = isRecord(rawTokens) ? safeGet(rawTokens, "cache") : undefined;
-    let cacheRead = 0;
-    let cacheWrite = 0;
-    if (isRecord(cacheObj)) {
-      const read = safeGet(cacheObj, "read");
-      const write = safeGet(cacheObj, "write");
-      if (typeof read === "number" && Number.isFinite(read)) cacheRead = read;
-      if (typeof write === "number" && Number.isFinite(write)) cacheWrite = write;
-    }
-    cacheRead += numeric("cache_read", "cache_read_tokens") ?? 0;
-    cacheWrite += numeric("cache_write", "cache_write_tokens") ?? 0;
-    return { input: 0, output: 0, reasoning: 0, total: Math.max(0, totalField - cacheRead - cacheWrite) };
-  }
-  return { input: 0, output: 0, reasoning: 0, total: 0 };
+  const breakdown = tokenBreakdownSnapshot(rawTokens);
+  if (breakdown !== null) return breakdown;
+  const totalField = firstFiniteTokenValue(rawTokens, "total", "total_tokens");
+  if (totalField === undefined) return { input: 0, output: 0, reasoning: 0, total: 0 };
+  const cache = tokenCacheAmounts(rawTokens);
+  return {
+    input: 0,
+    output: 0,
+    reasoning: 0,
+    total: Math.max(0, totalField - cache.read - cache.write),
+  };
 }
 
 /** Host session fn or a loud script-visible WorkflowError when absent. */
@@ -4173,6 +4781,41 @@ function raceWorkflowCancellation<T>(record: WorkflowRecord, operation: () => Pr
  * nested workflow children (#553). Returns false when the record had
  * already settled.
  */
+function collectWorkflowCancelSessions(
+  record: WorkflowRecord,
+  descendants: WorkflowRecord[],
+): Set<string> {
+  const sessions = new Set<string>();
+  for (const candidate of [record, ...descendants]) {
+    addAllSessionIDs(sessions, candidate.inFlight);
+    addUnremovedSessionIDs(sessions, candidate.createdSessions, candidate.removedSessions);
+  }
+  return sessions;
+}
+
+async function interruptWorkflowSessionsForCancel(
+  rt: WorkflowRuntime,
+  record: WorkflowRecord,
+  sessions: Set<string>,
+  interruptFn: HostFn,
+): Promise<void> {
+  // #1264: dispatch all interrupts concurrently so a hung host
+  // session.interrupt costs one host-call bound, not N x bound.
+  const failures = await Promise.all(
+    [...sessions].map(async (sessionID) => {
+      try {
+        await interruptFn({ sessionID });
+        return null;
+      } catch (error) {
+        return `cancel interrupt ${sessionID} failed: ${detailText(error)}`;
+      }
+    }),
+  );
+  for (const failure of failures) {
+    if (failure !== null) reportWorkflowFailure(rt.hostCtx, record, failure);
+  }
+}
+
 async function cancelWorkflowRecord(rt: WorkflowRuntime, record: WorkflowRecord): Promise<boolean> {
   if (record.status !== "running") return false;
   markWorkflowCancelled(record);
@@ -4180,33 +4823,13 @@ async function cancelWorkflowRecord(rt: WorkflowRuntime, record: WorkflowRecord)
   // their in-flight/created sessions alongside this record's own.
   const descendants = workflowDescendants(record);
   for (const child of descendants) markWorkflowCancelled(child);
-  const sessions = new Set<string>();
-  for (const candidate of [record, ...descendants]) {
-    for (const sessionID of candidate.inFlight) sessions.add(sessionID);
-    for (const sessionID of candidate.createdSessions) if (!candidate.removedSessions.has(sessionID)) sessions.add(sessionID);
-  }
+  const sessions = collectWorkflowCancelSessions(record, descendants);
   // Interrupt-only (no follow-up wait): the in-flight agent's own wait
   // settles from the interrupt on the host, and the run's finally-cleanup
   // removes the sessions. Awaiting a second wait here could re-pend on
   // the just-ended turn and stall the cancel call itself.
   const interruptFn = hostFn(rt.hostCtx, "session", "interrupt");
-  if (interruptFn !== undefined) {
-    // #1264: dispatch all interrupts concurrently so a hung host
-    // session.interrupt costs one host-call bound, not N x bound.
-    const failures = await Promise.all(
-      [...sessions].map(async (sessionID) => {
-        try {
-          await interruptFn({ sessionID });
-          return null;
-        } catch (error) {
-          return `cancel interrupt ${sessionID} failed: ${detailText(error)}`;
-        }
-      }),
-    );
-    for (const failure of failures) {
-      if (failure !== null) reportWorkflowFailure(rt.hostCtx, record, failure);
-    }
-  }
+  if (interruptFn !== undefined) await interruptWorkflowSessionsForCancel(rt, record, sessions, interruptFn);
   return true;
 }
 
@@ -4237,62 +4860,82 @@ function workflowHasPendingCleanup(record: WorkflowRecord): boolean {
  * the host cleanup signature is synchronous (`(): string[]`); async errors
  * are logged loudly, never swallowed.
  */
+function retireWorkflowTask(
+  setupState: PluginSetupState,
+  record: WorkflowRecord,
+  rt: WorkflowRuntime,
+  failureLabel: string,
+  start: () => Promise<unknown>,
+): void {
+  setupState.workflowRetiringRecords.add(record);
+  void start()
+    .catch((error: unknown) => {
+      const message = `${failureLabel} for workflow ${record.workflowId}: ${detailText(error)}`;
+      appendWorkflowLog(record, message);
+      loudSignal(rt.hostCtx, "warn", `[teamwork] WARN: ${message}`);
+    })
+    .finally(() => {
+      setupState.workflowRetiringRecords.delete(record);
+    });
+}
+
+function workflowProjectDirs(setupState: PluginSetupState): Set<string> {
+  const dirs = new Set<string>();
+  for (const record of setupState.workflowRecords.values()) {
+    if (record.runtime !== undefined) dirs.add(record.runtime.setupLocationDir);
+  }
+  return dirs;
+}
+
+function collectActiveWorkflowSessionIDs(setupState: PluginSetupState, projectDir: string): Set<string> {
+  const activeIDs = new Set<string>();
+  for (const record of setupState.workflowRecords.values()) {
+    if (record.runtime?.setupLocationDir !== projectDir) continue;
+    addAllSessionIDs(activeIDs, record.sessions);
+    addAllSessionIDs(activeIDs, record.createdSessions);
+    addAllSessionIDs(activeIDs, record.inFlight);
+    addAllSessionIDs(activeIDs, record.pendingSessionRemovals);
+  }
+  for (const id of setupState.workflowSessionDepths.keys()) activeIDs.add(id);
+  return activeIDs;
+}
+
+function collectPendingWorkflowSessionIDs(setupState: PluginSetupState, projectDir: string): Set<string> {
+  const pendingIDs = new Set<string>();
+  for (const record of setupState.workflowRecords.values()) {
+    if (record.runtime?.setupLocationDir !== projectDir) continue;
+    addAllSessionIDs(pendingIDs, record.pendingSessionRemovals);
+  }
+  return pendingIDs;
+}
+
+function deactivateUnusedProjectDepths(setupState: PluginSetupState, projectDir: string): void {
+  const activeIDs = collectActiveWorkflowSessionIDs(setupState, projectDir);
+  const pendingIDs = collectPendingWorkflowSessionIDs(setupState, projectDir);
+  for (const id of activeIDs) {
+    if (!pendingIDs.has(id)) setWorkflowDepthActiveBestEffort(projectDir, id, false);
+  }
+}
+
 function cancelWorkflowsForUnload(setupState: PluginSetupState): number {
   let cancelled = 0;
   for (const record of setupState.workflowRecords.values()) {
     const rt = record.runtime;
     if (record.status === "running" && rt !== undefined) {
       cancelled += 1;
-      setupState.workflowRetiringRecords.add(record);
-      void cancelWorkflowRecord(rt, record)
-        .then(() => record.promise)
-        .catch((error: unknown) => {
-          const message = `unload cancel failed for workflow ${record.workflowId}: ${detailText(error)}`;
-          appendWorkflowLog(record, message);
-          loudSignal(rt.hostCtx, "warn", `[teamwork] WARN: ${message}`);
-        })
-        .finally(() => {
-          setupState.workflowRetiringRecords.delete(record);
-        });
+      retireWorkflowTask(setupState, record, rt, "unload cancel failed", () =>
+        cancelWorkflowRecord(rt, record).then(() => record.promise),
+      );
       continue;
     }
     if (rt !== undefined && workflowHasPendingCleanup(record)) {
-      setupState.workflowRetiringRecords.add(record);
-      void cleanupWorkflow(rt, record)
-        .catch((error: unknown) => {
-          const message = `unload cleanup retry failed for workflow ${record.workflowId}: ${detailText(error)}`;
-          appendWorkflowLog(record, message);
-          loudSignal(rt.hostCtx, "warn", `[teamwork] WARN: ${message}`);
-        })
-        .finally(() => {
-          setupState.workflowRetiringRecords.delete(record);
-        });
+      retireWorkflowTask(setupState, record, rt, "unload cleanup retry failed", () => cleanupWorkflow(rt, record));
     }
   }
   for (const controller of setupState.workflowWaitControllers) controller.abort();
   setupState.workflowWaitControllers.clear();
-  for (const projectDir of new Set([...setupState.workflowRecords.values()].flatMap((record) => {
-    const dirs: string[] = [];
-    if (record.runtime !== undefined) dirs.push(record.runtime.setupLocationDir);
-    return dirs;
-  }))) {
-    const activeIDs = new Set<string>();
-    for (const record of setupState.workflowRecords.values()) {
-      if (record.runtime?.setupLocationDir !== projectDir) continue;
-      for (const id of record.sessions) activeIDs.add(id);
-      for (const id of record.createdSessions) activeIDs.add(id);
-      for (const id of record.inFlight) activeIDs.add(id);
-      for (const id of record.pendingSessionRemovals) activeIDs.add(id);
-    }
-    for (const id of setupState.workflowSessionDepths.keys()) activeIDs.add(id);
-    const pendingIDs = new Set<string>();
-    for (const record of setupState.workflowRecords.values()) {
-      if (record.runtime?.setupLocationDir !== projectDir) continue;
-      for (const id of record.pendingSessionRemovals) pendingIDs.add(id);
-    }
-    for (const id of activeIDs) {
-      if (!pendingIDs.has(id)) setWorkflowDepthActiveBestEffort(projectDir, id, false);
-    }
+  for (const projectDir of workflowProjectDirs(setupState)) {
+    deactivateUnusedProjectDepths(setupState, projectDir);
   }
   setupState.workflowRecords.clear();
   setupState.boundMemberSessionIDs.clear();
@@ -4328,18 +4971,27 @@ async function cleanupWorkflow(rt: WorkflowRuntime, record: WorkflowRecord): Pro
   await started;
 }
 
-async function cleanupWorkflowInner(rt: WorkflowRuntime, record: WorkflowRecord): Promise<void> {
-  if (!record.cleanupInitialized) {
-    record.cleanupInitialized = true;
-    for (const sessionID of record.createdSessions) if (!record.removedSessions.has(sessionID)) record.pendingSessionRemovals.add(sessionID);
-    for (const memberName of record.ephemeralMembers) record.pendingEphemeralReaps.add(memberName);
-    for (const member of record.swarmMembers) {
-      record.pendingSwarmReaps.set(`${member.runDir}\u0000${member.name}`, {
-        runDir: member.runDir,
-        name: member.name,
-      });
-    }
+type WorkflowRemovalOutcome =
+  | { sessionID: string; kind: "already-removed" }
+  | { sessionID: string; kind: "removed" }
+  | { sessionID: string; kind: "failed"; reason: string };
+
+function initializeCleanupPending(record: WorkflowRecord): void {
+  if (record.cleanupInitialized) return;
+  record.cleanupInitialized = true;
+  for (const sessionID of record.createdSessions) {
+    if (!record.removedSessions.has(sessionID)) record.pendingSessionRemovals.add(sessionID);
   }
+  for (const memberName of record.ephemeralMembers) record.pendingEphemeralReaps.add(memberName);
+  for (const member of record.swarmMembers) {
+    record.pendingSwarmReaps.set(`${member.runDir}\u0000${member.name}`, {
+      runDir: member.runDir,
+      name: member.name,
+    });
+  }
+}
+
+async function cancelNestedWorkflowsForCleanup(rt: WorkflowRuntime, record: WorkflowRecord): Promise<void> {
   // #553: cancel any still-running nested workflow children first so they
   // cannot create more sessions after the outer settle.
   for (const child of workflowDescendants(record)) {
@@ -4350,87 +5002,132 @@ async function cleanupWorkflowInner(rt: WorkflowRuntime, record: WorkflowRecord)
       reportWorkflowFailure(rt.hostCtx, record, `cleanup cancel nested ${child.workflowId} failed: ${detailText(error)}`);
     }
   }
-  await interruptInFlight(rt, record);
-  if (record.pendingSessionRemovals.size > 0) {
-    const removeFn = hostFn(rt.hostCtx, "session", "remove");
-    if (removeFn === undefined) {
-      reportWorkflowFailure(rt.hostCtx, record, "cleanup remove failed: host session.remove unavailable");
+}
+
+async function removeWorkflowSessionForCleanup(
+  rt: WorkflowRuntime,
+  record: WorkflowRecord,
+  removeFn: HostFn,
+  sessionID: string,
+): Promise<WorkflowRemovalOutcome> {
+  if (record.removedSessions.has(sessionID)) return { sessionID, kind: "already-removed" };
+  const outcome = await removeWorkflowSessionOnce(rt, removeFn, sessionID);
+  if (!outcome.ok) return { sessionID, kind: "failed", reason: outcome.reason };
+  markWorkflowSessionRemoved(rt, record, sessionID);
+  return { sessionID, kind: "removed" };
+}
+
+function processWorkflowRemovalOutcomes(
+  rt: WorkflowRuntime,
+  record: WorkflowRecord,
+  outcomes: WorkflowRemovalOutcome[],
+): void {
+  for (const outcome of outcomes) {
+    if (outcome.kind === "already-removed") {
+      record.pendingSessionRemovals.delete(outcome.sessionID);
+    } else if (outcome.kind === "removed") {
+      // confirmed removals were published in the per-session success path.
+      setWorkflowDepthActiveBestEffort(rt.setupLocationDir, outcome.sessionID, false);
     } else {
-      const ids = [...record.pendingSessionRemovals];
-      // #1264: issue removals concurrently so a hung session.remove costs
-      // one host-call bound rather than one per tracked session.
-      const outcomes = await Promise.all(
-        ids.map(async (sessionID) => {
-          if (record.removedSessions.has(sessionID)) {
-            return { sessionID, kind: "already-removed" as const };
-          }
-          const outcome = await removeWorkflowSessionOnce(rt, removeFn, sessionID);
-          if (outcome.ok) { markWorkflowSessionRemoved(rt, record, sessionID); return { sessionID, kind: "removed" as const }; }
-          return { sessionID, kind: "failed" as const, reason: outcome.reason };
-        }),
-      );
-      for (const outcome of outcomes) {
-        if (outcome.kind === "already-removed") {
-          record.pendingSessionRemovals.delete(outcome.sessionID);
-        } else if (outcome.kind === "removed") {
-          // confirmed removals were published in the per-session success path.
-          setWorkflowDepthActiveBestEffort(rt.setupLocationDir, outcome.sessionID, false);
-        } else {
-          reportWorkflowFailure(rt.hostCtx, record, `cleanup remove ${outcome.sessionID} failed: ${outcome.reason}`);
-        }
-      }
+      reportWorkflowFailure(rt.hostCtx, record, `cleanup remove ${outcome.sessionID} failed: ${outcome.reason}`);
     }
   }
-  if (record.pendingEphemeralReaps.size > 0) {
-    let runDir: string | undefined;
+}
+
+async function removePendingWorkflowSessions(rt: WorkflowRuntime, record: WorkflowRecord): Promise<void> {
+  if (record.pendingSessionRemovals.size === 0) return;
+  const removeFn = hostFn(rt.hostCtx, "session", "remove");
+  if (removeFn === undefined) {
+    reportWorkflowFailure(rt.hostCtx, record, "cleanup remove failed: host session.remove unavailable");
+    return;
+  }
+  const ids = [...record.pendingSessionRemovals];
+  // #1264: issue removals concurrently so a hung session.remove costs
+  // one host-call bound rather than one per tracked session.
+  const outcomes = await Promise.all(
+    ids.map((sessionID) => removeWorkflowSessionForCleanup(rt, record, removeFn, sessionID)),
+  );
+  processWorkflowRemovalOutcomes(rt, record, outcomes);
+}
+
+function reapEphemeralMemberForCleanup(
+  rt: WorkflowRuntime,
+  record: WorkflowRecord,
+  runDir: string,
+  memberName: string,
+): void {
+  const before = getMember(runDir, memberName);
+  if (before.workspace.path !== undefined) removeMemberWorkspace(runDir, memberName);
+  const marked = markMemberKilled(runDir, memberName);
+  const sid = marked.sessionID ?? before.sessionID;
+  if (sid !== null) {
+    rt.setupState.boundMemberSessionIDs.delete(sid);
+    rt.setupState.workflowSessionDepths.delete(sid);
+    if (!record.pendingSessionRemovals.has(sid)) {
+      setWorkflowDepthActiveBestEffort(rt.setupLocationDir, sid, false);
+    }
+  }
+  record.pendingEphemeralReaps.delete(memberName);
+}
+
+function reapPendingEphemeralMembers(rt: WorkflowRuntime, record: WorkflowRecord): void {
+  if (record.pendingEphemeralReaps.size === 0) return;
+  let runDir: string | undefined;
+  try {
+    runDir = wfRunDir(rt);
+  } catch (error) {
+    reportWorkflowFailure(rt.hostCtx, record, `cleanup ephemeral reaping skipped: ${detailText(error)}`);
+  }
+  if (runDir === undefined) return;
+  for (const memberName of record.pendingEphemeralReaps) {
     try {
-      runDir = wfRunDir(rt);
+      reapEphemeralMemberForCleanup(rt, record, runDir, memberName);
     } catch (error) {
-      reportWorkflowFailure(rt.hostCtx, record, `cleanup ephemeral reaping skipped: ${detailText(error)}`);
-    }
-    if (runDir !== undefined) {
-      for (const memberName of [...record.pendingEphemeralReaps]) {
-        try {
-          const before = getMember(runDir, memberName);
-          if (before.workspace.path !== undefined) removeMemberWorkspace(runDir, memberName);
-          const marked = markMemberKilled(runDir, memberName);
-          const sid = marked.sessionID ?? before.sessionID;
-          if (sid !== null) {
-            rt.setupState.boundMemberSessionIDs.delete(sid);
-            rt.setupState.workflowSessionDepths.delete(sid);
-            if (!record.pendingSessionRemovals.has(sid)) {
-              setWorkflowDepthActiveBestEffort(rt.setupLocationDir, sid, false);
-            }
-          }
-          record.pendingEphemeralReaps.delete(memberName);
-        } catch (error) {
-          reportWorkflowFailure(rt.hostCtx, record, `cleanup reap ephemeral ${memberName} failed: ${detailText(error)}`);
-        }
-      }
+      reportWorkflowFailure(rt.hostCtx, record, `cleanup reap ephemeral ${memberName} failed: ${detailText(error)}`);
     }
   }
-  if (record.pendingSwarmReaps.size > 0) {
-    for (const [key, member] of [...record.pendingSwarmReaps.entries()]) {
-      try {
-        const before = getMember(member.runDir, member.name);
-        if (before.workspace.mode !== "inherit" && before.workspace.path !== undefined) {
-          removeMemberWorkspace(member.runDir, member.name);
-        }
-        const marked = markMemberKilled(member.runDir, member.name);
-        const sid = marked.sessionID ?? before.sessionID;
-        if (sid !== null) {
-          unregisterBoundSessionID(rt.setupState, sid);
-          rt.setupState.workflowSessionDepths.delete(sid);
-          if (!record.pendingSessionRemovals.has(sid)) {
-            setWorkflowDepthActiveBestEffort(rt.setupLocationDir, sid, false);
-          }
-        }
-        record.pendingSwarmReaps.delete(key);
-      } catch (error) {
-        reportWorkflowFailure(rt.hostCtx, record, `cleanup reap swarm member ${member.name} failed: ${detailText(error)}`);
-      }
+}
+
+function reapSwarmMemberForCleanup(
+  rt: WorkflowRuntime,
+  record: WorkflowRecord,
+  key: string,
+  member: { runDir: string; name: string },
+): void {
+  const before = getMember(member.runDir, member.name);
+  if (before.workspace.mode !== "inherit" && before.workspace.path !== undefined) {
+    removeMemberWorkspace(member.runDir, member.name);
+  }
+  const marked = markMemberKilled(member.runDir, member.name);
+  const sid = marked.sessionID ?? before.sessionID;
+  if (sid !== null) {
+    unregisterBoundSessionID(rt.setupState, sid);
+    rt.setupState.workflowSessionDepths.delete(sid);
+    if (!record.pendingSessionRemovals.has(sid)) {
+      setWorkflowDepthActiveBestEffort(rt.setupLocationDir, sid, false);
     }
   }
+  record.pendingSwarmReaps.delete(key);
+}
+
+function reapPendingSwarmMembers(rt: WorkflowRuntime, record: WorkflowRecord): void {
+  if (record.pendingSwarmReaps.size === 0) return;
+  for (const [key, member] of record.pendingSwarmReaps.entries()) {
+    try {
+      reapSwarmMemberForCleanup(rt, record, key, member);
+    } catch (error) {
+      reportWorkflowFailure(rt.hostCtx, record, `cleanup reap swarm member ${member.name} failed: ${detailText(error)}`);
+    }
+  }
+}
+
+async function cleanupWorkflowInner(rt: WorkflowRuntime, record: WorkflowRecord): Promise<void> {
+  initializeCleanupPending(record);
+  await cancelNestedWorkflowsForCleanup(rt, record);
+  await interruptInFlight(rt, record);
+  await removePendingWorkflowSessions(rt, record);
+  reapPendingEphemeralMembers(rt, record);
+  reapPendingSwarmMembers(rt, record);
 }
 
 type WorkflowSlotAvailability = { allowed: true } | { allowed: false; breach: string };
@@ -4536,35 +5233,46 @@ function wfRunDir(rt: WorkflowRuntime): string {
  * a `"provider/model/path"` string (caller `get().model` on the live host
  * — split at the first slash). Returns null when nothing usable is found.
  */
+function modelRefFromString(value: string): MemberModelRef | null {
+  const slash = value.indexOf("/");
+  if (slash <= 0 || slash === value.length - 1) return null;
+  const providerID = value.slice(0, slash);
+  const id = value.slice(slash + 1);
+  if (providerID.trim() === "" || id.trim() === "" || hasControlChars(providerID) || hasControlChars(id)) {
+    return null;
+  }
+  return { id, providerID };
+}
+
+function nonEmptyModelString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() !== "" ? value : undefined;
+}
+
+function modelRefFromParts(
+  id: string,
+  providerID: string,
+  raw: Record<string, unknown>,
+): MemberModelRef | null {
+  if (hasControlChars(id) || hasControlChars(providerID)) return null;
+  const variant = safeGet(raw, "variant");
+  if (typeof variant === "string" && variant.trim() !== "" && !hasControlChars(variant)) {
+    return { id, providerID, variant };
+  }
+  return { id, providerID };
+}
+
 function extractModelRef(raw: unknown): MemberModelRef | null {
   // #412: host-derived refs are unresolvable (null) when any part carries
   // control characters — they must never flow into the registry, a host
   // session.create, or single-line status rendering.
-  const fromString = (value: string): MemberModelRef | null => {
-    const slash = value.indexOf("/");
-    if (slash <= 0 || slash === value.length - 1) return null;
-    const providerID = value.slice(0, slash);
-    const id = value.slice(slash + 1);
-    return providerID.trim() !== "" && id.trim() !== "" && !hasControlChars(providerID) && !hasControlChars(id)
-      ? { id, providerID }
-      : null;
-  };
-  if (typeof raw === "string" && raw.trim() !== "") return fromString(raw.trim());
+  if (typeof raw === "string" && raw.trim() !== "") return modelRefFromString(raw.trim());
   if (!isRecord(raw)) return null;
   const idValue = safeGet(raw, "id") ?? safeGet(raw, "modelID");
   const providerValue = safeGet(raw, "providerID");
-  const id = typeof idValue === "string" && idValue.trim() !== "" ? idValue : undefined;
-  const providerID = typeof providerValue === "string" && providerValue.trim() !== "" ? providerValue : undefined;
-  if (id !== undefined && providerID !== undefined) {
-    if (hasControlChars(id) || hasControlChars(providerID)) return null;
-    const variant = safeGet(raw, "variant");
-    const ref: MemberModelRef =
-      typeof variant === "string" && variant.trim() !== "" && !hasControlChars(variant)
-        ? { id, providerID, variant }
-        : { id, providerID };
-    return ref;
-  }
-  if (id !== undefined && providerID === undefined) return fromString(id);
+  const id = nonEmptyModelString(idValue);
+  const providerID = nonEmptyModelString(providerValue);
+  if (id !== undefined && providerID !== undefined) return modelRefFromParts(id, providerID, raw);
+  if (id !== undefined && providerID === undefined) return modelRefFromString(id);
   return null;
 }
 
@@ -4574,72 +5282,75 @@ function extractModelRef(raw: unknown): MemberModelRef | null {
  * (missing tier/runId = loud WorkflowError naming tier + remedy); a ref
  * object passes through validation. No tier id is ever hardcoded (GT §5).
  */
-async function resolveTier(rt: WorkflowRuntime, model: unknown): Promise<MemberModelRef> {
-  if (model === undefined || model === "inherit") {
-    if (rt.callerSessionID === null) {
-      throw new WorkflowError(
-        'agent model "inherit" cannot resolve: no caller sessionID (run workflow_run from a real session or pass a model ref/tier)',
-      );
-    }
-    const getFn = wfSessionFn(rt, "get");
-    let raw: unknown;
-    try {
-      raw = await getFn({ sessionID: rt.callerSessionID });
-    } catch (error) {
-      throw new WorkflowError(`agent model "inherit" failed: caller session.get failed: ${detailText(error)}`);
-    }
-    const callerModel = isRecord(raw) ? safeGet(raw, "model") : undefined;
-    const fromGet = extractModelRef(callerModel);
-    if (fromGet !== null) return fromGet;
-    // Live-host fallback (R1 probe, 2026-12-22): the caller session's
-    // `get().model` arrived as a provider/model string, not a ref object.
-    // Assistant messages in `context()` carry the proven {id,providerID}
-    // ref (§Q6) — scan newest-first for a usable one before failing loud.
-    const contextFn = hostFn(rt.hostCtx, "session", "context");
-    if (contextFn !== undefined) {
-      let rawContext: unknown;
-      try {
-        rawContext = await contextFn({ sessionID: rt.callerSessionID });
-      } catch {
-        rawContext = undefined;
-      }
-      if (Array.isArray(rawContext)) {
-        for (let index = rawContext.length - 1; index >= 0; index -= 1) {
-          const message = rawContext[index];
-          if (!isRecord(message)) continue;
-          const ref = extractModelRef(safeGet(message, "model"));
-          if (ref !== null) return ref;
-        }
-      }
-    }
+async function resolveInheritedContextModel(rt: WorkflowRuntime): Promise<MemberModelRef | null> {
+  // Live-host fallback (R1 probe, 2026-12-22): the caller session's
+  // `get().model` arrived as a provider/model string, not a ref object.
+  // Assistant messages in `context()` carry the proven {id,providerID}
+  // ref (§Q6) — scan newest-first for a usable one before failing loud.
+  const contextFn = hostFn(rt.hostCtx, "session", "context");
+  if (contextFn === undefined || rt.callerSessionID === null) return null;
+  let rawContext: unknown;
+  try {
+    rawContext = await contextFn({ sessionID: rt.callerSessionID });
+  } catch {
+    rawContext = undefined;
+  }
+  return callerRefFromContextMessages(rawContext);
+}
+
+async function resolveInheritedTierModel(rt: WorkflowRuntime): Promise<MemberModelRef> {
+  if (rt.callerSessionID === null) {
     throw new WorkflowError(
-      'agent model "inherit" failed: caller session model is not a usable {id,providerID} ref (get().model unusable and no context assistant model found)',
+      'agent model "inherit" cannot resolve: no caller sessionID (run workflow_run from a real session or pass a model ref/tier)',
     );
   }
-  if (typeof model === "string") {
-    if (hasControlChars(model)) throw new WorkflowError(`agent model tier ${boundedEcho(model)} must not contain control characters`);
-    if (rt.runId === undefined) {
-      throw new WorkflowError(
-        `agent model tier ${boundedEcho(model)} requires runId on workflow_run (tiers resolve from the run's workflowTiers map); remedy: pass runId, declare workflowTiers.${model} in run.json (Tier 3E surface), or pass a model ref object`,
-      );
-    }
-    let tiers: Record<string, MemberModelRef> | undefined;
-    try {
-      tiers = loadRun(wfRunDir(rt)).workflowTiers;
-    } catch (error) {
-      if (error instanceof WorkflowError) throw error;
-      throw new WorkflowError(`agent model tier ${boundedEcho(model)} failed loading run tiers: ${detailText(error)}`);
-    }
-    // #619: own-property lookup only — prototype members (`constructor`,
-    // `toString`, `__proto__`) are undeclared tiers and must fail loudly.
-    const ref = tiers !== undefined && Object.hasOwn(tiers, model) ? tiers[model] : undefined;
-    if (ref === undefined) {
-      throw new WorkflowError(
-        `agent model tier ${boundedEcho(model)} is not declared in workflowTiers for run ${boundedEcho(rt.runId)}; remedy: declare workflowTiers.${model} in run.json (Tier 3E surface) or pass a model ref object {id,providerID}`,
-      );
-    }
-    return { ...ref };
+  const getFn = wfSessionFn(rt, "get");
+  let raw: unknown;
+  try {
+    raw = await getFn({ sessionID: rt.callerSessionID });
+  } catch (error) {
+    throw new WorkflowError(`agent model "inherit" failed: caller session.get failed: ${detailText(error)}`);
   }
+  const callerModel = isRecord(raw) ? safeGet(raw, "model") : undefined;
+  const fromGet = extractModelRef(callerModel);
+  if (fromGet !== null) return fromGet;
+  const fromContext = await resolveInheritedContextModel(rt);
+  if (fromContext !== null) return fromContext;
+  throw new WorkflowError(
+    'agent model "inherit" failed: caller session model is not a usable {id,providerID} ref (get().model unusable and no context assistant model found)',
+  );
+}
+
+function resolveTierStringModel(rt: WorkflowRuntime, model: string): MemberModelRef {
+  if (hasControlChars(model)) {
+    throw new WorkflowError(`agent model tier ${boundedEcho(model)} must not contain control characters`);
+  }
+  if (rt.runId === undefined) {
+    throw new WorkflowError(
+      `agent model tier ${boundedEcho(model)} requires runId on workflow_run (tiers resolve from the run's workflowTiers map); remedy: pass runId, declare workflowTiers.${model} in run.json (Tier 3E surface), or pass a model ref object`,
+    );
+  }
+  let tiers: Record<string, MemberModelRef> | undefined;
+  try {
+    tiers = loadRun(wfRunDir(rt)).workflowTiers;
+  } catch (error) {
+    if (error instanceof WorkflowError) throw error;
+    throw new WorkflowError(`agent model tier ${boundedEcho(model)} failed loading run tiers: ${detailText(error)}`);
+  }
+  // #619: own-property lookup only — prototype members (`constructor`,
+  // `toString`, `__proto__`) are undeclared tiers and must fail loudly.
+  const ref = tiers !== undefined && Object.hasOwn(tiers, model) ? tiers[model] : undefined;
+  if (ref === undefined) {
+    throw new WorkflowError(
+      `agent model tier ${boundedEcho(model)} is not declared in workflowTiers for run ${boundedEcho(rt.runId)}; remedy: declare workflowTiers.${model} in run.json (Tier 3E surface) or pass a model ref object {id,providerID}`,
+    );
+  }
+  return { ...ref };
+}
+
+async function resolveTier(rt: WorkflowRuntime, model: unknown): Promise<MemberModelRef> {
+  if (model === undefined || model === "inherit") return resolveInheritedTierModel(rt);
+  if (typeof model === "string") return resolveTierStringModel(rt, model);
   if (isRecord(model)) {
     try {
       return validateModelRef(model, "model");
@@ -4751,38 +5462,632 @@ function workflowCallerIsCoordinator(rt: WorkflowRuntime): boolean {
     throw new WorkflowError(`standing-role caller binding lookup failed: ${detailText(error)}`);
   }
 }
+function textFromContentParts(content: unknown): string | null {
+  if (!Array.isArray(content)) return null;
+  const parts: string[] = [];
+  for (const part of content) {
+    if (typeof part === "string") parts.push(part);
+    else if (isRecord(part)) {
+      const text = safeGet(part, "text");
+      if (typeof text === "string") parts.push(text);
+    }
+  }
+  return parts.length > 0 ? parts.join("\n") : null;
+}
+
+function stringifyWithBoundedFallback(value: unknown): string {
+  try {
+    return JSON.stringify(value) ?? "";
+  } catch {
+    return boundedEcho(value);
+  }
+}
+
 /** Normalize a host `tool.call`/registry result to plain text (defensive). */
 function toolResultText(raw: unknown): string {
   if (typeof raw === "string") return raw;
   if (isRecord(raw)) {
-    const content = safeGet(raw, "content");
-    if (Array.isArray(content)) {
-      const parts: string[] = [];
-      for (const part of content) {
-        if (typeof part === "string") parts.push(part);
-        else if (isRecord(part)) {
-          const text = safeGet(part, "text");
-          if (typeof text === "string") parts.push(text);
-        }
-      }
-      if (parts.length > 0) return parts.join("\n");
-    }
+    const contentText = textFromContentParts(safeGet(raw, "content"));
+    if (contentText !== null) return contentText;
     const output = safeGet(raw, "output");
     if (typeof output === "string") return output;
-    if (output !== undefined) {
-      try {
-        return JSON.stringify(output) ?? "";
-      } catch {
-        return boundedEcho(output);
-      }
-    }
+    if (output !== undefined) return stringifyWithBoundedFallback(output);
   }
   if (raw === undefined || raw === null) return "";
-  try {
-    return JSON.stringify(raw) ?? "";
-  } catch {
-    return boundedEcho(raw);
+  return stringifyWithBoundedFallback(raw);
+}
+
+const AGENT_OPTS_ARG_KEYS: readonly string[] = ["role", "type_name", "workspace", "model", "sessionID"];
+const AGENT_SCHEMA_ARG_KEYS: readonly string[] = ["type", "properties", "required", "items", "enum"];
+
+function recordHasAnyOwnKey(record: Record<string, unknown>, keys: readonly string[]): boolean {
+  return keys.some((key) => Object.hasOwn(record, key));
+}
+
+function normalizeAgentCallArgs(
+  schemaArg: unknown,
+  optsArg: unknown,
+): { schemaRaw: unknown; optsRaw: unknown } {
+  let schemaRaw = schemaArg;
+  let optsRaw = optsArg;
+  // Two-arg convenience: agent(prompt, opts) when the second argument
+  // carries only opts fields (no schema keywords).
+  if (optsRaw === undefined && isRecord(schemaRaw)) {
+    const candidate: Record<string, unknown> = schemaRaw;
+    const hasOptsKey = recordHasAnyOwnKey(candidate, AGENT_OPTS_ARG_KEYS);
+    const hasSchemaKey = recordHasAnyOwnKey(candidate, AGENT_SCHEMA_ARG_KEYS);
+    if (hasOptsKey && !hasSchemaKey) {
+      optsRaw = candidate;
+      schemaRaw = undefined;
+    }
   }
+  return { schemaRaw, optsRaw };
+}
+
+function resolveWorkflowAgentName(rt: WorkflowRuntime, opts: AgentOpts): string {
+  const requestedType = opts.typeName ?? opts.role;
+  if (requestedType === undefined || requestedType === "self") return rt.callerAgent ?? "general";
+  return requestedType;
+}
+
+function releaseReservedAgentSlot(reservation: WorkflowSlotReservation | null): null {
+  if (reservation !== null) releaseAgentSlot(reservation);
+  return null;
+}
+
+type AgentSlotBox = { reservation: WorkflowSlotReservation | null };
+
+async function reserveAgentSlotForCall(
+  rt: WorkflowRuntime,
+  record: WorkflowRecord,
+): Promise<WorkflowSlotReservation | null> {
+  // Reserve a creation slot synchronously (no await between check and
+  // increment) so parallel agent() calls cannot both pass max_agents
+  // before either session exists. Released on creation failure and in
+  // the inFlight finally below. #553: the chain-wide reservation charges
+  // every ancestor workflow's slot budget atomically.
+  assertBudgetScopeActive();
+  assertNotCancelled(record);
+  const reservation = reserveAgentSlot(record);
+  if (reservation !== null) return reservation;
+  const availability = workflowSlotAvailability(record);
+  if (!availability.allowed && availability.breach !== "default") {
+    // #1263: a reserved parallel sibling must abort before creating,
+    // committing, or prompting once this breach is detected.
+    notifyActiveParallelScopeCancelled();
+    await interruptInFlight(rt, record);
+    throw new BudgetExceeded(`workflow budget exceeded: ${availability.breach}`);
+  }
+  // A declared budget cap breaches here as BudgetExceeded; reaching
+  // this line means the #408 default per-workflow cap is the binder.
+  await checkBudgets(rt, record, "start");
+  throw new WorkflowError(
+    `workflow agent cap exceeded: default per-workflow cap of ${DEFAULT_WORKFLOW_MAX_AGENTS} sessions reached (wrap fan-out in a budget step with max_agents to govern it explicitly)`,
+  );
+}
+
+async function createAgentSessionID(
+  rt: WorkflowRuntime,
+  record: WorkflowRecord,
+  agentName: string,
+  resolved: { directory: string; ephemeralMember?: string },
+  modelRef: MemberModelRef,
+): Promise<string> {
+  const createFn = wfSessionFn(rt, "create", async (created) => {
+    const lateID = createdSessionID(created);
+    if (lateID === null) {
+      reportWorkflowFailure(rt.hostCtx, record, "agent late create after timeout returned no session id");
+      return;
+    }
+    await discardWorkflowSession(rt.hostCtx, record, lateID, "late create after timeout");
+  });
+  let created: unknown;
+  try {
+    created = await createFn({
+      agent: agentName,
+      model: modelRef,
+      location: { directory: resolved.directory },
+    });
+  } catch (error) {
+    throw new WorkflowError(`agent session.create failed (agent ${boundedEcho(agentName)}): ${detailText(error)}`);
+  }
+  const createdID = createdSessionID(created);
+  if (createdID === null) throw new WorkflowError("agent session.create returned no session id");
+  return createdID;
+}
+
+async function handleLateCreatedWorkflowSession(
+  rt: WorkflowRuntime,
+  record: WorkflowRecord,
+  createdID: string,
+  slotBox: AgentSlotBox,
+): Promise<void> {
+  // #555/#556: a create resolving after cancel/settle/budget-deadline
+  // must never commit a slot, enter record.sessions/createdSessions, or
+  // prompt; remove the late session immediately (failed remove stays
+  // pending on the record for retry).
+  if (!(record.cancelled || record.settled || budgetScopeCancelled() || parallelScopeCancelled())) return;
+  slotBox.reservation = releaseReservedAgentSlot(slotBox.reservation);
+  await discardWorkflowSession(rt.hostCtx, record, createdID, "late create");
+  if (record.cancelled) throw new WorkflowError("workflow cancelled");
+  if (budgetScopeCancelled()) {
+    throw new BudgetExceeded(
+      "workflow budget exceeded: max_seconds deadline passed in this with_budget scope (scope cancelled)",
+    );
+  }
+  if (parallelScopeCancelled()) {
+    throw new WorkflowError("workflow parallel item cancelled after sibling failure");
+  }
+  throw new WorkflowError("workflow settled before session creation completed");
+}
+
+async function persistCreatedSessionDepth(
+  rt: WorkflowRuntime,
+  record: WorkflowRecord,
+  createdID: string,
+  nextDepth: number,
+  slotBox: AgentSlotBox,
+): Promise<void> {
+  // #557: persist per-project spawn-depth provenance before commit/prompt;
+  // a durable write failure is fail-closed (remove the created session).
+  try {
+    saveWorkflowSessionDepth(
+      rt.setupLocationDir,
+      createdID,
+      nextDepth,
+      undefined,
+      provenanceProtectedSessionIDs(
+        rt.setupState,
+        rt.callerSessionID !== null ? [rt.callerSessionID] : [],
+      ),
+    );
+  } catch (error) {
+    slotBox.reservation = releaseReservedAgentSlot(slotBox.reservation);
+    await discardWorkflowSession(rt.hostCtx, record, createdID, "depth persistence failed cleanup");
+    throw new WorkflowError(
+      `workflow depth persistence failed for session ${boundedEcho(createdID)}: ${detailText(error)}`,
+    );
+  }
+}
+
+function commitCreatedWorkflowSession(
+  rt: WorkflowRuntime,
+  record: WorkflowRecord,
+  sessionID: string,
+  nextDepth: number,
+  resolved: { directory: string; ephemeralMember?: string },
+  slotBox: AgentSlotBox,
+  agentName: string,
+): void {
+  // Creation succeeded: the reservation converts to the creation
+  // count on every ancestor — release it here so a live session is
+  // never counted twice against max_agents. Released exactly once.
+  if (slotBox.reservation !== null) {
+    commitAgentSlot(slotBox.reservation, sessionID);
+    slotBox.reservation = null;
+  } else {
+    trackWorkflowSession(record, sessionID, true);
+  }
+  // #322: account this child's spawn depth so a depth-budget caller
+  // session cannot reset depth by spawning parentless grandchildren.
+  rt.setupState.workflowSessionDepths.set(sessionID, nextDepth);
+  setWorkflowDepthActiveBestEffort(rt.setupLocationDir, sessionID, true);
+  if (resolved.ephemeralMember === undefined) return;
+  const runDir = wfRunDir(rt);
+  try {
+    bindMemberSession(runDir, resolved.ephemeralMember, sessionID, agentName);
+  } catch (error) {
+    throw new WorkflowError(
+      `agent bind step failed for ephemeral member ${resolved.ephemeralMember} session ${boundedEcho(sessionID)}: ${detailText(error)}`,
+    );
+  }
+  registerBoundSessionID(rt.setupState, sessionID, resolved.ephemeralMember);
+}
+
+async function acquireCreatedWorkflowSession(
+  rt: WorkflowRuntime,
+  record: WorkflowRecord,
+  opts: AgentOpts,
+  agentName: string,
+  resolveWorkspaceFn: (
+    opts: AgentOpts,
+    agentName: string,
+  ) => { directory: string; ephemeralMember?: string },
+  slotBox: AgentSlotBox,
+): Promise<string> {
+  const modelRef = await resolveTier(rt, opts.model);
+  assertBudgetScopeActive();
+  assertBudgetDeadlineNotExceeded();
+  assertNotCancelled(record);
+  const resolved = resolveWorkspaceFn(opts, agentName);
+  assertBudgetScopeActive();
+  assertBudgetDeadlineNotExceeded();
+  assertNotCancelled(record);
+  const createdID = await createAgentSessionID(rt, record, agentName, resolved, modelRef);
+  await handleLateCreatedWorkflowSession(rt, record, createdID, slotBox);
+  const nextDepth = rt.callerDepth + 1;
+  setWorkflowDepthActiveBestEffort(rt.setupLocationDir, createdID, true);
+  await persistCreatedSessionDepth(rt, record, createdID, nextDepth, slotBox);
+  commitCreatedWorkflowSession(rt, record, createdID, nextDepth, resolved, slotBox, agentName);
+  return createdID;
+}
+
+async function readAgentOutcomeAndTokens(
+  rt: WorkflowRuntime,
+  record: WorkflowRecord,
+  sessionID: string,
+): Promise<string | null> {
+  let outcome: string | null = null;
+  const getFn = hostFn(rt.hostCtx, "session", "get");
+  if (getFn !== undefined) {
+    try {
+      const rawGet = await getFn({ sessionID });
+      if (isRecord(rawGet)) {
+        outcome = parseSessionGet(rawGet).outcome;
+        if (safeGet(rawGet, "tokens") !== undefined) {
+          setWorkflowSnapshot(record, sessionID, tokenSnapshotOf(safeGet(rawGet, "tokens")));
+        }
+      }
+    } catch (error) {
+      record.logs.push(boundedEcho(`agent tokens snapshot ${sessionID} failed: ${detailText(error)}`));
+    }
+  }
+  return outcome;
+}
+
+function parseWorkflowAgentReply(
+  rawContext: unknown,
+  sessionID: string,
+  schema: Record<string, unknown>,
+): unknown {
+  const text = extractLastAssistantText(rawContext);
+  if (text.trim() === "") {
+    throw new WorkflowError(
+      `agent returned no assistant text (finish gate: empty context, session ${boundedEcho(sessionID)})`,
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text) as unknown;
+  } catch {
+    throw new WorkflowError(
+      `agent reply is not valid JSON (finish gate, session ${boundedEcho(sessionID)}): ${boundedEcho(text)}`,
+    );
+  }
+  // #701: syntactically valid JSON numbers that overflow JS to ±Infinity
+  // (e.g. 1e309) are not JSON values and must fail the finish gate,
+  // never validate as `number` and silently serialize to null.
+  if (findNonFiniteJsonNumber(parsed) !== null) {
+    throw new WorkflowError(
+      `agent reply contains a non-finite number (finish gate, session ${boundedEcho(sessionID)})`,
+    );
+  }
+  const violations = validateJsonSchema(parsed, schema, "$");
+  if (violations.length > 0) {
+    throw new WorkflowError(
+      `agent reply failed schema validation (finish gate, session ${boundedEcho(sessionID)}): ${violations.slice(0, 3).join("; ")}`,
+    );
+  }
+  return parsed;
+}
+
+async function promptWorkflowAgentSession(
+  rt: WorkflowRuntime,
+  record: WorkflowRecord,
+  sessionID: string,
+  promptArg: string,
+  schema: Record<string, unknown>,
+  reuseSession: boolean,
+): Promise<unknown> {
+  assertBudgetScopeActive();
+  assertBudgetDeadlineNotExceeded();
+  assertNotCancelled(record);
+  const promptFn = wfSessionFn(rt, "prompt");
+  const promptText = `${promptArg}\nReply with ONLY a JSON value conforming to this JSON Schema:\n${JSON.stringify(schema)}`;
+  try {
+    await promptFn({ sessionID, text: promptText });
+  } catch (error) {
+    throw new WorkflowError(`agent prompt step failed (session ${boundedEcho(sessionID)}): ${detailText(error)}`);
+  }
+  // #555: a cancel during prompt never issues wait/context.
+  assertBudgetScopeActive();
+  assertNotCancelled(record);
+  const waitFn = wfSessionFn(rt, "wait");
+  assertBudgetScopeActive();
+  assertNotCancelled(record);
+  try {
+    await waitFn({ sessionID });
+  } catch (error) {
+    throw new WorkflowError(`agent wait step failed (session ${boundedEcho(sessionID)}): ${detailText(error)}`);
+  }
+  // #333: a cancel landing during the wait stops this agent here
+  // instead of proceeding to context/budget-complete on a dead run.
+  assertBudgetScopeActive();
+  assertNotCancelled(record);
+  const outcome = await readAgentOutcomeAndTokens(rt, record, sessionID);
+  assertBudgetScopeActive();
+  assertNotCancelled(record);
+  // #657 P3: allowlist gate — the proven host outcome vocabulary is
+  // lowercase `succeeded|interrupted`, so only a (normalized)
+  // `succeeded` outcome may proceed to context/schema. Every other
+  // outcome — interrupted/error in any casing, failed, cancelled,
+  // unknown, empty, or absent — fails the agent step coded, instead
+  // of falling through to stale context text.
+  if (outcome?.trim().toLowerCase() !== "succeeded") {
+    throw new WorkflowError(
+      `agent session ${boundedEcho(sessionID)} ended with outcome=${outcome ?? "none"} before finishing (finish gate)`,
+    );
+  }
+  const contextFn = wfSessionFn(rt, "context");
+  let rawContext: unknown;
+  try {
+    rawContext = await contextFn({ sessionID });
+  } catch (error) {
+    throw new WorkflowError(`agent context step failed (session ${boundedEcho(sessionID)}): ${detailText(error)}`);
+  }
+  assertBudgetScopeActive();
+  assertNotCancelled(record);
+  const parsed = parseWorkflowAgentReply(rawContext, sessionID, schema);
+  await checkBudgets(rt, record, "complete", { skipAgentCap: reuseSession });
+  return parsed;
+}
+
+function workflowBudgetLimitsObject(limitsArg: unknown): Record<string, unknown> {
+  if (limitsArg !== undefined && !isRecord(limitsArg)) {
+    throw new WorkflowError("with_budget(fn, limits) requires a limits object {max_tokens?, max_agents?, max_seconds?|timeout?}");
+  }
+  // #963: own-key discipline — a null-prototype default and own-property
+  // reads so Object.prototype limit keys never leak into the budget.
+  const limits: Record<string, unknown> =
+    limitsArg ?? (Object.create(null) as Record<string, unknown>);
+  for (const key of Object.keys(limits)) {
+    if (!["max_tokens", "max_agents", "max_seconds", "timeout"].includes(key)) {
+      throw new WorkflowError(`with_budget limits: unknown field ${boundedEcho(key)}`);
+    }
+  }
+  return limits;
+}
+
+function optionalWorkflowBudgetLimit(limits: Record<string, unknown>, key: string): number | undefined {
+  const value = Object.hasOwn(limits, key) ? limits[key] : undefined;
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    throw new WorkflowError(`with_budget limits.${key} must be a non-negative finite number`);
+  }
+  return value;
+}
+
+function parseWorkflowBudgetSeconds(limits: Record<string, unknown>): number | undefined {
+  const maxSeconds = optionalWorkflowBudgetLimit(limits, "max_seconds");
+  const timeout = optionalWorkflowBudgetLimit(limits, "timeout");
+  if (maxSeconds !== undefined && timeout !== undefined && maxSeconds !== timeout) {
+    throw new WorkflowError("with_budget: set at most one of max_seconds/timeout (they are aliases)");
+  }
+  const seconds = timeout ?? maxSeconds;
+  // #561: a deadline delay beyond the 32-bit setTimeout ceiling overflows
+  // and fires ~immediately ("deadline passed" in ms). Refuse it visibly
+  // like guarded sleep before any timer is scheduled.
+  if (seconds === undefined) return undefined;
+  const delayMs = seconds * 1000;
+  if (delayMs > MAX_TIMEOUT_MS) {
+    throw new WorkflowError(
+      `with_budget ${timeout !== undefined ? "timeout" : "max_seconds"} exceeds the maximum supported delay of ${MAX_TIMEOUT_MS}ms (got ${delayMs}ms)`,
+    );
+  }
+  return seconds;
+}
+
+function buildBudgetScopeState(
+  record: WorkflowRecord,
+  parentScope: BudgetScopeState | undefined,
+  budgetMaxTokens: number | undefined,
+  budgetMaxAgents: number | undefined,
+  deadlineMs: number | undefined,
+): BudgetScopeState {
+  return {
+    cancelled: false,
+    waiters: new Set(),
+    parent: parentScope,
+    children: new Set(),
+    owner: record,
+    created: 0,
+    reserved: 0,
+    tokens: { input: 0, output: 0, reasoning: 0, total: 0 },
+    ...(budgetMaxTokens !== undefined ? { maxTokens: budgetMaxTokens } : {}),
+    ...(budgetMaxAgents !== undefined ? { maxAgents: budgetMaxAgents } : {}),
+    ...(deadlineMs !== undefined ? { deadlineMs } : {}),
+  };
+}
+
+async function runBudgetWithDeadline(
+  rt: WorkflowRuntime,
+  record: WorkflowRecord,
+  scopeState: BudgetScopeState,
+  fnPromise: Promise<unknown>,
+  deadlineMs: number,
+  seconds: number | undefined,
+): Promise<unknown> {
+  let fired = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadlinePromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      fired = true;
+      notifyBudgetScopeCancelled(scopeState);
+      reject(new BudgetExceeded(`workflow budget exceeded: max_seconds=${seconds} deadline passed`));
+    }, Math.max(0, deadlineMs - Date.now()));
+  });
+  try {
+    const result = await Promise.race([fnPromise, deadlinePromise]);
+    if (timer !== undefined) clearTimeout(timer);
+    await workflowBudgetScope.run(scopeState, () => checkBudgets(rt, record, "complete"));
+    return result;
+  } catch (error) {
+    if (timer !== undefined) clearTimeout(timer);
+    if (fired) await interruptInFlight(rt, record);
+    throw error;
+  }
+}
+
+function trajectoryMessageStepIndex(message: unknown, rawIndex: number): number {
+  const ownIndex = isRecord(message) && Object.hasOwn(message, "index") ? message["index"] : undefined;
+  return typeof ownIndex === "number" && Number.isSafeInteger(ownIndex) ? ownIndex : rawIndex;
+}
+
+function trajectoryMessageTypeMatches(message: unknown, typeSet: ReadonlySet<string>): boolean {
+  const candidates: string[] = [];
+  if (isRecord(message)) {
+    for (const key of ["type", "role"]) {
+      const value = safeGet(message, key);
+      if (typeof value === "string") candidates.push(value.toLowerCase());
+    }
+  }
+  return candidates.some((candidate) => typeSet.has(candidate));
+}
+
+function trajectoryWantedToolNames(toolSet: ReadonlySet<string>): Set<string> {
+  const wanted = new Set<string>();
+  for (const tool of toolSet) {
+    wanted.add(tool);
+    if (tool.startsWith("teamwork_")) wanted.add(tool.slice("teamwork_".length));
+    else wanted.add(`teamwork_${tool}`);
+  }
+  return wanted;
+}
+
+function trajectoryMessageToolMatches(message: unknown, toolSet: ReadonlySet<string>): boolean {
+  const names = trajectoryToolNamesOf(message);
+  const wanted = trajectoryWantedToolNames(toolSet);
+  return names.some((name) => wanted.has(name));
+}
+
+function trajectoryMessageMatches(
+  message: unknown,
+  rawIndex: number,
+  filters: {
+    minIndex: number | undefined;
+    maxIndex: number | undefined;
+    typeSet: ReadonlySet<string> | undefined;
+    toolSet: ReadonlySet<string> | undefined;
+  },
+): boolean {
+  const stepIndex = trajectoryMessageStepIndex(message, rawIndex);
+  if (filters.minIndex !== undefined && stepIndex < filters.minIndex) return false;
+  if (filters.maxIndex !== undefined && stepIndex > filters.maxIndex) return false;
+  if (filters.typeSet !== undefined && !trajectoryMessageTypeMatches(message, filters.typeSet)) return false;
+  if (filters.toolSet !== undefined && !trajectoryMessageToolMatches(message, filters.toolSet)) return false;
+  return true;
+}
+
+function isWorkflowCancelOrBudgetError(error: unknown): boolean {
+  return (
+    error instanceof BudgetExceeded ||
+    (error instanceof WorkflowError && error.message === "workflow cancelled")
+  );
+}
+
+function classifyWorkflowToolFailure(name: string, failureText: string, via?: string): WorkflowError {
+  const detail = boundedEcho(failureText);
+  const suffix = via === undefined ? "" : ` ${via}`;
+  if (isPolicyDenialText(failureText)) {
+    return new ToolDeniedError(`call_tool ${boundedEcho(name)} denied${suffix}: ${detail}`);
+  }
+  // #553: a nested workflow budget breach surfaced through tool ERROR
+  // content (or a host tool.call rejection carrying that text, #880)
+  // stays typed BudgetExceeded for the enclosing workflow.
+  if (/workflow budget exceeded/i.test(failureText)) {
+    return new BudgetExceeded(`call_tool ${boundedEcho(name)} failed${suffix}: ${detail}`);
+  }
+  return new WorkflowError(`call_tool ${boundedEcho(name)} failed${suffix}: ${detail}`);
+}
+
+function runWorkflowToolAtNestedDepth<T>(
+  rt: WorkflowRuntime,
+  bareName: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  // #329: a nested workflow_run executes one depth level deeper than
+  // this workflow (rt.callerDepth), whatever surface dispatches it —
+  // propagate that through AsyncLocalStorage so the nested execute's
+  // spawn gate sees the real nesting instead of depth 0.
+  return bareName === "workflow_run" ? workflowNestingDepth.run(rt.callerDepth + 1, fn) : fn();
+}
+
+function workflowCallArgs(argsArg: unknown): Record<string, unknown> {
+  if (argsArg === undefined) return {};
+  if (!isRecord(argsArg)) throw new WorkflowError("call_tool(name, args) requires an args object");
+  return argsArg;
+}
+
+async function invokeHostWorkflowTool(
+  rt: WorkflowRuntime,
+  record: WorkflowRecord,
+  name: string,
+  bareName: string,
+  hostTool: unknown,
+  hostCall: unknown,
+  callArgs: Record<string, unknown>,
+): Promise<string> {
+  // #624: the real host catalog keys teamwork tools by their effective
+  // namespaced id (`teamwork_<name>`), so resolve bare and dotted
+  // aliases of plugin-registered tools to that id. Non-teamwork /
+  // arbitrary external bare names stay unchanged for host dispatch.
+  const hostName = rt.toolExecuteRegistry.has(bareName) ? `teamwork_${bareName}` : name;
+  let raw: unknown;
+  try {
+    // #390: host tool.call is a host await outside the hostFn seam —
+    // bound it with the same control-plane deadline.
+    // #737: race it against workflow cancellation/budget deadline so a
+    // cancelled workflow unwinds and cleans up without waiting out the
+    // nested tool's own timeout timer.
+    raw = await runWorkflowToolAtNestedDepth(rt, bareName, () =>
+      raceWorkflowCancellation(record, () =>
+        withHostTimeout(
+          () => (hostCall as (toolName: string, toolArgs: Record<string, unknown>) => unknown).call(
+            hostTool,
+            hostName,
+            callArgs,
+          ),
+          `host tool.call ${name}`,
+          hostToolCallTimeoutMs(bareName, callArgs),
+        ),
+      ),
+    );
+  } catch (hostError) {
+    if (isWorkflowCancelOrBudgetError(hostError)) throw hostError;
+    // #398 no re-execution + #346/#600 typed denial on explicit
+    // policy-denial failure shapes only (EACCES stays WorkflowError).
+    // #880: classify host rejections through the same text classifier so
+    // a thrown "workflow budget exceeded" error stays typed BudgetExceeded.
+    throw classifyWorkflowToolFailure(name, errorMessage(hostError), "via host tool.call (not re-executed)");
+  }
+  const hostText = toolResultText(raw);
+  if (hostText.startsWith("ERROR:")) throw classifyWorkflowToolFailure(name, hostText);
+  return checkedWorkflowToolText(name, bareName, hostText);
+}
+
+async function invokeRegisteredWorkflowTool(
+  rt: WorkflowRuntime,
+  record: WorkflowRecord,
+  name: string,
+  bareName: string,
+  callArgs: Record<string, unknown>,
+): Promise<string> {
+  const executeFn = rt.toolExecuteRegistry.get(bareName);
+  if (executeFn === undefined) {
+    throw new WorkflowError(`call_tool: unknown tool ${boundedEcho(name)} (no host tool.call result and not in the plugin registry)`);
+  }
+  let result: ToolResult;
+  try {
+    result = await runWorkflowToolAtNestedDepth(rt, bareName, () =>
+      raceWorkflowCancellation(record, () => executeFn(callArgs, rt.callCtx as ToolCallContext)),
+    );
+  } catch (error) {
+    if (isWorkflowCancelOrBudgetError(error)) throw error;
+    throw classifyWorkflowToolFailure(name, errorMessage(error));
+  }
+  const text = result.content.map((item) => item.text).join("\n");
+  if (text.startsWith("ERROR:")) throw classifyWorkflowToolFailure(name, text);
+  return checkedWorkflowToolText(name, bareName, text);
 }
 
 /**
@@ -4867,23 +6172,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
   const wfAgent = async (promptArg: unknown, schemaArg?: unknown, optsArg?: unknown): Promise<unknown> => {
     assertBudgetScopeActive();
     assertNotCancelled(record);
-    let schemaRaw = schemaArg;
-    let optsRaw = optsArg;
-    // Two-arg convenience: agent(prompt, opts) when the second argument
-    // carries only opts fields (no schema keywords).
-    if (optsRaw === undefined && isRecord(schemaRaw)) {
-      const candidate: Record<string, unknown> = schemaRaw;
-      const hasOptsKey = ["role", "type_name", "workspace", "model", "sessionID"].some((key) =>
-        Object.hasOwn(candidate, key),
-      );
-      const hasSchemaKey = ["type", "properties", "required", "items", "enum"].some((key) =>
-        Object.hasOwn(candidate, key),
-      );
-      if (hasOptsKey && !hasSchemaKey) {
-        optsRaw = candidate;
-        schemaRaw = undefined;
-      }
-    }
+    const { schemaRaw, optsRaw } = normalizeAgentCallArgs(schemaArg, optsArg);
     if (typeof promptArg !== "string" || promptArg.trim() === "") {
       throw new WorkflowError("agent(prompt, …) requires a non-empty string prompt");
     }
@@ -4900,259 +6189,41 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       );
     }
     const schema: Record<string, unknown> = schemaParsed;
-    const requestedType = opts.typeName ?? opts.role;
-    const agentName = requestedType === undefined || requestedType === "self" ? (rt.callerAgent ?? "general") : requestedType;
+    const agentName = resolveWorkflowAgentName(rt, opts);
     const reuseSession = opts.sessionID !== undefined;
     if (!reuseSession && isStandingRoleAgentType(agentName) && !workflowCallerIsCoordinator(rt)) throw new WorkflowError(`agent type ${boundedEcho(agentName)} denied: standing role session; only the coordinator may spawn standing-role sessions (caller agent ${boundedEcho(rt.callerAgent ?? "general")})`);
     // Deadline/token discipline applies to reused sessions too; only the
     // creation cap is skipped for them (reuse creates nothing).
     await checkBudgets(rt, record, "start", { skipAgentCap: true });
-    // Reserve a creation slot synchronously (no await between check and
-    // increment) so parallel agent() calls cannot both pass max_agents
-    // before either session exists. Released on creation failure and in
-    // the inFlight finally below. #553: the chain-wide reservation charges
-    // every ancestor workflow's slot budget atomically.
-    let slotReservation: WorkflowSlotReservation | null = null;
+    const slotBox: AgentSlotBox = { reservation: null };
     if (!reuseSession) {
-      assertBudgetScopeActive();
-      assertNotCancelled(record);
-      const reservation = reserveAgentSlot(record);
-      if (reservation === null) {
-        const availability = workflowSlotAvailability(record);
-        if (!availability.allowed && availability.breach !== "default") {
-          // #1263: a reserved parallel sibling must abort before creating,
-          // committing, or prompting once this breach is detected.
-          notifyActiveParallelScopeCancelled();
-          await interruptInFlight(rt, record);
-          throw new BudgetExceeded(`workflow budget exceeded: ${availability.breach}`);
-        }
-        // A declared budget cap breaches here as BudgetExceeded; reaching
-        // this line means the #408 default per-workflow cap is the binder.
-        await checkBudgets(rt, record, "start");
-        throw new WorkflowError(
-          `workflow agent cap exceeded: default per-workflow cap of ${DEFAULT_WORKFLOW_MAX_AGENTS} sessions reached (wrap fan-out in a budget step with max_agents to govern it explicitly)`,
-        );
-      }
-      slotReservation = reservation;
+      slotBox.reservation = await reserveAgentSlotForCall(rt, record);
     }
 
     let sessionID: string;
     try {
-    if (opts.sessionID !== undefined) {
-      // Reuse: validate ownership (#554) BEFORE tracking/prompting/in-flight;
-      // skip create (and workspace/tier resolution).
-      assertReusableSessionOwned(record, rt, opts.sessionID);
-      sessionID = opts.sessionID;
-      trackWorkflowSession(record, sessionID, false);
-    } else {
-      const modelRef = await resolveTier(rt, opts.model);
-      assertBudgetScopeActive(); assertBudgetDeadlineNotExceeded();
-      assertNotCancelled(record);
-      const resolved = resolveWorkspace(opts, agentName);
-      assertBudgetScopeActive(); assertBudgetDeadlineNotExceeded();
-      assertNotCancelled(record);
-      const createFn = wfSessionFn(rt, "create", async (created) => {
-        const lateID = createdSessionID(created);
-        if (lateID === null) {
-          reportWorkflowFailure(rt.hostCtx, record, "agent late create after timeout returned no session id");
-          return;
-        }
-        await discardWorkflowSession(rt.hostCtx, record, lateID, "late create after timeout");
-      });
-      let created: unknown;
-      try {
-        created = await createFn({
-          agent: agentName,
-          model: modelRef,
-          location: { directory: resolved.directory },
-        });
-      } catch (error) {
-        throw new WorkflowError(`agent session.create failed (agent ${boundedEcho(agentName)}): ${detailText(error)}`);
-      }
-      const createdID = createdSessionID(created);
-      if (createdID === null) throw new WorkflowError("agent session.create returned no session id");
-      // #555/#556: a create resolving after cancel/settle/budget-deadline
-      // must never commit a slot, enter record.sessions/createdSessions, or
-      // prompt; remove the late session immediately (failed remove stays
-      // pending on the record for retry).
-      if (record.cancelled || record.settled || budgetScopeCancelled() || parallelScopeCancelled()) {
-        if (slotReservation !== null) {
-          releaseAgentSlot(slotReservation);
-          slotReservation = null;
-        }
-        await discardWorkflowSession(rt.hostCtx, record, createdID, "late create");
-        if (record.cancelled) throw new WorkflowError("workflow cancelled");
-        if (budgetScopeCancelled()) {
-          throw new BudgetExceeded(
-            "workflow budget exceeded: max_seconds deadline passed in this with_budget scope (scope cancelled)",
-          );
-        }
-        if (parallelScopeCancelled()) {
-          throw new WorkflowError("workflow parallel item cancelled after sibling failure");
-        }
-        throw new WorkflowError("workflow settled before session creation completed");
-      }
-      // #557: persist per-project spawn-depth provenance before commit/prompt;
-      // a durable write failure is fail-closed (remove the created session).
-      const nextDepth = rt.callerDepth + 1;
-      setWorkflowDepthActiveBestEffort(rt.setupLocationDir, createdID, true);
-      try {
-        saveWorkflowSessionDepth(
-          rt.setupLocationDir,
-          createdID,
-          nextDepth,
-          undefined,
-          provenanceProtectedSessionIDs(
-            rt.setupState,
-            rt.callerSessionID !== null ? [rt.callerSessionID] : [],
-          ),
-        );
-      } catch (error) {
-        if (slotReservation !== null) {
-          releaseAgentSlot(slotReservation);
-          slotReservation = null;
-        }
-        await discardWorkflowSession(rt.hostCtx, record, createdID, "depth persistence failed cleanup");
-        throw new WorkflowError(
-          `workflow depth persistence failed for session ${boundedEcho(createdID)}: ${detailText(error)}`,
-        );
-      }
-      sessionID = createdID;
-      // Creation succeeded: the reservation converts to the creation
-      // count on every ancestor — release it here so a live session is
-      // never counted twice against max_agents. Released exactly once.
-      if (slotReservation !== null) {
-        commitAgentSlot(slotReservation, sessionID);
-        slotReservation = null;
+      if (opts.sessionID !== undefined) {
+        // Reuse: validate ownership (#554) BEFORE tracking/prompting/in-flight;
+        // skip create (and workspace/tier resolution).
+        assertReusableSessionOwned(record, rt, opts.sessionID);
+        sessionID = opts.sessionID;
+        trackWorkflowSession(record, sessionID, false);
       } else {
-        trackWorkflowSession(record, sessionID, true);
+        sessionID = await acquireCreatedWorkflowSession(rt, record, opts, agentName, resolveWorkspace, slotBox);
       }
-      // #322: account this child's spawn depth so a depth-budget caller
-      // session cannot reset depth by spawning parentless grandchildren.
-      rt.setupState.workflowSessionDepths.set(sessionID, nextDepth);
-      setWorkflowDepthActiveBestEffort(rt.setupLocationDir, sessionID, true);
-      if (resolved.ephemeralMember !== undefined) {
-        const runDir = wfRunDir(rt);
-        try {
-          bindMemberSession(runDir, resolved.ephemeralMember, sessionID, agentName);
-        } catch (error) {
-          throw new WorkflowError(
-            `agent bind step failed for ephemeral member ${resolved.ephemeralMember} session ${boundedEcho(sessionID)}: ${detailText(error)}`,
-          );
-        }
-        registerBoundSessionID(rt.setupState, sessionID, resolved.ephemeralMember);
-      }
-    }
-    assertBudgetScopeActive();
-    assertNotCancelled(record);
+      assertBudgetScopeActive();
+      assertNotCancelled(record);
     } catch (error) {
-      if (slotReservation !== null) {
-        releaseAgentSlot(slotReservation);
-        slotReservation = null;
-      }
+      slotBox.reservation = releaseReservedAgentSlot(slotBox.reservation);
       throw error;
     }
 
     markWorkflowSessionInFlight(record, sessionID);
     try {
-      assertBudgetScopeActive(); assertBudgetDeadlineNotExceeded();
-      assertNotCancelled(record);
-      const promptFn = wfSessionFn(rt, "prompt");
-      const promptText = `${promptArg}\nReply with ONLY a JSON value conforming to this JSON Schema:\n${JSON.stringify(schema)}`;
-      try {
-        await promptFn({ sessionID, text: promptText });
-      } catch (error) {
-        throw new WorkflowError(`agent prompt step failed (session ${boundedEcho(sessionID)}): ${detailText(error)}`);
-      }
-      // #555: a cancel during prompt never issues wait/context.
-      assertBudgetScopeActive();
-      assertNotCancelled(record);
-      const waitFn = wfSessionFn(rt, "wait");
-      assertBudgetScopeActive();
-      assertNotCancelled(record);
-      try {
-        await waitFn({ sessionID });
-      } catch (error) {
-        throw new WorkflowError(`agent wait step failed (session ${boundedEcho(sessionID)}): ${detailText(error)}`);
-      }
-      // #333: a cancel landing during the wait stops this agent here
-      // instead of proceeding to context/budget-complete on a dead run.
-      assertBudgetScopeActive();
-      assertNotCancelled(record);
-      // Token snapshot + terminal outcome from the same `get` when present.
-      let outcome: string | null = null;
-      const getFn = hostFn(rt.hostCtx, "session", "get");
-      if (getFn !== undefined) {
-        try {
-          const rawGet = await getFn({ sessionID });
-          if (isRecord(rawGet)) {
-            outcome = parseSessionGet(rawGet).outcome;
-            if (safeGet(rawGet, "tokens") !== undefined) {
-              setWorkflowSnapshot(record, sessionID, tokenSnapshotOf(safeGet(rawGet, "tokens")));
-            }
-          }
-        } catch (error) {
-          record.logs.push(boundedEcho(`agent tokens snapshot ${sessionID} failed: ${detailText(error)}`));
-        }
-      }
-      assertBudgetScopeActive();
-      assertNotCancelled(record);
-      // #657 P3: allowlist gate — the proven host outcome vocabulary is
-      // lowercase `succeeded|interrupted`, so only a (normalized)
-      // `succeeded` outcome may proceed to context/schema. Every other
-      // outcome — interrupted/error in any casing, failed, cancelled,
-      // unknown, empty, or absent — fails the agent step coded, instead
-      // of falling through to stale context text.
-      if (outcome?.trim().toLowerCase() !== "succeeded") {
-        throw new WorkflowError(
-          `agent session ${boundedEcho(sessionID)} ended with outcome=${outcome ?? "none"} before finishing (finish gate)`,
-        );
-      }
-      const contextFn = wfSessionFn(rt, "context");
-      let rawContext: unknown;
-      try {
-        rawContext = await contextFn({ sessionID });
-      } catch (error) {
-        throw new WorkflowError(`agent context step failed (session ${boundedEcho(sessionID)}): ${detailText(error)}`);
-      }
-      assertBudgetScopeActive();
-      assertNotCancelled(record);
-      const text = extractLastAssistantText(rawContext);
-      if (text.trim() === "") {
-        throw new WorkflowError(
-          `agent returned no assistant text (finish gate: empty context, session ${boundedEcho(sessionID)})`,
-        );
-      }
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(text) as unknown;
-      } catch {
-        throw new WorkflowError(
-          `agent reply is not valid JSON (finish gate, session ${boundedEcho(sessionID)}): ${boundedEcho(text)}`,
-        );
-      }
-      // #701: syntactically valid JSON numbers that overflow JS to ±Infinity
-      // (e.g. 1e309) are not JSON values and must fail the finish gate,
-      // never validate as `number` and silently serialize to null.
-      if (findNonFiniteJsonNumber(parsed) !== null) {
-        throw new WorkflowError(
-          `agent reply contains a non-finite number (finish gate, session ${boundedEcho(sessionID)})`,
-        );
-      }
-      const violations = validateJsonSchema(parsed, schema, "$");
-      if (violations.length > 0) {
-        throw new WorkflowError(
-          `agent reply failed schema validation (finish gate, session ${boundedEcho(sessionID)}): ${violations.slice(0, 3).join("; ")}`,
-        );
-      }
-      await checkBudgets(rt, record, "complete", { skipAgentCap: reuseSession });
-      return parsed;
+      return await promptWorkflowAgentSession(rt, record, sessionID, promptArg, schema, reuseSession);
     } finally {
       clearWorkflowSessionInFlight(record, sessionID);
-      if (slotReservation !== null) {
-        releaseAgentSlot(slotReservation);
-        slotReservation = null;
-      }
+      slotBox.reservation = releaseReservedAgentSlot(slotBox.reservation);
     }
   };
 
@@ -5260,45 +6331,10 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
   const wfWithBudget = async (fnArg: unknown, limitsArg?: unknown): Promise<unknown> => {
     assertBudgetScopeActive();
     assertNotCancelled(record);
-    if (limitsArg !== undefined && !isRecord(limitsArg)) {
-      throw new WorkflowError("with_budget(fn, limits) requires a limits object {max_tokens?, max_agents?, max_seconds?|timeout?}");
-    }
-    // #963: own-key discipline — a null-prototype default and own-property
-    // reads so Object.prototype limit keys never leak into the budget.
-    const limits: Record<string, unknown> =
-      limitsArg ?? (Object.create(null) as Record<string, unknown>);
-    for (const key of Object.keys(limits)) {
-      if (!["max_tokens", "max_agents", "max_seconds", "timeout"].includes(key)) {
-        throw new WorkflowError(`with_budget limits: unknown field ${boundedEcho(key)}`);
-      }
-    }
-    const limitNumber = (key: string): number | undefined => {
-      const value = Object.hasOwn(limits, key) ? limits[key] : undefined;
-      if (value === undefined) return undefined;
-      if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
-        throw new WorkflowError(`with_budget limits.${key} must be a non-negative finite number`);
-      }
-      return value;
-    };
-    const maxSeconds = limitNumber("max_seconds");
-    const timeout = limitNumber("timeout");
-    if (maxSeconds !== undefined && timeout !== undefined && maxSeconds !== timeout) {
-      throw new WorkflowError("with_budget: set at most one of max_seconds/timeout (they are aliases)");
-    }
-    const seconds = timeout ?? maxSeconds;
-    // #561: a deadline delay beyond the 32-bit setTimeout ceiling overflows
-    // and fires ~immediately ("deadline passed" in ms). Refuse it visibly
-    // like guarded sleep before any timer is scheduled.
-    if (seconds !== undefined) {
-      const delayMs = seconds * 1000;
-      if (delayMs > MAX_TIMEOUT_MS) {
-        throw new WorkflowError(
-          `with_budget ${timeout !== undefined ? "timeout" : "max_seconds"} exceeds the maximum supported delay of ${MAX_TIMEOUT_MS}ms (got ${delayMs}ms)`,
-        );
-      }
-    }
-    const budgetMaxTokens = limitNumber("max_tokens");
-    const budgetMaxAgents = limitNumber("max_agents");
+    const limits = workflowBudgetLimitsObject(limitsArg);
+    const seconds = parseWorkflowBudgetSeconds(limits);
+    const budgetMaxTokens = optionalWorkflowBudgetLimit(limits, "max_tokens");
+    const budgetMaxAgents = optionalWorkflowBudgetLimit(limits, "max_agents");
     const deadlineMs = seconds !== undefined ? Date.now() + seconds * 1000 : undefined;
     // The callback runs inside its budget scope (AsyncLocalStorage): limits
     // and scope-local counters live on the scope state itself, so later
@@ -5307,19 +6343,13 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     // Nested scopes link to their parent so an outer deadline cancels all
     // inner scopes and their sleepers (#961).
     const parentScope = workflowBudgetScope.getStore();
-    const scopeState: BudgetScopeState = {
-      cancelled: false,
-      waiters: new Set(),
-      parent: parentScope,
-      children: new Set(),
-      owner: record,
-      created: 0,
-      reserved: 0,
-      tokens: { input: 0, output: 0, reasoning: 0, total: 0 },
-      ...(budgetMaxTokens !== undefined ? { maxTokens: budgetMaxTokens } : {}),
-      ...(budgetMaxAgents !== undefined ? { maxAgents: budgetMaxAgents } : {}),
-      ...(deadlineMs !== undefined ? { deadlineMs } : {}),
-    };
+    const scopeState = buildBudgetScopeState(
+      record,
+      parentScope,
+      budgetMaxTokens,
+      budgetMaxAgents,
+      deadlineMs,
+    );
     if (parentScope !== undefined) {
       parentScope.children.add(scopeState);
       if (parentScope.cancelled) scopeState.cancelled = true;
@@ -5347,25 +6377,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
         await workflowBudgetScope.run(scopeState, () => checkBudgets(rt, record, "complete"));
         return result;
       }
-      let fired = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const deadlinePromise = new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => {
-          fired = true;
-          notifyBudgetScopeCancelled(scopeState);
-          reject(new BudgetExceeded(`workflow budget exceeded: max_seconds=${seconds} deadline passed`));
-        }, Math.max(0, deadlineMs - Date.now()));
-      });
-      try {
-        const result = await Promise.race([fnPromise, deadlinePromise]);
-        if (timer !== undefined) clearTimeout(timer);
-        await workflowBudgetScope.run(scopeState, () => checkBudgets(rt, record, "complete"));
-        return result;
-      } catch (error) {
-        if (timer !== undefined) clearTimeout(timer);
-        if (fired) await interruptInFlight(rt, record);
-        throw error;
-      }
+      return await runBudgetWithDeadline(rt, record, scopeState, fnPromise, deadlineMs, seconds);
     } finally {
       if (parentScope !== undefined) parentScope.children.delete(scopeState);
     }
@@ -5409,33 +6421,9 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     if (!Array.isArray(raw)) throw new WorkflowError("trajectory: session.context did not return an array");
     const typeSet = types === undefined ? undefined : new Set(types.map((entry) => entry.toLowerCase()));
     const toolSet = tools === undefined ? undefined : new Set(tools);
-    const filtered = raw.filter((message, rawIndex) => {
-      const ownIndex = isRecord(message) && Object.hasOwn(message, "index") ? message["index"] : undefined;
-      const stepIndex = typeof ownIndex === "number" && Number.isSafeInteger(ownIndex) ? ownIndex : rawIndex;
-      if (minIndex !== undefined && stepIndex < minIndex) return false;
-      if (maxIndex !== undefined && stepIndex > maxIndex) return false;
-      if (typeSet !== undefined) {
-        const candidates: string[] = [];
-        if (isRecord(message)) {
-          for (const key of ["type", "role"]) {
-            const value = safeGet(message, key);
-            if (typeof value === "string") candidates.push(value.toLowerCase());
-          }
-        }
-        if (!candidates.some((candidate) => typeSet.has(candidate))) return false;
-      }
-      if (toolSet !== undefined) {
-        const names = trajectoryToolNamesOf(message);
-        const wanted = new Set<string>();
-        for (const tool of toolSet) {
-          wanted.add(tool);
-          if (tool.startsWith("teamwork_")) wanted.add(tool.slice("teamwork_".length));
-          else wanted.add(`teamwork_${tool}`);
-        }
-        if (!names.some((name) => wanted.has(name))) return false;
-      }
-      return true;
-    });
+    const filtered = raw.filter((message, rawIndex) =>
+      trajectoryMessageMatches(message, rawIndex, { minIndex, maxIndex, typeSet, toolSet }),
+    );
     if (last === undefined) return filtered;
     return filtered.slice(-last);
   };
@@ -5448,17 +6436,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     }
     const name = nameArg.trim();
     const bareName = bareTeamworkToolName(name);
-    // #329: a nested workflow_run executes one depth level deeper than
-    // this workflow (rt.callerDepth), whatever surface dispatches it —
-    // propagate that through AsyncLocalStorage so the nested execute's
-    // spawn gate sees the real nesting instead of depth 0.
-    const runAtNestedDepth = <T>(fn: () => Promise<T>): Promise<T> =>
-      bareName === "workflow_run" ? workflowNestingDepth.run(rt.callerDepth + 1, fn) : fn();
-    let callArgs: Record<string, unknown> = {};
-    if (argsArg !== undefined) {
-      if (!isRecord(argsArg)) throw new WorkflowError("call_tool(name, args) requires an args object");
-      callArgs = argsArg;
-    }
+    const callArgs = workflowCallArgs(argsArg);
     // Host in-call surface first when present (probed shape: an object
     // with a `call` function, §Q3) — probed defensively. #398: a host
     // failure NEVER falls back to registry re-dispatch — the host call may
@@ -5467,94 +6445,12 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     // The registry path below is reached only when no usable host surface
     // exists at all. Host-path ERROR: text is a failure exactly like the
     // registry path (below), never a successful workflow value.
-    // #346 typed denial: teamwork tool bodies and host permission hooks
-    // use explicit policy-denial shapes (#600: generic OS/IO "permission
-    // denied" text is NOT a denial); anything else is a generic failure.
-    // Denied calls throw ToolDeniedError (denied:true).
-    const classifyToolFailure = (failureText: string, via?: string): WorkflowError => {
-      const detail = boundedEcho(failureText);
-      const suffix = via === undefined ? "" : ` ${via}`;
-      if (isPolicyDenialText(failureText)) {
-        return new ToolDeniedError(`call_tool ${boundedEcho(name)} denied${suffix}: ${detail}`);
-      }
-      // #553: a nested workflow budget breach surfaced through tool ERROR
-      // content (or a host tool.call rejection carrying that text, #880)
-      // stays typed BudgetExceeded for the enclosing workflow.
-      if (/workflow budget exceeded/i.test(failureText)) {
-        return new BudgetExceeded(`call_tool ${boundedEcho(name)} failed${suffix}: ${detail}`);
-      }
-      return new WorkflowError(`call_tool ${boundedEcho(name)} failed${suffix}: ${detail}`);
-    };
     const hostTool = safeGet(rt.callCtx, "tool");
     const hostCall = safeGet(hostTool, "call");
     if (typeof hostCall === "function") {
-      // #624: the real host catalog keys teamwork tools by their effective
-      // namespaced id (`teamwork_<name>`), so resolve bare and dotted
-      // aliases of plugin-registered tools to that id. Non-teamwork /
-      // arbitrary external bare names stay unchanged for host dispatch.
-      const hostName = rt.toolExecuteRegistry.has(bareName) ? `teamwork_${bareName}` : name;
-      let raw: unknown;
-      try {
-        // #390: host tool.call is a host await outside the hostFn seam —
-        // bound it with the same control-plane deadline.
-        // #737: race it against workflow cancellation/budget deadline so a
-        // cancelled workflow unwinds and cleans up without waiting out the
-        // nested tool's own timeout timer.
-        raw = await runAtNestedDepth(() =>
-          raceWorkflowCancellation(record, () =>
-            withHostTimeout(
-              () => (hostCall as (toolName: string, toolArgs: Record<string, unknown>) => unknown).call(
-                hostTool,
-                hostName,
-                callArgs,
-              ),
-              `host tool.call ${name}`,
-              hostToolCallTimeoutMs(bareName, callArgs),
-            ),
-          ),
-        );
-      } catch (hostError) {
-        if (
-          hostError instanceof BudgetExceeded ||
-          (hostError instanceof WorkflowError && hostError.message === "workflow cancelled")
-        ) {
-          throw hostError;
-        }
-        // #398 no re-execution + #346/#600 typed denial on explicit
-        // policy-denial failure shapes only (EACCES stays WorkflowError).
-        // #880: classify host rejections through the same text classifier so
-        // a thrown "workflow budget exceeded" error stays typed BudgetExceeded.
-        throw classifyToolFailure(errorMessage(hostError), "via host tool.call (not re-executed)");
-      }
-      const hostText = toolResultText(raw);
-      if (hostText.startsWith("ERROR:")) {
-        throw classifyToolFailure(hostText);
-      }
-      return checkedWorkflowToolText(name, bareName, hostText);
+      return invokeHostWorkflowTool(rt, record, name, bareName, hostTool, hostCall, callArgs);
     }
-    const executeFn = rt.toolExecuteRegistry.get(bareName);
-    if (executeFn === undefined) {
-      throw new WorkflowError(`call_tool: unknown tool ${boundedEcho(name)} (no host tool.call result and not in the plugin registry)`);
-    }
-    let result: ToolResult;
-    try {
-      result = await runAtNestedDepth(() =>
-        raceWorkflowCancellation(record, () => executeFn(callArgs, rt.callCtx as ToolCallContext)),
-      );
-    } catch (error) {
-      if (
-        error instanceof BudgetExceeded ||
-        (error instanceof WorkflowError && error.message === "workflow cancelled")
-      ) {
-        throw error;
-      }
-      throw classifyToolFailure(errorMessage(error));
-    }
-    const text = result.content.map((item) => item.text).join("\n");
-    if (text.startsWith("ERROR:")) {
-      throw classifyToolFailure(text);
-    }
-    return checkedWorkflowToolText(name, bareName, text);
+    return invokeRegisteredWorkflowTool(rt, record, name, bareName, callArgs);
   };
 
   const wfSleep = (msArg: unknown): Promise<void> => {
@@ -5619,6 +6515,21 @@ type WorkflowPrimitives = ReturnType<typeof createWorkflowPrimitives>;
  * $result defaults to the last step value. The interpreter contains NO
  * dynamic code execution: specs are data walked by fixed TypeScript.
  */
+type WorkflowStepOutcome = { value: unknown; returned: boolean };
+type WorkflowTagOutcome = { matched: boolean; value: unknown };
+
+function traceWorkflowStepOutcome(record: WorkflowRecord, trace: unknown[], value: unknown): void {
+  if (value !== undefined) assertFiniteJsonNumbers(value, "workflow step result");
+  trace.push(value === undefined ? null : structuredClone(value));
+  if (trace.length > 512) trace.shift();
+  record.logs.push(boundedEcho(`step: ${toolResultText(value)}`));
+  while (record.logs.length > WORKFLOW_MAX_LOGS) record.logs.shift();
+}
+
+function formatTemplateValue(value: unknown): string {
+  return typeof value === "string" ? value : boundedEcho(toolResultText(value));
+}
+
 async function runWorkflowSpec(
   rt: WorkflowRuntime,
   record: WorkflowRecord,
@@ -5644,11 +6555,11 @@ async function runWorkflowSpec(
   const AGENT_MANY_FIELDS = ["items", "prompt", "schema", "opts", "mode"] as const;
   const BUDGET_FIELDS = ["limits", "steps"] as const;
   const assertStepFields = (
-    record: Record<string, unknown>,
+    recordValue: Record<string, unknown>,
     label: string,
     allowed: readonly string[],
   ): void => {
-    for (const key of Object.keys(record)) {
+    for (const key of Object.keys(recordValue)) {
       if (!allowed.includes(key)) {
         throw new WorkflowError(`${label}: unknown field ${boundedEcho(key)} (allowed: ${allowed.join(", ")})`);
       }
@@ -5658,7 +6569,120 @@ async function runWorkflowSpec(
   // carried in AsyncLocalStorage so parallel items never share it (a plain
   // module variable corrupts concurrent runOne invocations).
   const itemContext = new AsyncLocalStorage<{ item: unknown; index: number }>();
-  const evalExpr = async (expr: unknown, depth = 0): Promise<unknown> => {
+
+  function parseTemplatePath(pathText: string): string[] {
+    const path = pathText.split(".").map((part) => part.trim());
+    if (path.includes("")) throw new WorkflowError(`$template: bad hole path ${boundedEcho(pathText)}`);
+    return path;
+  }
+
+  function resolveTemplatePathValue(
+    path: string[],
+    activeItem: { item: unknown; index: number } | undefined,
+  ): unknown {
+    let value: unknown;
+    if (path[0] === "item" && activeItem !== undefined) value = activeItem.item;
+    else if (path[0] === "index" && activeItem !== undefined) value = activeItem.index;
+    else value = ownRead(env, path[0] as string);
+    for (let index = 1; index < path.length; index += 1) {
+      value = isRecord(value) || Array.isArray(value) ? ownRead(value, path[index] as string) : undefined;
+    }
+    return value;
+  }
+
+  function evalTemplateExpression(tpl: unknown): string {
+    if (typeof tpl !== "string") throw new WorkflowError("$template requires a string");
+    let out = "";
+    let rest = tpl;
+    for (;;) {
+      const open = rest.indexOf("{{");
+      if (open < 0) {
+        out += rest;
+        break;
+      }
+      const close = rest.indexOf("}}", open + 2);
+      if (close < 0) throw new WorkflowError("$template: unterminated {{ hole");
+      out += rest.slice(0, open);
+      const pathText = rest.slice(open + 2, close).trim();
+      const path = parseTemplatePath(pathText);
+      const value = resolveTemplatePathValue(path, itemContext.getStore());
+      if (value !== undefined) out += formatTemplateValue(value);
+      rest = rest.slice(close + 2);
+    }
+    return out;
+  }
+
+  async function evalDollarGet(pair: unknown, depth: number): Promise<unknown> {
+    if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[1] !== "string") {
+      throw new WorkflowError('$get requires [expr, "key"]');
+    }
+    const base = await evalExpr(pair[0], depth + 1);
+    return isRecord(base) || Array.isArray(base) ? ownRead(base, pair[1] as string) : undefined;
+  }
+
+  async function evalDollarAgent(call: unknown, depth: number): Promise<unknown> {
+    if (!isRecord(call)) throw new WorkflowError("$agent requires an object {prompt, schema, opts?}");
+    assertStepFields(call, "$agent", AGENT_FIELDS);
+    const prompt = await evalExpr(ownRead(call, "prompt"), depth + 1);
+    const schema = Object.hasOwn(call, "schema") ? await evalExpr(call["schema"], depth + 1) : undefined;
+    const opts = Object.hasOwn(call, "opts") ? await evalExpr(call["opts"], depth + 1) : undefined;
+    return primitives.agent(prompt, schema, opts);
+  }
+
+  async function evalDollarCall(pair: unknown, depth: number): Promise<unknown> {
+    if (!Array.isArray(pair) || pair.length < 1 || pair.length > 2) {
+      throw new WorkflowError("$call requires [name, args?]");
+    }
+    const name = await evalExpr(pair[0], depth + 1);
+    const callArgs = pair.length === 2 ? await evalExpr(pair[1], depth + 1) : undefined;
+    return primitives.call_tool(name, callArgs);
+  }
+
+  async function evalValueTagExpression(
+    key: string,
+    expr: Record<string, unknown>,
+    depth: number,
+  ): Promise<WorkflowTagOutcome> {
+    if (key === "$args") return { matched: true, value: argsValue };
+    if (key === "$result") return { matched: true, value: hasResult ? result : last };
+    if (key === "$var") {
+      const name = expr["$var"];
+      if (typeof name !== "string" || name === "") throw new WorkflowError("$var requires a non-empty string name");
+      return { matched: true, value: ownRead(env, name) };
+    }
+    if (key === "$get") return { matched: true, value: await evalDollarGet(expr["$get"], depth) };
+    if (key === "$template") return { matched: true, value: evalTemplateExpression(expr["$template"]) };
+    return { matched: false, value: undefined };
+  }
+
+  async function evalEffectTagExpression(
+    key: string,
+    expr: Record<string, unknown>,
+    depth: number,
+  ): Promise<WorkflowTagOutcome> {
+    if (key === "$agent") return { matched: true, value: await evalDollarAgent(expr["$agent"], depth) };
+    if (key === "$call") return { matched: true, value: await evalDollarCall(expr["$call"], depth) };
+    if (key === "$tokens_used") return { matched: true, value: await primitives.tokens_used() };
+    if (key === "$trajectory") {
+      return { matched: true, value: await primitives.trajectory(await evalExpr(expr["$trajectory"], depth + 1)) };
+    }
+    if (key === "$sleep") {
+      return { matched: true, value: await primitives.sleep(await evalExpr(expr["$sleep"], depth + 1)) };
+    }
+    return { matched: false, value: undefined };
+  }
+
+  async function evalTaggedExpression(
+    key: string,
+    expr: Record<string, unknown>,
+    depth: number,
+  ): Promise<WorkflowTagOutcome> {
+    const valueOutcome = await evalValueTagExpression(key, expr, depth);
+    if (valueOutcome.matched) return valueOutcome;
+    return evalEffectTagExpression(key, expr, depth);
+  }
+
+  async function evalExpr(expr: unknown, depth = 0): Promise<unknown> {
     assertBudgetScopeActive();
     assertNotCancelled(record);
     // #1148: bounded walking so deeply nested schema/expression data fails as WorkflowError.
@@ -5671,73 +6695,8 @@ async function runWorkflowSpec(
     if (!isRecord(expr)) return expr;
     const keys = Object.keys(expr);
     if (keys.length === 1) {
-      const key = keys[0] as string;
-      if (key === "$args") return argsValue;
-      if (key === "$result") return hasResult ? result : last;
-      if (key === "$var") {
-        const name = expr["$var"];
-        if (typeof name !== "string" || name === "") throw new WorkflowError("$var requires a non-empty string name");
-        return ownRead(env, name);
-      }
-      if (key === "$get") {
-        const pair = expr["$get"];
-        if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[1] !== "string") {
-          throw new WorkflowError('$get requires [expr, "key"]');
-        }
-        const base = await evalExpr(pair[0], depth + 1);
-        return isRecord(base) || Array.isArray(base) ? ownRead(base, pair[1] as string) : undefined;
-      }
-      if (key === "$template") {
-        const tpl = expr["$template"];
-        if (typeof tpl !== "string") throw new WorkflowError("$template requires a string");
-        let out = "";
-        let rest = tpl;
-        for (;;) {
-          const open = rest.indexOf("{{");
-          if (open < 0) {
-            out += rest;
-            break;
-          }
-          const close = rest.indexOf("}}", open + 2);
-          if (close < 0) throw new WorkflowError("$template: unterminated {{ hole");
-          out += rest.slice(0, open);
-          const pathText = rest.slice(open + 2, close).trim();
-          const path = pathText.split(".").map((part) => part.trim());
-          if (path.includes("")) throw new WorkflowError(`$template: bad hole path ${boundedEcho(pathText)}`);
-          const activeItem = itemContext.getStore();
-          let value: unknown;
-          if (path[0] === "item" && activeItem !== undefined) value = activeItem.item;
-          else if (path[0] === "index" && activeItem !== undefined) value = activeItem.index;
-          else value = ownRead(env, path[0] as string);
-          for (let i = 1; i < path.length; i += 1) {
-            value = isRecord(value) || Array.isArray(value) ? ownRead(value, path[i] as string) : undefined;
-          }
-          if (value !== undefined) {
-            out += typeof value === "string" ? value : boundedEcho(toolResultText(value));
-          }
-          rest = rest.slice(close + 2);
-        }
-        return out;
-      }
-      if (key === "$agent") {
-        const call = expr["$agent"];
-        if (!isRecord(call)) throw new WorkflowError("$agent requires an object {prompt, schema, opts?}");
-        assertStepFields(call, "$agent", AGENT_FIELDS);
-        const prompt = await evalExpr(ownRead(call, "prompt"), depth + 1);
-        const schema = Object.hasOwn(call, "schema") ? await evalExpr(call["schema"], depth + 1) : undefined;
-        const opts = Object.hasOwn(call, "opts") ? await evalExpr(call["opts"], depth + 1) : undefined;
-        return primitives.agent(prompt, schema, opts);
-      }
-      if (key === "$call") {
-        const pair = expr["$call"];
-        if (!Array.isArray(pair) || pair.length < 1 || pair.length > 2) throw new WorkflowError("$call requires [name, args?]");
-        const name = await evalExpr(pair[0], depth + 1);
-        const callArgs = pair.length === 2 ? await evalExpr(pair[1], depth + 1) : undefined;
-        return primitives.call_tool(name, callArgs);
-      }
-      if (key === "$tokens_used") return primitives.tokens_used();
-      if (key === "$trajectory") return primitives.trajectory(await evalExpr(expr["$trajectory"], depth + 1));
-      if (key === "$sleep") return primitives.sleep(await evalExpr(expr["$sleep"], depth + 1));
+      const outcome = await evalTaggedExpression(keys[0] as string, expr, depth);
+      if (outcome.matched) return outcome.value;
     }
     // Plain object literal: evaluate each value into a null-prototype record
     // (#699) so a JSON "__proto__" key becomes an own data field (rejected by
@@ -5745,128 +6704,161 @@ async function runWorkflowSpec(
     const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
     for (const [k, v] of Object.entries(expr)) out[k] = await evalExpr(v, depth + 1);
     return out;
-  };
-  const runStep = async (step: unknown): Promise<{ value: unknown; returned: boolean }> => {
+  }
+
+  async function runStepLog(body: unknown): Promise<WorkflowStepOutcome> {
+    const evaluated = Array.isArray(body) ? await evalExpr(body) : [await evalExpr(body)];
+    primitives.log(...(evaluated as unknown[]));
+    return { value: evaluated, returned: false };
+  }
+
+  async function runStepPhase(body: unknown): Promise<WorkflowStepOutcome> {
+    const name = await evalExpr(Array.isArray(body) ? body[0] : body);
+    primitives.phase(name);
+    return { value: name, returned: false };
+  }
+
+  async function runStepCall(body: unknown): Promise<WorkflowStepOutcome> {
+    if (!Array.isArray(body) || body.length < 1 || body.length > 2) {
+      throw new WorkflowError('call step requires ["<name>", args?]');
+    }
+    const name = await evalExpr(body[0]);
+    const callArgs = body.length === 2 ? await evalExpr(body[1]) : undefined;
+    return { value: await primitives.call_tool(name, callArgs), returned: false };
+  }
+
+  async function runStepAgent(body: unknown): Promise<WorkflowStepOutcome> {
+    if (!isRecord(body)) throw new WorkflowError("agent step requires {prompt, schema, opts?}");
+    assertStepFields(body, "agent step", AGENT_FIELDS);
+    return { value: await evalExpr({ $agent: body }), returned: false };
+  }
+
+  function runAgentManyItem(
+    body: Record<string, unknown>,
+    item: unknown,
+    index: number,
+  ): Promise<unknown> {
+    return itemContext.run({ item, index }, async () => {
+      const promptValue = await evalExpr(ownRead(body, "prompt"));
+      if (typeof promptValue !== "string") {
+        throw new WorkflowError("agentMany.prompt must evaluate to a string (use $template with {{item}} for per-item text)");
+      }
+      const schema = Object.hasOwn(body, "schema") ? await evalExpr(body["schema"]) : undefined;
+      const opts = Object.hasOwn(body, "opts") ? await evalExpr(body["opts"]) : undefined;
+      return primitives.agent(promptValue, schema, opts);
+    });
+  }
+
+  async function runStepAgentMany(body: unknown): Promise<WorkflowStepOutcome> {
+    if (!isRecord(body)) throw new WorkflowError("agentMany step requires {items, prompt, schema, opts?, mode?}");
+    assertStepFields(body, "agentMany step", AGENT_MANY_FIELDS);
+    const items = await evalExpr(ownRead(body, "items"));
+    if (!Array.isArray(items)) throw new WorkflowError("agentMany.items must evaluate to an array");
+    // #408: agentMany fan-out (parallel AND pipeline) is capped per
+    // step — items arrive via {$args:true} or literals alike.
+    if (items.length > MAX_WORKFLOW_AGENT_FANOUT) {
+      throw new WorkflowError(
+        `agentMany items exceeds the ${MAX_WORKFLOW_AGENT_FANOUT}-item fan-out cap (got ${items.length})`,
+      );
+    }
+    const modeRaw = ownRead(body, "mode");
+    const mode = modeRaw === undefined ? "parallel" : modeRaw;
+    if (mode !== "parallel" && mode !== "pipeline") throw new WorkflowError('agentMany.mode must be "parallel" or "pipeline"');
+    const runOne = (item: unknown, index: number): Promise<unknown> => runAgentManyItem(body, item, index);
+    const value =
+      mode === "parallel"
+        ? await primitives.parallel(items, runOne)
+        : await primitives.pipeline(items, runOne);
+    return { value, returned: false };
+  }
+
+  async function runBudgetInnerSteps(
+    inner: unknown[],
+    limits: Record<string, unknown>,
+  ): Promise<unknown> {
+    return await primitives.with_budget(async () => {
+      let innerLast: unknown = undefined;
+      for (const innerStep of inner) {
+        const r = await runStep(innerStep);
+        innerLast = r.value;
+        // Advance the shared cursor per step so {$result:true} inside
+        // the budget reads the previous step's value, and STOP the
+        // step list on a return step (later steps must not run).
+        last = r.value;
+        if (r.returned) {
+          result = r.value;
+          hasResult = true;
+          break;
+        }
+      }
+      return innerLast;
+    }, limits);
+  }
+
+  async function runStepBudget(body: unknown): Promise<WorkflowStepOutcome> {
+    if (!isRecord(body)) throw new WorkflowError("budget step requires {limits, steps}");
+    // #964: closed-shape budget grammar; #963: own-key reads only.
+    assertStepFields(body, "budget step", BUDGET_FIELDS);
+    if (!Object.hasOwn(body, "limits")) throw new WorkflowError("budget step requires limits");
+    const limits = await evalExpr(ownRead(body, "limits"));
+    if (!isRecord(limits)) {
+      throw new WorkflowError(
+        "budget step limits must be an object {max_tokens?, max_agents?, max_seconds?|timeout?}",
+      );
+    }
+    const inner = ownRead(body, "steps");
+    if (!Array.isArray(inner)) throw new WorkflowError("budget.steps must be an array");
+    const value = await runBudgetInnerSteps(inner, limits);
+    return { value, returned: hasResult };
+  }
+
+  async function runStepBindings(body: unknown): Promise<WorkflowStepOutcome> {
+    if (!isRecord(body)) throw new WorkflowError("bindings step requires an object of name -> expr");
+    for (const [name, valueExpr] of Object.entries(body)) {
+      if (!/^[A-Za-z_]\w*$/.test(name)) throw new WorkflowError(`bindings: invalid name ${boundedEcho(name)}`);
+      env[name] = await evalExpr(valueExpr);
+    }
+    return { value: undefined, returned: false };
+  }
+
+  async function runStepReturn(body: unknown): Promise<WorkflowStepOutcome> {
+    return { value: await evalExpr(body), returned: true };
+  }
+
+  const stepHandlers = new Map<string, (body: unknown) => Promise<WorkflowStepOutcome>>([
+    ["log", runStepLog],
+    ["phase", runStepPhase],
+    ["sleep", async (body) => ({ value: await primitives.sleep(await evalExpr(body)), returned: false })],
+    ["call", runStepCall],
+    ["agent", runStepAgent],
+    ["agentMany", runStepAgentMany],
+    ["budget", runStepBudget],
+    ["tokens_used", async () => ({ value: await primitives.tokens_used(), returned: false })],
+    ["trajectory", async (body) => ({ value: await primitives.trajectory(await evalExpr(body)), returned: false })],
+    ["bindings", runStepBindings],
+    ["return", runStepReturn],
+  ]);
+
+  const runStep = async (step: unknown): Promise<WorkflowStepOutcome> => {
     assertBudgetScopeActive();
     assertNotCancelled(record);
     if (!isRecord(step)) throw new WorkflowError("workflow spec step must be an object");
     const keys = Object.keys(step);
     if (keys.length !== 1) throw new WorkflowError(`workflow spec step must have exactly one key, got ${keys.length}`);
     const key = keys[0] as string;
-    const body = step[key];
-    switch (key) {
-      case "log": {
-        const evaluated = Array.isArray(body) ? await evalExpr(body) : [await evalExpr(body)];
-        primitives.log(...(evaluated as unknown[]));
-        return { value: evaluated, returned: false };
-      }
-      case "phase": {
-        const name = await evalExpr(Array.isArray(body) ? body[0] : body);
-        primitives.phase(name);
-        return { value: name, returned: false };
-      }
-      case "sleep":
-        return { value: await primitives.sleep(await evalExpr(body)), returned: false };
-      case "call": {
-        if (!Array.isArray(body) || body.length < 1 || body.length > 2) throw new WorkflowError('call step requires ["<name>", args?]');
-        const name = await evalExpr(body[0]);
-        const callArgs = body.length === 2 ? await evalExpr(body[1]) : undefined;
-        return { value: await primitives.call_tool(name, callArgs), returned: false };
-      }
-      case "agent": {
-        if (!isRecord(body)) throw new WorkflowError("agent step requires {prompt, schema, opts?}");
-        assertStepFields(body, "agent step", AGENT_FIELDS);
-        return { value: await evalExpr({ $agent: body }), returned: false };
-      }
-      case "agentMany": {
-        if (!isRecord(body)) throw new WorkflowError("agentMany step requires {items, prompt, schema, opts?, mode?}");
-        assertStepFields(body, "agentMany step", AGENT_MANY_FIELDS);
-        const items = await evalExpr(ownRead(body, "items"));
-        if (!Array.isArray(items)) throw new WorkflowError("agentMany.items must evaluate to an array");
-        // #408: agentMany fan-out (parallel AND pipeline) is capped per
-        // step — items arrive via {$args:true} or literals alike.
-        if (items.length > MAX_WORKFLOW_AGENT_FANOUT) {
-          throw new WorkflowError(
-            `agentMany items exceeds the ${MAX_WORKFLOW_AGENT_FANOUT}-item fan-out cap (got ${items.length})`,
-          );
-        }
-        const modeRaw = ownRead(body, "mode");
-        const mode = modeRaw === undefined ? "parallel" : modeRaw;
-        if (mode !== "parallel" && mode !== "pipeline") throw new WorkflowError('agentMany.mode must be "parallel" or "pipeline"');
-        const runOne = (item: unknown, index: number): Promise<unknown> =>
-          itemContext.run({ item, index }, async () => {
-            const promptValue = await evalExpr(ownRead(body, "prompt"));
-            if (typeof promptValue !== "string") throw new WorkflowError("agentMany.prompt must evaluate to a string (use $template with {{item}} for per-item text)");
-            const schema = Object.hasOwn(body, "schema") ? await evalExpr(body["schema"]) : undefined;
-            const opts = Object.hasOwn(body, "opts") ? await evalExpr(body["opts"]) : undefined;
-            return primitives.agent(promptValue, schema, opts);
-          });
-        const value =
-          mode === "parallel"
-            ? await primitives.parallel(items, runOne)
-            : await primitives.pipeline(items, runOne);
-        return { value, returned: false };
-      }
-      case "budget": {
-        if (!isRecord(body)) throw new WorkflowError("budget step requires {limits, steps}");
-        // #964: closed-shape budget grammar; #963: own-key reads only.
-        assertStepFields(body, "budget step", BUDGET_FIELDS);
-        if (!Object.hasOwn(body, "limits")) throw new WorkflowError("budget step requires limits");
-        const limits = await evalExpr(ownRead(body, "limits"));
-        if (!isRecord(limits)) {
-          throw new WorkflowError(
-            "budget step limits must be an object {max_tokens?, max_agents?, max_seconds?|timeout?}",
-          );
-        }
-        const inner = ownRead(body, "steps");
-        if (!Array.isArray(inner)) throw new WorkflowError("budget.steps must be an array");
-        const value = await primitives.with_budget(async () => {
-          let innerLast: unknown = undefined;
-          for (const innerStep of inner) {
-            const r = await runStep(innerStep);
-            innerLast = r.value;
-            // Advance the shared cursor per step so {$result:true} inside
-            // the budget reads the previous step's value, and STOP the
-            // step list on a return step (later steps must not run).
-            last = r.value;
-            if (r.returned) {
-              result = r.value;
-              hasResult = true;
-              break;
-            }
-          }
-          return innerLast;
-        }, limits);
-        return { value, returned: hasResult };
-      }
-      case "tokens_used":
-        return { value: await primitives.tokens_used(), returned: false };
-      case "trajectory":
-        return { value: await primitives.trajectory(await evalExpr(body)), returned: false };
-      case "bindings": {
-        if (!isRecord(body)) throw new WorkflowError("bindings step requires an object of name -> expr");
-        for (const [name, valueExpr] of Object.entries(body)) {
-          if (!/^[A-Za-z_]\w*$/.test(name)) throw new WorkflowError(`bindings: invalid name ${boundedEcho(name)}`);
-          env[name] = await evalExpr(valueExpr);
-        }
-        return { value: undefined, returned: false };
-      }
-      case "return":
-        return { value: await evalExpr(body), returned: true };
-      default:
-        throw new WorkflowError(
-          `workflow spec: unknown step kind ${boundedEcho(key)} (allowed: log, phase, sleep, call, agent, agentMany, budget, tokens_used, trajectory, bindings, return)`,
-        );
+    const handler = stepHandlers.get(key);
+    if (handler === undefined) {
+      throw new WorkflowError(
+        `workflow spec: unknown step kind ${boundedEcho(key)} (allowed: log, phase, sleep, call, agent, agentMany, budget, tokens_used, trajectory, bindings, return)`,
+      );
     }
+    return await handler(step[key]);
   };
+
   for (const step of steps) {
     const r = await runStep(step);
     last = r.value;
-    if (r.value !== undefined) assertFiniteJsonNumbers(r.value, "workflow step result");
-    trace.push(r.value === undefined ? null : structuredClone(r.value));
-    if (trace.length > 512) trace.shift();
-    record.logs.push(boundedEcho(`step: ${toolResultText(r.value)}`));
-    while (record.logs.length > WORKFLOW_MAX_LOGS) record.logs.shift();
+    traceWorkflowStepOutcome(record, trace, r.value);
     if (r.returned) {
       result = r.value;
       hasResult = true;
@@ -6030,6 +7022,38 @@ function workspaceModeSchema(): ToolInputSchema {
   };
 }
 
+function modelVariantRenderIDs(variantsRaw: unknown): string[] {
+  const variantIDs: string[] = [];
+  if (!Array.isArray(variantsRaw)) return variantIDs;
+  for (const variant of variantsRaw) {
+    if (typeof variant === "string" && variant.trim() !== "") variantIDs.push(variant);
+    else if (isRecord(variant)) {
+      const variantID = safeGet(variant, "id");
+      if (typeof variantID === "string" && variantID.trim() !== "") variantIDs.push(variantID);
+    }
+  }
+  return variantIDs;
+}
+
+function renderModelEntry(entry: unknown): string | null {
+  if (!isRecord(entry)) return null;
+  const providerID = safeGet(entry, "providerID");
+  const id = safeGet(entry, "id") ?? safeGet(entry, "modelID");
+  if (typeof providerID !== "string" || providerID.trim() === "" || typeof id !== "string" || id.trim() === "") {
+    return null;
+  }
+  const variantIDs = modelVariantRenderIDs(safeGet(entry, "variants"));
+  // #883: escape/reject raw control characters from host metadata at
+  // the single-line render sink so they cannot forge extra lines.
+  const providerText = escapeControlChars(providerID);
+  const modelText = escapeControlChars(id);
+  const variantsText =
+    variantIDs.length > 0
+      ? variantIDs.map((variantID) => escapeControlChars(variantID)).join(",")
+      : "-";
+  return `${providerText}/${modelText} variants=${variantsText} quota_remaining=unknown(degraded:no-host-quota-surface) quota_resets=unknown(degraded:no-host-quota-surface)`;
+}
+
 /** Best-effort tool name from a `tool.execute.before` event (§9 keys); never throws (#150/#163). */
 function toolNameOf(event: unknown): string {
   try {
@@ -6100,6 +7124,48 @@ function standingRoleOfAuthor(author: string): string | null {
  * Integrity hygiene against confused-model authorship, not a security
  * boundary — board.jsonl remains directly FS-writable.
  */
+function agentRoleShard(identity: string, lower: string): { roleToken: string | undefined; shardOfRole: boolean } {
+  const roleToken = agentTokens(identity).find((token) => STANDING_ROLE_AGENTS.has(token));
+  let shardOfRole = false;
+  // #375/#361: fanned subagent standing roles (verifier-N/monitor-N member
+  // sessions, host agent still the singleton role) may post as their exact
+  // member name. Coordinator stays exact-only; narrator shards are denied
+  // outright below.
+  if (roleToken === "verifier" || roleToken === "monitor") {
+    shardOfRole = new RegExp(String.raw`^${roleToken}-\d+$`).test(lower);
+  }
+  return { roleToken, shardOfRole };
+}
+
+function assertStandingAuthorBinding(
+  lower: string,
+  roleToken: string | undefined,
+  author: string,
+  boundCoordinatorMemberAuthor?: (author: string) => boolean,
+): void {
+  const role = roleToken ?? lower;
+  const authorOk =
+    author === lower ||
+    ((role === "verifier" || role === "monitor") && new RegExp(String.raw`^${role}(-\d+)?$`).test(author)) ||
+    (lower === "coordinator" &&
+      standingRoleOfAuthor(author) === null &&
+      boundCoordinatorMemberAuthor?.(author) === true);
+  if (authorOk) return;
+  throw new InputError(
+    `board_post denied: agent ${lower} must post as ${lower}, not ${author === "" ? "<empty>" : boundedEcho(author)}`,
+  );
+}
+
+function callerOwnsStandingAuthorRole(
+  authorRole: string,
+  lower: string,
+  roleToken: string | undefined,
+): boolean {
+  if (authorRole === "narrator") return false;
+  if (authorRole === "coordinator") return lower === "coordinator";
+  return roleToken === authorRole;
+}
+
 function assertBoardPostIdentity(
   from: string,
   source: unknown,
@@ -6111,15 +7177,7 @@ function assertBoardPostIdentity(
   }
   const identity = raw.trim();
   const lower = identity.toLowerCase();
-  const roleToken = agentTokens(identity).find((token) => STANDING_ROLE_AGENTS.has(token));
-  // #375/#361: fanned subagent standing roles (verifier-N/monitor-N member
-  // sessions, host agent still the singleton role) may post as their exact
-  // member name. Coordinator stays exact-only; narrator shards are denied
-  // outright below.
-  const shardOfRole =
-    roleToken === "verifier" || roleToken === "monitor"
-      ? new RegExp(String.raw`^${roleToken}-\d+$`).test(lower)
-      : false;
+  const { roleToken, shardOfRole } = agentRoleShard(identity, lower);
   if (roleToken !== undefined && lower !== roleToken && !shardOfRole) {
     throw new InputError(
       `board_post denied: agent ${boundedEcho(identity)} is not a bound standing-role identity`,
@@ -6135,32 +7193,78 @@ function assertBoardPostIdentity(
   // #609: strip ALL leading `@` (core normalizeMemberName parity), not one.
   const author = from.trim().replace(/^@+/, "").toLowerCase();
   if (STANDING_ROLE_AGENTS.has(lower) || shardOfRole) {
-    const role = roleToken ?? lower;
-    const authorOk =
-      author === lower ||
-      ((role === "verifier" || role === "monitor") && new RegExp(String.raw`^${role}(-\d+)?$`).test(author)) ||
-      (lower === "coordinator" &&
-        standingRoleOfAuthor(author) === null &&
-        boundCoordinatorMemberAuthor?.(author) === true);
-    if (!authorOk) {
-      throw new InputError(
-        `board_post denied: agent ${lower} must post as ${lower}, not ${author === "" ? "<empty>" : boundedEcho(author)}`,
-      );
-    }
+    assertStandingAuthorBinding(lower, roleToken, author, boundCoordinatorMemberAuthor);
   }
   // #373/#605 inverse binding: standing-role AUTHOR names (exact or
   // shard forms) require a same-role caller. Narrator never posts, so any
   // narrator/narrator-N author is refused even for unbound records.
   const authorRole = standingRoleOfAuthor(author);
-  const callerOwnsRole =
-    authorRole !== null &&
-    authorRole !== "narrator" &&
-    (authorRole === "coordinator" ? lower === "coordinator" : roleToken === authorRole);
-  if (authorRole !== null && !callerOwnsRole) {
+  if (authorRole !== null && !callerOwnsStandingAuthorRole(authorRole, lower, roleToken)) {
     throw new InputError(
       `board_post denied: agent ${boundedEcho(identity)} must not post as standing role ${author}`,
     );
   }
+}
+
+interface SwarmKillStopOutcome {
+  recName: string;
+  outcomeDetails: string[];
+  targetInterrupted: boolean;
+}
+
+async function interruptSwarmMemberForKill(
+  sid: string,
+  prefix: string,
+  isTarget: boolean,
+  interruptFn: HostFn | undefined,
+  outcomeDetails: string[],
+): Promise<boolean> {
+  if (interruptFn === undefined) {
+    outcomeDetails.push(`${prefix}interrupt: host session API unavailable`);
+    return false;
+  }
+  try {
+    const interruptResult = await interruptFn({ sessionID: sid });
+    const interruptedValue = isRecord(interruptResult) ? safeGet(interruptResult, "interrupted") : undefined;
+    if (!isTarget) return false;
+    return typeof interruptedValue === "boolean" ? interruptedValue : true;
+  } catch (error) {
+    outcomeDetails.push(`${prefix}interrupt: ${detailText(error)}`);
+    return false;
+  }
+}
+
+async function waitSwarmMemberForKill(
+  sid: string,
+  prefix: string,
+  waitFn: HostFn | undefined,
+  outcomeDetails: string[],
+): Promise<void> {
+  if (waitFn === undefined) {
+    outcomeDetails.push(`${prefix}wait: host session API unavailable`);
+    return;
+  }
+  try {
+    await waitFn({ sessionID: sid });
+  } catch (error) {
+    outcomeDetails.push(`${prefix}wait: ${detailText(error)}`);
+  }
+}
+
+async function stopSwarmMemberForKill(
+  rec: MemberRecord,
+  marked: MemberRecord,
+  isTarget: boolean,
+  prefix: string,
+  interruptFn: HostFn | undefined,
+  waitFn: HostFn | undefined,
+): Promise<SwarmKillStopOutcome> {
+  const outcomeDetails: string[] = [];
+  const sid = marked.sessionID === null ? null : marked.sessionID.trim();
+  if (sid === null) return { recName: rec.name, outcomeDetails, targetInterrupted: false };
+  const targetInterrupted = await interruptSwarmMemberForKill(sid, prefix, isTarget, interruptFn, outcomeDetails);
+  await waitSwarmMemberForKill(sid, prefix, waitFn, outcomeDetails);
+  return { recName: rec.name, outcomeDetails, targetInterrupted };
 }
 
 /**
@@ -6534,6 +7638,3555 @@ function planSchema(): ToolInputSchema {
   };
 }
 
+interface BoardReadArgs {
+  runId: string;
+  sinceSeq: number | undefined;
+  cursor: number | undefined;
+  limit: number;
+  seqs: number[] | undefined;
+  statusMode: boolean;
+  member: string | undefined;
+  channelFilter: string | undefined;
+}
+
+function parseBoardReadArgs(record: Record<string, unknown>): BoardReadArgs {
+  const runId = requireRunId(record);
+  const sinceSeq = optionalSinceSeq(record);
+  const since =
+    Object.hasOwn(record, "since") && record["since"] !== undefined
+      ? requireSinceSeq(record, "since")
+      : undefined;
+  if (sinceSeq !== undefined && since !== undefined && sinceSeq !== since) {
+    throw new InputError("since and sinceSeq must agree when both are given");
+  }
+  return {
+    runId,
+    sinceSeq,
+    cursor: since ?? sinceSeq,
+    limit: optionalBoardReadLimit(record),
+    seqs: optionalBoardReadSeqs(record),
+    statusMode: optionalBooleanField(record, "status") ?? false,
+    member: optionalString(record, "member"),
+    channelFilter: optionalChannelFilter(record),
+  };
+}
+
+function validateExplicitBoardReadMember(
+  setupState: PluginSetupState,
+  ctx: unknown,
+  runDir: string,
+  member: string,
+  callCtx: unknown,
+): ReturnType<typeof registryMemberEntry> {
+  requireValidMemberName(member, "member");
+  // Core validates the wake member even on an empty filtered result
+  // ("@" -> invalid_input -> ERROR), matching the pre-#318 contract.
+  wakesMember({ text: "" }, member);
+  const memberEntry = registryMemberEntry(runDir, member);
+  assertCoordinatorReceiptBindingVeto(setupState, runDir, member, callCtx, resolveCwd(ctx));
+  return memberEntry;
+}
+
+function selectBoardReadMessages(
+  runDir: string,
+  args: BoardReadArgs,
+  viewMember: MemberRecord | null,
+): BoardMessage[] {
+  if (args.seqs !== undefined) {
+    // Exact sequence pulls ignore since/limit.
+    const wanted = new Set(args.seqs);
+    const all = readBoardForMemberView(runDir, args.channelFilter, 0, viewMember);
+    return all.filter((message) => wanted.has(message.seq));
+  }
+  if (args.cursor !== undefined) {
+    // since/sinceSeq: oldest messages after the cursor, bounded by limit.
+    const read = readBoardForMemberView(runDir, args.channelFilter, args.cursor, viewMember);
+    return read.slice(0, args.limit);
+  }
+  // Default: the most recent `limit` messages (default 20).
+  const read = readBoardForMemberView(runDir, args.channelFilter, 0, viewMember);
+  return args.limit === 0 ? [] : read.slice(-args.limit);
+}
+
+function advanceBoardReadReceipt(
+  runDir: string,
+  args: BoardReadArgs,
+  member: string,
+  memberEntry: ReturnType<typeof registryMemberEntry> | null,
+  messages: BoardMessage[],
+  callCtx: unknown,
+): string[] {
+  const failures: string[] = [];
+  try {
+    // #318: a channel-filtered read must not advance the global
+    // lastReadSeq receipt past unreturned channels' messages; exact
+    // seqs pulls likewise must not skip unrelated messages (#1160).
+    if (
+      args.seqs === undefined &&
+      messages.length > 0 &&
+      (args.channelFilter === undefined || args.channelFilter === "*")
+    ) {
+      const current = memberEntry?.member ?? null;
+      const sessionID = callSessionID(callCtx);
+      const sessionMatches =
+        current !== null &&
+        (current.sessionID === null || sameSessionID(sessionID, current.sessionID));
+      // #381 (receipt side): the coordinator record never binds a
+      // session, so "unbound" alone would let ANY session advance
+      // the coordinator's lastReadSeq — a stall-detection input.
+      // Visibility stays open; only the coordinator receipt write
+      // is restricted to the coordinator caller / its bound session.
+      const memberKey = member.trim().replace(/^@+/, "").toLowerCase();
+      const coordinatorReceiptOk =
+        memberKey !== "coordinator" ||
+        isCoordinatorAgent(callCtx) ||
+        (current !== null && sameSessionID(current.sessionID, sessionID));
+      if (current !== null && sessionMatches && coordinatorReceiptOk) {
+        const maxSeq = messages.reduce((max, message) => Math.max(max, message.seq), 0);
+        bestEffortUpdateMember(
+          runDir,
+          member,
+          { lastReadSeq: Math.max(current.lastReadSeq, maxSeq) },
+          failures,
+        );
+      }
+    }
+  } catch (error) {
+    failures.push(errorMessage(error));
+  }
+  return failures;
+}
+
+function boardReadTool(
+  setupState: PluginSetupState,
+  ctx: unknown,
+  input: unknown,
+  callCtx: ToolCallContext | undefined,
+): ToolResult {
+  const record = requireInputObject(input);
+  assertAllowedKeys(record, [
+    "runId",
+    "sinceSeq",
+    "since",
+    "limit",
+    "seqs",
+    "status",
+    "member",
+    "channel",
+  ]);
+  const args = parseBoardReadArgs(record);
+  const runDir = runDirFor(ctx, args.runId);
+  // #155/#251 split: board_read is the VISIBILITY view — wake-filtered
+  // reads are board_wait's job. A present-but-empty/whitespace member
+  // is treated as absent (documented): no `wakes` annotation without
+  // a member, no filtering by that blank value. With no explicit
+  // member, a caller session bound to a member still gets that
+  // member's own view (#588); unbound/anonymous callers keep "*".
+  const explicitMember = args.member !== undefined && args.member.trim() !== "";
+  let memberEntry: ReturnType<typeof registryMemberEntry> | null = null;
+  if (explicitMember) {
+    memberEntry = validateExplicitBoardReadMember(setupState, ctx, runDir, args.member as string, callCtx);
+  }
+  // #1160: status returns the roster instead of messages.
+  if (args.statusMode) {
+    return jsonResult(boardReadRoster(runDir));
+  }
+  const viewMember = explicitMember
+    ? (memberEntry?.member ?? null)
+    : callerBoundMember(runDir, callCtx);
+  const messages = selectBoardReadMessages(runDir, args, viewMember);
+  if (!explicitMember) {
+    return jsonResult(messages);
+  }
+  // Tier 3C read receipt (best-effort, never gates visibility and
+  // never binds): advance lastReadSeq only when this session is the
+  // member's bound session or the member is still unbound — a read
+  // by a different session must not advance someone else's receipt.
+  const readReceiptFailures = advanceBoardReadReceipt(
+    runDir,
+    args,
+    args.member as string,
+    memberEntry,
+    messages,
+    callCtx,
+  );
+  reportBestEffortFailures(ctx, "board_read receipt", readReceiptFailures);
+  // Wake annotation uses the member's registry-derived options (the
+  // same derivation board_wait parks on), not the legacy defaults.
+  const wakeOptions = wakeOptionsOfMember(memberEntry?.member ?? null, memberEntry?.channels);
+  return jsonResult(
+    messages.map((message) => ({ ...message, wakes: wakesMember(message, args.member as string, wakeOptions) })),
+  );
+}
+
+interface BoardWaitArgs {
+  runId: string;
+  member: string;
+  sinceSeq: number;
+  timeoutMs: number;
+  channelFilter: string | undefined;
+  mentionsOnlyInput: boolean | undefined;
+}
+
+function parseBoardWaitArgs(record: Record<string, unknown>): BoardWaitArgs {
+  const runId = requireRunId(record);
+  const member = requireValidMemberName(requireNonEmptyString(record, "member"), "member");
+  const sinceSeq = requireSinceSeq(record);
+  const timeoutMs = optionalTimeoutMs(record);
+  const channelFilter = optionalChannelFilter(record);
+  const mentionsOnlyInput = Object.hasOwn(record, "mentionsOnly") ? record["mentionsOnly"] : undefined;
+  if (mentionsOnlyInput !== undefined && typeof mentionsOnlyInput !== "boolean") {
+    throw new InputError(`mentionsOnly must be a boolean: ${boundedEcho(mentionsOnlyInput)}`);
+  }
+  return { runId, member, sinceSeq, timeoutMs, channelFilter, mentionsOnlyInput };
+}
+
+function assertBoardWaitNotNarratorIdentity(callCtx: unknown, targetKey: string): void {
+  // #238/#321/#384: the narrator is files-only (GT §4.1) and never
+  // parks (one-shot contract: coordinator-driven refresh, no wait).
+  // #380 remainder: the deny must see through EVERY identity shape —
+  // object-shaped agents ({name:"narrator"}), fan-out shards
+  // (narrator-1), and slashed/lookalike forms (team/narrator) all
+  // count, via the deny-direction candidate/token extraction the
+  // hooks use. Waiting AS a narrator member is denied on the same terms.
+  if (
+    eventIsNarrator(callCtx) ||
+    agentTokensForDeny(callCtx).includes("narrator") ||
+    isNarratorAgentString(targetKey)
+  ) {
+    throw new InputError("board_wait denied: narrator is files-only and must not wait on the board");
+  }
+}
+
+function assertCoordinatorWaitAuthorized(
+  setupState: PluginSetupState,
+  ctx: unknown,
+  runDir: string,
+  callCtx: unknown,
+): void {
+  const callerMember = effectiveBoundMember(setupState, runDir, callCtx, resolveCwd(ctx));
+  // #655: a bound non-coordinator member's binding vetoes its
+  // claimed coordinator agent (spawn doctrine, all gates).
+  const coordinatorClaimVetoed =
+    isCoordinatorAgent(callCtx) && callerMember !== null && callerMember.name !== "coordinator";
+  const coordinatorAuthorized =
+    (isCoordinatorAgent(callCtx) && !coordinatorClaimVetoed) || callerMember?.name === "coordinator";
+  if (coordinatorAuthorized) return;
+  const agent = agentOf(callCtx);
+  const agentLabel = agent === "" ? "<unknown>" : boundedEcho(agent);
+  if (coordinatorClaimVetoed && callerMember !== null) {
+    throw new InputError(
+      `board_wait denied: bound member ${callerMember.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not wait as member "coordinator"; the binding is the authority`,
+    );
+  }
+  throw new InputError(
+    `board_wait denied: only the coordinator may wait as member "coordinator" (agent: ${agentLabel})`,
+  );
+}
+
+interface BoardWaitState {
+  setupState: PluginSetupState;
+  ctx: unknown;
+  callCtx: unknown;
+  runDir: string;
+  member: string;
+  targetKey: string;
+  sinceSeq: number;
+  channelFilter: string | undefined;
+  mentionsOnlyInput: boolean | undefined;
+  binding: { member: MemberRecord | null; killed: boolean } | null;
+  receiptFailures: string[];
+  suppressedAllEpisode: boolean;
+}
+
+type BoardWaitPollResult =
+  | { kind: "continue"; sleepMs: number }
+  | { kind: "result"; result: ToolResult };
+
+function boardWaitEmptyOutcome(state: BoardWaitState, outcome: "aborted" | "killed"): ToolResult {
+  return jsonResult({ outcome, messages: [], headSeq: state.sinceSeq });
+}
+
+function boardWaitPollAborted(state: BoardWaitState): ToolResult | null {
+  if (callAborted(state.callCtx)) return boardWaitEmptyOutcome(state, "aborted");
+  // #737/#962: a workflow parked here via call_tool must wake promptly
+  // when its owning record is cancelled, settled (including an
+  // abandoned nested call after host timeout), or its budget scope
+  // expires, not wait out the full park timeout before cleanup can
+  // remove sessions — and never mutate receipts post-settle.
+  const activeWorkflow = currentWorkflowRecord();
+  if (
+    activeWorkflow?.cancelled === true ||
+    activeWorkflow?.settled === true ||
+    budgetScopeCancelled()
+  ) {
+    return boardWaitEmptyOutcome(state, "aborted");
+  }
+  return null;
+}
+
+function ensureBoardWaitBinding(state: BoardWaitState): ToolResult | null {
+  if (state.binding !== null) return null;
+  // #1270: first successful board read precedes any persisted
+  // binding/receipt side effect.
+  state.binding = applyFirstTouchBinding(state.setupState, state.runDir, state.member, state.callCtx, "outcome");
+  if (state.binding.killed) return boardWaitEmptyOutcome(state, "killed");
+  // Park entry (best-effort): a registered member is now
+  // `waiting`, parked at the sinceSeq it is waiting past. Receipt
+  // write failures never fail the wait — the board is truth.
+  if (state.binding.member !== null) {
+    bestEffortUpdateMember(
+      state.runDir,
+      state.member,
+      { state: "waiting", parkedSinceSeq: state.sinceSeq },
+      state.receiptFailures,
+    );
+  }
+  return null;
+}
+
+function boardWaitWakeSnapshot(snapshot: BoardMessage[], channelFilter: string | undefined): BoardMessage[] {
+  // #318: optional home-channel scope over the SAME snapshot (the
+  // timeout headSeq below still derives from the full snapshot, so
+  // the re-call cursor invariant holds for filtered waits too).
+  if (channelFilter === undefined || channelFilter === "*") return snapshot;
+  return snapshot.filter((message) => normalizeChannelKey(message.channel ?? "main") === channelFilter);
+}
+
+function boardWaitWakeOptions(
+  current: MemberRecord | null,
+  registryChannels: readonly ChannelRecord[] | undefined,
+  mentionsOnlyInput: boolean | undefined,
+): WakesMemberOptions | undefined {
+  const baseWakeOptions = wakeOptionsOfMember(current, registryChannels);
+  // #321: explicit mentionsOnly overrides the registry-derived
+  // filter (channels, all-channel standing visibility and registry
+  // channel state still derive from the member record/registry).
+  if (mentionsOnlyInput === undefined) return baseWakeOptions;
+  return {
+    ...(baseWakeOptions ?? { subscribedChannels: ["main"] }),
+    mentionsOnly: mentionsOnlyInput,
+  };
+}
+
+function handleBoardWaitWake(
+  state: BoardWaitState,
+  messages: BoardMessage[],
+  current: MemberRecord | null,
+  effectiveWakeOptions: WakesMemberOptions | undefined,
+  allBreaker: ReturnType<typeof allWakeBreakerFor>,
+): ToolResult | null {
+  // #372: classify the episode BEFORE delivering/receipting.
+  // An @all-only episode beyond the consecutive budget — or an
+  // identical (from, text) repeat of the last delivered
+  // @all-only episode — is suppressed: no wake return, no
+  // receipt advance; the park falls through to the deadline
+  // poll below (timeout headSeq still scans past it).
+  const allOnlyEpisode = messages.every((message) =>
+    isAllOnlyWake(message, state.targetKey, effectiveWakeOptions),
+  );
+  const signature = allOnlyEpisode ? allWakeEpisodeSignature(messages) : null;
+  const deduped = allOnlyEpisode && signature !== null && signature === allBreaker.lastAllSignature;
+  const overBudget =
+    allOnlyEpisode && allBreaker.consecutiveAllWakes >= BOARD_WAIT_MAX_CONSECUTIVE_ALL_WAKES;
+  if (deduped || overBudget) {
+    state.suppressedAllEpisode = true;
+    return null;
+  }
+  if (allOnlyEpisode) {
+    allBreaker.consecutiveAllWakes += 1;
+    allBreaker.lastAllSignature = signature;
+  } else {
+    // Any direct/channel/any-post wake breaks the ack loop.
+    allBreaker.consecutiveAllWakes = 0;
+    allBreaker.lastAllSignature = null;
+  }
+  const maxSeq = messages.reduce((max, message) => Math.max(max, message.seq), 0);
+  if (current !== null) {
+    bestEffortUpdateMember(
+      state.runDir,
+      state.member,
+      {
+        lastReadSeq: Math.max(current.lastReadSeq, maxSeq),
+        parkedSinceSeq: state.sinceSeq,
+        state: "working",
+      },
+      state.receiptFailures,
+    );
+  }
+  return jsonResult({ outcome: "wake", messages, headSeq: maxSeq });
+}
+
+function boardWaitTimeoutResult(state: BoardWaitState, snapshot: BoardMessage[]): ToolResult {
+  // headSeq from the SAME snapshot the wake scan just checked:
+  // every post up to it was scanned and did not wake this member
+  // (or was breaker-suppressed, #372 — flagged below).
+  const last = snapshot.at(-1);
+  return jsonResult({
+    outcome: "timeout",
+    messages: [],
+    headSeq: last !== undefined ? last.seq : state.sinceSeq,
+    ...(state.suppressedAllEpisode ? { breaker: "all-ack-loop" } : {}),
+  });
+}
+
+function pollBoardWaitOnce(
+  state: BoardWaitState,
+  allBreaker: ReturnType<typeof allWakeBreakerFor>,
+  deadline: number,
+): BoardWaitPollResult {
+  const aborted = boardWaitPollAborted(state);
+  if (aborted !== null) return { kind: "result", result: aborted };
+  const registryView = registryMemberEntry(state.runDir, state.member);
+  const current = registryView.member;
+  if (current !== null && current.state === "killed") {
+    return { kind: "result", result: boardWaitEmptyOutcome(state, "killed") };
+  }
+  // One board snapshot per poll drives BOTH the wake set and the
+  // timeout headSeq: a post landing between two separate reads
+  // could otherwise be skipped forever by the exclusive timeout
+  // cursor (`sinceSeq=headSeq` on re-call).
+  const snapshot = readBoard(state.runDir, state.sinceSeq);
+  const bindingResult = ensureBoardWaitBinding(state);
+  if (bindingResult !== null) return { kind: "result", result: bindingResult };
+  const wakeSnapshot = boardWaitWakeSnapshot(snapshot, state.channelFilter);
+  const effectiveWakeOptions = boardWaitWakeOptions(
+    current,
+    registryView.channels,
+    state.mentionsOnlyInput,
+  );
+  const messages = messagesFor(state.member, wakeSnapshot, state.sinceSeq, undefined, effectiveWakeOptions);
+  if (messages.length > 0) {
+    const wakeResult = handleBoardWaitWake(state, messages, current, effectiveWakeOptions, allBreaker);
+    if (wakeResult !== null) return { kind: "result", result: wakeResult };
+  }
+  const now = Date.now();
+  if (now >= deadline) return { kind: "result", result: boardWaitTimeoutResult(state, snapshot) };
+  return { kind: "continue", sleepMs: Math.min(BOARD_WAIT_POLL_MS, deadline - now) };
+}
+
+function reportBoardWaitReceipts(ctx: unknown, failures: string[]): void {
+  if (failures.length === 0) return;
+  reportBestEffortFailures(ctx, "board_wait receipt", failures);
+  failures.length = 0;
+}
+
+async function boardWaitTool(
+  setupState: PluginSetupState,
+  ctx: unknown,
+  input: unknown,
+  callCtx: ToolCallContext | undefined,
+): Promise<ToolResult> {
+  const record = requireInputObject(input);
+  assertAllowedKeys(record, ["runId", "member", "sinceSeq", "timeoutMs", "channel", "mentionsOnly"]);
+  const args = parseBoardWaitArgs(record);
+  const targetKey = args.member.trim().replace(/^@+/, "").toLowerCase();
+  assertBoardWaitNotNarratorIdentity(callCtx, targetKey);
+  const runDir = runDirFor(ctx, args.runId);
+  // #937: refuse role="narrator" members before first-touch binding or parking.
+  if (registryMemberEntry(runDir, args.member).member?.role.trim().toLowerCase() === "narrator") {
+    throw new InputError("board_wait denied: narrator is files-only and must not wait on the board");
+  }
+  // #381: reserved pseudo-members are refused as members forever
+  // (core RESERVED_MEMBER_NAMES), so no session may wait AS them:
+  // "all" is never waitable (it is the broadcast doorbell, not a
+  // member), and "coordinator" is waitable only by the legitimate
+  // coordinator caller (agent `coordinator`, or a session bound to
+  // the coordinator registry record). Any other session waiting as
+  // coordinator previously consumed coordinator wakes AND mutated
+  // its receipts (lastReadSeq/parkedSinceSeq/state) corruptly —
+  // denied here, before binding, parking, or any receipt write.
+  if (targetKey === "all") {
+    throw new InputError(
+      'board_wait denied: member "all" is a reserved broadcast pseudo-member, not a waitable member',
+    );
+  }
+  if (targetKey === "coordinator") {
+    assertCoordinatorWaitAuthorized(setupState, ctx, runDir, callCtx);
+  }
+  // #1090: a pre-aborted wait returns before first-touch binding or
+  // writing the park receipt so a cancelled call never mutates members.json.
+  if (callAborted(callCtx)) {
+    return jsonResult({ outcome: "aborted", messages: [], headSeq: args.sinceSeq });
+  }
+  const state: BoardWaitState = {
+    setupState,
+    ctx,
+    callCtx,
+    runDir,
+    member: args.member,
+    targetKey,
+    sinceSeq: args.sinceSeq,
+    channelFilter: args.channelFilter,
+    mentionsOnlyInput: args.mentionsOnlyInput,
+    binding: null,
+    receiptFailures: [],
+    suppressedAllEpisode: false,
+  };
+  // Long-poll loop (§3.3): first check is immediate (timeoutMs=0 is
+  // exactly one snapshot), then every 250ms until the deadline.
+  // Outcome precedence per poll: aborted > killed > wake > timeout.
+  // Wake options come from core's registry-derived messagesFor
+  // overload (3A); the kill check re-reads the registry each poll
+  // (legacy unregistered members skip it). This execute never
+  // rejects: guard() converts any failure into ERROR content.
+  const deadline = Date.now() + args.timeoutMs;
+  // #372 breaker state for this (run, member, caller session); a
+  // suppressed @all episode in this call is flagged on the timeout
+  // return so the suppression is diagnosable, never silent.
+  const allBreaker = allWakeBreakerFor(setupState, runDir, targetKey, callCtx);
+  for (;;) {
+    const polled = pollBoardWaitOnce(state, allBreaker, deadline);
+    if (polled.kind === "result") {
+      reportBoardWaitReceipts(ctx, state.receiptFailures);
+      return polled.result;
+    }
+    await sleepMs(polled.sleepMs);
+  }
+}
+
+interface SwarmAddFields {
+  roleOpt: string | undefined;
+  modelRef: MemberModelRef | undefined;
+  effort: string | undefined;
+  workspaceProvided: boolean;
+  workspaceMode: WorkspaceMode;
+  channels: string[] | undefined;
+  quotaRemaining: number | undefined;
+  memberPlans: Array<{ name: string; brief: string }>;
+}
+
+interface SwarmAddState {
+  setupState: PluginSetupState;
+  ctx: unknown;
+  callCtx: ToolCallContext | undefined;
+  runId: string;
+  runDir: string;
+  projectDir: string;
+  activeWorkflow: WorkflowRecord | undefined;
+  forkPrefix: string;
+  createFn: HostFn;
+  promptFn: HostFn;
+  roleOpt: string | undefined;
+  channels: string[] | undefined;
+  quotaRemaining: number | undefined;
+  callerSpawnDepth: number;
+}
+
+function assertSwarmAddCoordinatorAuthorized(runDir: string, callCtx: unknown): void {
+  // #377 positive authorization: swarm_add posts its brief AS
+  // coordinator and stamps parentMember="coordinator" — that
+  // attribution is only truthful for a real coordinator caller.
+  // #322 denied bound members + swarm-role agents; this refuses the
+  // remaining unbound non-coordinator identities (general/build/
+  // unknown) in the tool body (the hooks carry no spawn token for
+  // this tool and their deny mutation is not honoured for custom
+  // tools on v2.6.6, GROUND_TRUTH §9). A caller session bound to the
+  // coordinator registry record also qualifies.
+  const callerMember = callerBoundMember(runDir, callCtx);
+  const coordinatorAuthorized = isCoordinatorAgent(callCtx) || callerMember?.name === "coordinator";
+  if (coordinatorAuthorized) return;
+  const agent = agentOf(callCtx);
+  throw new InputError(
+    `swarm_add denied: only the coordinator may spawn swarm members (agent: ${agent === "" ? "<unknown>" : boundedEcho(agent)})`,
+  );
+}
+
+function parseSwarmAddQuotaRemaining(record: Record<string, unknown>): number | undefined {
+  const quotaRaw = Object.hasOwn(record, "quotaRemaining") ? record["quotaRemaining"] : undefined;
+  if (quotaRaw === undefined) return undefined;
+  if (typeof quotaRaw !== "number" || !Number.isFinite(quotaRaw) || quotaRaw < 0) {
+    throw new InputError(`quotaRemaining must be a finite number >= 0: ${boundedEcho(quotaRaw)}`);
+  }
+  return quotaRaw;
+}
+
+function buildSwarmMemberPlans(
+  baseName: string,
+  brief: string,
+  fanout: { count: number; slices: string[] | null },
+): Array<{ name: string; brief: string }> {
+  const memberPlans: Array<{ name: string; brief: string }> = [];
+  for (let i = 1; i <= fanout.count; i += 1) {
+    const slice = fanout.slices === null ? null : (fanout.slices[i - 1] ?? "");
+    // #632: a string-array tasks call is a sharded group — always
+    // suffixed name-1..name-L, each worker brief gets a blank line
+    // plus its slice. Integer tasks/n keeps the count>1 suffix rule.
+    const memberName = slice !== null || fanout.count > 1 ? `${baseName}-${i}` : baseName;
+    if (!MEMBER_PATTERN.test(memberName) || isReservedMemberName(memberName)) {
+      throw new InputError(`fan-out member name is not valid: ${boundedEcho(memberName)}`);
+    }
+    const memberBrief = slice === null ? brief : `${brief}\n\n${slice}`;
+    memberPlans.push({ name: memberName, brief: memberBrief });
+  }
+  return memberPlans;
+}
+
+async function parseSwarmAddFields(
+  ctx: unknown,
+  record: Record<string, unknown>,
+): Promise<SwarmAddFields> {
+  const baseName = requireNonEmptyString(record, "name");
+  if (!MEMBER_PATTERN.test(baseName) || isReservedMemberName(baseName)) {
+    throw new InputError(`name is not a valid member name: ${boundedEcho(baseName)}`);
+  }
+  const brief = requireNonEmptyString(record, "brief");
+  const roleOpt = optionalString(record, "role");
+  if (roleOpt !== undefined && (!ROLE_NAME_PATTERN.test(roleOpt) || roleOpt.length > 32)) {
+    throw new InputError(`role is not a valid role name: ${boundedEcho(roleOpt)}`);
+  }
+  const modelRef = await optionalModelInput(ctx, record);
+  const effort = optionalEffort(record);
+  const workspaceRaw = Object.hasOwn(record, "workspace") ? record["workspace"] : undefined;
+  const workspaceProvided = workspaceRaw !== undefined;
+  const workspaceMode = parseWorkspaceMode(workspaceRaw);
+  const channels = optionalChannels(record);
+  const quotaRemaining = parseSwarmAddQuotaRemaining(record);
+  // #337 quota gate: caller-supplied remaining allowance only,
+  // refused BEFORE fork resolution or any member/session creation.
+  assertQuotaGate(optionalQuotaGate(record), "swarm_add");
+  const fanout = parseFanoutPlan(record);
+  const memberPlans = buildSwarmMemberPlans(baseName, brief, fanout);
+  // #400: the brief lands as a board post `@<member> <brief>` whose
+  // UTF-8 byte length core caps at MAX_BOARD_TEXT_BYTES. Validate
+  // that exact post (prefix included, per fan-out member) BEFORE any
+  // side effect — otherwise an oversized brief was only detected at
+  // the board-append step, after the member/workspace/session were
+  // already created and bound, burning the name with an unprompted
+  // live session.
+  for (const plan of memberPlans) {
+    assertSwarmBriefBoardPostCaps(plan.name, `@${plan.name} ${plan.brief}`);
+  }
+  return {
+    roleOpt,
+    modelRef,
+    effort,
+    workspaceProvided,
+    workspaceMode,
+    channels,
+    quotaRemaining,
+    memberPlans,
+  };
+}
+
+function swarmAddWorkflowTripped(activeWorkflow: WorkflowRecord | undefined): boolean {
+  return (
+    budgetScopeCancelled() ||
+    (activeWorkflow !== undefined && (activeWorkflow.cancelled || activeWorkflow.settled))
+  );
+}
+
+function throwSwarmAddWorkflowTripped(activeWorkflow: WorkflowRecord | undefined): never {
+  if (activeWorkflow?.cancelled) {
+    throw new WorkflowError("workflow cancelled");
+  }
+  if (budgetScopeCancelled()) {
+    throw new BudgetExceeded(
+      "workflow budget exceeded: max_seconds deadline passed in this with_budget scope (scope cancelled)",
+    );
+  }
+  throw new WorkflowError("workflow settled before session creation completed");
+}
+
+function assertSwarmWorkflowActive(state: SwarmAddState): void {
+  if (swarmAddWorkflowTripped(state.activeWorkflow)) throwSwarmAddWorkflowTripped(state.activeWorkflow);
+}
+
+async function discardLateSwarmAddSession(
+  state: SwarmAddState,
+  lateSessionID: string,
+  label: string,
+): Promise<never> {
+  await discardWorkflowSession(state.ctx, state.activeWorkflow, lateSessionID, label, state.runDir);
+  if (state.activeWorkflow !== undefined) {
+    for (const owner of workflowChain(state.activeWorkflow)) {
+      owner.sessions.delete(lateSessionID);
+      owner.createdSessions.delete(lateSessionID);
+    }
+  }
+  unregisterBoundSessionID(state.setupState, lateSessionID);
+  return throwSwarmAddWorkflowTripped(state.activeWorkflow);
+}
+
+function assertBoundResumeBriefsCompatible(
+  runDir: string,
+  resolvedPlans: ResolvedSwarmAddPlan[],
+): void {
+  // #1087: preflight every bound-resume member's brief against the
+  // board BEFORE any member/workspace/session/binding/board/prompt
+  // side effect. A bound member whose addressed coordinator post
+  // conflicts with this call's brief is a permanent refusal
+  // (kill-before-replacement guard), so an earlier fan-out shard must
+  // never be created/bound/briefed/prompted before it is raised.
+  if (!resolvedPlans.some((plan) => (plan.existing?.sessionID ?? null) !== null)) return;
+  const boardSnapshot = readBoard(runDir, 0);
+  for (const plan of resolvedPlans) {
+    const existing = plan.existing;
+    if (existing === null) continue;
+    if (existing.sessionID === null) continue;
+    const briefText = `@${plan.name} ${plan.brief}`;
+    const hasExactBrief = boardSnapshot.some(
+      (message) => message.from === "coordinator" && message.text === briefText,
+    );
+    if (hasExactBrief) continue;
+    const addressed = boardSnapshot.some(
+      (message) =>
+        message.from === "coordinator" &&
+        (message.text === `@${plan.name}` || message.text.startsWith(`@${plan.name} `)),
+    );
+    if (addressed) {
+      throw new InputError(
+        `member ${plan.name} already exists bound to session ${boundedEcho(existing.sessionID)}; kill it before re-adding a replacement under a fresh name`,
+      );
+    }
+  }
+}
+
+function updateResumedMemberChannels(state: SwarmAddState, memberName: string): void {
+  if (state.channels === undefined) return;
+  try {
+    updateMember(state.runDir, memberName, { channels: state.channels });
+  } catch (error) {
+    throw new InputError(
+      `swarm_add channels update failed for member ${memberName}: ${detailText(error)}`,
+    );
+  }
+}
+
+async function getResumedMemberSessionState(
+  state: SwarmAddState,
+  memberName: string,
+  sessionID: string,
+): Promise<ParsedSessionGet> {
+  const getFn = requireHostSessionFn(state.ctx, "get");
+  try {
+    return parseSessionGet(await getFn({ sessionID }));
+  } catch (error) {
+    throw new InputError(
+      `swarm_add cannot verify member ${memberName} is not busy before model switch (session.get failed): ${detailText(error)}`,
+    );
+  }
+}
+
+function assertResumedMemberNotBusy(parsedGet: ParsedSessionGet, memberName: string): void {
+  if (parsedGet.busy === true && parsedGet.idle !== true) {
+    throw new InputError(
+      `swarm_add model switch refused for member ${memberName}: member is busy; wait for it to stop`,
+    );
+  }
+}
+
+async function switchResumedMemberModel(
+  state: SwarmAddState,
+  memberName: string,
+  sessionID: string,
+  model: MemberModelRef,
+): Promise<void> {
+  const switchFn = requireHostSessionFn(state.ctx, "switchModel");
+  try {
+    await switchFn({ sessionID, model });
+  } catch (error) {
+    throw new InputError(
+      `swarm_add switchModel failed for member ${memberName} session ${boundedEcho(sessionID)}: ${detailText(error)}`,
+    );
+  }
+}
+
+function updateResumedMemberModelRecord(
+  state: SwarmAddState,
+  memberName: string,
+  model: MemberModelRef,
+): void {
+  try {
+    updateMember(state.runDir, memberName, { model });
+  } catch (error) {
+    throw new InputError(
+      `swarm_add model update failed for member ${memberName}: ${detailText(error)}`,
+    );
+  }
+}
+
+async function updateResumedMemberModel(
+  state: SwarmAddState,
+  plan: ResolvedSwarmAddPlan,
+  memberName: string,
+  sessionID: string,
+): Promise<void> {
+  if (!plan.updateModel || plan.effectiveModelRef === undefined) return;
+  assertSwarmWorkflowActive(state);
+  const parsedGet = await getResumedMemberSessionState(state, memberName, sessionID);
+  assertSwarmWorkflowActive(state);
+  assertResumedMemberNotBusy(parsedGet, memberName);
+  await switchResumedMemberModel(state, memberName, sessionID, plan.effectiveModelRef);
+  assertSwarmWorkflowActive(state);
+  updateResumedMemberModelRecord(state, memberName, plan.effectiveModelRef);
+}
+
+function recoverResumedMemberBriefPost(
+  state: SwarmAddState,
+  memberName: string,
+  memberBrief: string,
+  existing: MemberRecord,
+  sessionID: string,
+): BoardMessage {
+  const board = readBoard(state.runDir, 0);
+  const briefPost = board.find(
+    (message) => message.from === "coordinator" && message.text === `@${memberName} ${memberBrief}`,
+  );
+  if (briefPost !== undefined) return briefPost;
+  const addressed = board.some(
+    (message) =>
+      message.from === "coordinator" &&
+      (message.text === `@${memberName}` || message.text.startsWith(`@${memberName} `)),
+  );
+  if (addressed) {
+    throw new InputError(
+      `member ${memberName} already exists bound to session ${boundedEcho(sessionID)}; kill it before re-adding a replacement under a fresh name`,
+    );
+  }
+  // #594: the prior call bound the session but its board post
+  // failed before landing. Recover by posting the exact brief
+  // now and prompting the bound session once (the byte-cap
+  // preflight already covered this member's effective brief).
+  try {
+    return appendCoordinatorBoardMessage(state.ctx, state.runDir, {
+      text: `@${memberName} ${memberBrief}`,
+      channel: (state.channels ?? existing.channels)[0] ?? "main",
+    });
+  } catch (error) {
+    throw new InputError(
+      `swarm_add board post step failed for member ${memberName} session ${boundedEcho(sessionID)} (member and session exist): ${detailText(error)}`,
+    );
+  }
+}
+
+function applyResumedMemberQuota(state: SwarmAddState, memberName: string): void {
+  if (state.quotaRemaining === undefined) return;
+  try {
+    updateMember(state.runDir, memberName, { quotaRemaining: state.quotaRemaining });
+  } catch (error) {
+    throw new InputError(
+      `swarm_add quotaRemaining update failed for member ${memberName}: ${detailText(error)}`,
+    );
+  }
+}
+
+async function promptResumedBoundMember(
+  state: SwarmAddState,
+  memberName: string,
+  memberBrief: string,
+  sessionID: string,
+  briefSeq: number,
+): Promise<void> {
+  const completionKey = swarmAddCompletionKey(state.runDir, memberName, sessionID, briefSeq);
+  if (state.setupState.completedSwarmAddKeys.has(completionKey)) return;
+  const resumeMetadata =
+    `[teamwork brief]\nrunId: ${state.runId}\nmemberName: ${memberName}\nbriefSeq: ${briefSeq}\n\n`;
+  // #657: recheck immediately before the resume prompt.
+  assertSwarmWorkflowActive(state);
+  try {
+    await state.promptFn({ sessionID, text: `${resumeMetadata}${state.forkPrefix}${memberBrief}` });
+  } catch (error) {
+    throw new InputError(
+      `swarm_add prompt step failed for member ${memberName} session ${boundedEcho(sessionID)} (member and session exist, brief board seq ${briefSeq}): ${detailText(error)}`,
+    );
+  }
+  state.setupState.completedSwarmAddKeys.add(completionKey);
+}
+
+async function resumeBoundSwarmMember(
+  state: SwarmAddState,
+  plan: ResolvedSwarmAddPlan,
+  existing: MemberRecord,
+  sessionID: string,
+): Promise<Record<string, unknown>> {
+  const memberName = plan.name;
+  const memberBrief = plan.brief;
+  // #657: a resume reached after cancel/deadline/settle (e.g. an
+  // earlier fan-out member's prompt spanned the cancel) must not
+  // post the recovery brief or re-prompt this bound session. The
+  // bound session itself is pre-existing — never discarded here.
+  assertSwarmWorkflowActive(state);
+  // #1128: explicit channels are validated and applied on the
+  // bound-resume path too (never silently dropped).
+  updateResumedMemberChannels(state, memberName);
+  // #1129: an explicit model/effort declaration is applied to the
+  // bound session (switchModel + registry update) after the
+  // existing busy check, never silently discarded.
+  await updateResumedMemberModel(state, plan, memberName, sessionID);
+  // #388 idempotent resume: an identical retry of a partially
+  // failed fan-out finds earlier members already bound. When the
+  // member's coordinator brief post matches this call's brief
+  // exactly, the bound member is resumed in place (no new
+  // session/brief) and the loop continues to the failed member —
+  // instead of dying on member 1 as before. Members this process
+  // already prompted are not re-prompted; others (prompt-step
+  // failure, prior process) are re-prompted once with the same
+  // brief metadata. A different brief still refuses, preserving
+  // the kill-before-replacement guard.
+  const briefPost = recoverResumedMemberBriefPost(state, memberName, memberBrief, existing, sessionID);
+  // #383: a re-declared allowance applies on the bound-resume
+  // retry too — never silently ignored.
+  applyResumedMemberQuota(state, memberName);
+  await promptResumedBoundMember(state, memberName, memberBrief, sessionID, briefPost.seq);
+  const updatedExisting = registryMember(state.runDir, memberName) ?? existing;
+  return {
+    name: memberName,
+    sessionID,
+    workspace: updatedExisting.workspace.path ?? state.projectDir,
+    workspaceMode: updatedExisting.workspace.mode,
+    role: updatedExisting.role,
+    createdSeq: briefPost.seq,
+    resumed: true,
+    ...(updatedExisting.model !== null ? { model: updatedExisting.model } : {}),
+  };
+}
+
+function reserveSwarmAddWorkflowSlot(
+  activeWorkflow: WorkflowRecord | undefined,
+): WorkflowSlotReservation | null {
+  // #553: when invoked inside an active workflow, each new member
+  // session charges every ancestor workflow's slot budget atomically
+  // before any member/workspace/session side effect for this entry.
+  if (activeWorkflow === undefined) return null;
+  if (activeWorkflow.cancelled) {
+    throw new InputError("swarm_add denied: workflow cancelled");
+  }
+  const reservation = reserveAgentSlot(activeWorkflow);
+  if (reservation !== null) return reservation;
+  const availability = workflowSlotAvailability(activeWorkflow);
+  if (!availability.allowed && availability.breach !== "default") {
+    throw new InputError(`workflow budget exceeded: ${availability.breach}`);
+  }
+  throw new InputError(
+    `workflow budget exceeded: default per-workflow cap of ${DEFAULT_WORKFLOW_MAX_AGENTS} sessions reached (wrap fan-out in a budget step with max_agents to govern it explicitly)`,
+  );
+}
+
+function updateUnboundMemberChannels(
+  state: SwarmAddState,
+  existing: MemberRecord | null,
+  memberName: string,
+): void {
+  if (existing === null || state.channels === undefined) return;
+  try {
+    updateMember(state.runDir, memberName, { channels: state.channels });
+  } catch (error) {
+    throw new InputError(
+      `swarm_add channels update failed for member ${memberName}: ${detailText(error)}`,
+    );
+  }
+}
+
+function addSwarmMemberRecord(
+  state: SwarmAddState,
+  plan: ResolvedSwarmAddPlan,
+  existing: MemberRecord | null,
+  memberName: string,
+  parentMember: string,
+): void {
+  if (existing !== null) return;
+  try {
+    addMember(state.runDir, {
+      name: memberName,
+      role: state.roleOpt ?? "worker",
+      parentMember,
+      // #772: store the default inherit placeholder; the
+      // resolved mode/path is persisted by createMemberWorkspace
+      // on success. A failed workspace step leaves the placeholder
+      // for an omitted/override resume retry.
+      workspace: { mode: "inherit" },
+      ...(plan.effectiveModelRef !== undefined ? { model: plan.effectiveModelRef } : {}),
+      ...(state.channels !== undefined ? { channels: state.channels } : {}),
+      ...(state.quotaRemaining !== undefined ? { quotaRemaining: state.quotaRemaining } : {}),
+    });
+  } catch (error) {
+    throw new InputError(`swarm_add addMember step failed for member ${memberName}: ${detailText(error)}`);
+  }
+}
+
+function updateUnboundMemberQuota(
+  state: SwarmAddState,
+  existing: MemberRecord | null,
+  memberName: string,
+): void {
+  if (existing === null || state.quotaRemaining === undefined) return;
+  try {
+    updateMember(state.runDir, memberName, { quotaRemaining: state.quotaRemaining });
+  } catch (error) {
+    throw new InputError(
+      `swarm_add quotaRemaining update failed for member ${memberName}: ${detailText(error)}`,
+    );
+  }
+}
+
+function updateUnboundMemberModel(
+  state: SwarmAddState,
+  plan: ResolvedSwarmAddPlan,
+  existing: MemberRecord | null,
+  memberName: string,
+): void {
+  if (existing === null || !plan.updateModel || plan.effectiveModelRef === undefined) return;
+  try {
+    updateMember(state.runDir, memberName, { model: plan.effectiveModelRef });
+  } catch (error) {
+    throw new InputError(
+      `swarm_add model update failed for member ${memberName}: ${detailText(error)}`,
+    );
+  }
+}
+
+function trackSwarmWorkflowMember(state: SwarmAddState, memberName: string): void {
+  if (state.activeWorkflow === undefined) return;
+  // #553: track the workflow-created swarm member on the active
+  // record and all ancestors so settle/cancel reaps it even if a
+  // later creation step fails.
+  const entry = { runDir: state.runDir, name: memberName };
+  for (const owner of workflowChain(state.activeWorkflow)) owner.swarmMembers.push(entry);
+}
+
+function prepareUnboundSwarmMember(
+  state: SwarmAddState,
+  plan: ResolvedSwarmAddPlan,
+  existing: MemberRecord | null,
+  memberName: string,
+  parentMember: string,
+): void {
+  // #657: refuse before any member/workspace/session side effect
+  // when the workflow already tripped during a preceding await
+  // (fork/model resolution or an earlier fan-out member).
+  assertSwarmWorkflowActive(state);
+  // #1128: explicit channels are validated/applied on the unbound
+  // resume path too (core validates registration/archived state).
+  updateUnboundMemberChannels(state, existing, memberName);
+  addSwarmMemberRecord(state, plan, existing, memberName, parentMember);
+  // Resume declaring an allowance: set it on the unbound record
+  // before bind (#383), mirroring the model re-declare.
+  updateUnboundMemberQuota(state, existing, memberName);
+  // Resume with a resolved model (effort #235 or inherited #330):
+  // re-declare it only when the stored record has no pin yet, or
+  // when effort actually changed the model (#772 — never overwrite
+  // an unchanged stored CLI/registry pin).
+  updateUnboundMemberModel(state, plan, existing, memberName);
+  trackSwarmWorkflowMember(state, memberName);
+}
+
+function createSwarmMemberWorkspace(
+  state: SwarmAddState,
+  plan: ResolvedSwarmAddPlan,
+  memberName: string,
+): MemberWorkspace {
+  try {
+    return createMemberWorkspace(state.runDir, state.projectDir, memberName, plan.effectiveWorkspaceMode);
+  } catch (error) {
+    throw new InputError(
+      `swarm_add workspace step failed for member ${memberName} (unbound record remains; retry swarm_add to resume): ${detailText(error)}`,
+    );
+  }
+}
+
+async function createSwarmHostSession(
+  state: SwarmAddState,
+  plan: ResolvedSwarmAddPlan,
+  roleAgent: string,
+  wsPath: string,
+  memberName: string,
+): Promise<string> {
+  try {
+    const created = await state.createFn({
+      agent: roleAgent,
+      location: { directory: wsPath },
+      ...(plan.effectiveModelRef !== undefined ? { model: plan.effectiveModelRef } : {}),
+    });
+    const createdID = createdSessionID(created);
+    if (createdID === null) throw new Error("session.create returned no session id");
+    return createdID;
+  } catch (error) {
+    throw new InputError(
+      `swarm_add session.create step failed for member ${memberName} (unbound record remains; retry swarm_add to resume): ${detailText(error)}`,
+    );
+  }
+}
+
+async function persistSwarmSessionDepth(
+  state: SwarmAddState,
+  sessionID: string,
+): Promise<number> {
+  // #557: persist spawn-depth provenance before committing/binding/
+  // prompting; a write failure is fail-closed (remove created session).
+  const persistedDepth = state.callerSpawnDepth + 1;
+  setWorkflowDepthActiveBestEffort(state.projectDir, sessionID, true);
+  try {
+    saveWorkflowSessionDepth(
+      state.projectDir,
+      sessionID,
+      persistedDepth,
+      undefined,
+      provenanceProtectedSessionIDs(
+        state.setupState,
+        callSessionID(state.callCtx) !== null ? [String(callSessionID(state.callCtx))] : [],
+      ),
+    );
+  } catch (error) {
+    await discardWorkflowSession(
+      state.ctx,
+      state.activeWorkflow,
+      sessionID,
+      "swarm_add depth persistence failed",
+      state.runDir,
+    );
+    throw new WorkflowError(
+      `swarm_add workflow depth persistence failed for session ${boundedEcho(sessionID)}: ${detailText(error)}`,
+    );
+  }
+  return persistedDepth;
+}
+
+async function bindSwarmMemberSession(
+  state: SwarmAddState,
+  memberName: string,
+  sessionID: string,
+  roleAgent: string,
+  effectiveRole: string,
+): Promise<void> {
+  try {
+    bindMemberSession(state.runDir, memberName, sessionID, roleAgent, { role: effectiveRole });
+  } catch (error) {
+    // #562: bind refusal (e.g. a concurrent kill) must not strand the
+    // just-created host session with no registry reference — remove it
+    // best-effort and drop it from workflow session tracking before
+    // returning the bind-step error.
+    await discardWorkflowSession(state.ctx, state.activeWorkflow, sessionID, "swarm_add bind step failed", state.runDir);
+    if (state.activeWorkflow !== undefined) {
+      for (const owner of workflowChain(state.activeWorkflow)) {
+        owner.sessions.delete(sessionID);
+        owner.createdSessions.delete(sessionID);
+      }
+    }
+    throw new InputError(
+      `swarm_add bind step failed for member ${memberName} session ${boundedEcho(sessionID)}: ${detailText(error)}`,
+    );
+  }
+}
+
+function postNewSwarmBrief(
+  state: SwarmAddState,
+  existing: MemberRecord | null,
+  memberName: string,
+  memberBrief: string,
+  sessionID: string,
+): BoardMessage {
+  try {
+    // #592: an unbound resume may follow CLI `add --brief`, which
+    // already posted this exact coordinator brief. Reuse that post
+    // (same predicate as the bound-resume path) instead of
+    // appending a duplicate.
+    const priorBrief =
+      existing === null
+        ? undefined
+        : readBoard(state.runDir, 0).find(
+            (message) => message.from === "coordinator" && message.text === `@${memberName} ${memberBrief}`,
+          );
+    if (priorBrief !== undefined) return priorBrief;
+    // #318: the brief lands in the member's first channel (its
+    // first explicit subscription — the channels passed here for a
+    // new member, the stored channels for a resumed unbound one;
+    // "main" when it has none).
+    const memberChannels = state.channels ?? existing?.channels ?? [];
+    const briefChannel = memberChannels[0] ?? "main";
+    return appendCoordinatorBoardMessage(state.ctx, state.runDir, {
+      text: `@${memberName} ${memberBrief}`,
+      channel: briefChannel,
+    });
+  } catch (error) {
+    throw new InputError(
+      `swarm_add board post step failed for member ${memberName} session ${boundedEcho(sessionID)} (member and session exist): ${detailText(error)}`,
+    );
+  }
+}
+
+async function promptNewSwarmMember(
+  state: SwarmAddState,
+  memberName: string,
+  memberBrief: string,
+  sessionID: string,
+  briefSeq: number,
+): Promise<void> {
+  // Brief metadata block: the worker's first board_wait contract
+  // needs its exact member name and the brief seq; the coordinator
+  // only learns createdSeq from the result, the child never would.
+  const briefMetadata = `[teamwork brief]\nrunId: ${state.runId}\nmemberName: ${memberName}\nbriefSeq: ${briefSeq}\n\n`;
+  // #657: recheck immediately before the prompt (mirror wfAgent's
+  // pre-prompt asserts).
+  if (swarmAddWorkflowTripped(state.activeWorkflow)) {
+    await discardLateSwarmAddSession(state, sessionID, "swarm_add late prompt");
+  }
+  try {
+    await state.promptFn({ sessionID, text: `${briefMetadata}${state.forkPrefix}${memberBrief}` });
+  } catch (error) {
+    throw new InputError(
+      `swarm_add prompt step failed for member ${memberName} session ${boundedEcho(sessionID)} (member and session exist, brief board seq ${briefSeq}): ${detailText(error)}`,
+    );
+  }
+}
+
+async function addNewSwarmMember(
+  state: SwarmAddState,
+  plan: ResolvedSwarmAddPlan,
+  existing: MemberRecord | null,
+  parentMember: string,
+): Promise<Record<string, unknown>> {
+  const memberName = plan.name;
+  const memberBrief = plan.brief;
+  let workflowSlot = reserveSwarmAddWorkflowSlot(state.activeWorkflow);
+  try {
+    prepareUnboundSwarmMember(state, plan, existing, memberName, parentMember);
+    const effectiveRole = state.roleOpt ?? existing?.role ?? "worker";
+    const roleAgent = roleAgentForRole(effectiveRole);
+    const workspace = createSwarmMemberWorkspace(state, plan, memberName);
+    const wsPath = workspace.path ?? state.projectDir;
+    let sessionID = await createSwarmHostSession(state, plan, roleAgent, wsPath, memberName);
+    // #657: recheck after the create await, before depth/commit/bind
+    // (mirror wfAgent :4014-4031): a session created after cancel /
+    // budget deadline / settle is discarded unprompted and never
+    // committed to the workflow record. The reserved slot is released
+    // by the catch/finally below, exactly once.
+    if (swarmAddWorkflowTripped(state.activeWorkflow)) {
+      await discardLateSwarmAddSession(state, sessionID, "swarm_add late create");
+    }
+    const persistedDepth = await persistSwarmSessionDepth(state, sessionID);
+    // #553: commit the reservation to ancestor records now that a
+    // host session exists (outer sessions/cleanup include it).
+    if (workflowSlot !== null) {
+      commitAgentSlot(workflowSlot, sessionID);
+      workflowSlot = null;
+    }
+    await bindSwarmMemberSession(state, memberName, sessionID, roleAgent, effectiveRole);
+    registerBoundSessionID(state.setupState, sessionID, memberName);
+    state.setupState.workflowSessionDepths.set(sessionID, persistedDepth);
+    // #657: recheck before the board post; a tripped workflow discards
+    // the just-bound session instead of posting/prompting it.
+    if (swarmAddWorkflowTripped(state.activeWorkflow)) {
+      await discardLateSwarmAddSession(state, sessionID, "swarm_add late bind");
+    }
+    const briefMessage = postNewSwarmBrief(state, existing, memberName, memberBrief, sessionID);
+    await promptNewSwarmMember(state, memberName, memberBrief, sessionID, briefMessage.seq);
+    state.setupState.completedSwarmAddKeys.add(
+      swarmAddCompletionKey(state.runDir, memberName, sessionID, briefMessage.seq),
+    );
+    return {
+      name: memberName,
+      sessionID,
+      workspace: wsPath,
+      workspaceMode: plan.effectiveWorkspaceMode,
+      role: effectiveRole,
+      createdSeq: briefMessage.seq,
+      // #330: resolved model (agy returns it on add) — absent only
+      // when no model was resolvable and the host default applies.
+      ...(plan.effectiveModelRef !== undefined ? { model: plan.effectiveModelRef } : {}),
+    };
+  } catch (error) {
+    if (workflowSlot !== null) {
+      releaseAgentSlot(workflowSlot);
+      workflowSlot = null;
+    }
+    throw error;
+  } finally {
+    if (workflowSlot !== null) {
+      releaseAgentSlot(workflowSlot);
+      workflowSlot = null;
+    }
+  }
+}
+
+async function swarmAddTool(
+  setupState: PluginSetupState,
+  ctx: unknown,
+  input: unknown,
+  callCtx: ToolCallContext | undefined,
+): Promise<ToolResult> {
+  const record = requireInputObject(input);
+  assertAllowedKeys(record, ["runId", "name", "brief", "role", "model", "effort", "workspace", "channels", "quotaRemaining", "tasks", "n", "fork", "useCredits", "creditsAvailable"]);
+  const runId = requireRunId(record);
+  const runDir = runDirFor(ctx, runId);
+  // #322 spawn gate (before fork/effort host reads and any creation):
+  // bound members and swarm-role agents must not spawn via this tool.
+  const callerSpawnDepth = assertSpawnAllowed(setupState, runDir, callCtx, "swarm_add", resolveCwd(ctx));
+  assertSwarmAddCoordinatorAuthorized(runDir, callCtx);
+  const fields = await parseSwarmAddFields(ctx, record);
+  // Fork resolution BEFORE creating anything for any member (§R4):
+  // the source context tail is fetched first, so an unresolvable
+  // source fails with zero side effects.
+  let forkPrefix = "";
+  const forkRaw = Object.hasOwn(record, "fork") ? record["fork"] : undefined;
+  if (forkRaw !== undefined) {
+    forkPrefix = await resolveForkPrefix(forkRaw, runDir, callCtx, ctx);
+  }
+  // Preflight the session functions before any member is created:
+  // absence fails clean, while a mid-sequence create *failure*
+  // leaves the unbound record for a resume retry (below).
+  const activeWorkflow = currentWorkflowRecord();
+  const createFn = requireHostSessionFn(ctx, "create", async (created) => {
+    const lateID = createdSessionID(created);
+    if (lateID === null) {
+      loudSignal(ctx, "warn", "[teamwork] WARN: swarm_add late create after timeout returned no session id");
+      return;
+    }
+    await discardWorkflowSession(ctx, activeWorkflow, lateID, "swarm_add late create after timeout", runDir);
+  });
+  const promptFn = requireHostSessionFn(ctx, "prompt");
+  const resolvedPlans = await resolveSwarmAddPlans({
+    ctx,
+    runDir,
+    memberPlans: fields.memberPlans,
+    callCtx,
+    roleOpt: fields.roleOpt,
+    modelRef: fields.modelRef,
+    effort: fields.effort,
+    workspaceProvided: fields.workspaceProvided,
+    workspaceMode: fields.workspaceMode,
+  });
+  assertBoundResumeBriefsCompatible(runDir, resolvedPlans);
+  // #322/#377: the spawn gate + coordinator authorization above
+  // already refused bound-member and non-coordinator callers, so
+  // every member created here is a coordinator child and the
+  // coordinator brief attribution below is truthful.
+  const parentMember = "coordinator";
+  const projectDir = resolveCwd(ctx);
+  const state: SwarmAddState = {
+    setupState,
+    ctx,
+    callCtx,
+    runId,
+    runDir,
+    projectDir,
+    activeWorkflow,
+    forkPrefix,
+    createFn,
+    promptFn,
+    roleOpt: fields.roleOpt,
+    channels: fields.channels,
+    quotaRemaining: fields.quotaRemaining,
+    callerSpawnDepth,
+  };
+  const membersOut: Array<Record<string, unknown>> = [];
+  for (const plan of resolvedPlans) {
+    const memberName = plan.name;
+    const existing = plan.existing;
+    if (existing !== null && existing.state === "killed") {
+      throw new InputError(`member ${memberName} is killed and its name cannot be reused`);
+    }
+    if (existing !== null && existing.sessionID !== null) {
+      membersOut.push(await resumeBoundSwarmMember(state, plan, existing, existing.sessionID));
+      continue;
+    }
+    membersOut.push(await addNewSwarmMember(state, plan, existing, parentMember));
+  }
+  return jsonResult({ members: membersOut });
+}
+
+
+function assertSwarmStatusCallerAllowed(
+  setupState: PluginSetupState,
+  ctx: unknown,
+  runDir: string,
+  callCtx: ToolCallContext | undefined,
+): void {
+  // #659/#655/#834: a session bound to a non-coordinator member gains
+  // nothing by claiming a permitted agent — the binding is the authority
+  // regardless of the member's role, including custom non-standing roles
+  // that are absent from the standing-role deny sets.
+  // A bound standing-role verifier (or coordinator record) is not vetoed.
+  const boundCaller = effectiveBoundMember(setupState, runDir, callCtx, resolveCwd(ctx));
+  if (boundCaller === null) return;
+  if (boundCaller.state === "killed") {
+    throw new InputError(
+      `swarm_status denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) is killed; the binding is the authority — a killed member retains no standing-role authority`,
+    );
+  }
+  const targetBound = targetRunBoundMember(runDir, callCtx);
+  if (targetBound === null) {
+    throw new InputError(
+      `swarm_status denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) is not bound to this run and may not call swarm_status; the binding is the authority, only the coordinator or a target-run bound verifier may call swarm_status`,
+    );
+  }
+  if (targetBound.name !== "coordinator" && !boundMemberOwnsStandingRole(targetBound, "verifier")) {
+    throw new InputError(
+      `swarm_status denied: bound member ${targetBound.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) may not call swarm_status; the binding is the authority (body gate #659)`,
+    );
+  }
+}
+
+interface SwarmStatusLookup {
+  parsedGet: ParsedSessionGet | null;
+  failure: string | null;
+}
+
+async function lookupSwarmStatusMemberSession(
+  member: MemberRecord,
+  getFn: HostFn | undefined,
+  callCtx: unknown,
+  abortedAtStart: boolean,
+): Promise<SwarmStatusLookup> {
+  if (member.sessionID === null || getFn === undefined) return { parsedGet: null, failure: null };
+  const abortFailure: SwarmStatusLookup = {
+    parsedGet: null,
+    failure: `${member.name}: session.get failed: call aborted`,
+  };
+  if (abortedAtStart || callAborted(callCtx)) return abortFailure;
+  try {
+    const rawGet: unknown = await getFn({ sessionID: member.sessionID });
+    return callAborted(callCtx)
+      ? abortFailure
+      : { parsedGet: parseSessionGet(rawGet), failure: null };
+  } catch (error) {
+    return callAborted(callCtx)
+      ? abortFailure
+      : { parsedGet: null, failure: `${member.name}: session.get failed: ${detailText(error)}` };
+  }
+}
+
+function deriveSwarmMemberState(member: MemberRecord, parsedGet: ParsedSessionGet | null): string {
+  if (member.state === "killed") return member.state;
+  if (parsedGet !== null && parsedGet.busy === true && parsedGet.idle !== true) {
+    return "working";
+  }
+  if (member.state === "working" && parsedGet !== null && parsedGet.idle === true && parsedGet.busy !== true) {
+    // #344 producer (derived): registry says working but the host
+    // session is idle — the member stopped between turns.
+    return "stopped";
+  }
+  return member.state;
+}
+
+function renderSwarmStatusLine(
+  member: MemberRecord,
+  parsedGet: ParsedSessionGet | null,
+  sessionLookupFailed: boolean,
+  authorsWithPosts: ReadonlySet<string>,
+): string {
+  const derivedState = deriveSwarmMemberState(member, parsedGet);
+  // #412 defense in depth at the render sink: registry model ids
+  // are control-free by construction now, but a host-derived
+  // parsedGet modelID must never forge status lines either.
+  const modelText = boundedEcho(
+    escapeControlChars(member.model?.id ?? parsedGet?.modelID ?? "unknown"),
+  );
+  const workspaceText = member.workspace.path ?? member.workspace.mode;
+  const channelsText = member.channels.length > 0 ? member.channels.join(",") : "-";
+  const parkedText = member.parkedSinceSeq === null ? "-" : String(member.parkedSinceSeq);
+  const sessionText = member.sessionID === null ? "unbound" : "bound";
+  const tokensText =
+    parsedGet !== null && parsedGet.tokensTotal !== null ? String(parsedGet.tokensTotal) : "unknown";
+  const hasPost = authorsWithPosts.has(member.name.trim().toLowerCase());
+  const lastPostTime = hasPost ? member.updatedAt : "-";
+  return `${member.name} role=${member.role} state=${derivedState} model=${modelText} workspace=${workspaceText} channels=${channelsText} lastReadSeq=${member.lastReadSeq} parkedSinceSeq=${parkedText} session=${sessionText} tokens=${tokensText} killed=${member.state === "killed"} last_post_time=${lastPostTime} declaredAllowance=${member.quotaRemaining ?? "unknown"} quota=degraded${sessionLookupFailed ? " sessionLookup=failed" : ""}`;
+}
+
+function renderSwarmStatusHeader(
+  runId: string,
+  members: readonly MemberRecord[],
+  headSeq: number,
+  runDir: string,
+  persistedTitle: string | undefined,
+): string {
+  const boundCount = members.filter((member) => member.sessionID !== null).length;
+  const killedCount = members.filter((member) => member.state === "killed").length;
+  const boardPath = join(runDir, "board.jsonl");
+  const titleText =
+    persistedTitle !== undefined && persistedTitle.trim() !== ""
+      ? escapeControlChars(persistedTitle)
+      : "-";
+  return `runId=${runId} members=${members.length} bound=${boundCount} killed=${killedCount} head=${headSeq} tail_from_seq=0 board=${boardPath} open_board=${boardPath} title=${titleText}`;
+}
+
+async function swarmStatusTool(
+  setupState: PluginSetupState,
+  ctx: unknown,
+  input: unknown,
+  callCtx: ToolCallContext | undefined,
+): Promise<ToolResult> {
+  const record = requireInputObject(input);
+  assertAllowedKeys(record, ["runId"]);
+  const runId = requireRunId(record);
+  assertNotDeniedByFrontmatter("swarm_status", callCtx, SWARM_STATUS_DENIED_ROLES);
+  const runDir = runDirFor(ctx, runId);
+  assertSwarmStatusCallerAllowed(setupState, ctx, runDir, callCtx);
+  const members = listMembers(runDir);
+  // #334 parity header inputs: persisted title + board head/authors.
+  const persistedTitle = loadRun(runDir).title;
+  const board = readBoard(runDir, 0);
+  const headSeq = board.length > 0 ? (board.at(-1)?.seq ?? 0) : 0;
+  const authorsWithPosts = new Set(board.map((m) => m.from.trim().replace(/^@+/, "").toLowerCase()));
+  // #719/#664: bound-member session.get runs in parallel under ONE shared
+  // host-call budget, abort-aware (#565); failures surface below; API absence -> no lookups.
+  const getFn = hostFn(ctx, "session", "get", hostCallTimeoutMs("get"));
+  const lines: string[] = [];
+  const sessionGetFailures: string[] = [];
+  const abortedAtStart = callAborted(callCtx);
+  const lookups = await Promise.all(
+    members.map((member) => lookupSwarmStatusMemberSession(member, getFn, callCtx, abortedAtStart)),
+  );
+  for (const [index, member] of members.entries()) {
+    const { parsedGet, failure } = lookups[index] ?? { parsedGet: null, failure: null };
+    if (failure !== null) sessionGetFailures.push(failure);
+    lines.push(renderSwarmStatusLine(member, parsedGet, failure !== null, authorsWithPosts));
+  }
+  reportBestEffortFailures(ctx, "swarm_status session.get", sessionGetFailures);
+  const header = renderSwarmStatusHeader(runId, members, headSeq, runDir, persistedTitle);
+  return textResult([header, ...lines].join("\n"));
+}
+
+async function readHostModelListEntries(ctx: unknown): Promise<unknown[]> {
+  const listFn = requireHostModelFn(ctx, "list");
+  let rawList: unknown;
+  try {
+    rawList = await listFn(undefined);
+  } catch (error) {
+    throw new InputError(`host model API unavailable: ctx.model.list failed: ${detailText(error)}`);
+  }
+  let entries: unknown[] = [];
+  if (Array.isArray(rawList)) {
+    entries = rawList;
+  } else if (isRecord(rawList) && Array.isArray(safeGet(rawList, "data"))) {
+    entries = safeGet(rawList, "data") as unknown[];
+  }
+  if (entries.length === 0) {
+    throw new InputError("host model API unavailable: ctx.model.list returned no model records");
+  }
+  return entries;
+}
+
+function renderHostModelLines(entries: unknown[]): string[] {
+  const lines: string[] = [];
+  for (const entry of entries) {
+    const line = renderModelEntry(entry);
+    if (line !== null) lines.push(line);
+  }
+  if (lines.length === 0) {
+    throw new InputError("host model API unavailable: ctx.model.list returned no usable model records");
+  }
+  return lines;
+}
+
+async function renderHostDefaultModelText(ctx: unknown): Promise<string> {
+  let defaultText = "unknown";
+  const defaultFn = hostFn(ctx, "model", "default");
+  if (defaultFn === undefined) return defaultText;
+  try {
+    const rawDefault = await defaultFn(undefined);
+    const recordDefault =
+      isRecord(rawDefault) && isRecord(safeGet(rawDefault, "data"))
+        ? (safeGet(rawDefault, "data") as Record<string, unknown>)
+        : rawDefault;
+    if (isRecord(recordDefault)) {
+      const providerID = safeGet(recordDefault, "providerID");
+      const id = safeGet(recordDefault, "id") ?? safeGet(recordDefault, "modelID");
+      if (
+        typeof providerID === "string" &&
+        typeof id === "string" &&
+        providerID.trim() !== "" &&
+        id.trim() !== ""
+      ) {
+        defaultText = `${escapeControlChars(providerID)}/${escapeControlChars(id)}`;
+      }
+    }
+  } catch {
+    defaultText = "unknown";
+  }
+  return defaultText;
+}
+
+async function swarmModelsTool(
+  setupState: PluginSetupState,
+  ctx: unknown,
+  input: unknown,
+  callCtx: ToolCallContext | undefined,
+): Promise<ToolResult> {
+  const record = requireInputObject(input);
+  assertAllowedKeys(record, []);
+  assertNotDeniedByFrontmatter("swarm_models", callCtx, SWARM_SUBAGENT_ROLES);
+  assertNotBoundMemberSession(setupState, "swarm_models", callCtx, resolveCwd(ctx));
+  const entries = await readHostModelListEntries(ctx);
+  const lines = renderHostModelLines(entries);
+  lines.push(`default: ${await renderHostDefaultModelText(ctx)}`);
+  return textResult(lines.join("\n"));
+}
+
+const SWARM_CHANNEL_OPS: ReadonlySet<string> = new Set(["create", "subscribe", "unsubscribe", "list", "archive"]);
+
+function parseSwarmChannelOp(record: Record<string, unknown>): string {
+  const op = requireNonEmptyString(record, "op");
+  if (!SWARM_CHANNEL_OPS.has(op)) {
+    throw new InputError(`op must be create, subscribe, unsubscribe, list, or archive: ${boundedEcho(op)}`);
+  }
+  return op;
+}
+
+function validatePresentSwarmChannelName(record: Record<string, unknown>): void {
+  if (!Object.hasOwn(record, "name")) return;
+  const presentName = optionalString(record, "name");
+  if (presentName !== undefined && !CHANNEL_PATTERN.test(presentName)) {
+    throw new InputError(`name is not a valid channel name: ${boundedEcho(presentName)}`);
+  }
+}
+
+function validatePresentSwarmChannelTopic(record: Record<string, unknown>): void {
+  if (!Object.hasOwn(record, "topic")) return;
+  const presentTopic = optionalString(record, "topic");
+  if (presentTopic === undefined) return;
+  // #847: reject control characters (CR/LF/DEL/C0) for EVERY op when
+  // the field is present, matching createChannel/parseStoredChannel.
+  if (hasControlChars(presentTopic)) {
+    throw new InputError(`topic must not contain control characters: ${boundedEcho(presentTopic)}`);
+  }
+  // #696: enforce the declared topic byte cap for EVERY op when the
+  // field is present, matching createChannel's UTF-8 byte rule.
+  const topicBytes = persistedJsonStringBytes(presentTopic);
+  if (topicBytes > MAX_CHANNEL_TOPIC_BYTES) {
+    throw new InputError(
+      `topic must be at most ${MAX_CHANNEL_TOPIC_BYTES} bytes (persisted JSON string bytes, got ${topicBytes})`,
+    );
+  }
+}
+
+function validatePresentSwarmChannelMember(record: Record<string, unknown>): void {
+  if (!Object.hasOwn(record, "member")) return;
+  const presentMember = optionalString(record, "member");
+  if (presentMember !== undefined) requireValidMemberName(presentMember, "member");
+}
+
+interface SwarmChannelAuthorization {
+  boundCaller: MemberRecord | null;
+  coordinatorClaimVetoed: boolean;
+  coordinator: boolean;
+  targetBoundCaller: MemberRecord | null;
+}
+
+function resolveSwarmChannelAuthorization(
+  setupState: PluginSetupState,
+  ctx: unknown,
+  runDir: string,
+  callCtx: ToolCallContext | undefined,
+  coordinatorClaim: boolean,
+): SwarmChannelAuthorization {
+  // #724: binding over claimed coordinator — resolve the effective
+  // bound caller (claimed run then project-wide registry scan) and
+  // veto coordinator authority for any non-coordinator member record.
+  const boundCaller = effectiveBoundMember(setupState, runDir, callCtx, resolveCwd(ctx));
+  const coordinatorClaimVetoed =
+    coordinatorClaim && boundCaller !== null && boundCaller.name !== "coordinator";
+  const coordinator = coordinatorClaim && !coordinatorClaimVetoed;
+  // #793 review: membership grants (subscribe/unsubscribe) must come
+  // from the TARGET run's binding, not a same-named member bound in
+  // another run; keep project-wide effectiveBoundMember above only for
+  // the coordinator-claim veto.
+  const targetBoundCaller = targetRunBoundMember(runDir, callCtx);
+  return { boundCaller, coordinatorClaimVetoed, coordinator, targetBoundCaller };
+}
+
+function runSwarmChannelManageOp(
+  op: string,
+  channelName: string,
+  record: Record<string, unknown>,
+  runDir: string,
+  coordinator: boolean,
+  authorization: SwarmChannelAuthorization,
+  callCtx: unknown,
+): ToolResult {
+  if (!coordinator) {
+    if (authorization.coordinatorClaimVetoed && authorization.boundCaller !== null) {
+      throw new InputError(
+        `swarm_channel ${op} denied: bound member ${authorization.boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not ${op} channels as coordinator; the binding is the authority, only the coordinator may manage channels`,
+      );
+    }
+    throw new InputError(`swarm_channel ${op} denied: coordinator only`);
+  }
+  if (op === "create") {
+    const topic = optionalString(record, "topic") ?? "";
+    const created = createChannel(runDir, { name: channelName, topic, creator: "coordinator" });
+    return jsonResult({ op, channel: created.name, record: created });
+  }
+  archiveChannel(runDir, channelName);
+  return jsonResult({ op, channel: channelName, archived: true });
+}
+
+function resolveSwarmChannelTargetMember(
+  op: string,
+  record: Record<string, unknown>,
+  authorization: SwarmChannelAuthorization,
+  callCtx: unknown,
+): string {
+  const memberOpt = optionalString(record, "member");
+  if (memberOpt?.trim() === "") {
+    throw new InputError("member must be a non-empty string");
+  }
+  if (authorization.coordinator) {
+    if (memberOpt === undefined) {
+      throw new InputError(`swarm_channel ${op} denied: member is required`);
+    }
+    return memberOpt;
+  }
+  if (authorization.targetBoundCaller !== null) {
+    const targetMember = memberOpt ?? authorization.targetBoundCaller.name;
+    if (targetMember === authorization.targetBoundCaller.name) return targetMember;
+    if (authorization.coordinatorClaimVetoed) {
+      throw new InputError(
+        `swarm_channel ${op} denied: bound member ${authorization.targetBoundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not ${op} ${boundedEcho(targetMember)} as coordinator; the binding is the authority — a bound member may ${op} only itself`,
+      );
+    }
+    throw new InputError(
+      `swarm_channel ${op} denied: a member may ${op} only itself (caller ${authorization.targetBoundCaller.name})`,
+    );
+  }
+  if (authorization.coordinatorClaimVetoed && authorization.boundCaller !== null) {
+    throw new InputError(
+      `swarm_channel ${op} denied: bound member ${authorization.boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not ${op} as coordinator; the binding is the authority`,
+    );
+  }
+  throw new InputError(`swarm_channel ${op} denied: coordinator or the subscribing member only`);
+}
+
+function swarmChannelTool(
+  setupState: PluginSetupState,
+  ctx: unknown,
+  input: unknown,
+  callCtx: ToolCallContext | undefined,
+): ToolResult {
+  const record = requireInputObject(input);
+  assertAllowedKeys(record, ["runId", "op", "name", "topic", "member"]);
+  const runId = requireRunId(record);
+  const op = parseSwarmChannelOp(record);
+  // #427: every declared field PRESENT is type/pattern-checked up
+  // front, regardless of op — a mistyped stale-op field must never
+  // silently succeed when the host schema is bypassed (direct
+  // execute / workflow call_tool dispatch). Required-ness per op
+  // stays in the branches below.
+  validatePresentSwarmChannelName(record);
+  validatePresentSwarmChannelTopic(record);
+  validatePresentSwarmChannelMember(record);
+  const runDir = runDirFor(ctx, runId);
+  const coordinatorClaim = isCoordinatorAgent(callCtx);
+  if (op === "list") {
+    const channels = loadMembers(runDir).channels.map((channel) => ({ ...channel }));
+    return jsonResult({ channels });
+  }
+  const authorization = resolveSwarmChannelAuthorization(setupState, ctx, runDir, callCtx, coordinatorClaim);
+  const channelName = requireNonEmptyString(record, "name");
+  if (!CHANNEL_PATTERN.test(channelName)) {
+    throw new InputError(`name is not a valid channel name: ${boundedEcho(channelName)}`);
+  }
+  if (op === "create" || op === "archive") {
+    return runSwarmChannelManageOp(
+      op,
+      channelName,
+      record,
+      runDir,
+      authorization.coordinator,
+      authorization,
+      callCtx,
+    );
+  }
+  // subscribe / unsubscribe: coordinator for any member; a bound
+  // member only for itself.
+  const targetMember = resolveSwarmChannelTargetMember(op, record, authorization, callCtx);
+  if (op === "subscribe") subscribeMember(runDir, targetMember, channelName);
+  else unsubscribeMember(runDir, targetMember, channelName);
+  return jsonResult({ op, channel: channelName, member: targetMember });
+}
+
+function resolveSwarmKillTargets(
+  allMembers: MemberRecord[],
+  runDir: string,
+  name: string,
+): { targets: MemberRecord[]; groupMode: boolean } {
+  // #1135: base-name group addressing — exact member name wins; when
+  // no exact record exists, `${name}-<k>` shards are the sharded group
+  // created by fan-out tasks/n and are killed together.
+  const exactTarget = allMembers.find((member) => member.name === name);
+  let targets: MemberRecord[];
+  if (exactTarget !== undefined) {
+    targets = [exactTarget];
+  } else {
+    const prefix = `${name}-`;
+    const shards = allMembers
+      .filter((member) => {
+        if (!member.name.startsWith(prefix)) return false;
+        return /^[1-9]\d*$/.test(member.name.slice(prefix.length));
+      })
+      .sort((left, right) => {
+        const leftNum = Number(left.name.slice(prefix.length));
+        const rightNum = Number(right.name.slice(prefix.length));
+        return leftNum - rightNum;
+      });
+    targets = shards.length === 0 ? [getMember(runDir, name)] : shards;
+  }
+  const groupMode = exactTarget === undefined && targets.length > 0 && targets[0]?.name !== name;
+  return { targets, groupMode };
+}
+
+interface SwarmKillAuthorization {
+  callerMember: MemberRecord | null;
+  parentCaller: MemberRecord | null;
+  coordinatorClaimVetoed: boolean;
+}
+
+function resolveSwarmKillAuthorization(
+  setupState: PluginSetupState,
+  ctx: unknown,
+  runDir: string,
+  callCtx: unknown,
+): SwarmKillAuthorization {
+  const callerMember = effectiveBoundMember(setupState, runDir, callCtx, resolveCwd(ctx));
+  const parentCaller = targetRunBoundMember(runDir, callCtx);
+  // #655: binding over claim — a bound non-coordinator member's
+  // claimed coordinator agent contributes no authority here; its
+  // parentMember authority below is unaffected. #655 P3: a killed
+  // parent's parentMember authority lapses with its state (as on
+  // board post/spawn); coordinator paths are unaffected. #669 CR:
+  // the parent grant is target-run-scoped (parentCaller), while the
+  // coordinator-claim veto stays project-wide (callerMember).
+  const coordinatorClaimVetoed =
+    isCoordinatorAgent(callCtx) && callerMember !== null && callerMember.name !== "coordinator";
+  return { callerMember, parentCaller, coordinatorClaimVetoed };
+}
+
+function assertSwarmKillTargetAuthorized(
+  target: MemberRecord,
+  auth: SwarmKillAuthorization,
+  callCtx: unknown,
+): void {
+  // The trusted coordinator record is not a swarm member and can
+  // never be killed through this tool.
+  if (target.name === "coordinator") {
+    throw new InputError("swarm_kill denied: the coordinator cannot be killed");
+  }
+  const killedParentClaim =
+    auth.parentCaller !== null &&
+    auth.parentCaller.state === "killed" &&
+    target.parentMember === auth.parentCaller.name;
+  const authorized =
+    (isCoordinatorAgent(callCtx) && !auth.coordinatorClaimVetoed) ||
+    (auth.parentCaller !== null &&
+      auth.parentCaller.state !== "killed" &&
+      target.parentMember === auth.parentCaller.name);
+  if (authorized) return;
+  if (killedParentClaim && auth.parentCaller !== null) {
+    throw new InputError(
+      `swarm_kill denied: bound member ${auth.parentCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) is killed; the binding is the authority — a killed member retains no parent authority; only the coordinator or the live parent member (${target.parentMember ?? "<none>"}) may kill ${target.name}`,
+    );
+  }
+  if (auth.coordinatorClaimVetoed && auth.callerMember !== null) {
+    throw new InputError(
+      `swarm_kill denied: bound member ${auth.callerMember.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not kill ${target.name} as coordinator; the binding is the authority — only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may kill ${target.name}`,
+    );
+  }
+  throw new InputError(
+    `swarm_kill denied: only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may kill ${target.name}`,
+  );
+}
+
+function buildChildrenByParent(allMembers: readonly MemberRecord[]): Map<string, MemberRecord[]> {
+  const childrenByParent = new Map<string, MemberRecord[]>();
+  for (const member of allMembers) {
+    if (member.parentMember === null) continue;
+    const siblings = childrenByParent.get(member.parentMember) ?? [];
+    siblings.push(member);
+    childrenByParent.set(member.parentMember, siblings);
+  }
+  return childrenByParent;
+}
+
+function collectSwarmSubtreePostOrder(
+  childrenByParent: Map<string, MemberRecord[]>,
+  root: MemberRecord,
+): MemberRecord[] {
+  const out: MemberRecord[] = [];
+  const visited = new Set<string>();
+  const visit = (rec: MemberRecord): void => {
+    if (visited.has(rec.name)) return;
+    visited.add(rec.name);
+    for (const child of childrenByParent.get(rec.name) ?? []) visit(child);
+    out.push(rec);
+  };
+  visit(root);
+  return out;
+}
+
+function collectSwarmKillSubtree(
+  allMembers: readonly MemberRecord[],
+  targets: MemberRecord[],
+): { subtreePostOrder: MemberRecord[]; subtreeByTarget: Map<string, MemberRecord[]> } {
+  // #336 subtree: collect the target's parentMember descendants
+  // (post-order, deepest first, cycle-guarded).
+  const subtreePostOrder: MemberRecord[] = [];
+  const subtreeByTarget = new Map<string, MemberRecord[]>();
+  const childrenByParent = buildChildrenByParent(allMembers);
+  const seen = new Set<string>();
+  for (const target of targets) {
+    const local = collectSwarmSubtreePostOrder(childrenByParent, target);
+    subtreeByTarget.set(target.name, local);
+    for (const rec of local) {
+      if (seen.has(rec.name)) continue;
+      seen.add(rec.name);
+      subtreePostOrder.push(rec);
+    }
+  }
+  return { subtreePostOrder, subtreeByTarget };
+}
+
+function assertSwarmMemberKillPreflight(runDir: string, rec: MemberRecord): void {
+  // #552: already-killed members with a leftover workspace must
+  // still pass the land guard before the resume path deletes it;
+  // killed members whose workspace path was cleared stay inert.
+  let workspaceNow = rec.workspace;
+  // #658 seam (coordinator): inherit members are NOT refreshed
+  // or vetoed here — plugin kill deletes nothing for inherit and
+  // its work product already lives in the shared project tree,
+  // so a dirty veto would block the normal lifecycle (2 e2e
+  // failures proven). Core still surveys inherit for the CLI
+  // land/kill surface where the finding repro ran.
+  if (workspaceNow.mode === "inherit") return;
+  if (workspaceNow.path === undefined) return;
+  workspaceNow = refreshMemberWorkspace(runDir, rec.name);
+  if (workspaceNow.dirty === true) {
+    throw new InputError(
+      `swarm_kill refused: member ${rec.name} has uncommitted work (dirty workspace); commit or discard the work first or pass force:true to kill anyway`,
+    );
+  }
+  if ((workspaceNow.commitsAhead ?? 0) > 0 && workspaceNow.landed !== true) {
+    throw new InputError(
+      `swarm_kill refused: member ${rec.name} has unlanded commits (commitsAhead=${workspaceNow.commitsAhead ?? 0}); land the work first or pass force:true to kill anyway`,
+    );
+  }
+}
+
+function markSwarmSubtreeKilled(
+  runDir: string,
+  subtreePostOrder: readonly MemberRecord[],
+): Map<string, MemberRecord> {
+  const stoppedMembers = new Map<string, MemberRecord>();
+  for (const rec of subtreePostOrder) {
+    stoppedMembers.set(rec.name, markMemberKilled(runDir, rec.name));
+  }
+  return stoppedMembers;
+}
+
+interface SwarmKillStopResults {
+  interruptedByTarget: Map<string, boolean>;
+  outcomeDetails: string[];
+}
+
+async function stopSwarmKillSubtree(
+  ctx: unknown,
+  subtreePostOrder: readonly MemberRecord[],
+  stoppedMembers: Map<string, MemberRecord>,
+  targetNames: ReadonlySet<string>,
+  groupMode: boolean,
+): Promise<SwarmKillStopResults> {
+  const interruptFn = hostFn(ctx, "session", "interrupt");
+  const waitFn = hostKillWaitFn(ctx);
+  const stopOutcomes = await Promise.all(
+    subtreePostOrder.map(async (rec) => {
+      const marked = stoppedMembers.get(rec.name) ?? rec;
+      const isTarget = targetNames.has(rec.name);
+      const prefix = groupMode || !isTarget ? `${rec.name}: ` : "";
+      return stopSwarmMemberForKill(rec, marked, isTarget, prefix, interruptFn, waitFn);
+    }),
+  );
+  const interruptedByTarget = new Map<string, boolean>();
+  const outcomeDetails: string[] = [];
+  for (const outcome of stopOutcomes) {
+    outcomeDetails.push(...outcome.outcomeDetails);
+    if (outcome.targetInterrupted) interruptedByTarget.set(outcome.recName, true);
+  }
+  return { interruptedByTarget, outcomeDetails };
+}
+
+function swarmWorkspaceRemovalBlockers(workspace: MemberWorkspace): string[] {
+  const blockers: string[] = [];
+  if (workspace.dirty === true) blockers.push("uncommitted work (dirty workspace)");
+  if ((workspace.commitsAhead ?? 0) > 0 && workspace.landed !== true) {
+    blockers.push(`unlanded commits (commitsAhead=${workspace.commitsAhead ?? 0})`);
+  }
+  return blockers;
+}
+
+function planSwarmKillWorkspaceRemovals(
+  runDir: string,
+  subtreePostOrder: readonly MemberRecord[],
+  stoppedMembers: Map<string, MemberRecord>,
+  targetNames: ReadonlySet<string>,
+  groupMode: boolean,
+  force: boolean | undefined,
+  details: string[],
+): Map<string, boolean> {
+  const removeWorkspace = new Map<string, boolean>();
+  for (const rec of subtreePostOrder) {
+    const stopped = stoppedMembers.get(rec.name) ?? rec;
+    const isTarget = targetNames.has(rec.name);
+    const prefix = groupMode || !isTarget ? `${rec.name}: ` : "";
+    const workspace = stopped.workspace;
+    if (workspace.mode === "inherit" || workspace.path === undefined) continue;
+    if (force === true) {
+      removeWorkspace.set(rec.name, true);
+      continue;
+    }
+    let refreshed: MemberWorkspace;
+    try {
+      refreshed = refreshMemberWorkspace(runDir, rec.name);
+    } catch (error) {
+      removeWorkspace.set(rec.name, false);
+      details.push(`${prefix}workspace: removal refused (refresh failed; workspace retained): ${detailText(error)}`);
+      continue;
+    }
+    const blockers = swarmWorkspaceRemovalBlockers(refreshed);
+    if (blockers.length > 0) {
+      removeWorkspace.set(rec.name, false);
+      details.push(
+        `${prefix}workspace: removal refused (${blockers.join("; ")}); workspace retained (pass force:true to remove anyway)`,
+      );
+      continue;
+    }
+    removeWorkspace.set(rec.name, true);
+  }
+  return removeWorkspace;
+}
+
+interface RemoveKilledWorkspaceContext {
+  runDir: string;
+  recName: string;
+  workspace: MemberWorkspace;
+  shouldRemoveWorkspace: boolean;
+  isTarget: boolean;
+  prefix: string;
+  details: string[];
+  workspaceRemovedByTarget: Map<string, boolean>;
+}
+
+function removeKilledMemberWorkspace(context: RemoveKilledWorkspaceContext): void {
+  const {
+    runDir,
+    recName,
+    workspace,
+    shouldRemoveWorkspace,
+    isTarget,
+    prefix,
+    details,
+    workspaceRemovedByTarget,
+  } = context;
+  const hasRemovableWorkspace = workspace.mode !== "inherit" && workspace.path !== undefined;
+  if (hasRemovableWorkspace && !shouldRemoveWorkspace) {
+    if (isTarget) workspaceRemovedByTarget.set(recName, false);
+    return;
+  }
+  if (!shouldRemoveWorkspace) return;
+  try {
+    removeMemberWorkspace(runDir, recName);
+    if (getMember(runDir, recName).workspace.path !== undefined) {
+      details.push(`${prefix}workspace: path remains after removal`);
+      if (isTarget) workspaceRemovedByTarget.set(recName, false);
+    }
+  } catch (error) {
+    details.push(`${prefix}workspace: ${detailText(error)}`);
+    if (isTarget) workspaceRemovedByTarget.set(recName, false);
+  }
+}
+
+async function removeKilledMemberSession(
+  ctx: unknown,
+  setupState: PluginSetupState,
+  activeWorkflow: WorkflowRecord | undefined,
+  sid: string,
+  prefix: string,
+  details: string[],
+): Promise<void> {
+  const removeFn = hostFn(ctx, "session", "remove");
+  let sessionRemoved = false;
+  if (removeFn === undefined) {
+    details.push(`${prefix}session.remove: host session API unavailable`);
+  } else {
+    try {
+      await removeFn({ sessionID: sid });
+      sessionRemoved = true;
+      // #1131: a confirmed remove is global truth (#881) — clear
+      // workflow tracking immediately so settle cleanup never
+      // re-removes the gone session (404 loop).
+      markWorkflowSessionRemovedEverywhere(setupState, sid);
+    } catch (error) {
+      details.push(`${prefix}session.remove: ${detailText(error)}`);
+    }
+  }
+  assertWorkflowToolCallActive(activeWorkflow);
+  // #325: forget the killed session locally (registry scan
+  // remains the cross-process authority for its record).
+  unregisterBoundSessionID(setupState, sid);
+  if (sessionRemoved) {
+    setWorkflowDepthActiveBestEffort(resolveCwd(ctx), sid, false);
+  }
+}
+
+function postKilledMemberBoardNotice(
+  ctx: unknown,
+  runDir: string,
+  recName: string,
+  prefix: string,
+  details: string[],
+): void {
+  try {
+    const noticeText = `@coordinator [killed] ${recName}`;
+    const alreadyNoticed = readBoard(runDir, 0).some(
+      (message) => message.from === "coordinator" && message.text === noticeText,
+    );
+    if (!alreadyNoticed) appendCoordinatorBoardMessage(ctx, runDir, { text: noticeText });
+  } catch (error) {
+    details.push(`${prefix}board notice: ${detailText(error)}`);
+  }
+}
+
+interface CleanupKilledSubtreeContext {
+  ctx: unknown;
+  setupState: PluginSetupState;
+  activeWorkflow: WorkflowRecord | undefined;
+  runDir: string;
+  subtreePostOrder: readonly MemberRecord[];
+  stoppedMembers: Map<string, MemberRecord>;
+  targetNames: ReadonlySet<string>;
+  groupMode: boolean;
+  removeWorkspace: Map<string, boolean>;
+  targets: MemberRecord[];
+  details: string[];
+}
+
+async function cleanupKilledSubtreeMembers(
+  input: CleanupKilledSubtreeContext,
+): Promise<Map<string, boolean>> {
+  const {
+    ctx,
+    setupState,
+    activeWorkflow,
+    runDir,
+    subtreePostOrder,
+    stoppedMembers,
+    targetNames,
+    groupMode,
+    removeWorkspace,
+    targets,
+    details,
+  } = input;
+  // Destructive cleanup after every workspace re-check: remove allowed
+  // workspaces, remove sessions (unregistering locally), post one
+  // idempotent [killed] notice per member. Failures are details, never
+  // abort the remaining safe cleanup.
+  const workspaceRemovedByTarget = new Map<string, boolean>(
+    targets.map((member) => [member.name, true]),
+  );
+  for (const rec of subtreePostOrder) {
+    assertWorkflowToolCallActive(activeWorkflow);
+    const stopped = stoppedMembers.get(rec.name) ?? rec;
+    const isTarget = targetNames.has(rec.name);
+    const prefix = groupMode || !isTarget ? `${rec.name}: ` : "";
+    const shouldRemoveWorkspace = removeWorkspace.get(rec.name) === true;
+    removeKilledMemberWorkspace({
+      runDir,
+      recName: rec.name,
+      workspace: stopped.workspace,
+      shouldRemoveWorkspace,
+      isTarget,
+      prefix,
+      details,
+      workspaceRemovedByTarget,
+    });
+    const sid = stopped.sessionID === null ? null : stopped.sessionID.trim();
+    if (sid !== null) {
+      await removeKilledMemberSession(ctx, setupState, activeWorkflow, sid, prefix, details);
+    }
+    postKilledMemberBoardNotice(ctx, runDir, rec.name, prefix, details);
+  }
+  return workspaceRemovedByTarget;
+}
+
+function buildSwarmKillTargetPayloads(
+  targets: MemberRecord[],
+  stoppedMembers: Map<string, MemberRecord>,
+  interruptedByTarget: Map<string, boolean>,
+  workspaceRemovedByTarget: Map<string, boolean>,
+  subtreeByTarget: Map<string, MemberRecord[]>,
+): Array<Record<string, unknown>> {
+  return targets.map((target) => {
+    const stoppedTarget = stoppedMembers.get(target.name) ?? target;
+    const sessionID = stoppedTarget.sessionID === null ? null : stoppedTarget.sessionID.trim();
+    const alreadyKilled = target.state === "killed";
+    const memberPayload: Record<string, unknown> = {
+      outcome: "killed",
+      ...(alreadyKilled ? { alreadyKilled: true } : {}),
+      name: target.name,
+      interrupted: interruptedByTarget.get(target.name) ?? false,
+      workspaceRemoved: workspaceRemovedByTarget.get(target.name) ?? true,
+      descendants: (subtreeByTarget.get(target.name) ?? [])
+        .filter((rec) => rec.name !== target.name)
+        .map((rec) => rec.name),
+    };
+    if (alreadyKilled) {
+      if (sessionID !== null) memberPayload["sessionID"] = sessionID;
+    } else {
+      memberPayload["sessionID"] = sessionID;
+    }
+    return memberPayload;
+  });
+}
+
+function buildSwarmKillResponse(
+  name: string,
+  groupMode: boolean,
+  memberPayloads: Array<Record<string, unknown>>,
+  descendantNames: string[],
+  details: string[],
+): ToolResult {
+  if (groupMode) {
+    const payload: Record<string, unknown> = {
+      outcome: "killed",
+      name,
+      group: true,
+      members: memberPayloads,
+      descendants: descendantNames,
+    };
+    if (details.length > 0) payload["detail"] = details.join("; ");
+    return jsonResult(payload);
+  }
+  const payload = memberPayloads[0] ?? {
+    outcome: "killed",
+    name,
+    interrupted: false,
+    workspaceRemoved: true,
+    descendants: descendantNames,
+    sessionID: null,
+  };
+  if (details.length > 0) payload["detail"] = details.join("; ");
+  return jsonResult(payload);
+}
+
+async function swarmKillTool(
+  setupState: PluginSetupState,
+  ctx: unknown,
+  input: unknown,
+  callCtx: ToolCallContext | undefined,
+): Promise<ToolResult> {
+  const record = requireInputObject(input);
+  const activeWorkflow = currentWorkflowRecord();
+  assertAllowedKeys(record, ["runId", "name", "force"]);
+  const runId = requireRunId(record);
+  const name = requireNonEmptyString(record, "name");
+  requireValidMemberName(name, "name");
+  const forceRaw = Object.hasOwn(record, "force") ? record["force"] : undefined;
+  if (forceRaw !== undefined && typeof forceRaw !== "boolean") {
+    throw new InputError(`force must be a boolean: ${boundedEcho(forceRaw)}`);
+  }
+  const force = forceRaw as boolean | undefined;
+  const runDir = runDirFor(ctx, runId);
+  const allMembers = listMembers(runDir);
+  const { targets, groupMode } = resolveSwarmKillTargets(allMembers, runDir, name);
+  const targetNames = new Set(targets.map((member) => member.name));
+  const auth = resolveSwarmKillAuthorization(setupState, ctx, runDir, callCtx);
+  for (const target of targets) {
+    assertSwarmKillTargetAuthorized(target, auth, callCtx);
+  }
+  const { subtreePostOrder, subtreeByTarget } = collectSwarmKillSubtree(allMembers, targets);
+  for (const rec of subtreePostOrder) {
+    // #532: force:true overrides the land guard entirely, so do not
+    // refresh workspaces for guard preflight — a force kill must still
+    // succeed when a workspace directory is already missing/corrupt.
+    if (force === true) continue;
+    assertSwarmMemberKillPreflight(runDir, rec);
+  }
+  const descendantNames = subtreePostOrder
+    .filter((rec) => !targetNames.has(rec.name))
+    .map((rec) => rec.name);
+  const details: string[] = [];
+  assertWorkflowToolCallActive(activeWorkflow);
+  // #488 #15: stop the ENTIRE subtree first — mark -> interrupt -> wait
+  // for every member (deepest descendants then target) — BEFORE any
+  // destructive cleanup. A member can write during interrupt/wait, so
+  // workspaces are refreshed again below before removal is decided.
+  // #1264: host interrupt/wait fan-out runs per member concurrently so
+  // a hung host call costs one kill-wait bound, not N x bound.
+  const stoppedMembers = markSwarmSubtreeKilled(runDir, subtreePostOrder);
+  const stopResults = await stopSwarmKillSubtree(ctx, subtreePostOrder, stoppedMembers, targetNames, groupMode);
+  details.push(...stopResults.outcomeDetails);
+  // #1127: a workflow cancel/budget deadline that elapsed during the
+  // subtree wait must abort before workspace/session/board mutations.
+  assertWorkflowToolCallActive(activeWorkflow);
+  // Re-check every stopped workspace after the subtree is quiet: a
+  // write that landed during interrupt/wait must survive a non-force
+  // kill. Refresh failures fail safe (retain workspace, report detail);
+  // force:true bypasses the guard/recheck entirely (#532).
+  const removeWorkspace = planSwarmKillWorkspaceRemovals(
+    runDir,
+    subtreePostOrder,
+    stoppedMembers,
+    targetNames,
+    groupMode,
+    force,
+    details,
+  );
+  const workspaceRemovedByTarget = await cleanupKilledSubtreeMembers({
+    ctx,
+    setupState,
+    activeWorkflow,
+    runDir,
+    subtreePostOrder,
+    stoppedMembers,
+    targetNames,
+    groupMode,
+    removeWorkspace,
+    targets,
+    details,
+  });
+  const memberPayloads = buildSwarmKillTargetPayloads(
+    targets,
+    stoppedMembers,
+    stopResults.interruptedByTarget,
+    workspaceRemovedByTarget,
+    subtreeByTarget,
+  );
+  return buildSwarmKillResponse(name, groupMode, memberPayloads, descendantNames, details);
+}
+
+
+interface SwarmModelRequest {
+  runId: string;
+  effort: string | undefined;
+  explicitRef: MemberModelRef | undefined;
+  nameOpt: string | undefined;
+}
+
+async function parseSwarmModelRequest(
+  ctx: unknown,
+  record: Record<string, unknown>,
+): Promise<SwarmModelRequest> {
+  const runId = requireRunId(record);
+  const effort = optionalEffort(record);
+  const explicitModelRaw = Object.hasOwn(record, "model") ? record["model"] : undefined;
+  const explicitRef =
+    explicitModelRaw === undefined ? undefined : await resolveModelInput(ctx, explicitModelRaw);
+  if (explicitRef === undefined && effort === undefined) throw new InputError("model is required");
+  // #337 quota gate (caller-supplied only) before any switch/read.
+  assertQuotaGate(optionalQuotaGate(record), "swarm_model");
+  const nameOpt = optionalString(record, "name");
+  if (nameOpt !== undefined) {
+    if (nameOpt.trim() === "") {
+      throw new InputError("name must be a non-empty string");
+    }
+    // #1135: "all" is the agy whole-live-roster selector for model
+    // (never a registrable member name); base shard names validate
+    // through the normal member pattern.
+    if (nameOpt !== "all") requireValidMemberName(nameOpt, "name");
+  }
+  return { runId, effort, explicitRef, nameOpt };
+}
+
+async function runSwarmModelCoordinatorSelfSwitch(
+  ctx: unknown,
+  activeWorkflow: WorkflowRecord | undefined,
+  callCtx: ToolCallContext | undefined,
+  callerMember: MemberRecord | null,
+  explicitRef: MemberModelRef | undefined,
+  effort: string | undefined,
+): Promise<ToolResult> {
+  // #669 CR: bound-member veto applies here too — a session bound
+  // to a non-coordinator member in ANY run may not self-switch by
+  // claiming the coordinator agent (mirrors the named-target gate).
+  if (callerMember !== null && callerMember.name !== "coordinator") {
+    throw new InputError(
+      `swarm_model denied: bound member ${callerMember.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not switch its own model as coordinator; the binding is the authority — a bound member may not switch its own or others' model`,
+    );
+  }
+  if (!isCoordinatorAgent(callCtx)) {
+    throw new InputError("swarm_model denied: no target member and caller is not the coordinator");
+  }
+  const selfSessionID = callSessionID(callCtx);
+  if (selfSessionID === null) {
+    throw new InputError("swarm_model denied: coordinator self-switch requires the caller sessionID");
+  }
+  // Effort-only self-switch resolves against the host default model (#235).
+  const selfBase = explicitRef ?? (await defaultModelRef(ctx));
+  if (selfBase === null) {
+    throw new InputError(
+      "swarm_model effort given without any resolvable model: pass model, or ensure ctx.model.default() resolves a model",
+    );
+  }
+  const modelRef =
+    effort !== undefined
+      ? await applyEffortVariant(ctx, effortBaseRef(selfBase, explicitRef !== undefined), effort, "swarm_model")
+      : selfBase;
+  assertWorkflowToolCallActive(activeWorkflow);
+  const switchFn = requireHostSessionFn(ctx, "switchModel");
+  try {
+    await switchFn({ sessionID: selfSessionID, model: modelRef });
+  } catch (error) {
+    throw new InputError(
+      `swarm_model self-switch failed for session ${boundedEcho(selfSessionID)}: ${detailText(error)}`,
+    );
+  }
+  return jsonResult({ switched: "coordinator-self", model: modelRef });
+}
+
+interface SwarmModelTargets {
+  targets: MemberRecord[];
+  groupMode: boolean;
+  allMode: boolean;
+}
+
+function resolveSwarmModelTargets(
+  allMembers: MemberRecord[],
+  runDir: string,
+  targetName: string,
+): SwarmModelTargets {
+  // #1135: resolve the target set. "all" selects every live
+  // non-coordinator member; an exact member name wins; otherwise a
+  // base name selects its `${name}-<k>` sharded group members.
+  const allMode = targetName === "all";
+  if (allMode) {
+    const targets = allMembers.filter(
+      (member) => member.name !== "coordinator" && member.state !== "killed",
+    );
+    if (targets.length === 0) {
+      throw new InputError('swarm_model denied: name "all" matches no live members');
+    }
+    return { targets, groupMode: false, allMode: true };
+  }
+  const exactTarget = allMembers.find((member) => member.name === targetName);
+  if (exactTarget !== undefined) {
+    if (exactTarget.state === "killed") {
+      throw new InputError(`swarm_model denied: member ${exactTarget.name} is killed`);
+    }
+    return { targets: [exactTarget], groupMode: false, allMode: false };
+  }
+  const shards = findShardMembers(allMembers, targetName);
+  if (shards.length === 0) {
+    return { targets: [getMember(runDir, targetName)], groupMode: false, allMode: false };
+  }
+  const targets = shards.filter((member) => member.state !== "killed");
+  if (targets.length === 0) {
+    throw new InputError(`swarm_model denied: member ${targetName} group is killed`);
+  }
+  return { targets, groupMode: true, allMode: false };
+}
+
+interface SwarmModelAuthorization {
+  coordinatorClaimVetoed: boolean;
+  callerMember: MemberRecord | null;
+  parentCaller: MemberRecord | null;
+}
+
+function resolveSwarmModelAuthorization(
+  callerMember: MemberRecord | null,
+  parentCaller: MemberRecord | null,
+  callCtx: unknown,
+): SwarmModelAuthorization {
+  const coordinatorClaimVetoed =
+    isCoordinatorAgent(callCtx) && callerMember !== null && callerMember.name !== "coordinator";
+  return { coordinatorClaimVetoed, callerMember, parentCaller };
+}
+
+function assertSwarmModelTargetAuthorized(
+  target: MemberRecord,
+  auth: SwarmModelAuthorization,
+  callCtx: unknown,
+): void {
+  // #655 P3: a killed parent's parentMember authority lapses with
+  // its state; the coordinator-record leg above is unaffected.
+  const killedParentClaim =
+    auth.parentCaller !== null &&
+    auth.parentCaller.state === "killed" &&
+    target.parentMember === auth.parentCaller.name;
+  const modelAuthorized =
+    (isCoordinatorAgent(callCtx) && !auth.coordinatorClaimVetoed) ||
+    auth.parentCaller?.name === "coordinator" ||
+    (auth.parentCaller !== null &&
+      auth.parentCaller.state !== "killed" &&
+      target.parentMember === auth.parentCaller.name);
+  if (modelAuthorized) return;
+  if (killedParentClaim && auth.parentCaller !== null) {
+    throw new InputError(
+      `swarm_model denied: bound member ${auth.parentCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) is killed; the binding is the authority — a killed member retains no parent authority; only the coordinator or the live parent member (${target.parentMember ?? "<none>"}) may switch ${target.name}'s model`,
+    );
+  }
+  if (auth.coordinatorClaimVetoed && auth.callerMember !== null) {
+    throw new InputError(
+      `swarm_model denied: bound member ${auth.callerMember.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not switch ${target.name}'s model as coordinator; the binding is the authority — only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may switch ${target.name}'s model`,
+    );
+  }
+  throw new InputError(
+    `swarm_model denied: only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may switch ${target.name}'s model`,
+  );
+}
+
+async function planSwarmModelTargets(
+  ctx: unknown,
+  targets: MemberRecord[],
+  explicitRef: MemberModelRef | undefined,
+  effort: string | undefined,
+): Promise<Array<{ target: MemberRecord; modelRef: MemberModelRef }>> {
+  // Effort-only switch resolves against the target's declared model,
+  // else the host default (#235); explicit model always wins. Any
+  // non-explicit base variant (inherited/declared/default) is
+  // discarded when effort overrides it — the caller supplied no
+  // conflicting input; conflict rejection stays for an explicitly
+  // supplied model.variant ≠ effort (#488 #14). Resolve every target
+  // first so a resolution failure leaves zero side effects.
+  const planned: Array<{ target: MemberRecord; modelRef: MemberModelRef }> = [];
+  for (const target of targets) {
+    const resolvedBase = explicitRef ?? target.model ?? (await defaultModelRef(ctx));
+    const targetBase =
+      effort !== undefined && resolvedBase !== null
+        ? effortBaseRef(resolvedBase, explicitRef !== undefined)
+        : resolvedBase;
+    if (targetBase === null) {
+      throw new InputError(
+        "swarm_model effort given without any resolvable model: pass model, declare a model for the target, or ensure ctx.model.default() resolves a model",
+      );
+    }
+    const modelRef =
+      effort !== undefined ? await applyEffortVariant(ctx, targetBase, effort, "swarm_model") : targetBase;
+    planned.push({ target, modelRef });
+  }
+  return planned;
+}
+
+async function preflightSwarmModelTargetsBusy(
+  ctx: unknown,
+  activeWorkflow: WorkflowRecord | undefined,
+  planned: Array<{ target: MemberRecord; modelRef: MemberModelRef }>,
+): Promise<void> {
+  // Preflight every bound target's busy state before switching any.
+  for (const entry of planned) {
+    const target = entry.target;
+    if (target.sessionID === null) continue;
+    const getFn = requireHostSessionFn(ctx, "get");
+    let parsedGet: ParsedSessionGet;
+    try {
+      parsedGet = parseSessionGet(await getFn({ sessionID: target.sessionID }));
+    } catch (error) {
+      throw new InputError(
+        `swarm_model cannot verify member ${target.name} is not busy (session.get failed): ${detailText(error)}`,
+      );
+    }
+    // #1127: a cancel/budget expiry during the busy check must stop
+    // before switchModel is sent to the host.
+    assertWorkflowToolCallActive(activeWorkflow);
+    if (parsedGet.busy === true && parsedGet.idle !== true) {
+      throw new InputError(`swarm_model refused: member ${target.name} is busy; wait for it to stop`);
+    }
+  }
+}
+
+async function applySwarmModelSwitches(
+  ctx: unknown,
+  runDir: string,
+  activeWorkflow: WorkflowRecord | undefined,
+  planned: Array<{ target: MemberRecord; modelRef: MemberModelRef }>,
+): Promise<Array<Record<string, unknown>>> {
+  const switchedMembers: Array<Record<string, unknown>> = [];
+  for (const entry of planned) {
+    const target = entry.target;
+    const modelRef = entry.modelRef;
+    assertWorkflowToolCallActive(activeWorkflow);
+    if (target.sessionID !== null) {
+      const switchFn = requireHostSessionFn(ctx, "switchModel");
+      try {
+        await switchFn({ sessionID: target.sessionID, model: modelRef });
+      } catch (error) {
+        throw new InputError(
+          `swarm_model switchModel failed for member ${target.name} session ${boundedEcho(target.sessionID)}: ${detailText(error)}`,
+        );
+      }
+      assertWorkflowToolCallActive(activeWorkflow);
+      try {
+        updateMember(runDir, target.name, { model: modelRef });
+      } catch (error) {
+        throw new InputError(
+          `swarm_model switched session ${boundedEcho(target.sessionID)} for member ${target.name} but the registry update failed: ${detailText(error)}`,
+        );
+      }
+      switchedMembers.push({
+        name: target.name,
+        sessionID: target.sessionID,
+        model: modelRef,
+        switched: target.name,
+      });
+    } else {
+      updateMember(runDir, target.name, { model: modelRef });
+      switchedMembers.push({
+        name: target.name,
+        sessionID: null,
+        model: modelRef,
+        switched: target.name,
+      });
+    }
+  }
+  return switchedMembers;
+}
+
+function buildSwarmModelResponse(
+  allMode: boolean,
+  groupMode: boolean,
+  targetName: string,
+  planned: Array<{ target: MemberRecord; modelRef: MemberModelRef }>,
+  switchedMembers: Array<Record<string, unknown>>,
+): ToolResult {
+  if (allMode || groupMode) {
+    const first = switchedMembers[0];
+    const firstModel = planned[0]?.modelRef;
+    const sameModel =
+      firstModel !== undefined &&
+      planned.every((entry) => sameMemberModelRef(entry.modelRef, firstModel));
+    const payload: Record<string, unknown> = {
+      switched: allMode ? "all" : targetName,
+      name: allMode ? "all" : targetName,
+      members: switchedMembers,
+      ...(sameModel ? { model: firstModel } : {}),
+    };
+    if (first === undefined) payload["sessionID"] = null;
+    return jsonResult(payload);
+  }
+  const single = switchedMembers[0];
+  if (single === undefined) {
+    throw new InputError("swarm_model denied: no target member to switch");
+  }
+  return jsonResult({
+    switched: single["switched"],
+    name: single["name"],
+    model: single["model"],
+    sessionID: single["sessionID"],
+  });
+}
+
+async function swarmModelTool(
+  setupState: PluginSetupState,
+  ctx: unknown,
+  input: unknown,
+  callCtx: ToolCallContext | undefined,
+): Promise<ToolResult> {
+  const record = requireInputObject(input);
+  const activeWorkflow = currentWorkflowRecord();
+  assertAllowedKeys(record, ["runId", "name", "model", "effort", "quotaRemaining", "useCredits", "creditsAvailable"]);
+  const request = await parseSwarmModelRequest(ctx, record);
+  const runDir = runDirFor(ctx, request.runId);
+  // #655: effective (project-wide) binding, so a bound
+  // non-coordinator member cannot reach the coordinator
+  // self-switch branch or the named-target gate by claiming the
+  // coordinator agent — see the named-target check below.
+  const callerMember = effectiveBoundMember(setupState, runDir, callCtx, resolveCwd(ctx));
+  const parentCaller = targetRunBoundMember(runDir, callCtx);
+  const targetName = request.nameOpt ?? parentCaller?.name;
+  if (targetName === undefined) {
+    return runSwarmModelCoordinatorSelfSwitch(
+      ctx,
+      activeWorkflow,
+      callCtx,
+      callerMember,
+      request.explicitRef,
+      request.effort,
+    );
+  }
+  const allMembers = listMembers(runDir);
+  const { targets, groupMode, allMode } = resolveSwarmModelTargets(allMembers, runDir, targetName);
+  // #378/#352 caller gate on the named-target path (the no-target
+  // coordinator-self branch above was already gated): only the
+  // coordinator, or the member that added the target
+  // (parentMember) — mirroring swarm_kill/swarm_prompt authority —
+  // may re-model a member. This covers named self-switches and the
+  // no-name path after it resolves to the caller-bound member, so a
+  // bound worker can no longer re-price its own or others' model.
+  // #655: binding over claim — a bound non-coordinator member's
+  // claimed coordinator agent contributes no authority here; its
+  // coordinator-record / parentMember authority is unaffected.
+  const auth = resolveSwarmModelAuthorization(callerMember, parentCaller, callCtx);
+  for (const target of targets) {
+    assertSwarmModelTargetAuthorized(target, auth, callCtx);
+  }
+  const planned = await planSwarmModelTargets(ctx, targets, request.explicitRef, request.effort);
+  assertWorkflowToolCallActive(activeWorkflow);
+  await preflightSwarmModelTargetsBusy(ctx, activeWorkflow, planned);
+  const switchedMembers = await applySwarmModelSwitches(ctx, runDir, activeWorkflow, planned);
+  return buildSwarmModelResponse(allMode, groupMode, targetName, planned, switchedMembers);
+}
+
+
+interface MonitorWaitAuthority {
+  setupState: PluginSetupState;
+  ctx: unknown;
+  callCtx: ToolCallContext | undefined;
+  runDir: string;
+  agent: string;
+}
+
+interface MonitorWaitContext extends MonitorWaitAuthority {
+  timeoutMs: number;
+  state: MonitorRunState;
+  callDeadline: number;
+}
+
+function assertMonitorWaitAuthority(authority: MonitorWaitAuthority): void {
+  // #724/#829/#833: binding over claimed authority — a session bound
+  // to a non-coordinator member may not post standing-role monitor
+  // alerts by claiming coordinator; only a live target-run bound
+  // exact-monitor-role member may run the tick as monitor, and a killed
+  // bound member retains no standing-role authority in any run. No
+  // state/quota scan/board post before denial.
+  const boundCaller = effectiveBoundMember(
+    authority.setupState,
+    authority.runDir,
+    authority.callCtx,
+    resolveCwd(authority.ctx),
+  );
+  if (boundCaller === null) return;
+  if (boundCaller.state === "killed") {
+    throw new InputError(
+      `monitor_wait denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(authority.callCtx) ?? "")}) is killed; the binding is the authority — a killed member retains no standing-role authority`,
+    );
+  }
+  const targetBound = targetRunBoundMember(authority.runDir, authority.callCtx);
+  if (targetBound === null) {
+    throw new InputError(
+      `monitor_wait denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(authority.callCtx) ?? "")}) is not bound to this run and must not run the monitor tick as ${authority.agent}; the binding is the authority, only the coordinator or a target-run bound monitor member may post standing-role monitor alerts`,
+    );
+  }
+  if (targetBound.name !== "coordinator") {
+    if (authority.agent !== "monitor" || !boundMemberOwnsStandingRole(targetBound, "monitor")) {
+      throw new InputError(
+        `monitor_wait denied: bound member ${targetBound.name} (session ${boundedEcho(callSessionID(authority.callCtx) ?? "")}) must not run the monitor tick as ${authority.agent}; the binding is the authority, only the coordinator or a bound monitor member may post standing-role monitor alerts`,
+      );
+    }
+  }
+}
+
+interface MonitorSliceSnapshot {
+  board: BoardMessage[];
+  registry: ReturnType<typeof loadMembers>;
+  members: MemberRecord[];
+  headSeq: number;
+  doneSeq: number | null;
+  report: StallReport;
+}
+
+function evaluateMonitorSliceSnapshot(runDir: string): MonitorSliceSnapshot {
+  // --- one slice: load, detect, dormant checks, quota scan, alert gate.
+  const board = readBoard(runDir, 0);
+  const registry = loadMembers(runDir);
+  const members = registry.members;
+  const headSeq = board.length > 0 ? (board.at(-1)?.seq ?? 0) : 0;
+  const doneSeq = monitorDoneSeq(board);
+  // #344: pass now so stale-working (hung) members stop masking stalls.
+  // #747 seam: forward registry channel records so unknown/archived
+  // @#channel addresses follow real messagesFor wake semantics.
+  const report = detectStall(
+    { members, board, doneSeq, channels: registry.channels },
+    { now: new Date().toISOString() },
+  );
+  return { board, registry, members, headSeq, doneSeq, report };
+}
+
+function resetMonitorQuietEpisode(state: MonitorRunState): void {
+  state.quietStreak = 0;
+  state.quietSignature = null;
+}
+
+function monitorDormantResult(
+  state: MonitorRunState,
+  board: BoardMessage[],
+  members: MemberRecord[],
+  doneSeq: number | null,
+): ToolResult | null {
+  const hasLiveNonMonitor = members.some(
+    (member) => member.state !== "killed" && !isMonitorMemberRecord(member),
+  );
+  if (!hasLiveNonMonitor) {
+    resetMonitorQuietEpisode(state);
+    return jsonResult({ outcome: "dormant", reason: "no-live-members" });
+  }
+  // #916: match detectStall's non-monitor head (#868) so monitor posts
+  // never keep dormant(done) from firing after coordinator [done].
+  if (doneSeq !== null && monitorNonMonitorHeadSeq(board, members) === doneSeq) {
+    resetMonitorQuietEpisode(state);
+    return jsonResult({ outcome: "dormant", reason: "done" });
+  }
+  return null;
+}
+
+async function runMonitorQuotaScanStage(
+  monitor: MonitorWaitContext,
+  members: MemberRecord[],
+  headSeq: number,
+): Promise<void> {
+  // #560: bound the quota/error scan by the remaining call budget
+  // (timeoutMs=0 is the one-slice form whose deadline is already
+  // spent; it gets a short immediate-slice grace so instant hosts
+  // still post, but a hung host cannot multiply the budget by N).
+  const scanBudgetMs =
+    monitor.timeoutMs === 0 ? MONITOR_IMMEDIATE_SCAN_GRACE_MS : monitor.callDeadline - Date.now();
+  if (scanBudgetMs <= 0) return;
+  await monitorQuotaScan({
+    ctx: monitor.ctx,
+    callCtx: monitor.callCtx,
+    runDir: monitor.runDir,
+    state: monitor.state,
+    members,
+    headSeq,
+    scanBudgetMs,
+    assertAuthority: () => assertMonitorWaitAuthority(monitor),
+  });
+}
+
+function detectExternalMonitorMemberMove(
+  previousMembers: readonly MemberRecord[],
+  freshMembers: MemberRecord[],
+  freshBoard: BoardMessage[],
+  headSeq: number,
+): boolean {
+  if (freshMembers.length !== previousMembers.length) return true;
+  const preScanByName = new Map(previousMembers.map((member) => [member.name, member]));
+  for (const fresh of freshMembers) {
+    const previous = preScanByName.get(fresh.name);
+    if (previous === undefined) return true;
+    if (fresh.state === previous.state && fresh.updatedAt === previous.updatedAt) continue;
+    if (
+      fresh.state === "error" &&
+      freshBoard.some(
+        (message) =>
+          message.seq > headSeq &&
+          message.from === "monitor" &&
+          message.text.startsWith(`@${fresh.name} [error] `),
+      )
+    ) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+interface MonitorPostScanSlice {
+  outcome?: ToolResult;
+  report: StallReport;
+  members: MemberRecord[];
+  headSeq: number;
+}
+
+function evaluateMonitorPostScanSlice(
+  monitor: MonitorWaitContext,
+  preScan: { report: StallReport; members: MemberRecord[]; headSeq: number },
+): MonitorPostScanSlice {
+  // #565/#879: abort or workflow cancellation may have flipped while
+  // the quota scan awaited host calls — return aborted before
+  // timeout/alert/dormant handling so no alert is posted and the
+  // board is not mutated.
+  if (monitorCallAborted(monitor.callCtx)) {
+    return {
+      outcome: jsonResult({ outcome: "aborted", report: preScan.report }),
+      report: preScan.report,
+      members: preScan.members,
+      headSeq: preScan.headSeq,
+    };
+  }
+  // #1151: the quota scan awaited host calls; revalidate the bound
+  // caller before any alert side effect (a killed member has no standing role).
+  assertMonitorWaitAuthority(monitor);
+  // #739/#877: the quota/error scan awaits host calls; the board or
+  // member registry may have changed meanwhile (a coordinator [done]
+  // landing at the head, any external post, or a non-board member
+  // state/kill transition). Re-read before any alert post or
+  // quiet-tick decision so a stale pre-scan [stall] can never push
+  // the board head past [done], and external churn is judged fresh.
+  const freshBoard = readBoard(monitor.runDir, 0);
+  const freshRegistry = loadMembers(monitor.runDir);
+  const freshMembers = freshRegistry.members;
+  const freshHeadSeq = freshBoard.length > 0 ? (freshBoard.at(-1)?.seq ?? 0) : 0;
+  const freshDoneSeq = monitorDoneSeq(freshBoard);
+  // #1139: the quota scan awaits host calls: re-check the call deadline
+  // before any alert post and return a report built from fresh reads.
+  // (timeoutMs=0 is the one-slice form whose deadline is already
+  // past by construction — its alert path stays intact.)
+  if (monitor.timeoutMs > 0 && Date.now() >= monitor.callDeadline) {
+    const freshReport = detectStall(
+      {
+        members: freshMembers,
+        board: freshBoard,
+        doneSeq: freshDoneSeq,
+        channels: freshRegistry.channels,
+      },
+      { now: new Date().toISOString() },
+    );
+    return {
+      outcome: jsonResult({ outcome: "timeout", report: freshReport }),
+      report: preScan.report,
+      members: preScan.members,
+      headSeq: preScan.headSeq,
+    };
+  }
+  const dormant = monitorDormantResult(monitor.state, freshBoard, freshMembers, freshDoneSeq);
+  if (dormant !== null) {
+    return {
+      outcome: dormant,
+      report: preScan.report,
+      members: preScan.members,
+      headSeq: preScan.headSeq,
+    };
+  }
+  // Own scan posts (quota/error) and their member-state side effects
+  // are excluded from same-slice re-evaluation (preserving #344);
+  // another author's board move or an external non-monitor member
+  // state/kill transition invalidates the pre-scan report (#877).
+  const externalBoardMove = freshBoard.some(
+    (message) => message.seq > preScan.headSeq && message.from !== "monitor",
+  );
+  const externalMemberMove = detectExternalMonitorMemberMove(
+    preScan.members,
+    freshMembers,
+    freshBoard,
+    preScan.headSeq,
+  );
+  if (!externalBoardMove && !externalMemberMove) {
+    return { report: preScan.report, members: preScan.members, headSeq: preScan.headSeq };
+  }
+  const freshReport = detectStall(
+    {
+      members: freshMembers,
+      board: freshBoard,
+      doneSeq: freshDoneSeq,
+      channels: freshRegistry.channels,
+    },
+    { now: new Date().toISOString() },
+  );
+  return { report: freshReport, members: freshMembers, headSeq: freshHeadSeq };
+}
+
+function handleMonitorQuietSlice(
+  state: MonitorRunState,
+  sliceMembers: MemberRecord[],
+  sliceHeadSeq: number,
+): ToolResult | null {
+  state.ticksSinceAlert += 1;
+  state.alertsForStall = 0;
+  state.lastSummary = "";
+  // #603 (agy swarm_monitor): while anyone is working, keep
+  // ticking — quiet slices must never park the monitor dormant
+  // mid-task, or a later failed turn would have no watcher left.
+  // Only nobody-working quiet slices count toward dormancy.
+  const anyWorking = sliceMembers.some(
+    (member) => member.state === "working" && !isMonitorMemberRecord(member),
+  );
+  if (anyWorking) {
+    resetMonitorQuietEpisode(state);
+    return null;
+  }
+  // #371: quiet ticks count only while the FULL input signature
+  // (board head + member states/updatedAt) is unmoved since the
+  // last slice. Any receipt/board churn — a new head, a state
+  // flip, or a receipt-only updatedAt bump that broke the
+  // previous slice early — starts a fresh quiet episode instead
+  // of counting the broken slice as a full quiet tick. A truly
+  // idle run (signature stable across slices) still goes
+  // dormant after MONITOR_QUIET_TICKS slices.
+  const signature = monitorSignature(sliceMembers, sliceHeadSeq);
+  if (state.quietSignature !== signature) {
+    state.quietSignature = signature;
+    state.quietStreak = 0;
+  }
+  state.quietStreak += 1;
+  if (state.quietStreak < MONITOR_QUIET_TICKS) return null;
+  // Consume the quiet episode so a later resume re-parks fresh.
+  state.quietStreak = 0;
+  state.quietSignature = null;
+  return jsonResult({ outcome: "dormant", reason: "quiet-ticks" });
+}
+
+function handleMonitorStalledSlice(
+  runDir: string,
+  state: MonitorRunState,
+  sliceReport: StallReport,
+  sliceHeadSeq: number,
+): ToolResult | null {
+  resetMonitorQuietEpisode(state);
+  const changed = sliceReport.summary !== state.lastSummary;
+  if (changed) state.alertsForStall = 0;
+  const decision = nextMonitorAlert({
+    report: sliceReport,
+    ticksSinceAlert: state.ticksSinceAlert,
+    alertsForStall: state.alertsForStall,
+    changed,
+  });
+  if (decision.alert) {
+    // Route to the coordinator, not waitingOn[0]: the
+    // coordinator is parked in board_wait and only a
+    // @coordinator doorbell wakes it; waitingOn members are
+    // cited in the text (plain names, no extra doorbells).
+    const waitingOn = sliceReport.waitingOn ?? [];
+    const cites = (sliceReport.citeSeqs.length > 0 ? sliceReport.citeSeqs : [sliceHeadSeq]).join(",");
+    const posted = appendBoardMessage(runDir, {
+      from: "monitor",
+      text: `@coordinator [stall] ${sliceReport.summary} (waitingOn: ${waitingOn.join(", ")}) #${cites}`,
+    });
+    state.alertsForStall += 1;
+    state.ticksSinceAlert = 0;
+    state.lastSummary = sliceReport.summary;
+    return jsonResult({ outcome: "alerted", report: sliceReport, seq: posted.seq });
+  }
+  state.ticksSinceAlert += 1;
+  state.lastSummary = sliceReport.summary;
+  return null;
+}
+
+async function waitMonitorSlice(
+  monitor: MonitorWaitContext,
+  sliceReport: StallReport,
+): Promise<ToolResult | null> {
+  // --- sleep the remainder of the slice, breaking early on input change.
+  // The change baseline is re-read after the quota scan so our own
+  // monitor posts do not masquerade as external changes.
+  const baselineBoard = readBoard(monitor.runDir, 0);
+  const baselineHead = baselineBoard.length > 0 ? (baselineBoard.at(-1)?.seq ?? 0) : 0;
+  const baselineMembers = loadMembers(monitor.runDir).members;
+  const baseline = monitorSignature(baselineMembers, baselineHead);
+  const sliceDeadline = Math.min(Date.now() + MONITOR_SLICE_MS, monitor.callDeadline);
+  let aborted = false;
+  while (Date.now() < sliceDeadline) {
+    await sleepMs(Math.min(BOARD_WAIT_POLL_MS, sliceDeadline - Date.now()));
+    if (monitorCallAborted(monitor.callCtx)) {
+      aborted = true;
+      break;
+    }
+    const nowMembers = loadMembers(monitor.runDir).members;
+    const nowBoard = readBoard(monitor.runDir, 0);
+    const nowHead = nowBoard.length > 0 ? (nowBoard.at(-1)?.seq ?? 0) : 0;
+    if (monitorSignature(nowMembers, nowHead) !== baseline) break;
+  }
+  if (aborted) return jsonResult({ outcome: "aborted", report: sliceReport });
+  if (Date.now() < monitor.callDeadline) return null;
+  // Fresh report for the timeout return (no extra tick, no alert past the deadline).
+  const freshBoard = readBoard(monitor.runDir, 0);
+  const freshRegistry = loadMembers(monitor.runDir);
+  const freshReport = detectStall(
+    {
+      members: freshRegistry.members,
+      board: freshBoard,
+      doneSeq: monitorDoneSeq(freshBoard),
+      channels: freshRegistry.channels,
+    },
+    { now: new Date().toISOString() },
+  );
+  return jsonResult({ outcome: "timeout", report: freshReport });
+}
+
+async function runMonitorSlice(monitor: MonitorWaitContext): Promise<ToolResult | null> {
+  // #1151: sleeps between slices can outlive the bound member's authority.
+  assertMonitorWaitAuthority(monitor);
+  const snapshot = evaluateMonitorSliceSnapshot(monitor.runDir);
+  // #565/#879: host abort, owning workflow cancellation or expired
+  // with_budget scope wins before any slice side effect (quota scan,
+  // alert post, dormancy state) — return aborted with the report.
+  if (monitorCallAborted(monitor.callCtx)) {
+    return jsonResult({ outcome: "aborted", report: snapshot.report });
+  }
+  const preDormant = monitorDormantResult(
+    monitor.state,
+    snapshot.board,
+    snapshot.members,
+    snapshot.doneSeq,
+  );
+  if (preDormant !== null) return preDormant;
+  await runMonitorQuotaScanStage(monitor, snapshot.members, snapshot.headSeq);
+  const postScan = evaluateMonitorPostScanSlice(monitor, snapshot);
+  if (postScan.outcome !== undefined) return postScan.outcome;
+  const handled = postScan.report.stalled
+    ? handleMonitorStalledSlice(monitor.runDir, monitor.state, postScan.report, postScan.headSeq)
+    : handleMonitorQuietSlice(monitor.state, postScan.members, postScan.headSeq);
+  if (handled !== null) return handled;
+  if (monitor.timeoutMs === 0) return jsonResult({ outcome: "timeout", report: postScan.report });
+  if (Date.now() >= monitor.callDeadline) {
+    return jsonResult({ outcome: "timeout", report: postScan.report });
+  }
+  return waitMonitorSlice(monitor, postScan.report);
+}
+
+async function monitorWaitTool(
+  setupState: PluginSetupState,
+  ctx: unknown,
+  input: unknown,
+  callCtx: ToolCallContext | undefined,
+): Promise<ToolResult> {
+  const record = requireInputObject(input);
+  assertAllowedKeys(record, ["runId", "timeoutMs"]);
+  const runId = requireRunId(record);
+  const timeoutMs = optionalTimeoutMs(record);
+  // Authority (Tier 3E-A): posting as `monitor` is privileged — only
+  // the monitor or coordinator agent may run the tick (§3.5). The
+  // fail-closed agent check mirrors plan_write/swarm_title.
+  const agent = agentOf(callCtx).trim().toLowerCase();
+  if (agent !== "monitor" && agent !== "coordinator") {
+    throw new InputError(
+      `monitor_wait denied: monitor or coordinator only (agent: ${agent === "" ? "<unknown>" : boundedEcho(agent)})`,
+    );
+  }
+  const runDir = runDirFor(ctx, runId);
+  const authority: MonitorWaitAuthority = { setupState, ctx, callCtx, runDir, agent };
+  assertMonitorWaitAuthority(authority);
+  // #361: episode state is per caller session (fallback: agent), so a
+  // monitor caller and a coordinator caller never interleave counters.
+  const state = monitorStateFor(setupState, runId, callSessionID(callCtx) ?? agent);
+  const monitor: MonitorWaitContext = {
+    ...authority,
+    timeoutMs,
+    state,
+    callDeadline: Date.now() + timeoutMs,
+  };
+  for (;;) {
+    const result = await runMonitorSlice(monitor);
+    if (result !== null) return result;
+  }
+}
+
+
+function validateWorkflowRunDescription(description: string): void {
+  const chars = unicodeCodePointLength(description);
+  if (chars > MAX_WORKFLOW_DESCRIPTION_CHARS) {
+    throw new InputError(
+      `description must be at most ${MAX_WORKFLOW_DESCRIPTION_CHARS} characters (got ${chars})`,
+    );
+  }
+}
+
+function validateWorkflowRunAllowCode(recordIn: Record<string, unknown>): void {
+  // #424: deprecated allowCode is validated BEFORE any script read
+  // or record storage. Any present non-boolean ("true", 1, null, {})
+  // is refused loudly — checking only `=== true` silently executed
+  // stale callers that believed they had toggled code mode. Boolean
+  // true keeps the designed loud rejection; false/omitted proceed.
+  const allowCodeRaw = Object.hasOwn(recordIn, "allowCode") ? recordIn["allowCode"] : undefined;
+  if (allowCodeRaw !== undefined && typeof allowCodeRaw !== "boolean") {
+    throw new InputError(
+      `workflow_run allowCode must be a boolean when present: ${boundedEcho(allowCodeRaw)} (omit it: scripts are declarative JSON specs only, no JS evaluation exists)`,
+    );
+  }
+  if (allowCodeRaw === true) {
+    throw new InputError(
+      "workflow_run allowCode:true is no longer supported: scripts are declarative JSON specs only (no JS evaluation)",
+    );
+  }
+}
+
+function validateWorkflowScriptPresence(recordIn: Record<string, unknown>): {
+  hasScript: boolean;
+  hasScriptPath: boolean;
+} {
+  const hasScript = Object.hasOwn(recordIn, "script") && recordIn["script"] !== undefined;
+  const hasScriptPath = Object.hasOwn(recordIn, "scriptPath") && recordIn["scriptPath"] !== undefined;
+  if (hasScript && hasScriptPath) {
+    throw new InputError("workflow_run: script and scriptPath are mutually exclusive (provide exactly one)");
+  }
+  if (!hasScript && !hasScriptPath) {
+    throw new InputError("workflow_run requires exactly one of script or scriptPath");
+  }
+  return { hasScript, hasScriptPath };
+}
+
+function parseWorkflowWaitMs(recordIn: Record<string, unknown>): number {
+  const waitMsRaw = Object.hasOwn(recordIn, "waitMsBeforeAsync") ? recordIn["waitMsBeforeAsync"] : undefined;
+  if (waitMsRaw === undefined) return 0;
+  if (
+    typeof waitMsRaw !== "number" ||
+    !Number.isInteger(waitMsRaw) ||
+    waitMsRaw < 0 ||
+    waitMsRaw > MAX_WORKFLOW_WAIT_MS
+  ) {
+    throw new InputError(
+      `waitMsBeforeAsync must be an integer between 0 and ${MAX_WORKFLOW_WAIT_MS}: ${boundedEcho(waitMsRaw)}`,
+    );
+  }
+  return waitMsRaw;
+}
+
+function parseWorkflowRunCwd(recordIn: Record<string, unknown>): string | undefined {
+  const cwdOpt = optionalString(recordIn, "cwd");
+  if (cwdOpt === undefined) return undefined;
+  let isDir = false;
+  try {
+    isDir = statSync(cwdOpt).isDirectory();
+  } catch {
+    isDir = false;
+  }
+  if (!isDir) {
+    throw new InputError(`cwd must be an existing directory: ${boundedEcho(cwdOpt)}`);
+  }
+  return cwdOpt;
+}
+
+function parseWorkflowRunReference(
+  ctx: unknown,
+  recordIn: Record<string, unknown>,
+): { runId: string | undefined; runDir: string | undefined } {
+  if (!Object.hasOwn(recordIn, "runId") || recordIn["runId"] === undefined) {
+    return { runId: undefined, runDir: undefined };
+  }
+  const runId = requireRunId(recordIn);
+  // Fail fast on an unresolvable run (tier/workspace ops need it).
+  const runDir = runDirFor(ctx, runId);
+  return { runId, runDir };
+}
+
+function loadWorkflowRunScript(
+  ctx: unknown,
+  recordIn: Record<string, unknown>,
+  hasScript: boolean,
+  cwdOpt: string | undefined,
+): string {
+  if (hasScript) {
+    const value = recordIn["script"];
+    if (typeof value !== "string") throw new InputError("script must be a string");
+    if (workflowScriptByteLength(value) > MAX_WORKFLOW_SCRIPT_BYTES) {
+      throw new InputError(`script exceeds the ${MAX_WORKFLOW_SCRIPT_BYTES}-byte cap`);
+    }
+    return value;
+  }
+  const scriptPath = requireNonEmptyString(recordIn, "scriptPath");
+  const absolute = resolvePath(cwdOpt ?? resolveCwd(ctx), scriptPath);
+  return readWorkflowScriptFile(absolute);
+}
+
+function createWorkflowRecord(workflowId: string, parentWorkflow: WorkflowRecord | undefined): WorkflowRecord {
+  return {
+    workflowId,
+    status: "running",
+    cancelled: false,
+    settled: false,
+    parent: parentWorkflow,
+    children: new Set(),
+    swarmMembers: [],
+    logs: [],
+    phases: [],
+    workspaces: [],
+    ephemeralMembers: [],
+    sessions: new Set(),
+    createdSessions: new Set(),
+    removedSessions: new Set(),
+    cancelWaiters: new Set(),
+    cleanupInitialized: false,
+    pendingSessionRemovals: new Set(),
+    pendingEphemeralReaps: new Set(),
+    pendingSwarmReaps: new Map(),
+    reservedSessions: 0,
+    inFlight: new Set(),
+    snapshots: new Map(),
+    callSeq: 0,
+  };
+}
+
+function snapshotWorkflowRunArgs(recordIn: Record<string, unknown>): unknown {
+  // #654: presence is own-key based (explicit `args: undefined` is
+  // present-but-non-JSON, not absent) and the value is strictly
+  // snapshotted — non-JSON values fail here, coded and path-named,
+  // never silently dropped/rewritten or late mid-workflow.
+  if (!Object.hasOwn(recordIn, "args")) return undefined;
+  let rawArgs: unknown;
+  try {
+    rawArgs = recordIn["args"];
+  } catch (readError) {
+    throw new InputError(`args must be a JSON-serializable value at args: ${detailText(readError)}`);
+  }
+  return snapshotWorkflowArgs(rawArgs, MAX_WORKFLOW_ARGS_BYTES);
+}
+
+function launchWorkflowRecord(
+  rt: WorkflowRuntime,
+  record: WorkflowRecord,
+  script: string,
+  argsValue: unknown,
+  callerDepth: number,
+): Promise<void> {
+  // #329: this workflow's own execution runs under its effective
+  // depth so nested spawn gates (assertSpawnAllowed) and any
+  // further call_tool recursion see the real nesting level.
+  // #553: it also runs under its active record context so nested
+  // call_tool workflow_run/swarm_add link into this parent chain.
+  return workflowNestingDepth.run(callerDepth, () =>
+    activeWorkflowRecord.run(record, async () => {
+      try {
+        const result = await runWorkflowScript(rt, record, script, argsValue, false);
+        const finalResult = result === undefined ? null : result;
+        assertFiniteJsonNumbers(finalResult, "workflow result");
+        try {
+          JSON.stringify(finalResult);
+        } catch (serializeError) {
+          throw new WorkflowError(`workflow result is not JSON-serializable: ${detailText(serializeError)}`);
+        }
+        // #333: a cancel that landed mid-run wins over completion.
+        if (!record.cancelled) {
+          record.status = "completed";
+          record.result = finalResult;
+        }
+      } catch (error) {
+        if (!record.cancelled) {
+          record.status = "failed";
+          record.error = {
+            name: safeErrorName(error),
+            message: boundedEcho(errorMessage(error)),
+            ...(error instanceof ToolDeniedError ? { denied: true } : {}),
+          };
+        }
+      } finally {
+        // #556: seal the record as settled before cleanup; late session
+        // creations resolving after this point must never commit/track.
+        record.settled = true;
+        try {
+          await cleanupWorkflow(rt, record);
+        } catch (cleanupError) {
+          appendWorkflowLog(record, `cleanup failed: ${detailText(cleanupError)}`);
+        }
+      }
+    }),
+  );
+}
+
+async function waitWorkflowRunInline(
+  setupState: PluginSetupState,
+  workflowId: string,
+  record: WorkflowRecord,
+  runPromise: Promise<void>,
+  waitMs: number,
+): Promise<ToolResult> {
+  const waitController = new AbortController();
+  setupState.workflowWaitControllers.add(waitController);
+  let finishedInline = false;
+  try {
+    finishedInline = await Promise.race([
+      runPromise.then(() => true),
+      sleepMs(waitMs, waitController.signal).then(() => false),
+    ]);
+  } finally {
+    // #1266: never leave the unused waitMs timer ref'd after the race settles.
+    waitController.abort();
+    setupState.workflowWaitControllers.delete(waitController);
+  }
+  if (!finishedInline) {
+    return jsonResult({
+      workflowId,
+      status: "running",
+      phases: [...record.phases],
+      logs: record.logs.slice(-100),
+      workspaces: [...record.workspaces],
+      sessions: [...record.sessions],
+    });
+  }
+  return jsonResult(workflowStatusPayload(record));
+}
+
+async function workflowRunTool(
+  setupState: PluginSetupState,
+  ctx: unknown,
+  input: unknown,
+  callCtx: ToolCallContext | undefined,
+  setupLocationDir: string,
+  toolExecuteRegistry: ToolExecuteRegistry,
+): Promise<ToolResult> {
+  const recordIn = requireInputObject(input);
+  assertAllowedKeys(recordIn, [
+    "script",
+    "scriptPath",
+    "description",
+    "args",
+    "waitMsBeforeAsync",
+    "cwd",
+    "runId",
+    "allowCode",
+  ]);
+  // #402: description is capped like every other echoed/stored
+  // payload (args already share the 256KiB script ceiling, #408).
+  const workflowDescription = requireNonEmptyString(recordIn, "description");
+  validateWorkflowRunDescription(workflowDescription);
+  validateWorkflowRunAllowCode(recordIn);
+  const { hasScript } = validateWorkflowScriptPresence(recordIn);
+  const waitMs = parseWorkflowWaitMs(recordIn);
+  const cwdOpt = parseWorkflowRunCwd(recordIn);
+  const { runId, runDir } = parseWorkflowRunReference(ctx, recordIn);
+  // #322 spawn gate (before any record is stored): bound members,
+  // swarm-role agents, and depth-budget sessions must not spawn
+  // workflow children through this surface either. #325: without a
+  // runId there is no runDir — pass the project dir so the gate can
+  // scan registries for cross-process bindings.
+  const callerDepth = assertSpawnAllowed(
+    setupState,
+    runDir,
+    callCtx,
+    "workflow_run",
+    resolveCwd(ctx),
+  );
+  const script = loadWorkflowRunScript(ctx, recordIn, hasScript, cwdOpt);
+  workflowIdCounter += 1;
+  const workflowId = `wf-${randomUUID().replaceAll("-", "").slice(0, 8)}-${workflowIdCounter}`;
+  const parentWorkflow = currentWorkflowRecord();
+  const record = createWorkflowRecord(workflowId, parentWorkflow);
+  // allowCode was rejected at the top of execute (#424), before the
+  // script read and before any record could be stored (a stored
+  // record would linger in "running" forever for a rejected call).
+  // #408/#846 args byte cap — enforced during the snapshot walk itself
+  // (exact compact-JSON byte budget, aborting before cloning/stringifying
+  // unbounded shared-reference DAGs) and BEFORE storing any record (same
+  // lingering-running-record hazard as allowCode above). Serialized
+  // size is the bound that matters for fan-out via {$args:true}.
+  const argsSnapshot = snapshotWorkflowRunArgs(recordIn);
+  setupState.workflowRecords.set(workflowId, record);
+  if (parentWorkflow !== undefined) parentWorkflow.children.add(record);
+  const rt: WorkflowRuntime = {
+    hostCtx: ctx,
+    callCtx: callCtx ?? {},
+    callerSessionID: callSessionID(callCtx),
+    callerAgent: callAgentName(callCtx),
+    callerDepth,
+    setupLocationDir,
+    setupState,
+    toolExecuteRegistry,
+    ...(cwdOpt !== undefined ? { cwdOpt } : {}),
+    ...(runId !== undefined ? { runId } : {}),
+    ...(runDir !== undefined ? { runDir } : {}),
+  };
+  record.runtime = rt;
+  const argsValue = argsSnapshot;
+  const runPromise = launchWorkflowRecord(rt, record, script, argsValue, callerDepth);
+  record.promise = runPromise;
+  if (waitMs <= 0) {
+    await runPromise;
+    return jsonResult(workflowStatusPayload(record));
+  }
+  return waitWorkflowRunInline(setupState, workflowId, record, runPromise, waitMs);
+}
+
+function resolveWorkflowStatusBoundMember(
+  setupState: PluginSetupState,
+  ctx: unknown,
+  record: WorkflowRecord,
+  callCtx: ToolCallContext | undefined,
+): MemberRecord | null {
+  // #740: effective binding is registry-backed for no-runId workflows
+  // too — the claimed run's registry when present, else the
+  // project-wide bound-member scan (corrupt registry fails closed via
+  // guard). A bound coordinator record is not vetoed.
+  const runtimeRunDir = record.runtime?.runDir;
+  if (runtimeRunDir !== undefined) {
+    return effectiveBoundMember(setupState, runtimeRunDir, callCtx, resolveCwd(ctx));
+  }
+  const sid = callSessionID(callCtx);
+  if (sid === null) return null;
+  const found = boundMemberInAnyRun(resolveCwd(ctx), sid);
+  if (found !== null && found.name !== "coordinator") {
+    registerBoundSessionID(setupState, found.sessionID, found.name);
+  }
+  return found;
+}
+
+function assertWorkflowStatusCancelAllowed(
+  setupState: PluginSetupState,
+  record: WorkflowRecord,
+  workflowId: string,
+  callCtx: ToolCallContext | undefined,
+  boundCaller: MemberRecord | null,
+): void {
+  const sessionID = callSessionID(callCtx);
+  if (boundCaller !== null && boundCaller.name !== "coordinator") {
+    throw new InputError(
+      `workflow_status denied: bound member ${boundCaller.name} (session ${boundedEcho(sessionID ?? "")}) may not cancel workflow ${boundedEcho(workflowId)}; the binding is the authority, only the coordinator may cancel (body gate #659)`,
+    );
+  }
+  if (boundCaller === null && sessionID !== null && setupState.boundMemberSessionIDs.has(sessionID)) {
+    throw new InputError(
+      `workflow_status denied: bound member session ${boundedEcho(sessionID)} may not cancel workflow ${boundedEcho(workflowId)}; the binding is the authority, only the coordinator may cancel (body gate #659)`,
+    );
+  }
+  const ownerSession =
+    sessionID !== null &&
+    typeof record.runtime?.callerSessionID === "string" &&
+    record.runtime.callerSessionID === sessionID;
+  const tokens = agentTokensForDeny(callCtx);
+  const subagentToken = tokens.some((token) => SWARM_SUBAGENT_ROLES.has(token));
+  // #830: cancel:true requires exact coordinator identity
+  // (isCoordinatorAgent, matching plan_write/swarm_title), not a
+  // token-substring coordinator claim; absent/empty agent keeps its
+  // documented legacy posture.
+  const coordinatorClaim = isCoordinatorAgent(callCtx);
+  const denyCancel = !ownerSession && (subagentToken || (!coordinatorClaim && tokens.length > 0));
+  if (!denyCancel) return;
+  const agent = agentOf(callCtx);
+  throw new InputError(
+    `workflow_status denied: only the coordinator may cancel workflow ${boundedEcho(workflowId)} (agent: ${agent === "" ? "<unknown>" : boundedEcho(agent)}; body gate #659)`,
+  );
+}
+
+async function cancelWorkflowStatusRecord(record: WorkflowRecord): Promise<ToolResult> {
+  let didCancel = false;
+  if (record.status === "running") {
+    didCancel = record.runtime !== undefined ? await cancelWorkflowRecord(record.runtime, record) : false;
+  } else if (record.runtime !== undefined && (record.settled || workflowHasPendingCleanup(record))) {
+    // #559: retrying pending cleanup work on a settled/non-running
+    // record is the documented retry surface; cancelled:false.
+    await cleanupWorkflow(record.runtime, record);
+  }
+  const payload = workflowStatusPayload(record);
+  payload["cancelled"] = didCancel;
+  return jsonResult(payload);
+}
+
+async function workflowStatusTool(
+  setupState: PluginSetupState,
+  ctx: unknown,
+  input: unknown,
+  callCtx: ToolCallContext | undefined,
+): Promise<ToolResult> {
+  const recordIn = requireInputObject(input);
+  assertAllowedKeys(recordIn, ["workflowId", "cancel"]);
+  const workflowId = requireNonEmptyString(recordIn, "workflowId");
+  const cancel = Object.hasOwn(recordIn, "cancel") ? recordIn["cancel"] : undefined;
+  if (cancel !== undefined && typeof cancel !== "boolean") {
+    throw new InputError(`cancel must be a boolean: ${boundedEcho(cancel)}`);
+  }
+  const record = setupState.workflowRecords.get(workflowId);
+  if (record === undefined) {
+    if (cancel === true) foreignWorkflowRecordExists(setupState, workflowId);
+    // #997: a workflow owned by another setup (project) is not
+    // disclosed and not cancellable here; use the same InputError
+    // path as any unknown id so guard returns ERROR: content.
+    throw new InputError(
+      `unknown workflowId ${boundedEcho(workflowId)} (workflow records are process-local and lost on plugin unload/host restart)`,
+    );
+  }
+  // #659 frontmatter-mirror gate: every shipped subagent role is
+  // denied workflow_status; the body refuses them even when a
+  // permissive-agent bound session reaches it. cancel:true is
+  // destructive (#333 interrupts in-flight sessions), so it requires
+  // coordinator-equivalent authority: the workflow-owning session,
+  // or a coordinator claim with no bound-member veto (the binding is
+  // the authority, #655). Unknown/no-agent callers keep the legacy
+  // deny-direction posture (no positive denied identity).
+  assertNotDeniedByFrontmatter(
+    "workflow_status",
+    callCtx,
+    cancel === true ? new Set<string>() : SWARM_SUBAGENT_ROLES,
+  );
+  const boundCaller = resolveWorkflowStatusBoundMember(setupState, ctx, record, callCtx);
+  if (cancel === true) {
+    assertWorkflowStatusCancelAllowed(setupState, record, workflowId, callCtx, boundCaller);
+    return cancelWorkflowStatusRecord(record);
+  }
+  if (boundCaller !== null && boundCaller.name !== "coordinator") {
+    // Read gate bound veto: a bound non-coordinator member claiming a
+    // permitted agent gains nothing regardless of its role (#655/#834).
+    throw new InputError(
+      `workflow_status denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) may not call workflow_status; the binding is the authority (body gate #659)`,
+    );
+  }
+  return jsonResult(workflowStatusPayload(record));
+}
+
+
 function registerTools(
   ctx: unknown,
   editor: ToolEditor,
@@ -6800,127 +11453,7 @@ function registerTools(
     },
     options: { namespace: "teamwork", codemode: false },
     execute: (input, callCtx) =>
-      guard(async () => {
-        const record = requireInputObject(input);
-        assertAllowedKeys(record, [
-          "runId",
-          "sinceSeq",
-          "since",
-          "limit",
-          "seqs",
-          "status",
-          "member",
-          "channel",
-        ]);
-        const runId = requireRunId(record);
-        const sinceSeq = optionalSinceSeq(record);
-        const since =
-          Object.hasOwn(record, "since") && record["since"] !== undefined
-            ? requireSinceSeq(record, "since")
-            : undefined;
-        if (sinceSeq !== undefined && since !== undefined && sinceSeq !== since) {
-          throw new InputError("since and sinceSeq must agree when both are given");
-        }
-        const cursor = since ?? sinceSeq;
-        const limit = optionalBoardReadLimit(record);
-        const seqs = optionalBoardReadSeqs(record);
-        const statusMode = optionalBooleanField(record, "status") ?? false;
-        const member = optionalString(record, "member");
-        // #318/#588: optional home-channel selection ("*" = every channel;
-        // absent = member own view / legacy all-channels without a record).
-        const channelFilter = optionalChannelFilter(record);
-        const runDir = runDirFor(ctx, runId);
-        // #155/#251 split: board_read is the VISIBILITY view — wake-filtered
-        // reads are board_wait's job. A present-but-empty/whitespace member
-        // is treated as absent (documented): no `wakes` annotation without
-        // a member, no filtering by that blank value. With no explicit
-        // member, a caller session bound to a member still gets that
-        // member's own view (#588); unbound/anonymous callers keep "*".
-        const explicitMember = member !== undefined && member.trim() !== "";
-        let memberEntry: ReturnType<typeof registryMemberEntry> | null = null;
-        if (explicitMember) {
-          requireValidMemberName(member, "member");
-          // Core validates the wake member even on an empty filtered result
-          // ("@" -> invalid_input -> ERROR), matching the pre-#318 contract.
-          wakesMember({ text: "" }, member);
-          memberEntry = registryMemberEntry(runDir, member);
-          assertCoordinatorReceiptBindingVeto(setupState, runDir, member, callCtx, resolveCwd(ctx));
-        }
-        // #1160: status returns the roster instead of messages.
-        if (statusMode) {
-          return jsonResult(boardReadRoster(runDir));
-        }
-        const viewMember = explicitMember
-          ? (memberEntry?.member ?? null)
-          : callerBoundMember(runDir, callCtx);
-        let messages;
-        if (seqs !== undefined) {
-          // Exact sequence pulls ignore since/limit.
-          const wanted = new Set(seqs);
-          const all = readBoardForMemberView(runDir, channelFilter, 0, viewMember);
-          messages = all.filter((message) => wanted.has(message.seq));
-        } else if (cursor !== undefined) {
-          // since/sinceSeq: oldest messages after the cursor, bounded by limit.
-          const read = readBoardForMemberView(runDir, channelFilter, cursor, viewMember);
-          messages = read.slice(0, limit);
-        } else {
-          // Default: the most recent `limit` messages (default 20).
-          const read = readBoardForMemberView(runDir, channelFilter, 0, viewMember);
-          messages = limit === 0 ? [] : read.slice(-limit);
-        }
-        if (!explicitMember) {
-          return jsonResult(messages);
-        }
-        // Tier 3C read receipt (best-effort, never gates visibility and
-        // never binds): advance lastReadSeq only when this session is the
-        // member's bound session or the member is still unbound — a read
-        // by a different session must not advance someone else's receipt.
-        const readReceiptFailures: string[] = [];
-        try {
-          // #318: a channel-filtered read must not advance the global
-          // lastReadSeq receipt past unreturned channels' messages; exact
-          // seqs pulls likewise must not skip unrelated messages (#1160).
-          if (
-            seqs === undefined &&
-            messages.length > 0 &&
-            (channelFilter === undefined || channelFilter === "*")
-          ) {
-            const current = memberEntry?.member ?? null;
-            const sessionID = callSessionID(callCtx);
-            const sessionMatches =
-              current !== null &&
-              (current.sessionID === null || sameSessionID(sessionID, current.sessionID));
-            // #381 (receipt side): the coordinator record never binds a
-            // session, so "unbound" alone would let ANY session advance
-            // the coordinator's lastReadSeq — a stall-detection input.
-            // Visibility stays open; only the coordinator receipt write
-            // is restricted to the coordinator caller / its bound session.
-            const memberKey = member.trim().replace(/^@+/, "").toLowerCase();
-            const coordinatorReceiptOk =
-              memberKey !== "coordinator" ||
-              isCoordinatorAgent(callCtx) ||
-              (current !== null && sameSessionID(current.sessionID, sessionID));
-            if (current !== null && sessionMatches && coordinatorReceiptOk) {
-              const maxSeq = messages.reduce((max, message) => Math.max(max, message.seq), 0);
-              bestEffortUpdateMember(
-                runDir,
-                member,
-                { lastReadSeq: Math.max(current.lastReadSeq, maxSeq) },
-                readReceiptFailures,
-              );
-            }
-          }
-        } catch (error) {
-          readReceiptFailures.push(errorMessage(error));
-        }
-        reportBestEffortFailures(ctx, "board_read receipt", readReceiptFailures);
-        // Wake annotation uses the member's registry-derived options (the
-        // same derivation board_wait parks on), not the legacy defaults.
-        const wakeOptions = wakeOptionsOfMember(memberEntry?.member ?? null, memberEntry?.channels);
-        return jsonResult(
-          messages.map((message) => ({ ...message, wakes: wakesMember(message, member, wakeOptions) })),
-        );
-      }),
+      guard(() => Promise.resolve(boardReadTool(setupState, ctx, input, callCtx))),
   });
 
   addAndRegister({
@@ -6956,237 +11489,7 @@ function registerTools(
     },
     options: { namespace: "teamwork", codemode: false },
     execute: (input, callCtx) =>
-      guard(async () => {
-        const record = requireInputObject(input);
-        assertAllowedKeys(record, ["runId", "member", "sinceSeq", "timeoutMs", "channel", "mentionsOnly"]);
-        const runId = requireRunId(record);
-        const member = requireValidMemberName(requireNonEmptyString(record, "member"), "member");
-        const sinceSeq = requireSinceSeq(record);
-        const timeoutMs = optionalTimeoutMs(record);
-        const channelFilter = optionalChannelFilter(record);
-        const mentionsOnlyInput = Object.hasOwn(record, "mentionsOnly") ? record["mentionsOnly"] : undefined;
-        if (mentionsOnlyInput !== undefined && typeof mentionsOnlyInput !== "boolean") {
-          throw new InputError(`mentionsOnly must be a boolean: ${boundedEcho(mentionsOnlyInput)}`);
-        }
-        // #238/#321/#384: the narrator is files-only (GT §4.1) and never
-        // parks (one-shot contract: coordinator-driven refresh, no wait).
-        // #380 remainder: the deny must see through EVERY identity shape —
-        // object-shaped agents ({name:"narrator"}), fan-out shards
-        // (narrator-1), and slashed/lookalike forms (team/narrator) all
-        // count, via the deny-direction candidate/token extraction the
-        // hooks use. Waiting AS a narrator member is denied on the same terms.
-        const targetKey = member.trim().replace(/^@+/, "").toLowerCase();
-        if (
-          eventIsNarrator(callCtx) ||
-          agentTokensForDeny(callCtx).includes("narrator") ||
-          isNarratorAgentString(targetKey)
-        ) {
-          throw new InputError("board_wait denied: narrator is files-only and must not wait on the board");
-        }
-        const runDir = runDirFor(ctx, runId);
-        // #937: refuse role="narrator" members before first-touch binding or parking.
-        if (registryMemberEntry(runDir, member).member?.role.trim().toLowerCase() === "narrator") {
-          throw new InputError("board_wait denied: narrator is files-only and must not wait on the board");
-        }
-        // #381: reserved pseudo-members are refused as members forever
-        // (core RESERVED_MEMBER_NAMES), so no session may wait AS them:
-        // "all" is never waitable (it is the broadcast doorbell, not a
-        // member), and "coordinator" is waitable only by the legitimate
-        // coordinator caller (agent `coordinator`, or a session bound to
-        // the coordinator registry record). Any other session waiting as
-        // coordinator previously consumed coordinator wakes AND mutated
-        // its receipts (lastReadSeq/parkedSinceSeq/state) corruptly —
-        // denied here, before binding, parking, or any receipt write.
-        if (targetKey === "all") {
-          throw new InputError(
-            'board_wait denied: member "all" is a reserved broadcast pseudo-member, not a waitable member',
-          );
-        }
-        if (targetKey === "coordinator") {
-          const callerMember = effectiveBoundMember(setupState, runDir, callCtx, resolveCwd(ctx));
-          // #655: a bound non-coordinator member's binding vetoes its
-          // claimed coordinator agent (spawn doctrine, all gates).
-          const coordinatorClaimVetoed =
-            isCoordinatorAgent(callCtx) && callerMember !== null && callerMember.name !== "coordinator";
-          const coordinatorAuthorized =
-            (isCoordinatorAgent(callCtx) && !coordinatorClaimVetoed) || callerMember?.name === "coordinator";
-          if (!coordinatorAuthorized) {
-            const agent = agentOf(callCtx);
-            const agentLabel = agent === "" ? "<unknown>" : boundedEcho(agent);
-            let denialReason: string;
-            if (coordinatorClaimVetoed && callerMember !== null) {
-              denialReason = `board_wait denied: bound member ${callerMember.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not wait as member "coordinator"; the binding is the authority`;
-            } else {
-              denialReason = `board_wait denied: only the coordinator may wait as member "coordinator" (agent: ${agentLabel})`;
-            }
-            throw new InputError(denialReason);
-          }
-        }
-        // #1090: a pre-aborted wait returns before first-touch binding or
-        // writing the park receipt so a cancelled call never mutates members.json.
-        if (callAborted(callCtx)) {
-          return jsonResult({ outcome: "aborted", messages: [], headSeq: sinceSeq });
-        }
-        // Tier 3C first-touch binding (§Q3 fallback): an unbound registered
-        // member binds to this session; a different live session is a hard
-        // ERROR. A killed member is NOT an error here — the loop answers
-        // with the killed outcome below. #1270: binding and the waiting
-        // park receipt are applied only AFTER the first board snapshot read
-        // succeeds, so a corrupt/missing board returns ERROR without
-        // persisting a binding or bogus parkedSinceSeq receipt.
-        let binding: { member: MemberRecord | null; killed: boolean } | null = null;
-        const receiptFailures: string[] = [];
-        // #440: collected receipt failures are reported (loud signal)
-        // before every outcome return below — previously the array was
-        // written but never read, so receipt failures vanished.
-        const reportReceipts = (): void => {
-          if (receiptFailures.length === 0) return;
-          reportBestEffortFailures(ctx, "board_wait receipt", receiptFailures);
-          receiptFailures.length = 0;
-        };
-        // Long-poll loop (§3.3): first check is immediate (timeoutMs=0 is
-        // exactly one snapshot), then every 250ms until the deadline.
-        // Outcome precedence per poll: aborted > killed > wake > timeout.
-        // Wake options come from core's registry-derived messagesFor
-        // overload (3A); the kill check re-reads the registry each poll
-        // (legacy unregistered members skip it). This execute never
-        // rejects: guard() converts any failure into ERROR content.
-        const deadline = Date.now() + timeoutMs;
-        // #372 breaker state for this (run, member, caller session); a
-        // suppressed @all episode in this call is flagged on the timeout
-        // return so the suppression is diagnosable, never silent.
-        const allBreaker = allWakeBreakerFor(setupState, runDir, targetKey, callCtx);
-        let suppressedAllEpisode = false;
-        for (;;) {
-          if (callAborted(callCtx)) {
-            reportReceipts();
-            return jsonResult({ outcome: "aborted", messages: [], headSeq: sinceSeq });
-          }
-          // #737/#962: a workflow parked here via call_tool must wake promptly
-          // when its owning record is cancelled, settled (including an
-          // abandoned nested call after host timeout), or its budget scope
-          // expires, not wait out the full park timeout before cleanup can
-          // remove sessions — and never mutate receipts post-settle.
-          const activeWorkflow = currentWorkflowRecord();
-          if (
-            activeWorkflow?.cancelled === true ||
-            activeWorkflow?.settled === true ||
-            budgetScopeCancelled()
-          ) {
-            reportReceipts();
-            return jsonResult({ outcome: "aborted", messages: [], headSeq: sinceSeq });
-          }
-          const registryView = registryMemberEntry(runDir, member);
-          const current = registryView.member;
-          if (current !== null && current.state === "killed") {
-            reportReceipts();
-            return jsonResult({ outcome: "killed", messages: [], headSeq: sinceSeq });
-          }
-          // One board snapshot per poll drives BOTH the wake set and the
-          // timeout headSeq: a post landing between two separate reads
-          // could otherwise be skipped forever by the exclusive timeout
-          // cursor (`sinceSeq=headSeq` on re-call).
-          const snapshot = readBoard(runDir, sinceSeq);
-          if (binding === null) {
-            // #1270: first successful board read precedes any persisted
-            // binding/receipt side effect.
-            binding = applyFirstTouchBinding(setupState, runDir, member, callCtx, "outcome");
-            if (binding.killed) {
-              reportReceipts();
-              return jsonResult({ outcome: "killed", messages: [], headSeq: sinceSeq });
-            }
-            // Park entry (best-effort): a registered member is now
-            // `waiting`, parked at the sinceSeq it is waiting past. Receipt
-            // write failures never fail the wait — the board is truth.
-            if (binding.member !== null) {
-              bestEffortUpdateMember(
-                runDir,
-                member,
-                { state: "waiting", parkedSinceSeq: sinceSeq },
-                receiptFailures,
-              );
-            }
-          }
-          // #318: optional home-channel scope over the SAME snapshot (the
-          // timeout headSeq below still derives from the full snapshot, so
-          // the re-call cursor invariant holds for filtered waits too).
-          const wakeSnapshot =
-            channelFilter !== undefined && channelFilter !== "*"
-              ? snapshot.filter(
-                  (m) => normalizeChannelKey(m.channel ?? "main") === channelFilter,
-                )
-              : snapshot;
-          // #321: explicit mentionsOnly overrides the registry-derived
-          // filter (channels, all-channel standing visibility and registry
-          // channel state still derive from the member record/registry).
-          const baseWakeOptions = wakeOptionsOfMember(current, registryView.channels);
-          const effectiveWakeOptions: WakesMemberOptions | undefined =
-            mentionsOnlyInput === undefined
-              ? baseWakeOptions
-              : {
-                  ...(baseWakeOptions ?? { subscribedChannels: ["main"] }),
-                  mentionsOnly: mentionsOnlyInput,
-                };
-          const messages = messagesFor(member, wakeSnapshot, sinceSeq, undefined, effectiveWakeOptions);
-          if (messages.length > 0) {
-            // #372: classify the episode BEFORE delivering/receipting.
-            // An @all-only episode beyond the consecutive budget — or an
-            // identical (from, text) repeat of the last delivered
-            // @all-only episode — is suppressed: no wake return, no
-            // receipt advance; the park falls through to the deadline
-            // poll below (timeout headSeq still scans past it).
-            const allOnlyEpisode = messages.every((message) =>
-              isAllOnlyWake(message, targetKey, effectiveWakeOptions),
-            );
-            const signature = allOnlyEpisode ? allWakeEpisodeSignature(messages) : null;
-            const deduped = allOnlyEpisode && signature !== null && signature === allBreaker.lastAllSignature;
-            const overBudget =
-              allOnlyEpisode && allBreaker.consecutiveAllWakes >= BOARD_WAIT_MAX_CONSECUTIVE_ALL_WAKES;
-            if (deduped || overBudget) {
-              suppressedAllEpisode = true;
-            } else {
-              if (allOnlyEpisode) {
-                allBreaker.consecutiveAllWakes += 1;
-                allBreaker.lastAllSignature = signature;
-              } else {
-                // Any direct/channel/any-post wake breaks the ack loop.
-                allBreaker.consecutiveAllWakes = 0;
-                allBreaker.lastAllSignature = null;
-              }
-              const maxSeq = messages.reduce((max, message) => Math.max(max, message.seq), 0);
-              if (current !== null) {
-                bestEffortUpdateMember(
-                  runDir,
-                  member,
-                  {
-                    lastReadSeq: Math.max(current.lastReadSeq, maxSeq),
-                    parkedSinceSeq: sinceSeq,
-                    state: "working",
-                  },
-                  receiptFailures,
-                );
-              }
-              reportReceipts();
-              return jsonResult({ outcome: "wake", messages, headSeq: maxSeq });
-            }
-          }
-          const now = Date.now();
-          if (now >= deadline) {
-            // headSeq from the SAME snapshot the wake scan just checked:
-            // every post up to it was scanned and did not wake this member
-            // (or was breaker-suppressed, #372 — flagged below).
-            const last = snapshot.at(-1);
-            reportReceipts();
-            return jsonResult({
-              outcome: "timeout",
-              messages: [],
-              headSeq: last !== undefined ? last.seq : sinceSeq,
-              ...(suppressedAllEpisode ? { breaker: "all-ack-loop" } : {}),
-            });
-          }
-          await sleepMs(Math.min(BOARD_WAIT_POLL_MS, deadline - now));
-        }
-      }),
+      guard(() => boardWaitTool(setupState, ctx, input, callCtx)),
   });
 
   addAndRegister({
@@ -7330,575 +11633,7 @@ function registerTools(
     },
     options: { namespace: "teamwork", codemode: false },
     execute: (input, callCtx) =>
-      guard(async () => {
-        const record = requireInputObject(input);
-        assertAllowedKeys(record, ["runId", "name", "brief", "role", "model", "effort", "workspace", "channels", "quotaRemaining", "tasks", "n", "fork", "useCredits", "creditsAvailable"]);
-        const runId = requireRunId(record);
-        const runDir = runDirFor(ctx, runId);
-        // #322 spawn gate (before fork/effort host reads and any creation):
-        // bound members and swarm-role agents must not spawn via this tool.
-        const callerSpawnDepth = assertSpawnAllowed(setupState, runDir, callCtx, "swarm_add", resolveCwd(ctx));
-        // #377 positive authorization: swarm_add posts its brief AS
-        // coordinator and stamps parentMember="coordinator" — that
-        // attribution is only truthful for a real coordinator caller.
-        // #322 denied bound members + swarm-role agents; this refuses the
-        // remaining unbound non-coordinator identities (general/build/
-        // unknown) in the tool body (the hooks carry no spawn token for
-        // this tool and their deny mutation is not honoured for custom
-        // tools on v2.6.6, GROUND_TRUTH §9). A caller session bound to the
-        // coordinator registry record also qualifies.
-        {
-          const callerMember = callerBoundMember(runDir, callCtx);
-          const coordinatorAuthorized = isCoordinatorAgent(callCtx) || callerMember?.name === "coordinator";
-          if (!coordinatorAuthorized) {
-            const agent = agentOf(callCtx);
-            throw new InputError(
-              `swarm_add denied: only the coordinator may spawn swarm members (agent: ${agent === "" ? "<unknown>" : boundedEcho(agent)})`,
-            );
-          }
-        }
-        const baseName = requireNonEmptyString(record, "name");
-        if (!MEMBER_PATTERN.test(baseName) || isReservedMemberName(baseName)) {
-          throw new InputError(`name is not a valid member name: ${boundedEcho(baseName)}`);
-        }
-        const brief = requireNonEmptyString(record, "brief");
-        const roleOpt = optionalString(record, "role");
-        if (roleOpt !== undefined && (!ROLE_NAME_PATTERN.test(roleOpt) || roleOpt.length > 32)) {
-          throw new InputError(`role is not a valid role name: ${boundedEcho(roleOpt)}`);
-        }
-        const modelRef = await optionalModelInput(ctx, record);
-        const effort = optionalEffort(record);
-        const workspaceRaw = Object.hasOwn(record, "workspace") ? record["workspace"] : undefined;
-        const workspaceProvided = workspaceRaw !== undefined;
-        const workspaceMode = parseWorkspaceMode(workspaceRaw);
-        const channels = optionalChannels(record);
-        // #383 declared allowance: finite >= 0 (core parseQuotaRemaining
-        // mirror), validated before any member is created.
-        let quotaRemaining: number | undefined;
-        const quotaRaw = Object.hasOwn(record, "quotaRemaining") ? record["quotaRemaining"] : undefined;
-        if (quotaRaw !== undefined) {
-          if (typeof quotaRaw !== "number" || !Number.isFinite(quotaRaw) || quotaRaw < 0) {
-            throw new InputError(`quotaRemaining must be a finite number >= 0: ${boundedEcho(quotaRaw)}`);
-          }
-          quotaRemaining = quotaRaw;
-        }
-        // #337 quota gate: caller-supplied remaining allowance only,
-        // refused BEFORE fork resolution or any member/session creation.
-        assertQuotaGate(optionalQuotaGate(record), "swarm_add");
-        const fanout = parseFanoutPlan(record);
-        const memberPlans: Array<{ name: string; brief: string }> = [];
-        for (let i = 1; i <= fanout.count; i += 1) {
-          const slice = fanout.slices === null ? null : (fanout.slices[i - 1] ?? "");
-          // #632: a string-array tasks call is a sharded group — always
-          // suffixed name-1..name-L, each worker brief gets a blank line
-          // plus its slice. Integer tasks/n keeps the count>1 suffix rule.
-          const memberName = slice !== null || fanout.count > 1 ? `${baseName}-${i}` : baseName;
-          if (!MEMBER_PATTERN.test(memberName) || isReservedMemberName(memberName)) {
-            throw new InputError(`fan-out member name is not valid: ${boundedEcho(memberName)}`);
-          }
-          const memberBrief = slice === null ? brief : `${brief}\n\n${slice}`;
-          memberPlans.push({ name: memberName, brief: memberBrief });
-        }
-        // #400: the brief lands as a board post `@<member> <brief>` whose
-        // UTF-8 byte length core caps at MAX_BOARD_TEXT_BYTES. Validate
-        // that exact post (prefix included, per fan-out member) BEFORE any
-        // side effect — otherwise an oversized brief was only detected at
-        // the board-append step, after the member/workspace/session were
-        // already created and bound, burning the name with an unprompted
-        // live session.
-        for (const plan of memberPlans) {
-          assertSwarmBriefBoardPostCaps(plan.name, `@${plan.name} ${plan.brief}`);
-        }
-        // Fork resolution BEFORE creating anything for any member (§R4):
-        // the source context tail is fetched first, so an unresolvable
-        // source fails with zero side effects.
-        let forkPrefix = "";
-        const forkRaw = Object.hasOwn(record, "fork") ? record["fork"] : undefined;
-        if (forkRaw !== undefined) {
-          forkPrefix = await resolveForkPrefix(forkRaw, runDir, callCtx, ctx);
-        }
-        // Preflight the session functions before any member is created:
-        // absence fails clean, while a mid-sequence create *failure*
-        // leaves the unbound record for a resume retry (below).
-        const activeWorkflow = currentWorkflowRecord();
-        const createFn = requireHostSessionFn(ctx, "create", async (created) => {
-          const lateID = createdSessionID(created);
-          if (lateID === null) {
-            loudSignal(ctx, "warn", "[teamwork] WARN: swarm_add late create after timeout returned no session id");
-            return;
-          }
-          await discardWorkflowSession(ctx, activeWorkflow, lateID, "swarm_add late create after timeout", runDir);
-        });
-        const promptFn = requireHostSessionFn(ctx, "prompt");
-        // #657: mirror the wfAgent late-create guard (#555/#556) for every
-        // swarm_add side effect that follows an await. Work resolving after
-        // workflow cancel / with_budget deadline / settle must never commit,
-        // bind, post, or prompt; a just-created session is discarded via the
-        // same removal path wfAgent uses (failed removes stay pending on the
-        // workflow record for retry). Typed throws surface through `guard`
-        // as ERROR content and through workflow call_tool as
-        // WorkflowError/BudgetExceeded, exactly like wfAgent's asserts.
-        const swarmAddWorkflowTripped = (): boolean =>
-          budgetScopeCancelled() ||
-          (activeWorkflow !== undefined && (activeWorkflow.cancelled || activeWorkflow.settled));
-        const throwSwarmAddWorkflowTripped = (): never => {
-          if (activeWorkflow?.cancelled) {
-            throw new WorkflowError("workflow cancelled");
-          }
-          if (budgetScopeCancelled()) {
-            throw new BudgetExceeded(
-              "workflow budget exceeded: max_seconds deadline passed in this with_budget scope (scope cancelled)",
-            );
-          }
-          throw new WorkflowError("workflow settled before session creation completed");
-        };
-        const assertSwarmWorkflowActive = (): void => {
-          if (swarmAddWorkflowTripped()) throwSwarmAddWorkflowTripped();
-        };
-        const discardLateSwarmAddSession = async (lateSessionID: string, label: string): Promise<never> => {
-          await discardWorkflowSession(ctx, activeWorkflow, lateSessionID, label, runDir);
-          if (activeWorkflow !== undefined) {
-            for (const owner of workflowChain(activeWorkflow)) {
-              owner.sessions.delete(lateSessionID);
-              owner.createdSessions.delete(lateSessionID);
-            }
-          }
-          unregisterBoundSessionID(setupState, lateSessionID);
-          return throwSwarmAddWorkflowTripped();
-        };
-        const resolvedPlans = await resolveSwarmAddPlans({
-          ctx,
-          runDir,
-          memberPlans,
-          callCtx,
-          roleOpt,
-          modelRef,
-          effort,
-          workspaceProvided,
-          workspaceMode,
-        });
-        // #1087: preflight every bound-resume member's brief against the
-        // board BEFORE any member/workspace/session/binding/board/prompt
-        // side effect. A bound member whose addressed coordinator post
-        // conflicts with this call's brief is a permanent refusal
-        // (kill-before-replacement guard), so an earlier fan-out shard must
-        // never be created/bound/briefed/prompted before it is raised.
-        if (resolvedPlans.some((plan) => plan.existing !== null && plan.existing.sessionID !== null)) {
-          const boardSnapshot = readBoard(runDir, 0);
-          for (const plan of resolvedPlans) {
-            const existing = plan.existing;
-            if (existing === null) continue;
-            if (existing.sessionID === null) continue;
-            const briefText = `@${plan.name} ${plan.brief}`;
-            const hasExactBrief = boardSnapshot.some(
-              (message) => message.from === "coordinator" && message.text === briefText,
-            );
-            if (hasExactBrief) continue;
-            const addressed = boardSnapshot.some(
-              (message) =>
-                message.from === "coordinator" &&
-                (message.text === `@${plan.name}` || message.text.startsWith(`@${plan.name} `)),
-            );
-            if (addressed) {
-              throw new InputError(
-                `member ${plan.name} already exists bound to session ${boundedEcho(existing.sessionID)}; kill it before re-adding a replacement under a fresh name`,
-              );
-            }
-          }
-        }
-        // #322/#377: the spawn gate + coordinator authorization above
-        // already refused bound-member and non-coordinator callers, so
-        // every member created here is a coordinator child and the
-        // coordinator brief attribution below is truthful.
-        const parentMember = "coordinator";
-        const projectDir = resolveCwd(ctx);
-        const membersOut: Array<Record<string, unknown>> = [];
-        for (const plan of resolvedPlans) {
-          const memberName = plan.name;
-          const memberBrief = plan.brief;
-          const existing = plan.existing;
-          if (existing !== null && existing.state === "killed") {
-            throw new InputError(`member ${memberName} is killed and its name cannot be reused`);
-          }
-          if (existing !== null && existing.sessionID !== null) {
-            // #657: a resume reached after cancel/deadline/settle (e.g. an
-            // earlier fan-out member's prompt spanned the cancel) must not
-            // post the recovery brief or re-prompt this bound session. The
-            // bound session itself is pre-existing — never discarded here.
-            assertSwarmWorkflowActive();
-            // #1128: explicit channels are validated and applied on the
-            // bound-resume path too (never silently dropped).
-            if (channels !== undefined) {
-              try {
-                updateMember(runDir, memberName, { channels });
-              } catch (error) {
-                throw new InputError(
-                  `swarm_add channels update failed for member ${memberName}: ${detailText(error)}`,
-                );
-              }
-            }
-            // #1129: an explicit model/effort declaration is applied to the
-            // bound session (switchModel + registry update) after the
-            // existing busy check, never silently discarded.
-            if (plan.updateModel && plan.effectiveModelRef !== undefined) {
-              assertSwarmWorkflowActive();
-              const getFn = requireHostSessionFn(ctx, "get");
-              let parsedGet: ParsedSessionGet;
-              try {
-                parsedGet = parseSessionGet(await getFn({ sessionID: existing.sessionID }));
-              } catch (error) {
-                throw new InputError(
-                  `swarm_add cannot verify member ${memberName} is not busy before model switch (session.get failed): ${detailText(error)}`,
-                );
-              }
-              assertSwarmWorkflowActive();
-              if (parsedGet.busy === true && parsedGet.idle !== true) {
-                throw new InputError(
-                  `swarm_add model switch refused for member ${memberName}: member is busy; wait for it to stop`,
-                );
-              }
-              const switchFn = requireHostSessionFn(ctx, "switchModel");
-              try {
-                await switchFn({ sessionID: existing.sessionID, model: plan.effectiveModelRef });
-              } catch (error) {
-                throw new InputError(
-                  `swarm_add switchModel failed for member ${memberName} session ${boundedEcho(existing.sessionID)}: ${detailText(error)}`,
-                );
-              }
-              assertSwarmWorkflowActive();
-              try {
-                updateMember(runDir, memberName, { model: plan.effectiveModelRef });
-              } catch (error) {
-                throw new InputError(
-                  `swarm_add model update failed for member ${memberName}: ${detailText(error)}`,
-                );
-              }
-            }
-            // #388 idempotent resume: an identical retry of a partially
-            // failed fan-out finds earlier members already bound. When the
-            // member's coordinator brief post matches this call's brief
-            // exactly, the bound member is resumed in place (no new
-            // session/brief) and the loop continues to the failed member —
-            // instead of dying on member 1 as before. Members this process
-            // already prompted are not re-prompted; others (prompt-step
-            // failure, prior process) are re-prompted once with the same
-            // brief metadata. A different brief still refuses, preserving
-            // the kill-before-replacement guard.
-            const board = readBoard(runDir, 0);
-            let briefPost = board.find(
-              (m) => m.from === "coordinator" && m.text === `@${memberName} ${memberBrief}`,
-            );
-            if (briefPost === undefined) {
-              const addressed = board.some(
-                (m) =>
-                  m.from === "coordinator" &&
-                  (m.text === `@${memberName}` || m.text.startsWith(`@${memberName} `)),
-              );
-              if (addressed) {
-                throw new InputError(
-                  `member ${memberName} already exists bound to session ${boundedEcho(existing.sessionID)}; kill it before re-adding a replacement under a fresh name`,
-                );
-              }
-              // #594: the prior call bound the session but its board post
-              // failed before landing. Recover by posting the exact brief
-              // now and prompting the bound session once (the byte-cap
-              // preflight already covered this member's effective brief).
-              try {
-                briefPost = appendCoordinatorBoardMessage(ctx, runDir, {
-                  text: `@${memberName} ${memberBrief}`,
-                  channel: (channels ?? existing.channels)[0] ?? "main",
-                });
-              } catch (error) {
-                throw new InputError(
-                  `swarm_add board post step failed for member ${memberName} session ${boundedEcho(existing.sessionID)} (member and session exist): ${detailText(error)}`,
-                );
-              }
-            }
-            // #383: a re-declared allowance applies on the bound-resume
-            // retry too — never silently ignored.
-            if (quotaRemaining !== undefined) {
-              try {
-                updateMember(runDir, memberName, { quotaRemaining });
-              } catch (error) {
-                throw new InputError(
-                  `swarm_add quotaRemaining update failed for member ${memberName}: ${detailText(error)}`,
-                );
-              }
-            }
-            const completionKey = swarmAddCompletionKey(runDir, memberName, existing.sessionID, briefPost.seq);
-            if (!setupState.completedSwarmAddKeys.has(completionKey)) {
-              const resumeMetadata =
-                `[teamwork brief]\nrunId: ${runId}\nmemberName: ${memberName}\nbriefSeq: ${briefPost.seq}\n\n`;
-              // #657: recheck immediately before the resume prompt.
-              assertSwarmWorkflowActive();
-              try {
-                await promptFn({ sessionID: existing.sessionID, text: `${resumeMetadata}${forkPrefix}${memberBrief}` });
-              } catch (error) {
-                throw new InputError(
-                  `swarm_add prompt step failed for member ${memberName} session ${boundedEcho(existing.sessionID)} (member and session exist, brief board seq ${briefPost.seq}): ${detailText(error)}`,
-                );
-              }
-              setupState.completedSwarmAddKeys.add(completionKey);
-            }
-            const updatedExisting = registryMember(runDir, memberName) ?? existing;
-            membersOut.push({
-              name: memberName,
-              sessionID: existing.sessionID,
-              workspace: updatedExisting.workspace.path ?? projectDir,
-              workspaceMode: updatedExisting.workspace.mode,
-              role: updatedExisting.role,
-              createdSeq: briefPost.seq,
-              resumed: true,
-              ...(updatedExisting.model !== null ? { model: updatedExisting.model } : {}),
-            });
-            continue;
-          }
-          // #553: when invoked inside an active workflow, each new member
-          // session charges every ancestor workflow's slot budget atomically
-          // before any member/workspace/session side effect for this entry.
-          let workflowSlot: WorkflowSlotReservation | null = null;
-          if (activeWorkflow !== undefined) {
-            if (activeWorkflow.cancelled) {
-              throw new InputError("swarm_add denied: workflow cancelled");
-            }
-            const reservation = reserveAgentSlot(activeWorkflow);
-            if (reservation === null) {
-              const availability = workflowSlotAvailability(activeWorkflow);
-              if (!availability.allowed && availability.breach !== "default") {
-                throw new InputError(`workflow budget exceeded: ${availability.breach}`);
-              }
-              throw new InputError(
-                `workflow budget exceeded: default per-workflow cap of ${DEFAULT_WORKFLOW_MAX_AGENTS} sessions reached (wrap fan-out in a budget step with max_agents to govern it explicitly)`,
-              );
-            }
-            workflowSlot = reservation;
-          }
-          try {
-          // #657: refuse before any member/workspace/session side effect
-          // when the workflow already tripped during a preceding await
-          // (fork/model resolution or an earlier fan-out member).
-          assertSwarmWorkflowActive();
-          // #1128: explicit channels are validated/applied on the unbound
-          // resume path too (core validates registration/archived state).
-          if (existing !== null && channels !== undefined) {
-            try {
-              updateMember(runDir, memberName, { channels });
-            } catch (error) {
-              throw new InputError(
-                `swarm_add channels update failed for member ${memberName}: ${detailText(error)}`,
-              );
-            }
-          }
-          if (existing === null) {
-            try {
-              addMember(runDir, {
-                name: memberName,
-                role: roleOpt ?? "worker",
-                parentMember,
-                // #772: store the default inherit placeholder; the
-                // resolved mode/path is persisted by createMemberWorkspace
-                // on success. A failed workspace step leaves the placeholder
-                // for an omitted/override resume retry.
-                workspace: { mode: "inherit" },
-                ...(plan.effectiveModelRef !== undefined ? { model: plan.effectiveModelRef } : {}),
-                ...(channels !== undefined ? { channels } : {}),
-                ...(quotaRemaining !== undefined ? { quotaRemaining } : {}),
-              });
-            } catch (error) {
-              throw new InputError(`swarm_add addMember step failed for member ${memberName}: ${detailText(error)}`);
-            }
-          }
-          // Resume declaring an allowance: set it on the unbound record
-          // before bind (#383), mirroring the model re-declare.
-          if (existing !== null && quotaRemaining !== undefined) {
-            try {
-              updateMember(runDir, memberName, { quotaRemaining });
-            } catch (error) {
-              throw new InputError(
-                `swarm_add quotaRemaining update failed for member ${memberName}: ${detailText(error)}`,
-              );
-            }
-          }
-          // Resume with a resolved model (effort #235 or inherited #330):
-          // re-declare it only when the stored record has no pin yet, or
-          // when effort actually changed the model (#772 — never overwrite
-          // an unchanged stored CLI/registry pin).
-          if (existing !== null && plan.updateModel && plan.effectiveModelRef !== undefined) {
-            try {
-              updateMember(runDir, memberName, { model: plan.effectiveModelRef });
-            } catch (error) {
-              throw new InputError(
-                `swarm_add model update failed for member ${memberName}: ${detailText(error)}`,
-              );
-            }
-          }
-          // #553: track the workflow-created swarm member on the active
-          // record and all ancestors so settle/cancel reaps it even if a
-          // later creation step fails.
-          if (activeWorkflow !== undefined) {
-            const entry = { runDir, name: memberName };
-            for (const owner of workflowChain(activeWorkflow)) owner.swarmMembers.push(entry);
-          }
-          const effectiveRole = roleOpt ?? existing?.role ?? "worker";
-          const roleAgent = roleAgentForRole(effectiveRole);
-          let workspace: MemberWorkspace;
-          try {
-            workspace = createMemberWorkspace(runDir, projectDir, memberName, plan.effectiveWorkspaceMode);
-          } catch (error) {
-            throw new InputError(
-              `swarm_add workspace step failed for member ${memberName} (unbound record remains; retry swarm_add to resume): ${detailText(error)}`,
-            );
-          }
-          const wsPath = workspace.path ?? projectDir;
-          let sessionID: string;
-          try {
-            const created = await createFn({
-              agent: roleAgent,
-              location: { directory: wsPath },
-              ...(plan.effectiveModelRef !== undefined ? { model: plan.effectiveModelRef } : {}),
-            });
-            const createdID = createdSessionID(created);
-            if (createdID === null) throw new Error("session.create returned no session id");
-            sessionID = createdID;
-          } catch (error) {
-            throw new InputError(
-              `swarm_add session.create step failed for member ${memberName} (unbound record remains; retry swarm_add to resume): ${detailText(error)}`,
-            );
-          }
-          // #657: recheck after the create await, before depth/commit/bind
-          // (mirror wfAgent :4014-4031): a session created after cancel /
-          // budget deadline / settle is discarded unprompted and never
-          // committed to the workflow record. The reserved slot is released
-          // by the catch/finally below, exactly once.
-          if (swarmAddWorkflowTripped()) {
-            await discardLateSwarmAddSession(sessionID, "swarm_add late create");
-          }
-          // #557: persist spawn-depth provenance before committing/binding/
-          // prompting; a write failure is fail-closed (remove created session).
-          const persistedDepth = callerSpawnDepth + 1;
-          setWorkflowDepthActiveBestEffort(projectDir, sessionID, true);
-          try {
-            saveWorkflowSessionDepth(
-              projectDir,
-              sessionID,
-              persistedDepth,
-              undefined,
-              provenanceProtectedSessionIDs(
-                setupState,
-                callSessionID(callCtx) !== null ? [String(callSessionID(callCtx))] : [],
-              ),
-            );
-          } catch (error) {
-            await discardWorkflowSession(ctx, activeWorkflow, sessionID, "swarm_add depth persistence failed", runDir);
-            throw new WorkflowError(
-              `swarm_add workflow depth persistence failed for session ${boundedEcho(sessionID)}: ${detailText(error)}`,
-            );
-          }
-          // #553: commit the reservation to ancestor records now that a
-          // host session exists (outer sessions/cleanup include it).
-          if (workflowSlot !== null) {
-            commitAgentSlot(workflowSlot, sessionID);
-            workflowSlot = null;
-          }
-          try {
-            bindMemberSession(runDir, memberName, sessionID, roleAgent, { role: effectiveRole });
-          } catch (error) {
-            // #562: bind refusal (e.g. a concurrent kill) must not strand the
-            // just-created host session with no registry reference — remove it
-            // best-effort and drop it from workflow session tracking before
-            // returning the bind-step error.
-            await discardWorkflowSession(ctx, activeWorkflow, sessionID, "swarm_add bind step failed", runDir);
-            if (activeWorkflow !== undefined) {
-              for (const owner of workflowChain(activeWorkflow)) {
-                owner.sessions.delete(sessionID);
-                owner.createdSessions.delete(sessionID);
-              }
-            }
-            throw new InputError(
-              `swarm_add bind step failed for member ${memberName} session ${boundedEcho(sessionID)}: ${detailText(error)}`,
-            );
-          }
-          registerBoundSessionID(setupState, sessionID, memberName);
-          setupState.workflowSessionDepths.set(sessionID, persistedDepth);
-          // #657: recheck before the board post; a tripped workflow discards
-          // the just-bound session instead of posting/prompting it.
-          if (swarmAddWorkflowTripped()) {
-            await discardLateSwarmAddSession(sessionID, "swarm_add late bind");
-          }
-          let briefMessage;
-          try {
-            // #592: an unbound resume may follow CLI `add --brief`, which
-            // already posted this exact coordinator brief. Reuse that post
-            // (same predicate as the bound-resume path) instead of
-            // appending a duplicate.
-            const priorBrief =
-              existing === null
-                ? undefined
-                : readBoard(runDir, 0).find(
-                    (m) => m.from === "coordinator" && m.text === `@${memberName} ${memberBrief}`,
-                  );
-            if (priorBrief !== undefined) {
-              briefMessage = priorBrief;
-            } else {
-              // #318: the brief lands in the member's first channel (its
-              // first explicit subscription — the channels passed here for a
-              // new member, the stored channels for a resumed unbound one;
-              // "main" when it has none).
-              const memberChannels = channels ?? existing?.channels ?? [];
-              const briefChannel = memberChannels[0] ?? "main";
-              briefMessage = appendCoordinatorBoardMessage(ctx, runDir, {
-                text: `@${memberName} ${memberBrief}`,
-                channel: briefChannel,
-              });
-            }
-          } catch (error) {
-            throw new InputError(
-              `swarm_add board post step failed for member ${memberName} session ${boundedEcho(sessionID)} (member and session exist): ${detailText(error)}`,
-            );
-          }
-          // Brief metadata block: the worker's first board_wait contract
-          // needs its exact member name and the brief seq; the coordinator
-          // only learns createdSeq from the result, the child never would.
-          const briefMetadata = `[teamwork brief]\nrunId: ${runId}\nmemberName: ${memberName}\nbriefSeq: ${briefMessage.seq}\n\n`;
-          // #657: recheck immediately before the prompt (mirror wfAgent's
-          // pre-prompt asserts).
-          if (swarmAddWorkflowTripped()) {
-            await discardLateSwarmAddSession(sessionID, "swarm_add late prompt");
-          }
-          try {
-            await promptFn({ sessionID, text: `${briefMetadata}${forkPrefix}${memberBrief}` });
-          } catch (error) {
-            throw new InputError(
-              `swarm_add prompt step failed for member ${memberName} session ${boundedEcho(sessionID)} (member and session exist, brief board seq ${briefMessage.seq}): ${detailText(error)}`,
-            );
-          }
-          setupState.completedSwarmAddKeys.add(swarmAddCompletionKey(runDir, memberName, sessionID, briefMessage.seq));
-          membersOut.push({
-            name: memberName,
-            sessionID,
-            workspace: wsPath,
-            workspaceMode: plan.effectiveWorkspaceMode,
-            role: effectiveRole,
-            createdSeq: briefMessage.seq,
-            // #330: resolved model (agy returns it on add) — absent only
-            // when no model was resolvable and the host default applies.
-            ...(plan.effectiveModelRef !== undefined ? { model: plan.effectiveModelRef } : {}),
-          });
-          } catch (error) {
-            if (workflowSlot !== null) {
-              releaseAgentSlot(workflowSlot);
-              workflowSlot = null;
-            }
-            throw error;
-          } finally {
-            if (workflowSlot !== null) {
-              releaseAgentSlot(workflowSlot);
-              workflowSlot = null;
-            }
-          }
-        }
-        return jsonResult({ members: membersOut });
-      }),
+      guard(() => swarmAddTool(setupState, ctx, input, callCtx)),
   });
 
   addAndRegister({
@@ -7913,104 +11648,7 @@ function registerTools(
     },
     options: { namespace: "teamwork", codemode: false },
     execute: (input, callCtx) =>
-      guard(async () => {
-        const record = requireInputObject(input);
-        assertAllowedKeys(record, ["runId"]);
-        const runId = requireRunId(record);
-        assertNotDeniedByFrontmatter("swarm_status", callCtx, SWARM_STATUS_DENIED_ROLES);
-        const runDir = runDirFor(ctx, runId);
-        // #659/#655/#834: a session bound to a non-coordinator member gains
-        // nothing by claiming a permitted agent — the binding is the authority
-        // regardless of the member's role, including custom non-standing roles
-        // that are absent from the standing-role deny sets.
-        // A bound standing-role verifier (or coordinator record) is not vetoed.
-        const boundCaller = effectiveBoundMember(setupState, runDir, callCtx, resolveCwd(ctx));
-        if (boundCaller !== null) {
-          if (boundCaller.state === "killed") {
-            throw new InputError(
-              `swarm_status denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) is killed; the binding is the authority — a killed member retains no standing-role authority`,
-            );
-          }
-          const targetBound = targetRunBoundMember(runDir, callCtx);
-          if (targetBound === null) {
-            throw new InputError(
-              `swarm_status denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) is not bound to this run and may not call swarm_status; the binding is the authority, only the coordinator or a target-run bound verifier may call swarm_status`,
-            );
-          }
-          if (
-            targetBound.name !== "coordinator" &&
-            !boundMemberOwnsStandingRole(targetBound, "verifier")
-          ) {
-            throw new InputError(
-              `swarm_status denied: bound member ${targetBound.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) may not call swarm_status; the binding is the authority (body gate #659)`,
-            );
-          }
-        }
-        const members = listMembers(runDir);
-        // #334 parity header inputs: persisted title + board head/authors.
-        const persistedTitle = loadRun(runDir).title;
-        const board = readBoard(runDir, 0);
-        const headSeq = board.length > 0 ? (board.at(-1)?.seq ?? 0) : 0;
-        const authorsWithPosts = new Set(board.map((m) => m.from.trim().replace(/^@+/, "").toLowerCase()));
-        // #719/#664: bound-member session.get runs in parallel under ONE shared
-        // host-call budget, abort-aware (#565); failures surface below; API absence -> no lookups.
-        const getFn = hostFn(ctx, "session", "get", hostCallTimeoutMs("get"));
-        const boundCount = members.filter((member) => member.sessionID !== null).length;
-        const killedCount = members.filter((member) => member.state === "killed").length;
-        const lines: string[] = [];
-        const sessionGetFailures: string[] = [];
-        const abortedAtStart = callAborted(callCtx);
-        const lookups = await Promise.all(members.map(async (member) => {
-          if (member.sessionID === null || getFn === undefined) return { parsedGet: null, failure: null };
-          const abortFailure = { parsedGet: null, failure: `${member.name}: session.get failed: call aborted` };
-          if (abortedAtStart || callAborted(callCtx)) return abortFailure;
-          try {
-            const rawGet: unknown = await getFn({ sessionID: member.sessionID });
-            return callAborted(callCtx) ? abortFailure : { parsedGet: parseSessionGet(rawGet), failure: null };
-          } catch (error) {
-            return callAborted(callCtx) ? abortFailure : { parsedGet: null, failure: `${member.name}: session.get failed: ${detailText(error)}` };
-          }
-        }));
-        for (const [index, member] of members.entries()) {
-          const { parsedGet, failure } = lookups[index] ?? { parsedGet: null, failure: null };
-          const sessionLookupFailed = failure !== null;
-          if (failure !== null) sessionGetFailures.push(failure);
-          let derivedState: string = member.state;
-          if (member.state !== "killed" && parsedGet !== null && parsedGet.busy === true && parsedGet.idle !== true) {
-            derivedState = "working";
-          } else if (
-            member.state === "working" &&
-            parsedGet !== null &&
-            parsedGet.idle === true &&
-            parsedGet.busy !== true
-          ) {
-            // #344 producer (derived): registry says working but the host
-            // session is idle — the member stopped between turns.
-            derivedState = "stopped";
-          }
-          // #412 defense in depth at the render sink: registry model ids
-          // are control-free by construction now, but a host-derived
-          // parsedGet modelID must never forge status lines either.
-          const modelText = boundedEcho(
-            escapeControlChars(member.model?.id ?? parsedGet?.modelID ?? "unknown"),
-          );
-          const workspaceText = member.workspace.path ?? member.workspace.mode;
-          const channelsText = member.channels.length > 0 ? member.channels.join(",") : "-";
-          const parkedText = member.parkedSinceSeq === null ? "-" : String(member.parkedSinceSeq);
-          const sessionText = member.sessionID === null ? "unbound" : "bound";
-          const tokensText =
-            parsedGet !== null && parsedGet.tokensTotal !== null ? String(parsedGet.tokensTotal) : "unknown";
-          const hasPost = authorsWithPosts.has(member.name.trim().toLowerCase());
-          const lastPostTime = hasPost ? member.updatedAt : "-";
-          lines.push(
-            `${member.name} role=${member.role} state=${derivedState} model=${modelText} workspace=${workspaceText} channels=${channelsText} lastReadSeq=${member.lastReadSeq} parkedSinceSeq=${parkedText} session=${sessionText} tokens=${tokensText} killed=${member.state === "killed"} last_post_time=${lastPostTime} declaredAllowance=${member.quotaRemaining ?? "unknown"} quota=degraded${sessionLookupFailed ? " sessionLookup=failed" : ""}`,
-          );
-        }
-        reportBestEffortFailures(ctx, "swarm_status session.get", sessionGetFailures);
-        const boardPath = join(runDir, "board.jsonl");
-        const header = `runId=${runId} members=${members.length} bound=${boundCount} killed=${killedCount} head=${headSeq} tail_from_seq=0 board=${boardPath} open_board=${boardPath} title=${persistedTitle !== undefined && persistedTitle.trim() !== "" ? escapeControlChars(persistedTitle) : "-"}`;
-        return textResult([header, ...lines].join("\n"));
-      }),
+      guard(() => swarmStatusTool(setupState, ctx, input, callCtx)),
   });
 
   addAndRegister({
@@ -8029,350 +11667,7 @@ function registerTools(
     },
     options: { namespace: "teamwork", codemode: false },
     execute: (input, callCtx) =>
-      guard(async () => {
-        const record = requireInputObject(input);
-        const activeWorkflow = currentWorkflowRecord();
-        assertAllowedKeys(record, ["runId", "name", "force"]);
-        const runId = requireRunId(record);
-        const name = requireNonEmptyString(record, "name");
-        requireValidMemberName(name, "name");
-        const force = Object.hasOwn(record, "force") ? record["force"] : undefined;
-        if (force !== undefined && typeof force !== "boolean") {
-          throw new InputError(`force must be a boolean: ${boundedEcho(force)}`);
-        }
-        const runDir = runDirFor(ctx, runId);
-        // #1135: base-name group addressing — exact member name wins; when
-        // no exact record exists, `${name}-<k>` shards are the sharded group
-        // created by fan-out tasks/n and are killed together.
-        const allMembers = listMembers(runDir);
-        const exactTarget = allMembers.find((member) => member.name === name);
-        let targets: MemberRecord[];
-        if (exactTarget !== undefined) {
-          targets = [exactTarget];
-        } else {
-          const prefix = `${name}-`;
-          const shards = allMembers
-            .filter((member) => {
-              if (!member.name.startsWith(prefix)) return false;
-              return /^[1-9]\d*$/.test(member.name.slice(prefix.length));
-            })
-            .sort((left, right) => {
-              const leftNum = Number(left.name.slice(prefix.length));
-              const rightNum = Number(right.name.slice(prefix.length));
-              return leftNum - rightNum;
-            });
-          if (shards.length === 0) {
-            // Preserve the standard unknown-member error shape.
-            targets = [getMember(runDir, name)];
-          } else {
-            targets = shards;
-          }
-        }
-        const groupMode = exactTarget === undefined && targets.length > 0 && targets[0]?.name !== name;
-        const targetNames = new Set(targets.map((member) => member.name));
-        const callerMember = effectiveBoundMember(setupState, runDir, callCtx, resolveCwd(ctx));
-        const parentCaller = targetRunBoundMember(runDir, callCtx);
-        // #655: binding over claim — a bound non-coordinator member's
-        // claimed coordinator agent contributes no authority here; its
-        // parentMember authority below is unaffected. #655 P3: a killed
-        // parent's parentMember authority lapses with its state (as on
-        // board post/spawn); coordinator paths are unaffected. #669 CR:
-        // the parent grant is target-run-scoped (parentCaller), while the
-        // coordinator-claim veto stays project-wide (callerMember).
-        const coordinatorClaimVetoed =
-          isCoordinatorAgent(callCtx) && callerMember !== null && callerMember.name !== "coordinator";
-        for (const target of targets) {
-          // The trusted coordinator record is not a swarm member and can
-          // never be killed through this tool.
-          if (target.name === "coordinator") {
-            throw new InputError("swarm_kill denied: the coordinator cannot be killed");
-          }
-          const killedParentClaim =
-            parentCaller !== null && parentCaller.state === "killed" && target.parentMember === parentCaller.name;
-          const authorized =
-            (isCoordinatorAgent(callCtx) && !coordinatorClaimVetoed) ||
-            (parentCaller !== null && parentCaller.state !== "killed" && target.parentMember === parentCaller.name);
-          if (!authorized) {
-            let denialReason: string;
-            if (killedParentClaim && parentCaller !== null) {
-              denialReason = `swarm_kill denied: bound member ${parentCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) is killed; the binding is the authority — a killed member retains no parent authority; only the coordinator or the live parent member (${target.parentMember ?? "<none>"}) may kill ${target.name}`;
-            } else if (coordinatorClaimVetoed && callerMember !== null) {
-              denialReason = `swarm_kill denied: bound member ${callerMember.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not kill ${target.name} as coordinator; the binding is the authority — only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may kill ${target.name}`;
-            } else {
-              denialReason = `swarm_kill denied: only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may kill ${target.name}`;
-            }
-            throw new InputError(denialReason);
-          }
-        }
-        // #336 subtree: collect the target's parentMember descendants
-        // (post-order, deepest first, cycle-guarded) and preflight the
-        // land guard for every member of the subtree BEFORE anything is
-        // flagged — an unlanded descendant/target refuses the whole kill
-        // (unless force) with no partial marking; already-killed members
-        // with a leftover workspace still pass the guard (#552).
-        const subtreePostOrder: MemberRecord[] = [];
-        const subtreeByTarget = new Map<string, MemberRecord[]>();
-        {
-          const childrenByParent = new Map<string, MemberRecord[]>();
-          for (const member of allMembers) {
-            if (member.parentMember !== null) {
-              const siblings = childrenByParent.get(member.parentMember) ?? [];
-              siblings.push(member);
-              childrenByParent.set(member.parentMember, siblings);
-            }
-          }
-          const collect = (root: MemberRecord): MemberRecord[] => {
-            const out: MemberRecord[] = [];
-            const visited = new Set<string>();
-            const visit = (rec: MemberRecord): void => {
-              if (visited.has(rec.name)) return;
-              visited.add(rec.name);
-              for (const child of childrenByParent.get(rec.name) ?? []) visit(child);
-              out.push(rec);
-            };
-            visit(root);
-            return out;
-          };
-          const seen = new Set<string>();
-          for (const target of targets) {
-            const local = collect(target);
-            subtreeByTarget.set(target.name, local);
-            for (const rec of local) {
-              if (seen.has(rec.name)) continue;
-              seen.add(rec.name);
-              subtreePostOrder.push(rec);
-            }
-          }
-        }
-        for (const rec of subtreePostOrder) {
-          // #532: force:true overrides the land guard entirely, so do not
-          // refresh workspaces for guard preflight — a force kill must still
-          // succeed when a workspace directory is already missing/corrupt.
-          if (force === true) continue;
-          // #552: already-killed members with a leftover workspace must
-          // still pass the land guard before the resume path deletes it;
-          // killed members whose workspace path was cleared stay inert.
-          let workspaceNow = rec.workspace;
-          // #658 seam (coordinator): inherit members are NOT refreshed
-          // or vetoed here — plugin kill deletes nothing for inherit and
-          // its work product already lives in the shared project tree,
-          // so a dirty veto would block the normal lifecycle (2 e2e
-          // failures proven). Core still surveys inherit for the CLI
-          // land/kill surface where the finding repro ran.
-          if (workspaceNow.mode === "inherit") continue;
-          if (workspaceNow.path === undefined) continue;
-          workspaceNow = refreshMemberWorkspace(runDir, rec.name);
-          if (workspaceNow.dirty === true) {
-            throw new InputError(
-              `swarm_kill refused: member ${rec.name} has uncommitted work (dirty workspace); commit or discard the work first or pass force:true to kill anyway`,
-            );
-          }
-          if ((workspaceNow.commitsAhead ?? 0) > 0 && workspaceNow.landed !== true) {
-            throw new InputError(
-              `swarm_kill refused: member ${rec.name} has unlanded commits (commitsAhead=${workspaceNow.commitsAhead ?? 0}); land the work first or pass force:true to kill anyway`,
-            );
-          }
-        }
-        const descendantNames = subtreePostOrder.filter((rec) => !targetNames.has(rec.name)).map((rec) => rec.name);
-        const details: string[] = [];
-        assertWorkflowToolCallActive(activeWorkflow);
-        // #488 #15: stop the ENTIRE subtree first — mark -> interrupt -> wait
-        // for every member (deepest descendants then target) — BEFORE any
-        // destructive cleanup. A member can write during interrupt/wait, so
-        // workspaces are refreshed again below before removal is decided.
-        // #1264: host interrupt/wait fan-out runs per member concurrently so
-        // a hung host call costs one kill-wait bound, not N x bound.
-        const stoppedMembers = new Map<string, MemberRecord>();
-        for (const rec of subtreePostOrder) {
-          stoppedMembers.set(rec.name, markMemberKilled(runDir, rec.name));
-        }
-        const interruptFn = hostFn(ctx, "session", "interrupt");
-        const waitFn = hostKillWaitFn(ctx);
-        const stopOutcomes = await Promise.all(
-          subtreePostOrder.map(async (rec) => {
-            const marked = stoppedMembers.get(rec.name) ?? rec;
-            const isTarget = targetNames.has(rec.name);
-            const prefix = groupMode || !isTarget ? `${rec.name}: ` : "";
-            const outcomeDetails: string[] = [];
-            let targetInterrupted = false;
-            const sid = marked.sessionID === null ? null : marked.sessionID.trim();
-            if (sid === null) return { recName: rec.name, outcomeDetails, targetInterrupted };
-            if (interruptFn === undefined) {
-              outcomeDetails.push(`${prefix}interrupt: host session API unavailable`);
-            } else {
-              try {
-                const interruptResult = await interruptFn({ sessionID: sid });
-                const interruptedValue = isRecord(interruptResult) ? safeGet(interruptResult, "interrupted") : undefined;
-                if (isTarget) targetInterrupted = typeof interruptedValue === "boolean" ? interruptedValue : true;
-              } catch (error) {
-                outcomeDetails.push(`${prefix}interrupt: ${detailText(error)}`);
-              }
-            }
-            if (waitFn === undefined) {
-              outcomeDetails.push(`${prefix}wait: host session API unavailable`);
-            } else {
-              try {
-                await waitFn({ sessionID: sid });
-              } catch (error) {
-                outcomeDetails.push(`${prefix}wait: ${detailText(error)}`);
-              }
-            }
-            return { recName: rec.name, outcomeDetails, targetInterrupted };
-          }),
-        );
-        const interruptedByTarget = new Map<string, boolean>();
-        for (const outcome of stopOutcomes) {
-          details.push(...outcome.outcomeDetails);
-          if (outcome.targetInterrupted) interruptedByTarget.set(outcome.recName, true);
-        }
-        // #1127: a workflow cancel/budget deadline that elapsed during the
-        // subtree wait must abort before workspace/session/board mutations.
-        assertWorkflowToolCallActive(activeWorkflow);
-        // Re-check every stopped workspace after the subtree is quiet: a
-        // write that landed during interrupt/wait must survive a non-force
-        // kill. Refresh failures fail safe (retain workspace, report detail);
-        // force:true bypasses the guard/recheck entirely (#532).
-        const removeWorkspace = new Map<string, boolean>();
-        for (const rec of subtreePostOrder) {
-          const stopped = stoppedMembers.get(rec.name) ?? rec;
-          const isTarget = targetNames.has(rec.name);
-          const prefix = groupMode || !isTarget ? `${rec.name}: ` : "";
-          const workspace = stopped.workspace;
-          if (workspace.mode === "inherit" || workspace.path === undefined) continue;
-          if (force === true) {
-            removeWorkspace.set(rec.name, true);
-            continue;
-          }
-          let refreshed: MemberWorkspace;
-          try {
-            refreshed = refreshMemberWorkspace(runDir, rec.name);
-          } catch (error) {
-            removeWorkspace.set(rec.name, false);
-            details.push(`${prefix}workspace: removal refused (refresh failed; workspace retained): ${detailText(error)}`);
-            continue;
-          }
-          const blockers: string[] = [];
-          if (refreshed.dirty === true) blockers.push("uncommitted work (dirty workspace)");
-          if ((refreshed.commitsAhead ?? 0) > 0 && refreshed.landed !== true) {
-            blockers.push(`unlanded commits (commitsAhead=${refreshed.commitsAhead ?? 0})`);
-          }
-          if (blockers.length > 0) {
-            removeWorkspace.set(rec.name, false);
-            details.push(
-              `${prefix}workspace: removal refused (${blockers.join("; ")}); workspace retained (pass force:true to remove anyway)`,
-            );
-            continue;
-          }
-          removeWorkspace.set(rec.name, true);
-        }
-        // Destructive cleanup after every workspace re-check: remove allowed
-        // workspaces, remove sessions (unregistering locally), post one
-        // idempotent [killed] notice per member. Failures are details, never
-        // abort the remaining safe cleanup.
-        const workspaceRemovedByTarget = new Map<string, boolean>(
-          targets.map((member) => [member.name, true]),
-        );
-        for (const rec of subtreePostOrder) {
-          assertWorkflowToolCallActive(activeWorkflow);
-          const stopped = stoppedMembers.get(rec.name) ?? rec;
-          const isTarget = targetNames.has(rec.name);
-          const prefix = groupMode || !isTarget ? `${rec.name}: ` : "";
-          const workspace = stopped.workspace;
-          const hasRemovableWorkspace = workspace.mode !== "inherit" && workspace.path !== undefined;
-          const shouldRemoveWorkspace = removeWorkspace.get(rec.name) === true;
-          if (hasRemovableWorkspace && !shouldRemoveWorkspace) {
-            if (isTarget) workspaceRemovedByTarget.set(rec.name, false);
-          } else if (shouldRemoveWorkspace) {
-            try {
-              removeMemberWorkspace(runDir, rec.name);
-              if (getMember(runDir, rec.name).workspace.path !== undefined) {
-                details.push(`${prefix}workspace: path remains after removal`);
-                if (isTarget) workspaceRemovedByTarget.set(rec.name, false);
-              }
-            } catch (error) {
-              details.push(`${prefix}workspace: ${detailText(error)}`);
-              if (isTarget) workspaceRemovedByTarget.set(rec.name, false);
-            }
-          }
-          const sid = stopped.sessionID === null ? null : stopped.sessionID.trim();
-          if (sid !== null) {
-            const removeFn = hostFn(ctx, "session", "remove");
-            let sessionRemoved = false;
-            if (removeFn === undefined) {
-              details.push(`${prefix}session.remove: host session API unavailable`);
-            } else {
-              try {
-                await removeFn({ sessionID: sid });
-                sessionRemoved = true;
-                // #1131: a confirmed remove is global truth (#881) — clear
-                // workflow tracking immediately so settle cleanup never
-                // re-removes the gone session (404 loop).
-                markWorkflowSessionRemovedEverywhere(setupState, sid);
-              } catch (error) {
-                details.push(`${prefix}session.remove: ${detailText(error)}`);
-              }
-            }
-            assertWorkflowToolCallActive(activeWorkflow);
-            // #325: forget the killed session locally (registry scan
-            // remains the cross-process authority for its record).
-            unregisterBoundSessionID(setupState, sid);
-            if (sessionRemoved) {
-              setWorkflowDepthActiveBestEffort(resolveCwd(ctx), sid, false);
-            }
-          }
-          try {
-            const noticeText = `@coordinator [killed] ${rec.name}`;
-            const alreadyNoticed = readBoard(runDir, 0).some(
-              (m) => m.from === "coordinator" && m.text === noticeText,
-            );
-            if (!alreadyNoticed) appendCoordinatorBoardMessage(ctx, runDir, { text: noticeText });
-          } catch (error) {
-            details.push(`${prefix}board notice: ${detailText(error)}`);
-          }
-        }
-        const memberPayloads = targets.map((target) => {
-          const stoppedTarget = stoppedMembers.get(target.name) ?? target;
-          const sessionID = stoppedTarget.sessionID === null ? null : stoppedTarget.sessionID.trim();
-          const alreadyKilled = target.state === "killed";
-          const memberPayload: Record<string, unknown> = {
-            outcome: "killed",
-            ...(alreadyKilled ? { alreadyKilled: true } : {}),
-            name: target.name,
-            interrupted: interruptedByTarget.get(target.name) ?? false,
-            workspaceRemoved: workspaceRemovedByTarget.get(target.name) ?? true,
-            descendants: (subtreeByTarget.get(target.name) ?? [])
-              .filter((rec) => rec.name !== target.name)
-              .map((rec) => rec.name),
-          };
-          if (alreadyKilled) {
-            if (sessionID !== null) memberPayload["sessionID"] = sessionID;
-          } else {
-            memberPayload["sessionID"] = sessionID;
-          }
-          return memberPayload;
-        });
-        if (groupMode) {
-          const payload: Record<string, unknown> = {
-            outcome: "killed",
-            name,
-            group: true,
-            members: memberPayloads,
-            descendants: descendantNames,
-          };
-          if (details.length > 0) payload["detail"] = details.join("; ");
-          return jsonResult(payload);
-        }
-        const payload = memberPayloads[0] ?? {
-          outcome: "killed",
-          name,
-          interrupted: false,
-          workspaceRemoved: true,
-          descendants: descendantNames,
-          sessionID: null,
-        };
-        if (details.length > 0) payload["detail"] = details.join("; ");
-        return jsonResult(payload);
-      }),
+      guard(() => swarmKillTool(setupState, ctx, input, callCtx)),
   });
 
   addAndRegister({
@@ -8489,250 +11784,7 @@ function registerTools(
     },
     options: { namespace: "teamwork", codemode: false },
     execute: (input, callCtx) =>
-      guard(async () => {
-        const record = requireInputObject(input);
-        const activeWorkflow = currentWorkflowRecord();
-        assertAllowedKeys(record, ["runId", "name", "model", "effort", "quotaRemaining", "useCredits", "creditsAvailable"]);
-        const runId = requireRunId(record);
-        const effort = optionalEffort(record);
-        const explicitModelRaw = Object.hasOwn(record, "model") ? record["model"] : undefined;
-        const explicitRef =
-          explicitModelRaw === undefined ? undefined : await resolveModelInput(ctx, explicitModelRaw);
-        if (explicitRef === undefined && effort === undefined) throw new InputError("model is required");
-        // #337 quota gate (caller-supplied only) before any switch/read.
-        assertQuotaGate(optionalQuotaGate(record), "swarm_model");
-        const nameOpt = optionalString(record, "name");
-        if (nameOpt !== undefined) {
-          if (nameOpt.trim() === "") {
-            throw new InputError("name must be a non-empty string");
-          }
-          // #1135: "all" is the agy whole-live-roster selector for model
-          // (never a registrable member name); base shard names validate
-          // through the normal member pattern.
-          if (nameOpt !== "all") requireValidMemberName(nameOpt, "name");
-        }
-        const runDir = runDirFor(ctx, runId);
-        // #655: effective (project-wide) binding, so a bound
-        // non-coordinator member cannot reach the coordinator
-        // self-switch branch or the named-target gate by claiming the
-        // coordinator agent — see the named-target check below.
-        const callerMember = effectiveBoundMember(setupState, runDir, callCtx, resolveCwd(ctx));
-        const parentCaller = targetRunBoundMember(runDir, callCtx);
-        const targetName = nameOpt ?? parentCaller?.name;
-        if (targetName === undefined) {
-          // #669 CR: bound-member veto applies here too — a session bound
-          // to a non-coordinator member in ANY run may not self-switch by
-          // claiming the coordinator agent (mirrors the named-target gate).
-          if (callerMember !== null && callerMember.name !== "coordinator") {
-            throw new InputError(
-              `swarm_model denied: bound member ${callerMember.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not switch its own model as coordinator; the binding is the authority — a bound member may not switch its own or others' model`,
-            );
-          }
-          if (!isCoordinatorAgent(callCtx)) {
-            throw new InputError("swarm_model denied: no target member and caller is not the coordinator");
-          }
-          const selfSessionID = callSessionID(callCtx);
-          if (selfSessionID === null) {
-            throw new InputError("swarm_model denied: coordinator self-switch requires the caller sessionID");
-          }
-          // Effort-only self-switch resolves against the host default model (#235).
-          const selfBase = explicitRef ?? (await defaultModelRef(ctx));
-          if (selfBase === null) {
-            throw new InputError(
-              "swarm_model effort given without any resolvable model: pass model, or ensure ctx.model.default() resolves a model",
-            );
-          }
-          const modelRef =
-            effort !== undefined
-              ? await applyEffortVariant(ctx, effortBaseRef(selfBase, explicitRef !== undefined), effort, "swarm_model")
-              : selfBase;
-          assertWorkflowToolCallActive(activeWorkflow);
-          const switchFn = requireHostSessionFn(ctx, "switchModel");
-          try {
-            await switchFn({ sessionID: selfSessionID, model: modelRef });
-          } catch (error) {
-            throw new InputError(
-              `swarm_model self-switch failed for session ${boundedEcho(selfSessionID)}: ${detailText(error)}`,
-            );
-          }
-          return jsonResult({ switched: "coordinator-self", model: modelRef });
-        }
-        // #1135: resolve the target set. "all" selects every live
-        // non-coordinator member; an exact member name wins; otherwise a
-        // base name selects its `${name}-<k>` sharded group members.
-        const allMembers = listMembers(runDir);
-        let targets: MemberRecord[];
-        let groupMode = false;
-        const allMode = targetName === "all";
-        if (allMode) {
-          targets = allMembers.filter(
-            (member) => member.name !== "coordinator" && member.state !== "killed",
-          );
-          if (targets.length === 0) {
-            throw new InputError('swarm_model denied: name "all" matches no live members');
-          }
-        } else {
-          const exactTarget = allMembers.find((member) => member.name === targetName);
-          if (exactTarget !== undefined) {
-            if (exactTarget.state === "killed") {
-              throw new InputError(`swarm_model denied: member ${exactTarget.name} is killed`);
-            }
-            targets = [exactTarget];
-          } else {
-            const shards = findShardMembers(allMembers, targetName);
-            if (shards.length === 0) {
-              const missing = getMember(runDir, targetName);
-              targets = [missing];
-            } else {
-              groupMode = true;
-              targets = shards.filter((member) => member.state !== "killed");
-              if (targets.length === 0) {
-                throw new InputError(`swarm_model denied: member ${targetName} group is killed`);
-              }
-            }
-          }
-        }
-        // #378/#352 caller gate on the named-target path (the no-target
-        // coordinator-self branch above was already gated): only the
-        // coordinator, or the member that added the target
-        // (parentMember) — mirroring swarm_kill/swarm_prompt authority —
-        // may re-model a member. This covers named self-switches and the
-        // no-name path after it resolves to the caller-bound member, so a
-        // bound worker can no longer re-price its own or others' model.
-        // #655: binding over claim — a bound non-coordinator member's
-        // claimed coordinator agent contributes no authority here; its
-        // coordinator-record / parentMember authority is unaffected.
-        const coordinatorClaimVetoed =
-          isCoordinatorAgent(callCtx) && callerMember !== null && callerMember.name !== "coordinator";
-        for (const target of targets) {
-          // #655 P3: a killed parent's parentMember authority lapses with
-          // its state; the coordinator-record leg above is unaffected.
-          const killedParentClaim =
-            parentCaller !== null && parentCaller.state === "killed" && target.parentMember === parentCaller.name;
-          const modelAuthorized =
-            (isCoordinatorAgent(callCtx) && !coordinatorClaimVetoed) ||
-            parentCaller?.name === "coordinator" ||
-            (parentCaller !== null && parentCaller.state !== "killed" && target.parentMember === parentCaller.name);
-          if (!modelAuthorized) {
-            let denialReason: string;
-            if (killedParentClaim && parentCaller !== null) {
-              denialReason = `swarm_model denied: bound member ${parentCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) is killed; the binding is the authority — a killed member retains no parent authority; only the coordinator or the live parent member (${target.parentMember ?? "<none>"}) may switch ${target.name}'s model`;
-            } else if (coordinatorClaimVetoed && callerMember !== null) {
-              denialReason = `swarm_model denied: bound member ${callerMember.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not switch ${target.name}'s model as coordinator; the binding is the authority — only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may switch ${target.name}'s model`;
-            } else {
-              denialReason = `swarm_model denied: only the coordinator or the parent member (${target.parentMember ?? "<none>"}) may switch ${target.name}'s model`;
-            }
-            throw new InputError(denialReason);
-          }
-        }
-        // Effort-only switch resolves against the target's declared model,
-        // else the host default (#235); explicit model always wins. Any
-        // non-explicit base variant (inherited/declared/default) is
-        // discarded when effort overrides it — the caller supplied no
-        // conflicting input; conflict rejection stays for an explicitly
-        // supplied model.variant ≠ effort (#488 #14). Resolve every target
-        // first so a resolution failure leaves zero side effects.
-        const planned: Array<{ target: MemberRecord; modelRef: MemberModelRef }> = [];
-        for (const target of targets) {
-          const resolvedBase = explicitRef ?? target.model ?? (await defaultModelRef(ctx));
-          const targetBase =
-            effort !== undefined && resolvedBase !== null
-              ? effortBaseRef(resolvedBase, explicitRef !== undefined)
-              : resolvedBase;
-          if (targetBase === null) {
-            throw new InputError(
-              "swarm_model effort given without any resolvable model: pass model, declare a model for the target, or ensure ctx.model.default() resolves a model",
-            );
-          }
-          const modelRef =
-            effort !== undefined ? await applyEffortVariant(ctx, targetBase, effort, "swarm_model") : targetBase;
-          planned.push({ target, modelRef });
-        }
-        assertWorkflowToolCallActive(activeWorkflow);
-        // Preflight every bound target's busy state before switching any.
-        for (const entry of planned) {
-          const target = entry.target;
-          if (target.sessionID === null) continue;
-          const getFn = requireHostSessionFn(ctx, "get");
-          let parsedGet: ParsedSessionGet;
-          try {
-            parsedGet = parseSessionGet(await getFn({ sessionID: target.sessionID }));
-          } catch (error) {
-            throw new InputError(
-              `swarm_model cannot verify member ${target.name} is not busy (session.get failed): ${detailText(error)}`,
-            );
-          }
-          // #1127: a cancel/budget expiry during the busy check must stop
-          // before switchModel is sent to the host.
-          assertWorkflowToolCallActive(activeWorkflow);
-          if (parsedGet.busy === true && parsedGet.idle !== true) {
-            throw new InputError(`swarm_model refused: member ${target.name} is busy; wait for it to stop`);
-          }
-        }
-        const switchedMembers: Array<Record<string, unknown>> = [];
-        for (const entry of planned) {
-          const target = entry.target;
-          const modelRef = entry.modelRef;
-          assertWorkflowToolCallActive(activeWorkflow);
-          if (target.sessionID !== null) {
-            const switchFn = requireHostSessionFn(ctx, "switchModel");
-            try {
-              await switchFn({ sessionID: target.sessionID, model: modelRef });
-            } catch (error) {
-              throw new InputError(
-                `swarm_model switchModel failed for member ${target.name} session ${boundedEcho(target.sessionID)}: ${detailText(error)}`,
-              );
-            }
-            assertWorkflowToolCallActive(activeWorkflow);
-            try {
-              updateMember(runDir, target.name, { model: modelRef });
-            } catch (error) {
-              throw new InputError(
-                `swarm_model switched session ${boundedEcho(target.sessionID)} for member ${target.name} but the registry update failed: ${detailText(error)}`,
-              );
-            }
-            switchedMembers.push({
-              name: target.name,
-              sessionID: target.sessionID,
-              model: modelRef,
-              switched: target.name,
-            });
-          } else {
-            updateMember(runDir, target.name, { model: modelRef });
-            switchedMembers.push({
-              name: target.name,
-              sessionID: null,
-              model: modelRef,
-              switched: target.name,
-            });
-          }
-        }
-        if (allMode || groupMode) {
-          const first = switchedMembers[0];
-          const firstModel = planned[0]?.modelRef;
-          const sameModel =
-            firstModel !== undefined &&
-            planned.every((entry) => sameMemberModelRef(entry.modelRef, firstModel));
-          const payload: Record<string, unknown> = {
-            switched: allMode ? "all" : targetName,
-            name: allMode ? "all" : targetName,
-            members: switchedMembers,
-            ...(sameModel ? { model: firstModel } : {}),
-          };
-          if (first === undefined) payload["sessionID"] = null;
-          return jsonResult(payload);
-        }
-        const single = switchedMembers[0];
-        if (single === undefined) {
-          throw new InputError("swarm_model denied: no target member to switch");
-        }
-        return jsonResult({
-          switched: single["switched"],
-          name: single["name"],
-          model: single["model"],
-          sessionID: single["sessionID"],
-        });
-      }),
+      guard(() => swarmModelTool(setupState, ctx, input, callCtx)),
   });
 
   addAndRegister({
@@ -8746,85 +11798,7 @@ function registerTools(
     },
     options: { namespace: "teamwork", codemode: false },
     execute: (input, callCtx) =>
-      guard(async () => {
-        const record = requireInputObject(input);
-        assertAllowedKeys(record, []);
-        assertNotDeniedByFrontmatter("swarm_models", callCtx, SWARM_SUBAGENT_ROLES);
-        assertNotBoundMemberSession(setupState, "swarm_models", callCtx, resolveCwd(ctx));
-        const listFn = requireHostModelFn(ctx, "list");
-        let rawList: unknown;
-        try {
-          rawList = await listFn(undefined);
-        } catch (error) {
-          throw new InputError(`host model API unavailable: ctx.model.list failed: ${detailText(error)}`);
-        }
-        let entries: unknown[] = [];
-        if (Array.isArray(rawList)) {
-          entries = rawList;
-        } else if (isRecord(rawList) && Array.isArray(safeGet(rawList, "data"))) {
-          entries = safeGet(rawList, "data") as unknown[];
-        }
-        if (entries.length === 0) {
-          throw new InputError("host model API unavailable: ctx.model.list returned no model records");
-        }
-        const renderModel = (entry: unknown): string | null => {
-          if (!isRecord(entry)) return null;
-          const providerID = safeGet(entry, "providerID");
-          const id = safeGet(entry, "id") ?? safeGet(entry, "modelID");
-          if (typeof providerID !== "string" || providerID.trim() === "" || typeof id !== "string" || id.trim() === "") {
-            return null;
-          }
-          const variantsRaw = safeGet(entry, "variants");
-          const variantIDs: string[] = [];
-          if (Array.isArray(variantsRaw)) {
-            for (const variant of variantsRaw) {
-              if (typeof variant === "string" && variant.trim() !== "") variantIDs.push(variant);
-              else if (isRecord(variant)) {
-                const variantID = safeGet(variant, "id");
-                if (typeof variantID === "string" && variantID.trim() !== "") variantIDs.push(variantID);
-              }
-            }
-          }
-          // #883: escape/reject raw control characters from host metadata at
-          // the single-line render sink so they cannot forge extra lines.
-          const providerText = escapeControlChars(providerID);
-          const modelText = escapeControlChars(id);
-          const variantsText =
-            variantIDs.length > 0
-              ? variantIDs.map((variantID) => escapeControlChars(variantID)).join(",")
-              : "-";
-          return `${providerText}/${modelText} variants=${variantsText} quota_remaining=unknown(degraded:no-host-quota-surface) quota_resets=unknown(degraded:no-host-quota-surface)`;
-        };
-        const lines: string[] = [];
-        for (const entry of entries) {
-          const line = renderModel(entry);
-          if (line !== null) lines.push(line);
-        }
-        if (lines.length === 0) {
-          throw new InputError("host model API unavailable: ctx.model.list returned no usable model records");
-        }
-        let defaultText = "unknown";
-        const defaultFn = hostFn(ctx, "model", "default");
-        if (defaultFn !== undefined) {
-          try {
-            const rawDefault = await defaultFn(undefined);
-            const recordDefault = isRecord(rawDefault) && isRecord(safeGet(rawDefault, "data"))
-              ? (safeGet(rawDefault, "data") as Record<string, unknown>)
-              : rawDefault;
-            if (isRecord(recordDefault)) {
-              const providerID = safeGet(recordDefault, "providerID");
-              const id = safeGet(recordDefault, "id") ?? safeGet(recordDefault, "modelID");
-              if (typeof providerID === "string" && typeof id === "string" && providerID.trim() !== "" && id.trim() !== "") {
-                defaultText = `${escapeControlChars(providerID)}/${escapeControlChars(id)}`;
-              }
-            }
-          } catch {
-            defaultText = "unknown";
-          }
-        }
-        lines.push(`default: ${defaultText}`);
-        return textResult(lines.join("\n"));
-      }),
+      guard(() => swarmModelsTool(setupState, ctx, input, callCtx)),
   });
 
   addAndRegister({
@@ -8937,123 +11911,7 @@ function registerTools(
     },
     options: { namespace: "teamwork", codemode: false },
     execute: (input, callCtx) =>
-      guard(async () => {
-        const record = requireInputObject(input);
-        assertAllowedKeys(record, ["runId", "op", "name", "topic", "member"]);
-        const runId = requireRunId(record);
-        const op = requireNonEmptyString(record, "op");
-        if (op !== "create" && op !== "subscribe" && op !== "unsubscribe" && op !== "list" && op !== "archive") {
-          throw new InputError(`op must be create, subscribe, unsubscribe, list, or archive: ${boundedEcho(op)}`);
-        }
-        // #427: every declared field PRESENT is type/pattern-checked up
-        // front, regardless of op — a mistyped stale-op field must never
-        // silently succeed when the host schema is bypassed (direct
-        // execute / workflow call_tool dispatch). Required-ness per op
-        // stays in the branches below.
-        if (Object.hasOwn(record, "name")) {
-          const presentName = optionalString(record, "name");
-          if (presentName !== undefined && !CHANNEL_PATTERN.test(presentName)) {
-            throw new InputError(`name is not a valid channel name: ${boundedEcho(presentName)}`);
-          }
-        }
-        if (Object.hasOwn(record, "topic")) {
-          const presentTopic = optionalString(record, "topic");
-          if (presentTopic !== undefined) {
-            // #847: reject control characters (CR/LF/DEL/C0) for EVERY op when
-            // the field is present, matching createChannel/parseStoredChannel.
-            if (hasControlChars(presentTopic)) {
-              throw new InputError(
-                `topic must not contain control characters: ${boundedEcho(presentTopic)}`,
-              );
-            }
-            // #696: enforce the declared topic byte cap for EVERY op when the
-            // field is present, matching createChannel's UTF-8 byte rule.
-            const topicBytes = persistedJsonStringBytes(presentTopic);
-            if (topicBytes > MAX_CHANNEL_TOPIC_BYTES) {
-              throw new InputError(
-                `topic must be at most ${MAX_CHANNEL_TOPIC_BYTES} bytes (persisted JSON string bytes, got ${topicBytes})`,
-              );
-            }
-          }
-        }
-        if (Object.hasOwn(record, "member")) {
-          const presentMember = optionalString(record, "member");
-          if (presentMember !== undefined) requireValidMemberName(presentMember, "member");
-        }
-        const runDir = runDirFor(ctx, runId);
-        const coordinatorClaim = isCoordinatorAgent(callCtx);
-        if (op === "list") {
-          const channels = loadMembers(runDir).channels.map((channel) => ({ ...channel }));
-          return jsonResult({ channels });
-        }
-        // #724: binding over claimed coordinator — resolve the effective
-        // bound caller (claimed run then project-wide registry scan) and
-        // veto coordinator authority for any non-coordinator member record.
-        const boundCaller = effectiveBoundMember(setupState, runDir, callCtx, resolveCwd(ctx));
-        const coordinatorClaimVetoed =
-          coordinatorClaim && boundCaller !== null && boundCaller.name !== "coordinator";
-        const coordinator = coordinatorClaim && !coordinatorClaimVetoed;
-        // #793 review: membership grants (subscribe/unsubscribe) must come
-        // from the TARGET run's binding, not a same-named member bound in
-        // another run; keep project-wide effectiveBoundMember above only for
-        // the coordinator-claim veto.
-        const targetBoundCaller = targetRunBoundMember(runDir, callCtx);
-        const channelName = requireNonEmptyString(record, "name");
-        if (!CHANNEL_PATTERN.test(channelName)) {
-          throw new InputError(`name is not a valid channel name: ${boundedEcho(channelName)}`);
-        }
-        if (op === "create" || op === "archive") {
-          if (!coordinator) {
-            if (coordinatorClaimVetoed && boundCaller !== null) {
-              throw new InputError(
-                `swarm_channel ${op} denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not ${op} channels as coordinator; the binding is the authority, only the coordinator may manage channels`,
-              );
-            }
-            throw new InputError(`swarm_channel ${op} denied: coordinator only`);
-          }
-          if (op === "create") {
-            const topic = optionalString(record, "topic") ?? "";
-            const created = createChannel(runDir, { name: channelName, topic, creator: "coordinator" });
-            return jsonResult({ op, channel: created.name, record: created });
-          }
-          archiveChannel(runDir, channelName);
-          return jsonResult({ op, channel: channelName, archived: true });
-        }
-        // subscribe / unsubscribe: coordinator for any member; a bound
-        // member only for itself.
-        const memberOpt = optionalString(record, "member");
-        if (memberOpt?.trim() === "") {
-          throw new InputError("member must be a non-empty string");
-        }
-        let targetMember: string | undefined;
-        if (coordinator) {
-          targetMember = memberOpt;
-          if (targetMember === undefined) {
-            throw new InputError(`swarm_channel ${op} denied: member is required`);
-          }
-        } else if (targetBoundCaller !== null) {
-          targetMember = memberOpt ?? targetBoundCaller.name;
-          if (targetMember !== targetBoundCaller.name) {
-            if (coordinatorClaimVetoed) {
-              throw new InputError(
-                `swarm_channel ${op} denied: bound member ${targetBoundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not ${op} ${boundedEcho(targetMember)} as coordinator; the binding is the authority — a bound member may ${op} only itself`,
-              );
-            }
-            throw new InputError(
-              `swarm_channel ${op} denied: a member may ${op} only itself (caller ${targetBoundCaller.name})`,
-            );
-          }
-        } else if (coordinatorClaimVetoed && boundCaller !== null) {
-          throw new InputError(
-            `swarm_channel ${op} denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not ${op} as coordinator; the binding is the authority`,
-          );
-        } else {
-          throw new InputError(`swarm_channel ${op} denied: coordinator or the subscribing member only`);
-        }
-        if (op === "subscribe") subscribeMember(runDir, targetMember, channelName);
-        else unsubscribeMember(runDir, targetMember, channelName);
-        return jsonResult({ op, channel: channelName, member: targetMember });
-      }),
+      guard(() => Promise.resolve(swarmChannelTool(setupState, ctx, input, callCtx))),
   });
 
   addAndRegister({
@@ -9077,317 +11935,7 @@ function registerTools(
     },
     options: { namespace: "teamwork", codemode: false },
     execute: (input, callCtx) =>
-      guard(async () => {
-        const record = requireInputObject(input);
-        assertAllowedKeys(record, ["runId", "timeoutMs"]);
-        const runId = requireRunId(record);
-        const timeoutMs = optionalTimeoutMs(record);
-        // Authority (Tier 3E-A): posting as `monitor` is privileged — only
-        // the monitor or coordinator agent may run the tick (§3.5). The
-        // fail-closed agent check mirrors plan_write/swarm_title.
-        const agent = agentOf(callCtx).trim().toLowerCase();
-        if (agent !== "monitor" && agent !== "coordinator") {
-          throw new InputError(
-            `monitor_wait denied: monitor or coordinator only (agent: ${agent === "" ? "<unknown>" : boundedEcho(agent)})`,
-          );
-        }
-        const runDir = runDirFor(ctx, runId);
-        // #724/#829/#833: binding over claimed authority — a session bound
-        // to a non-coordinator member may not post standing-role monitor
-        // alerts by claiming coordinator; only a live target-run bound
-        // exact-monitor-role member may run the tick as monitor, and a killed
-        // bound member retains no standing-role authority in any run. No
-        // state/quota scan/board post before denial.
-        const assertMonitorAuthority = (): void => {
-          const boundCaller = effectiveBoundMember(setupState, runDir, callCtx, resolveCwd(ctx));
-          if (boundCaller === null) return;
-          if (boundCaller.state === "killed") {
-            throw new InputError(
-              `monitor_wait denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) is killed; the binding is the authority — a killed member retains no standing-role authority`,
-            );
-          }
-          const targetBound = targetRunBoundMember(runDir, callCtx);
-          if (targetBound === null) {
-            throw new InputError(
-              `monitor_wait denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) is not bound to this run and must not run the monitor tick as ${agent}; the binding is the authority, only the coordinator or a target-run bound monitor member may post standing-role monitor alerts`,
-            );
-          }
-          if (targetBound.name !== "coordinator") {
-            if (agent !== "monitor" || !boundMemberOwnsStandingRole(targetBound, "monitor")) {
-              throw new InputError(
-                `monitor_wait denied: bound member ${targetBound.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) must not run the monitor tick as ${agent}; the binding is the authority, only the coordinator or a bound monitor member may post standing-role monitor alerts`,
-              );
-            }
-          }
-        };
-        assertMonitorAuthority();
-        // #361: episode state is per caller session (fallback: agent), so a
-        // monitor caller and a coordinator caller never interleave counters.
-        const state = monitorStateFor(setupState, runId, callSessionID(callCtx) ?? agent);
-        const callDeadline = Date.now() + timeoutMs;
-        let lastReport: StallReport | null = null;
-        for (;;) {
-          // #1151: sleeps between slices can outlive the bound member's authority.
-          assertMonitorAuthority();
-          // --- one slice: load, detect, dormant checks, quota scan, alert gate.
-          const board = readBoard(runDir, 0);
-          const registry = loadMembers(runDir);
-          const members = registry.members;
-          const headSeq = board.length > 0 ? (board.at(-1)?.seq ?? 0) : 0;
-          const doneSeq = monitorDoneSeq(board);
-          // #344: pass now so stale-working (hung) members stop masking stalls.
-          // #747 seam: forward registry channel records so unknown/archived
-          // @#channel addresses follow real messagesFor wake semantics.
-          const report = detectStall(
-            { members, board, doneSeq, channels: registry.channels },
-            { now: new Date().toISOString() },
-          );
-          lastReport = report;
-          // #565/#879: host abort, owning workflow cancellation or expired
-          // with_budget scope wins before any slice side effect (quota scan,
-          // alert post, dormancy state) — return aborted with the report.
-          if (monitorCallAborted(callCtx)) {
-            return jsonResult({ outcome: "aborted", report });
-          }
-          const hasLiveNonMonitor = members.some(
-            (member) => member.state !== "killed" && !isMonitorMemberRecord(member),
-          );
-          if (!hasLiveNonMonitor) {
-            state.quietStreak = 0;
-            state.quietSignature = null;
-            return jsonResult({ outcome: "dormant", reason: "no-live-members" });
-          }
-          // #916: match detectStall's non-monitor head (#868) so monitor posts
-          // never keep dormant(done) from firing after coordinator [done].
-          if (doneSeq !== null && monitorNonMonitorHeadSeq(board, members) === doneSeq) {
-            state.quietStreak = 0;
-            state.quietSignature = null;
-            return jsonResult({ outcome: "dormant", reason: "done" });
-          }
-          // #560: bound the quota/error scan by the remaining call budget
-          // (timeoutMs=0 is the one-slice form whose deadline is already
-          // spent; it gets a short immediate-slice grace so instant hosts
-          // still post, but a hung host cannot multiply the budget by N).
-          const scanBudgetMs =
-            timeoutMs === 0 ? MONITOR_IMMEDIATE_SCAN_GRACE_MS : callDeadline - Date.now();
-          if (scanBudgetMs > 0) {
-            await monitorQuotaScan({
-              ctx,
-              callCtx,
-              runDir,
-              state,
-              members,
-              headSeq,
-              scanBudgetMs,
-              assertAuthority: assertMonitorAuthority,
-            });
-          }
-          // #565/#879: abort or workflow cancellation may have flipped while
-          // the quota scan awaited host calls — return aborted before
-          // timeout/alert/dormant handling so no alert is posted and the
-          // board is not mutated.
-          if (monitorCallAborted(callCtx)) {
-            return jsonResult({ outcome: "aborted", report });
-          }
-          // #1151: the quota scan awaited host calls; revalidate the bound
-          // caller before any alert side effect (a killed member has no standing role).
-          assertMonitorAuthority();
-          // #739/#877: the quota/error scan awaits host calls; the board or
-          // member registry may have changed meanwhile (a coordinator [done]
-          // landing at the head, any external post, or a non-board member
-          // state/kill transition). Re-read before any alert post or
-          // quiet-tick decision so a stale pre-scan [stall] can never push
-          // the board head past [done], and external churn is judged fresh.
-          const freshBoard = readBoard(runDir, 0);
-          const freshRegistry = loadMembers(runDir);
-          const freshMembers = freshRegistry.members;
-          const freshHeadSeq =
-            freshBoard.length > 0 ? (freshBoard.at(-1)?.seq ?? 0) : 0;
-          const freshDoneSeq = monitorDoneSeq(freshBoard);
-          // #1139: the quota scan awaits host calls: re-check the call deadline
-          // before any alert post and return a report built from fresh reads.
-          // (timeoutMs=0 is the one-slice form whose deadline is already
-          // past by construction — its alert path stays intact.)
-          if (timeoutMs > 0 && Date.now() >= callDeadline) {
-            const freshReport = detectStall(
-              {
-                members: freshMembers,
-                board: freshBoard,
-                doneSeq: freshDoneSeq,
-                channels: freshRegistry.channels,
-              },
-              { now: new Date().toISOString() },
-            );
-            return jsonResult({ outcome: "timeout", report: freshReport });
-          }
-          const freshHasLiveNonMonitor = freshMembers.some(
-            (member) => member.state !== "killed" && !isMonitorMemberRecord(member),
-          );
-          if (!freshHasLiveNonMonitor) {
-            state.quietStreak = 0;
-            state.quietSignature = null;
-            return jsonResult({ outcome: "dormant", reason: "no-live-members" });
-          }
-          if (freshDoneSeq !== null && monitorNonMonitorHeadSeq(freshBoard, freshMembers) === freshDoneSeq) {
-            state.quietStreak = 0;
-            state.quietSignature = null;
-            return jsonResult({ outcome: "dormant", reason: "done" });
-          }
-          // Own scan posts (quota/error) and their member-state side effects
-          // are excluded from same-slice re-evaluation (preserving #344);
-          // another author's board move or an external non-monitor member
-          // state/kill transition invalidates the pre-scan report (#877).
-          const externalBoardMove = freshBoard.some(
-            (message) => message.seq > headSeq && message.from !== "monitor",
-          );
-          const preScanByName = new Map(members.map((member) => [member.name, member]));
-          let externalMemberMove = freshMembers.length !== members.length;
-          for (const fresh of freshMembers) {
-            if (externalMemberMove) break;
-            const previous = preScanByName.get(fresh.name);
-            if (previous === undefined) {
-              externalMemberMove = true;
-              break;
-            }
-            if (fresh.state === previous.state && fresh.updatedAt === previous.updatedAt) continue;
-            if (
-              fresh.state === "error" &&
-              freshBoard.some(
-                (message) =>
-                  message.seq > headSeq &&
-                  message.from === "monitor" &&
-                  message.text.startsWith(`@${fresh.name} [error] `),
-              )
-            ) {
-              continue;
-            }
-            externalMemberMove = true;
-            break;
-          }
-          let sliceReport = report;
-          let sliceMembers = members;
-          let sliceHeadSeq = headSeq;
-          if (externalBoardMove || externalMemberMove) {
-            sliceReport = detectStall(
-              {
-                members: freshMembers,
-                board: freshBoard,
-                doneSeq: freshDoneSeq,
-                channels: freshRegistry.channels,
-              },
-              { now: new Date().toISOString() },
-            );
-            sliceMembers = freshMembers;
-            sliceHeadSeq = freshHeadSeq;
-            lastReport = sliceReport;
-          }
-          if (!sliceReport.stalled) {
-            state.ticksSinceAlert += 1;
-            state.alertsForStall = 0;
-            state.lastSummary = "";
-            // #603 (agy swarm_monitor): while anyone is working, keep
-            // ticking — quiet slices must never park the monitor dormant
-            // mid-task, or a later failed turn would have no watcher left.
-            // Only nobody-working quiet slices count toward dormancy.
-            const anyWorking = sliceMembers.some(
-              (member) => member.state === "working" && !isMonitorMemberRecord(member),
-            );
-            if (anyWorking) {
-              state.quietStreak = 0;
-              state.quietSignature = null;
-            } else {
-              // #371: quiet ticks count only while the FULL input signature
-              // (board head + member states/updatedAt) is unmoved since the
-              // last slice. Any receipt/board churn — a new head, a state
-              // flip, or a receipt-only updatedAt bump that broke the
-              // previous slice early — starts a fresh quiet episode instead
-              // of counting the broken slice as a full quiet tick. A truly
-              // idle run (signature stable across slices) still goes
-              // dormant after MONITOR_QUIET_TICKS slices.
-              const signature = monitorSignature(sliceMembers, sliceHeadSeq);
-              if (state.quietSignature !== signature) {
-                state.quietSignature = signature;
-                state.quietStreak = 0;
-              }
-              state.quietStreak += 1;
-              if (state.quietStreak >= MONITOR_QUIET_TICKS) {
-                // Consume the quiet episode so a later resume re-parks fresh.
-                state.quietStreak = 0;
-                state.quietSignature = null;
-                return jsonResult({ outcome: "dormant", reason: "quiet-ticks" });
-              }
-            }
-          } else {
-            state.quietStreak = 0;
-            state.quietSignature = null;
-            const changed = sliceReport.summary !== state.lastSummary;
-            if (changed) state.alertsForStall = 0;
-            const decision = nextMonitorAlert({
-              report: sliceReport,
-              ticksSinceAlert: state.ticksSinceAlert,
-              alertsForStall: state.alertsForStall,
-              changed,
-            });
-            if (decision.alert) {
-              // Route to the coordinator, not waitingOn[0]: the
-              // coordinator is parked in board_wait and only a
-              // @coordinator doorbell wakes it; waitingOn members are
-              // cited in the text (plain names, no extra doorbells).
-              const waitingOn = sliceReport.waitingOn ?? [];
-              const cites = (sliceReport.citeSeqs.length > 0 ? sliceReport.citeSeqs : [sliceHeadSeq]).join(",");
-              const posted = appendBoardMessage(runDir, {
-                from: "monitor",
-                text: `@coordinator [stall] ${sliceReport.summary} (waitingOn: ${waitingOn.join(", ")}) #${cites}`,
-              });
-              state.alertsForStall += 1;
-              state.ticksSinceAlert = 0;
-              state.lastSummary = sliceReport.summary;
-              return jsonResult({ outcome: "alerted", report: sliceReport, seq: posted.seq });
-            }
-            state.ticksSinceAlert += 1;
-            state.lastSummary = sliceReport.summary;
-          }
-          if (timeoutMs === 0) return jsonResult({ outcome: "timeout", report: sliceReport });
-          if (Date.now() >= callDeadline) return jsonResult({ outcome: "timeout", report: sliceReport });
-          // --- sleep the remainder of the slice, breaking early on input change.
-          // The change baseline is re-read after the quota scan so our own
-          // monitor posts do not masquerade as external changes.
-          const baselineBoard = readBoard(runDir, 0);
-          const baselineHead = baselineBoard.length > 0 ? (baselineBoard.at(-1)?.seq ?? 0) : 0;
-          const baselineMembers = loadMembers(runDir).members;
-          const baseline = monitorSignature(baselineMembers, baselineHead);
-          const sliceDeadline = Math.min(Date.now() + MONITOR_SLICE_MS, callDeadline);
-          let aborted = false;
-          while (Date.now() < sliceDeadline) {
-            await sleepMs(Math.min(BOARD_WAIT_POLL_MS, sliceDeadline - Date.now()));
-            if (monitorCallAborted(callCtx)) {
-              aborted = true;
-              break;
-            }
-            const nowMembers = loadMembers(runDir).members;
-            const nowBoard = readBoard(runDir, 0);
-            const nowHead = nowBoard.length > 0 ? (nowBoard.at(-1)?.seq ?? 0) : 0;
-            if (monitorSignature(nowMembers, nowHead) !== baseline) break;
-          }
-          if (aborted) return jsonResult({ outcome: "aborted", report: lastReport });
-          if (Date.now() >= callDeadline) {
-            // Fresh report for the timeout return (no extra tick, no alert past the deadline).
-            const freshBoard = readBoard(runDir, 0);
-            const freshRegistry = loadMembers(runDir);
-            const freshReport = detectStall(
-              {
-                members: freshRegistry.members,
-                board: freshBoard,
-                doneSeq: monitorDoneSeq(freshBoard),
-                channels: freshRegistry.channels,
-              },
-              { now: new Date().toISOString() },
-            );
-            return jsonResult({ outcome: "timeout", report: freshReport });
-          }
-          // Slice elapsed or inputs changed: evaluate the next slice.
-        }
-      }),
+      guard(() => monitorWaitTool(setupState, ctx, input, callCtx)),
   });
 
   addAndRegister({
@@ -9420,247 +11968,7 @@ function registerTools(
     },
     options: { namespace: "teamwork", codemode: false },
     execute: (input, callCtx) =>
-      guard(async () => {
-        const recordIn = requireInputObject(input);
-        assertAllowedKeys(recordIn, [
-          "script",
-          "scriptPath",
-          "description",
-          "args",
-          "waitMsBeforeAsync",
-          "cwd",
-          "runId",
-          "allowCode",
-        ]);
-        // #402: description is capped like every other echoed/stored
-        // payload (args already share the 256KiB script ceiling, #408).
-        const workflowDescription = requireNonEmptyString(recordIn, "description");
-        const workflowDescriptionChars = unicodeCodePointLength(workflowDescription);
-        if (workflowDescriptionChars > MAX_WORKFLOW_DESCRIPTION_CHARS) {
-          throw new InputError(
-            `description must be at most ${MAX_WORKFLOW_DESCRIPTION_CHARS} characters (got ${workflowDescriptionChars})`,
-          );
-        }
-        // #424: deprecated allowCode is validated BEFORE any script read
-        // or record storage. Any present non-boolean ("true", 1, null, {})
-        // is refused loudly — checking only `=== true` silently executed
-        // stale callers that believed they had toggled code mode. Boolean
-        // true keeps the designed loud rejection; false/omitted proceed.
-        const allowCodeRaw = Object.hasOwn(recordIn, "allowCode") ? recordIn["allowCode"] : undefined;
-        if (allowCodeRaw !== undefined && typeof allowCodeRaw !== "boolean") {
-          throw new InputError(
-            `workflow_run allowCode must be a boolean when present: ${boundedEcho(allowCodeRaw)} (omit it: scripts are declarative JSON specs only, no JS evaluation exists)`,
-          );
-        }
-        if (allowCodeRaw === true) {
-          throw new InputError(
-            "workflow_run allowCode:true is no longer supported: scripts are declarative JSON specs only (no JS evaluation)",
-          );
-        }
-        const allowCode = false;
-        const hasScript = Object.hasOwn(recordIn, "script") && recordIn["script"] !== undefined;
-        const hasScriptPath = Object.hasOwn(recordIn, "scriptPath") && recordIn["scriptPath"] !== undefined;
-        if (hasScript && hasScriptPath) {
-          throw new InputError("workflow_run: script and scriptPath are mutually exclusive (provide exactly one)");
-        }
-        if (!hasScript && !hasScriptPath) {
-          throw new InputError("workflow_run requires exactly one of script or scriptPath");
-        }
-        let waitMs = 0;
-        const waitMsRaw = Object.hasOwn(recordIn, "waitMsBeforeAsync")
-          ? recordIn["waitMsBeforeAsync"]
-          : undefined;
-        if (waitMsRaw !== undefined) {
-          if (typeof waitMsRaw !== "number" || !Number.isInteger(waitMsRaw) || waitMsRaw < 0 || waitMsRaw > MAX_WORKFLOW_WAIT_MS) {
-            throw new InputError(
-              `waitMsBeforeAsync must be an integer between 0 and ${MAX_WORKFLOW_WAIT_MS}: ${boundedEcho(waitMsRaw)}`,
-            );
-          }
-          waitMs = waitMsRaw;
-        }
-        const cwdOpt = optionalString(recordIn, "cwd");
-        if (cwdOpt !== undefined) {
-          let isDir = false;
-          try {
-            isDir = statSync(cwdOpt).isDirectory();
-          } catch {
-            isDir = false;
-          }
-          if (!isDir) {
-            throw new InputError(`cwd must be an existing directory: ${boundedEcho(cwdOpt)}`);
-          }
-        }
-        let runId: string | undefined;
-        let runDir: string | undefined;
-        if (Object.hasOwn(recordIn, "runId") && recordIn["runId"] !== undefined) {
-          runId = requireRunId(recordIn);
-          // Fail fast on an unresolvable run (tier/workspace ops need it).
-          runDir = runDirFor(ctx, runId);
-        }
-        // #322 spawn gate (before any record is stored): bound members,
-        // swarm-role agents, and depth-budget sessions must not spawn
-        // workflow children through this surface either. #325: without a
-        // runId there is no runDir — pass the project dir so the gate can
-        // scan registries for cross-process bindings.
-        const callerDepth = assertSpawnAllowed(
-          setupState,
-          runDir,
-          callCtx,
-          "workflow_run",
-          resolveCwd(ctx),
-        );
-        let script: string;
-        if (hasScript) {
-          const value = recordIn["script"];
-          if (typeof value !== "string") throw new InputError("script must be a string");
-          if (workflowScriptByteLength(value) > MAX_WORKFLOW_SCRIPT_BYTES) {
-            throw new InputError(`script exceeds the ${MAX_WORKFLOW_SCRIPT_BYTES}-byte cap`);
-          }
-          script = value;
-        } else {
-          const scriptPath = requireNonEmptyString(recordIn, "scriptPath");
-          const absolute = resolvePath(cwdOpt ?? resolveCwd(ctx), scriptPath);
-          script = readWorkflowScriptFile(absolute);
-        }
-        workflowIdCounter += 1;
-        const workflowId = `wf-${randomUUID().replaceAll("-", "").slice(0, 8)}-${workflowIdCounter}`;
-        const parentWorkflow = currentWorkflowRecord();
-        const record: WorkflowRecord = {
-          workflowId,
-          status: "running",
-          cancelled: false,
-          settled: false,
-          parent: parentWorkflow,
-          children: new Set(),
-          swarmMembers: [],
-          logs: [],
-          phases: [],
-          workspaces: [],
-          ephemeralMembers: [],
-          sessions: new Set(),
-          createdSessions: new Set(),
-          removedSessions: new Set(),
-          cancelWaiters: new Set(),
-          cleanupInitialized: false,
-          pendingSessionRemovals: new Set(),
-          pendingEphemeralReaps: new Set(),
-          pendingSwarmReaps: new Map(),
-          reservedSessions: 0,
-          inFlight: new Set(),
-          snapshots: new Map(),
-          callSeq: 0,
-        };
-        // allowCode was rejected at the top of execute (#424), before the
-        // script read and before any record could be stored (a stored
-        // record would linger in "running" forever for a rejected call).
-        // #408/#846 args byte cap — enforced during the snapshot walk itself
-        // (exact compact-JSON byte budget, aborting before cloning/stringifying
-        // unbounded shared-reference DAGs) and BEFORE storing any record (same
-        // lingering-running-record hazard as allowCode above). Serialized
-        // size is the bound that matters for fan-out via {$args:true}.
-        // #654: presence is own-key based (explicit `args: undefined` is
-        // present-but-non-JSON, not absent) and the value is strictly
-        // snapshotted — non-JSON values fail here, coded and path-named,
-        // never silently dropped/rewritten or late mid-workflow.
-        let argsSnapshot: unknown = undefined;
-        if (Object.hasOwn(recordIn, "args")) {
-          let rawArgs: unknown;
-          try {
-            rawArgs = recordIn["args"];
-          } catch (readError) {
-            throw new InputError(`args must be a JSON-serializable value at args: ${detailText(readError)}`);
-          }
-          argsSnapshot = snapshotWorkflowArgs(rawArgs, MAX_WORKFLOW_ARGS_BYTES);
-        }
-        setupState.workflowRecords.set(workflowId, record);
-        if (parentWorkflow !== undefined) parentWorkflow.children.add(record);
-        const rt: WorkflowRuntime = {
-          hostCtx: ctx,
-          callCtx: callCtx ?? {},
-          callerSessionID: callSessionID(callCtx),
-          callerAgent: callAgentName(callCtx),
-          callerDepth,
-          setupLocationDir,
-          setupState,
-          toolExecuteRegistry,
-          ...(cwdOpt !== undefined ? { cwdOpt } : {}),
-          ...(runId !== undefined ? { runId } : {}),
-          ...(runDir !== undefined ? { runDir } : {}),
-        };
-        record.runtime = rt;
-        const argsValue = argsSnapshot;
-        // #329: this workflow's own execution runs under its effective
-        // depth so nested spawn gates (assertSpawnAllowed) and any
-        // further call_tool recursion see the real nesting level.
-        // #553: it also runs under its active record context so nested
-        // call_tool workflow_run/swarm_add link into this parent chain.
-        const runPromise = workflowNestingDepth.run(callerDepth, () =>
-          activeWorkflowRecord.run(record, async () => {
-          try {
-            const result = await runWorkflowScript(rt, record, script, argsValue, allowCode);
-            const finalResult = result === undefined ? null : result;
-            assertFiniteJsonNumbers(finalResult, "workflow result");
-            try {
-              JSON.stringify(finalResult);
-            } catch (serializeError) {
-              throw new WorkflowError(`workflow result is not JSON-serializable: ${detailText(serializeError)}`);
-            }
-            // #333: a cancel that landed mid-run wins over completion.
-            if (!record.cancelled) {
-              record.status = "completed";
-              record.result = finalResult;
-            }
-          } catch (error) {
-            if (!record.cancelled) {
-              record.status = "failed";
-              record.error = {
-                name: safeErrorName(error),
-                message: boundedEcho(errorMessage(error)),
-                ...(error instanceof ToolDeniedError ? { denied: true } : {}),
-              };
-            }
-          } finally {
-            // #556: seal the record as settled before cleanup; late session
-            // creations resolving after this point must never commit/track.
-            record.settled = true;
-            try {
-              await cleanupWorkflow(rt, record);
-            } catch (cleanupError) {
-              appendWorkflowLog(record, `cleanup failed: ${detailText(cleanupError)}`);
-            }
-          }
-          }),
-        );
-        record.promise = runPromise;
-        if (waitMs <= 0) {
-          await runPromise;
-          return jsonResult(workflowStatusPayload(record));
-        }
-        const waitController = new AbortController();
-        setupState.workflowWaitControllers.add(waitController);
-        let finishedInline = false;
-        try {
-          finishedInline = await Promise.race([
-            runPromise.then(() => true),
-            sleepMs(waitMs, waitController.signal).then(() => false),
-          ]);
-        } finally {
-          // #1266: never leave the unused waitMs timer ref'd after the race settles.
-          waitController.abort();
-          setupState.workflowWaitControllers.delete(waitController);
-        }
-        if (!finishedInline) {
-          return jsonResult({
-            workflowId,
-            status: "running",
-            phases: [...record.phases],
-            logs: record.logs.slice(-100),
-            workspaces: [...record.workspaces],
-            sessions: [...record.sessions],
-          });
-        }
-        return jsonResult(workflowStatusPayload(record));
-      }),
+      guard(() => workflowRunTool(setupState, ctx, input, callCtx, setupLocationDir, toolExecuteRegistry)),
   });
 
   addAndRegister({
@@ -9678,113 +11986,7 @@ function registerTools(
     },
     options: { namespace: "teamwork", codemode: false },
     execute: (input, callCtx) =>
-      guard(async () => {
-        const recordIn = requireInputObject(input);
-        assertAllowedKeys(recordIn, ["workflowId", "cancel"]);
-        const workflowId = requireNonEmptyString(recordIn, "workflowId");
-        const cancel = Object.hasOwn(recordIn, "cancel") ? recordIn["cancel"] : undefined;
-        if (cancel !== undefined && typeof cancel !== "boolean") {
-          throw new InputError(`cancel must be a boolean: ${boundedEcho(cancel)}`);
-        }
-        const record = setupState.workflowRecords.get(workflowId);
-        if (record === undefined) {
-          if (cancel === true && foreignWorkflowRecordExists(setupState, workflowId)) {
-            // #997: a workflow owned by another setup (project) is not
-            // disclosed and not cancellable here; use the same InputError
-            // path as any unknown id so guard returns ERROR: content.
-            throw new InputError(
-              `unknown workflowId ${boundedEcho(workflowId)} (workflow records are process-local and lost on plugin unload/host restart)`,
-            );
-          }
-          throw new InputError(
-            `unknown workflowId ${boundedEcho(workflowId)} (workflow records are process-local and lost on plugin unload/host restart)`,
-          );
-        }
-        // #659 frontmatter-mirror gate: every shipped subagent role is
-        // denied workflow_status; the body refuses them even when a
-        // permissive-agent bound session reaches it. cancel:true is
-        // destructive (#333 interrupts in-flight sessions), so it requires
-        // coordinator-equivalent authority: the workflow-owning session,
-        // or a coordinator claim with no bound-member veto (the binding is
-        // the authority, #655). Unknown/no-agent callers keep the legacy
-        // deny-direction posture (no positive denied identity).
-        assertNotDeniedByFrontmatter(
-          "workflow_status",
-          callCtx,
-          cancel === true ? new Set<string>() : SWARM_SUBAGENT_ROLES,
-        );
-        // #740: effective binding is registry-backed for no-runId workflows
-        // too — the claimed run's registry when present, else the
-        // project-wide bound-member scan (corrupt registry fails closed via
-        // guard). A bound coordinator record is not vetoed.
-        const resolveStatusBoundMember = (): MemberRecord | null => {
-          const runtimeRunDir = record.runtime?.runDir;
-          if (runtimeRunDir !== undefined) {
-            return effectiveBoundMember(setupState, runtimeRunDir, callCtx, resolveCwd(ctx));
-          }
-          const sid = callSessionID(callCtx);
-          if (sid === null) return null;
-          const found = boundMemberInAnyRun(resolveCwd(ctx), sid);
-          if (found !== null && found.name !== "coordinator") {
-            registerBoundSessionID(setupState, found.sessionID, found.name);
-          }
-          return found;
-        };
-        const boundCaller = resolveStatusBoundMember();
-        if (cancel === true) {
-          const sessionID = callSessionID(callCtx);
-          if (boundCaller !== null && boundCaller.name !== "coordinator") {
-            throw new InputError(
-              `workflow_status denied: bound member ${boundCaller.name} (session ${boundedEcho(sessionID ?? "")}) may not cancel workflow ${boundedEcho(workflowId)}; the binding is the authority, only the coordinator may cancel (body gate #659)`,
-            );
-          }
-          if (boundCaller === null && sessionID !== null && setupState.boundMemberSessionIDs.has(sessionID)) {
-            throw new InputError(
-              `workflow_status denied: bound member session ${boundedEcho(sessionID)} may not cancel workflow ${boundedEcho(workflowId)}; the binding is the authority, only the coordinator may cancel (body gate #659)`,
-            );
-          }
-          const ownerSession =
-            sessionID !== null &&
-            typeof record.runtime?.callerSessionID === "string" &&
-            record.runtime.callerSessionID === sessionID;
-          const tokens = agentTokensForDeny(callCtx);
-          const subagentToken = tokens.some((token) => SWARM_SUBAGENT_ROLES.has(token));
-          // #830: cancel:true requires exact coordinator identity
-          // (isCoordinatorAgent, matching plan_write/swarm_title), not a
-          // token-substring coordinator claim; absent/empty agent keeps its
-          // documented legacy posture.
-          const coordinatorClaim = isCoordinatorAgent(callCtx);
-          const denyCancel =
-            !ownerSession &&
-            (subagentToken || (!coordinatorClaim && tokens.length > 0));
-          if (denyCancel) {
-            const agent = agentOf(callCtx);
-            throw new InputError(
-              `workflow_status denied: only the coordinator may cancel workflow ${boundedEcho(workflowId)} (agent: ${agent === "" ? "<unknown>" : boundedEcho(agent)}; body gate #659)`,
-            );
-          }
-        } else if (boundCaller !== null && boundCaller.name !== "coordinator") {
-          // Read gate bound veto: a bound non-coordinator member claiming a
-          // permitted agent gains nothing regardless of its role (#655/#834).
-          throw new InputError(
-            `workflow_status denied: bound member ${boundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) may not call workflow_status; the binding is the authority (body gate #659)`,
-          );
-        }
-        if (cancel === true) {
-          let didCancel = false;
-          if (record.status === "running") {
-            didCancel = record.runtime !== undefined ? await cancelWorkflowRecord(record.runtime, record) : false;
-          } else if (record.runtime !== undefined && (record.settled || workflowHasPendingCleanup(record))) {
-            // #559: retrying pending cleanup work on a settled/non-running
-            // record is the documented retry surface; cancelled:false.
-            await cleanupWorkflow(record.runtime, record);
-          }
-          const payload = workflowStatusPayload(record);
-          payload["cancelled"] = didCancel;
-          return jsonResult(payload);
-        }
-        return jsonResult(workflowStatusPayload(record));
-      }),
+      guard(() => workflowStatusTool(setupState, ctx, input, callCtx)),
   });
 }
 
@@ -10631,55 +12833,75 @@ function verifierHexDigit(ch: string): number {
   return -1;
 }
 
+const VERIFIER_ANSI_SIMPLE_ESCAPES: ReadonlyMap<string, string> = new Map([
+  ["\n", ""],
+  ["n", "\n"],
+  ["t", "\t"],
+  ["r", "\r"],
+  ["a", "\x07"],
+  ["b", "\b"],
+  ["f", "\f"],
+  ["v", "\v"],
+  ["e", "\x1b"],
+  ["E", "\x1b"],
+  ["\\", "\\"],
+  ["'", "'"],
+  ['"', '"'],
+  ["?", "?"],
+]);
+
+function verifierDecodeAnsiHexEscape(
+  command: string,
+  index: number,
+  escaped: string,
+): { value: string; next: number } {
+  let maxDigits: number;
+  if (escaped === "x") maxDigits = 2;
+  else if (escaped === "u") maxDigits = 4;
+  else maxDigits = 8;
+  let digits = 0;
+  let codePoint = 0;
+  let position = index + 2;
+  while (digits < maxDigits) {
+    const digit = verifierHexDigit(command.charAt(position));
+    if (digit < 0) break;
+    codePoint = codePoint * 16 + digit;
+    digits += 1;
+    position += 1;
+  }
+  if (digits === 0) return { value: escaped, next: index + 2 };
+  if (codePoint <= 0x10ffff && !(codePoint >= 0xd800 && codePoint <= 0xdfff)) {
+    return { value: String.fromCodePoint(codePoint), next: position };
+  }
+  return { value: "", next: position };
+}
+
+function verifierDecodeAnsiOctalEscape(
+  command: string,
+  index: number,
+): { value: string; next: number } {
+  let digits = 0;
+  let codePoint = 0;
+  let position = index + 1;
+  while (digits < 3) {
+    const ch = command.charAt(position);
+    if (ch < "0" || ch > "7") break;
+    codePoint = codePoint * 8 + (ch.codePointAt(0)! - 48);
+    digits += 1;
+    position += 1;
+  }
+  return { value: String.fromCodePoint(codePoint & 0xff), next: position };
+}
+
 function verifierDecodeAnsiCEscape(command: string, index: number): { value: string; next: number } {
   const escaped = command.charAt(index + 1);
   if (escaped === "") return { value: "", next: index + 1 };
-  if (escaped === "\n") return { value: "", next: index + 2 };
-  if (escaped === "n") return { value: "\n", next: index + 2 };
-  if (escaped === "t") return { value: "\t", next: index + 2 };
-  if (escaped === "r") return { value: "\r", next: index + 2 };
-  if (escaped === "a") return { value: "\x07", next: index + 2 };
-  if (escaped === "b") return { value: "\b", next: index + 2 };
-  if (escaped === "f") return { value: "\f", next: index + 2 };
-  if (escaped === "v") return { value: "\v", next: index + 2 };
-  if (escaped === "e" || escaped === "E") return { value: "\x1b", next: index + 2 };
-  if (escaped === "\\" || escaped === "'" || escaped === '"' || escaped === "?") {
-    return { value: escaped, next: index + 2 };
-  }
+  const simple = VERIFIER_ANSI_SIMPLE_ESCAPES.get(escaped);
+  if (simple !== undefined) return { value: simple, next: index + 2 };
   if (escaped === "x" || escaped === "u" || escaped === "U") {
-    let maxDigits: number;
-    if (escaped === "x") maxDigits = 2;
-    else if (escaped === "u") maxDigits = 4;
-    else maxDigits = 8;
-    let digits = 0;
-    let codePoint = 0;
-    let position = index + 2;
-    while (digits < maxDigits) {
-      const digit = verifierHexDigit(command.charAt(position));
-      if (digit < 0) break;
-      codePoint = codePoint * 16 + digit;
-      digits += 1;
-      position += 1;
-    }
-    if (digits === 0) return { value: escaped, next: index + 2 };
-    if (codePoint <= 0x10ffff && !(codePoint >= 0xd800 && codePoint <= 0xdfff)) {
-      return { value: String.fromCodePoint(codePoint), next: position };
-    }
-    return { value: "", next: position };
+    return verifierDecodeAnsiHexEscape(command, index, escaped);
   }
-  if (escaped >= "0" && escaped <= "7") {
-    let digits = 0;
-    let codePoint = 0;
-    let position = index + 1;
-    while (digits < 3) {
-      const ch = command.charAt(position);
-      if (ch < "0" || ch > "7") break;
-      codePoint = codePoint * 8 + (ch.codePointAt(0)! - 48);
-      digits += 1;
-      position += 1;
-    }
-    return { value: String.fromCodePoint(codePoint & 0xff), next: position };
-  }
+  if (escaped >= "0" && escaped <= "7") return verifierDecodeAnsiOctalEscape(command, index);
   return { value: escaped, next: index + 2 };
 }
 
@@ -10713,6 +12935,37 @@ function verifierReadBacktick(command: string, start: number): VerifierShellSubs
   return { body, next: command.length };
 }
 
+type VerifierDoubleQuotedStep = { kind: "continue"; next: number } | { kind: "close"; next: number };
+
+function verifierScanDoubleQuotedAt(
+  command: string,
+  index: number,
+  nesting: number,
+  substitutions: string[],
+): VerifierDoubleQuotedStep {
+  const ch = command.charAt(index);
+  if (ch === "\\") {
+    return { kind: "continue", next: index + (index + 1 < command.length ? 2 : 1) };
+  }
+  if (ch === "`") {
+    const scan = verifierReadBacktick(command, index);
+    substitutions.push(scan.body);
+    return { kind: "continue", next: scan.next };
+  }
+  if (ch === "$" && command.charAt(index + 1) === "(") {
+    if (command.charAt(index + 2) === "(") {
+      const scan = verifierReadArithmeticExpansion(command, index, nesting + 1);
+      for (const substitution of scan.substitutions) substitutions.push(substitution);
+      return { kind: "continue", next: scan.next };
+    }
+    const scan = verifierReadDollarParen(command, index, nesting + 1);
+    substitutions.push(scan.body);
+    return { kind: "continue", next: scan.next };
+  }
+  if (ch === '"') return { kind: "close", next: index + 1 };
+  return { kind: "continue", next: index + 1 };
+}
+
 function verifierReadDoubleQuoted(
   command: string,
   start: number,
@@ -10724,31 +12977,9 @@ function verifierReadDoubleQuoted(
   }
   let index = start + 1;
   while (index < command.length) {
-    const ch = command.charAt(index);
-    if (ch === "\\") {
-      index += index + 1 < command.length ? 2 : 1;
-      continue;
-    }
-    if (ch === "`") {
-      const scan = verifierReadBacktick(command, index);
-      substitutions.push(scan.body);
-      index = scan.next;
-      continue;
-    }
-    if (ch === "$" && command.charAt(index + 1) === "(") {
-      if (command.charAt(index + 2) === "(") {
-        const scan = verifierReadArithmeticExpansion(command, index, nesting + 1);
-        for (const substitution of scan.substitutions) substitutions.push(substitution);
-        index = scan.next;
-      } else {
-        const scan = verifierReadDollarParen(command, index, nesting + 1);
-        substitutions.push(scan.body);
-        index = scan.next;
-      }
-      continue;
-    }
-    if (ch === '"') return { substitutions, next: index + 1 };
-    index += 1;
+    const step = verifierScanDoubleQuotedAt(command, index, nesting, substitutions);
+    index = step.next;
+    if (step.kind === "close") return { substitutions, next: index };
   }
   return { substitutions, next: command.length };
 }
@@ -10758,6 +12989,59 @@ function verifierSkipDoubleQuoted(command: string, start: number, nesting: numbe
 }
 
 /** Scan `$((...))` arithmetic as one word frame; collect embedded `$(...)`/backtick bodies. */
+type VerifierArithmeticStep =
+  | { kind: "continue"; next: number; depth: number }
+  | { kind: "close"; next: number; depth: number };
+
+function verifierScanArithmeticSubstitution(
+  command: string,
+  index: number,
+  nesting: number,
+  substitutions: string[],
+  depth: number,
+): VerifierArithmeticStep | null {
+  if (command.charAt(index) !== "$" || command.charAt(index + 1) !== "(") return null;
+  if (command.charAt(index + 2) === "(") {
+    // Nested `$((` is arithmetic too: both opens extend the paren frame.
+    return { kind: "continue", next: index + 3, depth: depth + 2 };
+  }
+  const scan = verifierReadDollarParen(command, index, nesting + 1);
+  substitutions.push(scan.body);
+  return { kind: "continue", next: scan.next, depth };
+}
+
+function verifierScanArithmeticAt(
+  command: string,
+  index: number,
+  nesting: number,
+  substitutions: string[],
+  depth: number,
+): VerifierArithmeticStep {
+  const ch = command.charAt(index);
+  if (ch === "\\") {
+    return { kind: "continue", next: index + (index + 1 < command.length ? 2 : 1), depth };
+  }
+  if (ch === "'") return { kind: "continue", next: index + 1, depth };
+  if (ch === '"') {
+    const scan = verifierReadDoubleQuoted(command, index, nesting + 1);
+    for (const substitution of scan.substitutions) substitutions.push(substitution);
+    return { kind: "continue", next: scan.next, depth };
+  }
+  if (ch === "`") {
+    const scan = verifierReadBacktick(command, index);
+    substitutions.push(scan.body);
+    return { kind: "continue", next: scan.next, depth };
+  }
+  const substitution = verifierScanArithmeticSubstitution(command, index, nesting, substitutions, depth);
+  if (substitution !== null) return substitution;
+  if (ch === "(") return { kind: "continue", next: index + 1, depth: depth + 1 };
+  if (ch === ")") {
+    const nextDepth = depth - 1;
+    return { kind: nextDepth === 0 ? "close" : "continue", next: index + 1, depth: nextDepth };
+  }
+  return { kind: "continue", next: index + 1, depth };
+}
+
 function verifierReadArithmeticExpansion(
   command: string,
   start: number,
@@ -10770,53 +13054,58 @@ function verifierReadArithmeticExpansion(
   let index = start + 3;
   let depth = 2;
   while (index < command.length) {
-    const ch = command.charAt(index);
-    if (ch === "\\") {
-      index += index + 1 < command.length ? 2 : 1;
-      continue;
-    }
-    if (ch === "'") {
-      index += 1;
-      continue;
-    }
-    if (ch === '"') {
-      const scan = verifierReadDoubleQuoted(command, index, nesting + 1);
-      for (const substitution of scan.substitutions) substitutions.push(substitution);
-      index = scan.next;
-      continue;
-    }
-    if (ch === "`") {
-      const scan = verifierReadBacktick(command, index);
-      substitutions.push(scan.body);
-      index = scan.next;
-      continue;
-    }
-    if (ch === "$" && command.charAt(index + 1) === "(") {
-      if (command.charAt(index + 2) === "(") {
-        // Nested `$((` is arithmetic too: both opens extend the paren frame.
-        depth += 2;
-        index += 3;
-        continue;
-      }
-      const scan = verifierReadDollarParen(command, index, nesting + 1);
-      substitutions.push(scan.body);
-      index = scan.next;
-      continue;
-    }
-    if (ch === "(") {
-      depth += 1;
-      index += 1;
-      continue;
-    }
-    if (ch === ")") {
-      depth -= 1;
-      index += 1;
-      if (depth === 0) return { substitutions, next: index };
-      continue;
-    }
-    index += 1;
+    const step = verifierScanArithmeticAt(command, index, nesting, substitutions, depth);
+    index = step.next;
+    if (step.kind === "close") return { substitutions, next: index };
+    depth = step.depth;
   }
   return { substitutions, next: command.length };
+}
+
+type VerifierParenStep = {
+  kind: "continue" | "close";
+  next: number;
+  text: string;
+  depth: number;
+};
+
+function verifierScanDollarParenAt(
+  command: string,
+  index: number,
+  nesting: number,
+  depth: number,
+): VerifierParenStep {
+  const ch = command.charAt(index);
+  if (ch === "\\" && index + 1 < command.length) {
+    return { kind: "continue", next: index + 2, text: command.slice(index, index + 2), depth };
+  }
+  if (ch === "'") {
+    const end = verifierReadSingleQuotedFrame(command, index);
+    return { kind: "continue", next: end, text: command.slice(index, end), depth };
+  }
+  if (ch === '"') {
+    const end = verifierSkipDoubleQuoted(command, index, nesting + 1);
+    return { kind: "continue", next: end, text: command.slice(index, end), depth };
+  }
+  if (ch === "`") {
+    const scan = verifierReadBacktick(command, index);
+    return { kind: "continue", next: scan.next, text: command.slice(index, scan.next), depth };
+  }
+  if (ch === "$" && command.charAt(index + 1) === "(" && command.charAt(index + 2) === "(") {
+    const scan = verifierReadArithmeticExpansion(command, index, nesting + 1);
+    return { kind: "continue", next: scan.next, text: command.slice(index, scan.next), depth };
+  }
+  if (ch === "$" && command.charAt(index + 1) === "(") {
+    const scan = verifierReadDollarParen(command, index, nesting + 1);
+    return { kind: "continue", next: scan.next, text: command.slice(index, scan.next), depth };
+  }
+  if (ch === "(") return { kind: "continue", next: index + 1, text: ch, depth: depth + 1 };
+  if (ch === ")") {
+    const nextDepth = depth - 1;
+    if (nextDepth === 0) return { kind: "close", next: index + 1, text: "", depth: 0 };
+    return { kind: "continue", next: index + 1, text: ch, depth: nextDepth };
+  }
+  return { kind: "continue", next: index + 1, text: ch, depth };
 }
 
 /** Scan a balanced `$(...)` body, tolerating quotes, escapes, nesting, EOF. */
@@ -10832,60 +13121,51 @@ function verifierReadDollarParen(
   let depth = 1;
   let body = "";
   while (index < command.length) {
-    const ch = command.charAt(index);
-    if (ch === "\\" && index + 1 < command.length) {
-      body += ch;
-      body += command.charAt(index + 1);
-      index += 2;
-      continue;
-    }
-    if (ch === "'") {
-      const end = verifierReadSingleQuotedFrame(command, index);
-      body += command.slice(index, end);
-      index = end;
-      continue;
-    }
-    if (ch === '"') {
-      const end = verifierSkipDoubleQuoted(command, index, nesting + 1);
-      body += command.slice(index, end);
-      index = end;
-      continue;
-    }
-    if (ch === "`") {
-      const scan = verifierReadBacktick(command, index);
-      body += command.slice(index, scan.next);
-      index = scan.next;
-      continue;
-    }
-    if (ch === "$" && command.charAt(index + 1) === "(" && command.charAt(index + 2) === "(") {
-      const scan = verifierReadArithmeticExpansion(command, index, nesting + 1);
-      body += command.slice(index, scan.next);
-      index = scan.next;
-      continue;
-    }
-    if (ch === "$" && command.charAt(index + 1) === "(") {
-      const scan = verifierReadDollarParen(command, index, nesting + 1);
-      body += command.slice(index, scan.next);
-      index = scan.next;
-      continue;
-    }
-    if (ch === "(") {
-      depth += 1;
-      body += ch;
-      index += 1;
-      continue;
-    }
-    if (ch === ")") {
-      depth -= 1;
-      if (depth === 0) return { body, next: index + 1 };
-      body += ch;
-      index += 1;
-      continue;
-    }
-    body += ch;
-    index += 1;
+    const step = verifierScanDollarParenAt(command, index, nesting, depth);
+    if (step.kind === "close") return { body, next: step.next };
+    body += step.text;
+    index = step.next;
+    depth = step.depth;
   }
   return { body, next: command.length };
+}
+
+function verifierScanProcessSubstitutionAt(
+  command: string,
+  index: number,
+  depth: number,
+): VerifierParenStep {
+  const ch = command.charAt(index);
+  if (ch === "\\" && index + 1 < command.length) {
+    return { kind: "continue", next: index + 2, text: command.slice(index, index + 2), depth };
+  }
+  if (ch === "'") {
+    const end = verifierReadSingleQuotedFrame(command, index);
+    return { kind: "continue", next: end, text: command.slice(index, end), depth };
+  }
+  if (ch === '"') {
+    const end = verifierSkipDoubleQuoted(command, index, 0);
+    return { kind: "continue", next: end, text: command.slice(index, end), depth };
+  }
+  if (ch === "`") {
+    const scan = verifierReadBacktick(command, index);
+    return { kind: "continue", next: scan.next, text: command.slice(index, scan.next), depth };
+  }
+  if (ch === "$" && command.charAt(index + 1) === "(") {
+    if (command.charAt(index + 2) === "(") {
+      const scan = verifierReadArithmeticExpansion(command, index, 0);
+      return { kind: "continue", next: scan.next, text: command.slice(index, scan.next), depth };
+    }
+    const scan = verifierReadDollarParen(command, index, 0);
+    return { kind: "continue", next: scan.next, text: command.slice(index, scan.next), depth };
+  }
+  if (ch === "(") return { kind: "continue", next: index + 1, text: ch, depth: depth + 1 };
+  if (ch === ")") {
+    const nextDepth = depth - 1;
+    if (nextDepth === 0) return { kind: "close", next: index + 1, text: "", depth: 0 };
+    return { kind: "continue", next: index + 1, text: ch, depth: nextDepth };
+  }
+  return { kind: "continue", next: index + 1, text: ch, depth };
 }
 
 /** Scan a balanced `<(...)`/`>(...)` process-substitution body. */
@@ -10897,58 +13177,11 @@ function verifierReadProcessSubstitution(
   let depth = 1;
   let body = "";
   while (index < command.length) {
-    const ch = command.charAt(index);
-    if (ch === "\\" && index + 1 < command.length) {
-      body += ch;
-      body += command.charAt(index + 1);
-      index += 2;
-      continue;
-    }
-    if (ch === "'") {
-      const end = verifierReadSingleQuotedFrame(command, index);
-      body += command.slice(index, end);
-      index = end;
-      continue;
-    }
-    if (ch === '"') {
-      const end = verifierSkipDoubleQuoted(command, index, 0);
-      body += command.slice(index, end);
-      index = end;
-      continue;
-    }
-    if (ch === "`") {
-      const scan = verifierReadBacktick(command, index);
-      body += command.slice(index, scan.next);
-      index = scan.next;
-      continue;
-    }
-    if (ch === "$" && command.charAt(index + 1) === "(") {
-      if (command.charAt(index + 2) === "(") {
-        const scan = verifierReadArithmeticExpansion(command, index, 0);
-        body += command.slice(index, scan.next);
-        index = scan.next;
-      } else {
-        const scan = verifierReadDollarParen(command, index, 0);
-        body += command.slice(index, scan.next);
-        index = scan.next;
-      }
-      continue;
-    }
-    if (ch === "(") {
-      depth += 1;
-      body += ch;
-      index += 1;
-      continue;
-    }
-    if (ch === ")") {
-      depth -= 1;
-      index += 1;
-      if (depth === 0) return { body, next: index };
-      body += ch;
-      continue;
-    }
-    body += ch;
-    index += 1;
+    const step = verifierScanProcessSubstitutionAt(command, index, depth);
+    if (step.kind === "close") return { body, next: step.next };
+    body += step.text;
+    index = step.next;
+    depth = step.depth;
   }
   return { body, next: command.length };
 }
@@ -11015,39 +13248,77 @@ function verifierSplitBraceCommaAlternatives(
   return parts;
 }
 
-function verifierBraceSequenceAlternatives(content: string): string[] | null {
+function verifierNumericBraceSequence(content: string): string[] | null | undefined {
   const numeric = /^(-?\d+)\.\.(-?\d+)(?:\.\.(-?\d+))?$/.exec(content);
-  if (numeric !== null) {
-    const first = Number(numeric[1]);
-    const last = Number(numeric[2]);
-    const rawStep = numeric[3] === undefined ? undefined : Number(numeric[3]);
-    const direction = first <= last ? 1 : -1;
-    const step = rawStep === undefined || rawStep === 0 ? direction : Math.abs(rawStep) * direction;
-    if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || !Number.isSafeInteger(step)) return null;
-    const count = Math.floor(Math.abs(last - first) / Math.abs(step)) + 1;
-    if (count > 256) return null;
-    const values: string[] = [];
-    for (let value = first, stepIndex = 0; stepIndex < count; stepIndex += 1, value += step) {
-      values.push(String(value));
-    }
-    return values;
+  if (numeric === null) return undefined;
+  const first = Number(numeric[1]);
+  const last = Number(numeric[2]);
+  const rawStep = numeric[3] === undefined ? undefined : Number(numeric[3]);
+  const direction = first <= last ? 1 : -1;
+  const step = rawStep === undefined || rawStep === 0 ? direction : Math.abs(rawStep) * direction;
+  if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || !Number.isSafeInteger(step)) return null;
+  const count = Math.floor(Math.abs(last - first) / Math.abs(step)) + 1;
+  if (count > 256) return null;
+  const values: string[] = [];
+  for (let value = first, stepIndex = 0; stepIndex < count; stepIndex += 1, value += step) {
+    values.push(String(value));
   }
+  return values;
+}
+
+function verifierAlphaBraceSequence(content: string): string[] | null | undefined {
   const alpha = /^([A-Za-z])\.\.([A-Za-z])(?:\.\.(-?\d+))?$/.exec(content);
-  if (alpha !== null) {
-    const first = alpha[1]?.codePointAt(0) ?? 0;
-    const last = alpha[2]?.codePointAt(0) ?? 0;
-    const rawStep = alpha[3] === undefined ? undefined : Number(alpha[3]);
-    const direction = first <= last ? 1 : -1;
-    const step = rawStep === undefined || rawStep === 0 ? direction : Math.abs(rawStep) * direction;
-    const count = Math.floor(Math.abs(last - first) / Math.abs(step)) + 1;
-    if (!Number.isSafeInteger(step) || count > 256) return null;
-    const values: string[] = [];
-    for (let value = first, stepIndex = 0; stepIndex < count; stepIndex += 1, value += step) {
-      values.push(String.fromCodePoint(value));
-    }
-    return values;
+  if (alpha === null) return undefined;
+  const first = alpha[1]?.codePointAt(0) ?? 0;
+  const last = alpha[2]?.codePointAt(0) ?? 0;
+  const rawStep = alpha[3] === undefined ? undefined : Number(alpha[3]);
+  const direction = first <= last ? 1 : -1;
+  const step = rawStep === undefined || rawStep === 0 ? direction : Math.abs(rawStep) * direction;
+  const count = Math.floor(Math.abs(last - first) / Math.abs(step)) + 1;
+  if (!Number.isSafeInteger(step) || count > 256) return null;
+  const values: string[] = [];
+  for (let value = first, stepIndex = 0; stepIndex < count; stepIndex += 1, value += step) {
+    values.push(String.fromCodePoint(value));
   }
+  return values;
+}
+
+function verifierBraceSequenceAlternatives(content: string): string[] | null {
+  const numeric = verifierNumericBraceSequence(content);
+  if (numeric !== undefined) return numeric;
+  const alpha = verifierAlphaBraceSequence(content);
+  if (alpha !== undefined) return alpha;
   return null;
+}
+
+function verifierExpandableBraceGroupAt(
+  word: string,
+  mask: readonly boolean[],
+  index: number,
+  close: number,
+): VerifierBraceGroup | null {
+  const content = word.slice(index + 1, close);
+  const contentMask = mask.slice(index + 1, close);
+  const commaAlternatives = verifierSplitBraceCommaAlternatives(content, contentMask);
+  if (commaAlternatives !== null) return { start: index, end: close, alternatives: commaAlternatives };
+  if (!contentMask.every((flag) => flag === true)) return null;
+  const sequenceAlternatives = verifierBraceSequenceAlternatives(content);
+  if (sequenceAlternatives === null) return null;
+  return {
+    start: index,
+    end: close,
+    alternatives: sequenceAlternatives.map((value) => ({
+      value,
+      mask: new Array<boolean>(value.length).fill(true),
+    })),
+  };
+}
+
+function verifierDollarBraceClose(word: string, mask: readonly boolean[], index: number): number {
+  if (word.charAt(index) !== "$" || word.charAt(index + 1) !== "{" || mask[index + 1] !== true) {
+    return -1;
+  }
+  return verifierBraceMatchingClose(word, mask, index + 1);
 }
 
 function verifierFindExpandableBrace(
@@ -11060,36 +13331,16 @@ function verifierFindExpandableBrace(
       index += 1;
       continue;
     }
-    const ch = word.charAt(index);
-    if (ch === "$" && word.charAt(index + 1) === "{" && mask[index + 1] === true) {
-      const close = verifierBraceMatchingClose(word, mask, index + 1);
-      if (close >= 0) {
-        index = close + 1;
-        continue;
-      }
+    const dollarClose = verifierDollarBraceClose(word, mask, index);
+    if (dollarClose >= 0) {
+      index = dollarClose + 1;
+      continue;
     }
-    if (ch === "{") {
+    if (word.charAt(index) === "{") {
       const close = verifierBraceMatchingClose(word, mask, index);
       if (close >= 0) {
-        const content = word.slice(index + 1, close);
-        const contentMask = mask.slice(index + 1, close);
-        const commaAlternatives = verifierSplitBraceCommaAlternatives(content, contentMask);
-        if (commaAlternatives !== null) {
-          return { start: index, end: close, alternatives: commaAlternatives };
-        }
-        if (contentMask.every((flag) => flag === true)) {
-          const sequenceAlternatives = verifierBraceSequenceAlternatives(content);
-          if (sequenceAlternatives !== null) {
-            return {
-              start: index,
-              end: close,
-              alternatives: sequenceAlternatives.map((value) => ({
-                value,
-                mask: new Array<boolean>(value.length).fill(true),
-              })),
-            };
-          }
-        }
+        const group = verifierExpandableBraceGroupAt(word, mask, index, close);
+        if (group !== null) return group;
       }
     }
     index += 1;
@@ -11120,170 +13371,350 @@ function verifierBraceExpandWord(
   return results;
 }
 
+const VERIFIER_LEX_WORD_BREAKS: ReadonlySet<string> = new Set([
+  " ",
+  "\t",
+  "\r",
+  "\n",
+  ";",
+  "&",
+  "|",
+  "(",
+  ")",
+  "<",
+  ">",
+]);
+
+interface VerifierLexState {
+  command: string;
+  index: number;
+  value: string;
+  quoted: boolean;
+  sawContent: boolean;
+  substitutions: string[];
+  unquotedMask: boolean[];
+}
+
+function verifierLexAppend(state: VerifierLexState, text: string, unquoted: boolean): void {
+  state.value += text;
+  for (const _unit of text.split("")) {
+    state.unquotedMask.push(unquoted);
+  }
+}
+
+function verifierLexSingleQuoted(state: VerifierLexState): void {
+  state.quoted = true;
+  state.sawContent = true;
+  state.index += 1;
+  while (state.index < state.command.length && state.command.charAt(state.index) !== "'") {
+    verifierLexAppend(state, state.command.charAt(state.index), false);
+    state.index += 1;
+  }
+  if (state.index < state.command.length) state.index += 1;
+}
+
+function verifierLexDoubleQuotedUnit(state: VerifierLexState): void {
+  const command = state.command;
+  const index = state.index;
+  const inner = command.charAt(index);
+  if (inner === "\\" && index + 1 < command.length) {
+    const escaped = command.charAt(index + 1);
+    if (escaped === "\n") {
+      state.index += 2;
+      return;
+    }
+    if (escaped === "$" || escaped === "`" || escaped === '"' || escaped === "\\") {
+      verifierLexAppend(state, escaped, false);
+      state.index += 2;
+      return;
+    }
+    verifierLexAppend(state, inner, false);
+    verifierLexAppend(state, escaped, false);
+    state.index += 2;
+    return;
+  }
+  if (inner === "$" && command.charAt(index + 1) === "(") {
+    if (command.charAt(index + 2) === "(") {
+      const scan = verifierReadArithmeticExpansion(command, index, 0);
+      for (const substitution of scan.substitutions) state.substitutions.push(substitution);
+      verifierLexAppend(state, command.slice(index, scan.next), false);
+      state.index = scan.next;
+      return;
+    }
+    const scan = verifierReadDollarParen(command, index, 0);
+    state.substitutions.push(scan.body);
+    verifierLexAppend(state, command.slice(index, scan.next), false);
+    state.index = scan.next;
+    return;
+  }
+  if (inner === "`") {
+    const scan = verifierReadBacktick(command, index);
+    state.substitutions.push(scan.body);
+    verifierLexAppend(state, command.slice(index, scan.next), false);
+    state.index = scan.next;
+    return;
+  }
+  verifierLexAppend(state, inner, false);
+  state.index += 1;
+}
+
+function verifierLexDoubleQuoted(state: VerifierLexState): void {
+  state.quoted = true;
+  state.sawContent = true;
+  state.index += 1;
+  const command = state.command;
+  while (state.index < command.length && command.charAt(state.index) !== '"') {
+    verifierLexDoubleQuotedUnit(state);
+  }
+  if (state.index < command.length) state.index += 1;
+}
+
+function verifierLexBackslash(state: VerifierLexState): void {
+  const command = state.command;
+  if (state.index + 1 < command.length) {
+    const escaped = command.charAt(state.index + 1);
+    if (escaped === "\n") {
+      state.index += 2;
+      return;
+    }
+    verifierLexAppend(state, escaped, false);
+    state.quoted = true;
+    state.sawContent = true;
+    state.index += 2;
+  } else {
+    verifierLexAppend(state, "\\", false);
+    state.sawContent = true;
+    state.index += 1;
+  }
+}
+
+function verifierLexDollarCommandSubstitution(state: VerifierLexState): void {
+  const command = state.command;
+  const index = state.index;
+  if (command.charAt(index + 2) === "(") {
+    const scan = verifierReadArithmeticExpansion(command, index, 0);
+    for (const substitution of scan.substitutions) state.substitutions.push(substitution);
+    verifierLexAppend(state, command.slice(index, scan.next), false);
+    state.sawContent = true;
+    state.index = scan.next;
+    return;
+  }
+  const scan = verifierReadDollarParen(command, index, 0);
+  state.substitutions.push(scan.body);
+  verifierLexAppend(state, command.slice(index, scan.next), false);
+  state.sawContent = true;
+  state.index = scan.next;
+}
+
+function verifierLexAnsiCQuoted(state: VerifierLexState): void {
+  const command = state.command;
+  state.quoted = true;
+  state.sawContent = true;
+  state.index += 2;
+  while (state.index < command.length && command.charAt(state.index) !== "'") {
+    if (command.charAt(state.index) === "\\" && state.index + 1 < command.length) {
+      const decoded = verifierDecodeAnsiCEscape(command, state.index);
+      verifierLexAppend(state, decoded.value, false);
+      state.index = decoded.next;
+      continue;
+    }
+    verifierLexAppend(state, command.charAt(state.index), false);
+    state.index += 1;
+  }
+  if (state.index < command.length) state.index += 1;
+}
+
+function verifierLexDollar(state: VerifierLexState): boolean {
+  const command = state.command;
+  const next = command.charAt(state.index + 1);
+  if (next === "(") {
+    verifierLexDollarCommandSubstitution(state);
+    return true;
+  }
+  if (next === "'") {
+    verifierLexAnsiCQuoted(state);
+    return true;
+  }
+  if (next === '"') {
+    state.quoted = true;
+    state.sawContent = true;
+    state.index += 1;
+    return true;
+  }
+  return false;
+}
+
+function verifierLexBacktick(state: VerifierLexState): void {
+  const scan = verifierReadBacktick(state.command, state.index);
+  state.substitutions.push(scan.body);
+  verifierLexAppend(state, state.command.slice(state.index, scan.next), false);
+  state.sawContent = true;
+  state.index = scan.next;
+}
+
 /** Quote/escape-aware word lexer for the verifier shell guard (#781/#792). */
 function verifierLexShellWord(command: string, start: number): VerifierShellLexedWord {
-  let index = start;
-  let value = "";
-  let quoted = false;
-  let sawContent = false;
-  const substitutions: string[] = [];
-  const unquotedMask: boolean[] = [];
-  const append = (text: string, unquoted: boolean): void => {
-    value += text;
-    for (const _unit of text.split("")) {
-      unquotedMask.push(unquoted);
-    }
+  const state: VerifierLexState = {
+    command,
+    index: start,
+    value: "",
+    quoted: false,
+    sawContent: false,
+    substitutions: [],
+    unquotedMask: [],
   };
-  while (index < command.length) {
-    const ch = command.charAt(index);
-    if (
-      ch === " " ||
-      ch === "\t" ||
-      ch === "\r" ||
-      ch === "\n" ||
-      ch === ";" ||
-      ch === "&" ||
-      ch === "|" ||
-      ch === "(" ||
-      ch === ")" ||
-      ch === "<" ||
-      ch === ">"
-    ) {
-      break;
-    }
+  while (state.index < command.length) {
+    const ch = command.charAt(state.index);
+    if (VERIFIER_LEX_WORD_BREAKS.has(ch)) break;
     if (ch === "'") {
-      quoted = true;
-      sawContent = true;
-      index += 1;
-      while (index < command.length && command.charAt(index) !== "'") {
-        append(command.charAt(index), false);
-        index += 1;
-      }
-      if (index < command.length) index += 1;
+      verifierLexSingleQuoted(state);
       continue;
     }
     if (ch === '"') {
-      quoted = true;
-      sawContent = true;
-      index += 1;
-      while (index < command.length && command.charAt(index) !== '"') {
-        const inner = command.charAt(index);
-        if (inner === "\\" && index + 1 < command.length) {
-          const escaped = command.charAt(index + 1);
-          if (escaped === "\n") {
-            index += 2;
-            continue;
-          }
-          if (escaped === "$" || escaped === "`" || escaped === '"' || escaped === "\\") {
-            append(escaped, false);
-            index += 2;
-            continue;
-          }
-          append(inner, false);
-          append(escaped, false);
-          index += 2;
-          continue;
-        }
-        if (inner === "$" && command.charAt(index + 1) === "(") {
-          if (command.charAt(index + 2) === "(") {
-            const scan = verifierReadArithmeticExpansion(command, index, 0);
-            for (const substitution of scan.substitutions) substitutions.push(substitution);
-            append(command.slice(index, scan.next), false);
-            index = scan.next;
-            continue;
-          }
-          const scan = verifierReadDollarParen(command, index, 0);
-          substitutions.push(scan.body);
-          append(command.slice(index, scan.next), false);
-          index = scan.next;
-          continue;
-        }
-        if (inner === "`") {
-          const scan = verifierReadBacktick(command, index);
-          substitutions.push(scan.body);
-          append(command.slice(index, scan.next), false);
-          index = scan.next;
-          continue;
-        }
-        append(inner, false);
-        index += 1;
-      }
-      if (index < command.length) index += 1;
+      verifierLexDoubleQuoted(state);
       continue;
     }
     if (ch === "\\") {
-      if (index + 1 < command.length) {
-        const escaped = command.charAt(index + 1);
-        if (escaped === "\n") {
-          index += 2;
-          continue;
-        }
-        append(escaped, false);
-        quoted = true;
-        sawContent = true;
-        index += 2;
-      } else {
-        append("\\", false);
-        sawContent = true;
-        index += 1;
-      }
+      verifierLexBackslash(state);
       continue;
     }
-    if (ch === "$") {
-      const next = command.charAt(index + 1);
-      if (next === "(") {
-        if (command.charAt(index + 2) === "(") {
-          const scan = verifierReadArithmeticExpansion(command, index, 0);
-          for (const substitution of scan.substitutions) substitutions.push(substitution);
-          append(command.slice(index, scan.next), false);
-          sawContent = true;
-          index = scan.next;
-          continue;
-        }
-        const scan = verifierReadDollarParen(command, index, 0);
-        substitutions.push(scan.body);
-        append(command.slice(index, scan.next), false);
-        sawContent = true;
-        index = scan.next;
-        continue;
-      }
-      if (next === "'") {
-        quoted = true;
-        sawContent = true;
-        index += 2;
-        while (index < command.length && command.charAt(index) !== "'") {
-          if (command.charAt(index) === "\\" && index + 1 < command.length) {
-            const decoded = verifierDecodeAnsiCEscape(command, index);
-            append(decoded.value, false);
-            index = decoded.next;
-            continue;
-          }
-          append(command.charAt(index), false);
-          index += 1;
-        }
-        if (index < command.length) index += 1;
-        continue;
-      }
-      if (next === '"') {
-        quoted = true;
-        sawContent = true;
-        index += 1;
-        continue;
-      }
-    }
+    if (ch === "$" && verifierLexDollar(state)) continue;
     if (ch === "`") {
-      const scan = verifierReadBacktick(command, index);
-      substitutions.push(scan.body);
-      append(command.slice(index, scan.next), false);
-      sawContent = true;
-      index = scan.next;
+      verifierLexBacktick(state);
       continue;
     }
-    append(ch, true);
-    sawContent = true;
-    index += 1;
+    verifierLexAppend(state, ch, true);
+    state.sawContent = true;
+    state.index += 1;
   }
-  return { value, unquotedMask, quoted, end: index, sawContent, substitutions };
+  return {
+    value: state.value,
+    unquotedMask: state.unquotedMask,
+    quoted: state.quoted,
+    end: state.index,
+    sawContent: state.sawContent,
+    substitutions: state.substitutions,
+  };
+}
+
+function verifierTokenizeTrivia(
+  command: string,
+  index: number,
+): { token?: VerifierShellToken; next: number } | null {
+  const ch = command.charAt(index);
+  if (ch === "\\" && command.charAt(index + 1) === "\n") return { next: index + 2 };
+  if (ch === " " || ch === "\t" || ch === "\r") return { next: index + 1 };
+  if (ch === "\n") return { token: { kind: "sep" }, next: index + 1 };
+  if (ch === "#") {
+    let next = index;
+    while (next < command.length && command.charAt(next) !== "\n") next += 1;
+    return { next };
+  }
+  return null;
+}
+
+function verifierTokenizeProcessSubstitution(
+  command: string,
+  index: number,
+  ch: "<" | ">",
+): { token: VerifierShellToken; next: number } {
+  const scan = verifierReadProcessSubstitution(command, index);
+  return {
+    token: {
+      kind: "word",
+      value: ch === "<" ? "<(process-substitution)" : ">(process-substitution)",
+      quoted: false,
+      start: index,
+      end: scan.next,
+      substitutions: [],
+      processSubstitution: { body: scan.body, direction: ch },
+    },
+    next: scan.next,
+  };
+}
+
+function verifierTokenizeRedirect(
+  command: string,
+  index: number,
+  ch: string,
+): { token: VerifierShellRedirToken; next: number } | null {
+  if (command.startsWith("&>>", index)) {
+    return { token: { kind: "redir", fdDup: false, output: true, start: index }, next: index + 3 };
+  }
+  if (command.startsWith("&>", index)) {
+    return { token: { kind: "redir", fdDup: false, output: true, start: index }, next: index + 2 };
+  }
+  if (command.startsWith("<<<", index)) {
+    return {
+      token: { kind: "redir", fdDup: false, output: false, start: index, hereString: true },
+      next: index + 3,
+    };
+  }
+  if (command.startsWith("<<-", index)) {
+    return { token: { kind: "redir", fdDup: false, output: false, start: index }, next: index + 3 };
+  }
+  if (command.startsWith("<<", index)) {
+    return { token: { kind: "redir", fdDup: false, output: false, start: index }, next: index + 2 };
+  }
+  if (command.startsWith("<>", index)) {
+    return { token: { kind: "redir", fdDup: false, output: true, start: index }, next: index + 2 };
+  }
+  if (command.startsWith("<&", index)) {
+    return { token: { kind: "redir", fdDup: false, output: false, start: index }, next: index + 2 };
+  }
+  if (ch === "<") {
+    return { token: { kind: "redir", fdDup: false, output: false, start: index }, next: index + 1 };
+  }
+  if (command.startsWith(">>", index)) {
+    return { token: { kind: "redir", fdDup: false, output: true, start: index }, next: index + 2 };
+  }
+  if (command.startsWith(">|", index)) {
+    return { token: { kind: "redir", fdDup: false, output: true, start: index }, next: index + 2 };
+  }
+  if (command.startsWith(">&", index)) {
+    return { token: { kind: "redir", fdDup: true, output: true, start: index }, next: index + 2 };
+  }
+  if (ch === ">") {
+    return { token: { kind: "redir", fdDup: false, output: true, start: index }, next: index + 1 };
+  }
+  return null;
+}
+
+function verifierTokenizeSeparator(
+  command: string,
+  index: number,
+  ch: string,
+): { token: VerifierShellToken; next: number } | null {
+  if (command.startsWith("|&", index)) {
+    return { token: { kind: "sep", pipe: true }, next: index + 2 };
+  }
+  if (command.startsWith("&&", index) || command.startsWith("||", index)) {
+    return { token: { kind: "sep" }, next: index + 2 };
+  }
+  if (ch === "|") return { token: { kind: "sep", pipe: true }, next: index + 1 };
+  if (ch === ";" || ch === "&" || ch === "(" || ch === ")") {
+    return { token: { kind: "sep" }, next: index + 1 };
+  }
+  return null;
+}
+
+function verifierPushExpandedWordTokens(
+  tokens: VerifierShellToken[],
+  word: VerifierShellLexedWord,
+  start: number,
+): void {
+  if (!word.sawContent) return;
+  const values = verifierBraceExpandWord(word.value, word.unquotedMask);
+  for (const value of values) {
+    tokens.push({
+      kind: "word",
+      value,
+      quoted: word.quoted,
+      start,
+      end: word.end,
+      substitutions: word.substitutions,
+    });
+  }
 }
 
 /** Tokenize into shell words, redirections, and command separators (#781). */
@@ -11291,116 +13722,29 @@ function verifierTokenizeShell(command: string): VerifierShellToken[] {
   const tokens: VerifierShellToken[] = [];
   let index = 0;
   while (index < command.length) {
+    const trivia = verifierTokenizeTrivia(command, index);
+    if (trivia !== null) {
+      if (trivia.token !== undefined) tokens.push(trivia.token);
+      index = trivia.next;
+      continue;
+    }
     const ch = command.charAt(index);
-    if (ch === "\\" && command.charAt(index + 1) === "\n") {
-      index += 2;
-      continue;
-    }
-    if (ch === " " || ch === "\t" || ch === "\r") {
-      index += 1;
-      continue;
-    }
-    if (ch === "\n") {
-      tokens.push({ kind: "sep" });
-      index += 1;
-      continue;
-    }
-    if (ch === "#") {
-      while (index < command.length && command.charAt(index) !== "\n") index += 1;
-      continue;
-    }
     if ((ch === "<" || ch === ">") && command.charAt(index + 1) === "(") {
-      const scan = verifierReadProcessSubstitution(command, index);
-      tokens.push({
-        kind: "word",
-        value: ch === "<" ? "<(process-substitution)" : ">(process-substitution)",
-        quoted: false,
-        start: index,
-        end: scan.next,
-        substitutions: [],
-        processSubstitution: { body: scan.body, direction: ch },
-      });
-      index = scan.next;
+      const step = verifierTokenizeProcessSubstitution(command, index, ch);
+      tokens.push(step.token);
+      index = step.next;
       continue;
     }
-    if (command.startsWith("&>>", index)) {
-      tokens.push({ kind: "redir", fdDup: false, output: true, start: index });
-      index += 3;
+    const redirect = verifierTokenizeRedirect(command, index, ch);
+    if (redirect !== null) {
+      tokens.push(redirect.token);
+      index = redirect.next;
       continue;
     }
-    if (command.startsWith("&>", index)) {
-      tokens.push({ kind: "redir", fdDup: false, output: true, start: index });
-      index += 2;
-      continue;
-    }
-    if (command.startsWith("<<<", index)) {
-      tokens.push({ kind: "redir", fdDup: false, output: false, start: index, hereString: true });
-      index += 3;
-      continue;
-    }
-    if (command.startsWith("<<-", index)) {
-      tokens.push({ kind: "redir", fdDup: false, output: false, start: index });
-      index += 3;
-      continue;
-    }
-    if (command.startsWith("<<", index)) {
-      tokens.push({ kind: "redir", fdDup: false, output: false, start: index });
-      index += 2;
-      continue;
-    }
-    if (command.startsWith("<>", index)) {
-      tokens.push({ kind: "redir", fdDup: false, output: true, start: index });
-      index += 2;
-      continue;
-    }
-    if (command.startsWith("<&", index)) {
-      tokens.push({ kind: "redir", fdDup: false, output: false, start: index });
-      index += 2;
-      continue;
-    }
-    if (ch === "<") {
-      tokens.push({ kind: "redir", fdDup: false, output: false, start: index });
-      index += 1;
-      continue;
-    }
-    if (command.startsWith(">>", index)) {
-      tokens.push({ kind: "redir", fdDup: false, output: true, start: index });
-      index += 2;
-      continue;
-    }
-    if (command.startsWith(">|", index)) {
-      tokens.push({ kind: "redir", fdDup: false, output: true, start: index });
-      index += 2;
-      continue;
-    }
-    if (command.startsWith(">&", index)) {
-      tokens.push({ kind: "redir", fdDup: true, output: true, start: index });
-      index += 2;
-      continue;
-    }
-    if (ch === ">") {
-      tokens.push({ kind: "redir", fdDup: false, output: true, start: index });
-      index += 1;
-      continue;
-    }
-    if (command.startsWith("|&", index)) {
-      tokens.push({ kind: "sep", pipe: true });
-      index += 2;
-      continue;
-    }
-    if (command.startsWith("&&", index) || command.startsWith("||", index)) {
-      tokens.push({ kind: "sep" });
-      index += 2;
-      continue;
-    }
-    if (ch === "|") {
-      tokens.push({ kind: "sep", pipe: true });
-      index += 1;
-      continue;
-    }
-    if (ch === ";" || ch === "&" || ch === "(" || ch === ")") {
-      tokens.push({ kind: "sep" });
-      index += 1;
+    const separator = verifierTokenizeSeparator(command, index, ch);
+    if (separator !== null) {
+      tokens.push(separator.token);
+      index = separator.next;
       continue;
     }
     const word = verifierLexShellWord(command, index);
@@ -11408,146 +13752,188 @@ function verifierTokenizeShell(command: string): VerifierShellToken[] {
       index += 1;
       continue;
     }
-    if (word.sawContent) {
-      const values = verifierBraceExpandWord(word.value, word.unquotedMask);
-      for (const value of values) {
-        tokens.push({
-          kind: "word",
-          value,
-          quoted: word.quoted,
-          start: index,
-          end: word.end,
-          substitutions: word.substitutions,
-        });
-      }
-    }
+    verifierPushExpandedWordTokens(tokens, word, index);
     index = word.end;
   }
   return tokens;
 }
 
+interface VerifierShellParseState {
+  segments: VerifierShellSegment[];
+  pendingWords: VerifierShellWordToken[];
+  pendingSubstitutions: string[];
+  pendingStdinScripts: string[];
+  pendingProcessSubstitutions: VerifierShellProcessSubstitution[];
+  redirects: VerifierShellRedirect[];
+}
+
+function verifierFlushShellSegment(state: VerifierShellParseState, pipeToNext: boolean): void {
+  if (
+    state.pendingWords.length > 0 ||
+    state.redirects.length > 0 ||
+    state.pendingSubstitutions.length > 0 ||
+    state.pendingStdinScripts.length > 0 ||
+    state.pendingProcessSubstitutions.length > 0
+  ) {
+    state.segments.push({
+      words: state.pendingWords.map((word) => word.value),
+      wordQuoted: state.pendingWords.map((word) => word.quoted),
+      redirects: state.redirects,
+      substitutions: state.pendingSubstitutions,
+      stdinScripts: state.pendingStdinScripts,
+      processSubstitutions: state.pendingProcessSubstitutions,
+      pipeToNext,
+    });
+  }
+  state.pendingWords = [];
+  state.pendingSubstitutions = [];
+  state.pendingStdinScripts = [];
+  state.pendingProcessSubstitutions = [];
+  state.redirects = [];
+}
+
+function verifierAppendPendingWord(state: VerifierShellParseState, token: VerifierShellWordToken): void {
+  state.pendingWords.push(token);
+  for (const substitution of token.substitutions) state.pendingSubstitutions.push(substitution);
+  if (token.processSubstitution !== undefined) {
+    state.pendingProcessSubstitutions.push(token.processSubstitution);
+  }
+}
+
+function verifierAppendPendingRedirect(
+  state: VerifierShellParseState,
+  token: VerifierShellRedirToken,
+  next: VerifierShellToken | undefined,
+): number {
+  const previous = state.pendingWords.at(-1);
+  if (
+    previous !== undefined &&
+    !previous.quoted &&
+    previous.end === token.start &&
+    verifierIsDigits(previous.value)
+  ) {
+    state.pendingWords.pop();
+  }
+  let target = "";
+  let consumed = 1;
+  if (next?.kind === "word") {
+    target = next.value;
+    for (const substitution of next.substitutions) state.pendingSubstitutions.push(substitution);
+    if (next.processSubstitution !== undefined) {
+      state.pendingProcessSubstitutions.push(next.processSubstitution);
+    }
+    if (token.hereString) state.pendingStdinScripts.push(next.value);
+    consumed = 2;
+  }
+  if (token.output) state.redirects.push({ target, fdDup: token.fdDup });
+  return consumed;
+}
+
 /** Parse shell tokens into simple command segments with output redirect targets (#780). */
 function verifierParseShell(command: string): VerifierShellSegment[] {
   const tokens = verifierTokenizeShell(command);
-  const segments: VerifierShellSegment[] = [];
-  let pendingWords: VerifierShellWordToken[] = [];
-  let pendingSubstitutions: string[] = [];
-  let pendingStdinScripts: string[] = [];
-  let pendingProcessSubstitutions: VerifierShellProcessSubstitution[] = [];
-  let redirects: VerifierShellRedirect[] = [];
-  const flush = (pipeToNext: boolean): void => {
-    if (
-      pendingWords.length > 0 ||
-      redirects.length > 0 ||
-      pendingSubstitutions.length > 0 ||
-      pendingStdinScripts.length > 0 ||
-      pendingProcessSubstitutions.length > 0
-    ) {
-      segments.push({
-        words: pendingWords.map((word) => word.value),
-        wordQuoted: pendingWords.map((word) => word.quoted),
-        redirects,
-        substitutions: pendingSubstitutions,
-        stdinScripts: pendingStdinScripts,
-        processSubstitutions: pendingProcessSubstitutions,
-        pipeToNext,
-      });
-    }
-    pendingWords = [];
-    pendingSubstitutions = [];
-    pendingStdinScripts = [];
-    pendingProcessSubstitutions = [];
-    redirects = [];
+  const state: VerifierShellParseState = {
+    segments: [],
+    pendingWords: [],
+    pendingSubstitutions: [],
+    pendingStdinScripts: [],
+    pendingProcessSubstitutions: [],
+    redirects: [],
   };
   let index = 0;
   while (index < tokens.length) {
     const token = tokens[index];
     if (token === undefined) break;
     if (token.kind === "sep") {
-      flush(token.pipe === true);
+      verifierFlushShellSegment(state, token.pipe === true);
       index += 1;
       continue;
     }
     if (token.kind === "word") {
-      pendingWords.push(token);
-      for (const substitution of token.substitutions) pendingSubstitutions.push(substitution);
-      if (token.processSubstitution !== undefined) {
-        pendingProcessSubstitutions.push(token.processSubstitution);
-      }
+      verifierAppendPendingWord(state, token);
       index += 1;
       continue;
     }
-    const previous = pendingWords.at(-1);
-    if (
-      previous !== undefined &&
-      !previous.quoted &&
-      previous.end === token.start &&
-      verifierIsDigits(previous.value)
-    ) {
-      pendingWords.pop();
-    }
-    const next = tokens[index + 1];
-    let target = "";
-    if (next?.kind === "word") {
-      target = next.value;
-      for (const substitution of next.substitutions) pendingSubstitutions.push(substitution);
-      if (next.processSubstitution !== undefined) {
-        pendingProcessSubstitutions.push(next.processSubstitution);
-      }
-      if (token.hereString) pendingStdinScripts.push(next.value);
-      index += 2;
-    } else {
-      index += 1;
-    }
-    if (token.output) {
-      redirects.push({ target, fdDup: token.fdDup });
-    }
+    index += verifierAppendPendingRedirect(state, token, tokens[index + 1]);
   }
-  flush(false);
-  return segments;
+  verifierFlushShellSegment(state, false);
+  return state.segments;
+}
+
+type VerifierSedShortVerdict = "in-place" | "skip-next" | "done" | "continue";
+
+function verifierPerlShortFlagAt(
+  arg: string,
+  index: number,
+  option: string,
+): { verdict: VerifierSedShortVerdict; next: number } {
+  if (option === "e" || option === "E") {
+    return { verdict: index === arg.length - 1 ? "skip-next" : "done", next: index };
+  }
+  if (option === "0") {
+    // Perl accepts an optional octal record-separator value directly
+    // after -0 (e.g. -0777i, -00i, -0i); keep scanning the bundle so a
+    // trailing in-place flag is not skipped (#828).
+    let next = index + 1;
+    while (next < arg.length) {
+      const digit = arg.charAt(next);
+      if (digit < "0" || digit > "7") break;
+      next += 1;
+    }
+    return { verdict: "continue", next };
+  }
+  if ("IMmFCDK".includes(option)) return { verdict: "done", next: index };
+  return { verdict: "continue", next: index + 1 };
+}
+
+function verifierSedShortFlagAt(
+  command: string,
+  arg: string,
+  index: number,
+): { verdict: VerifierSedShortVerdict; next: number } {
+  const option = arg.charAt(index);
+  if (option === "i") return { verdict: "in-place", next: index };
+  if (command === "sed") {
+    if (["e", "f", "l"].includes(option)) {
+      return { verdict: index === arg.length - 1 ? "skip-next" : "done", next: index };
+    }
+    return { verdict: "continue", next: index + 1 };
+  }
+  return verifierPerlShortFlagAt(arg, index, option);
 }
 
 function verifierSedPerlShortFlag(command: string, arg: string): "in-place" | "skip-next" | "done" {
   let index = 1;
   while (index < arg.length) {
-    const option = arg.charAt(index);
-    if (option === "i") return "in-place";
-    if (command === "sed") {
-      if (option === "e" || option === "f" || option === "l") {
-        return index === arg.length - 1 ? "skip-next" : "done";
-      }
-      index += 1;
-      continue;
-    }
-    if (option === "e" || option === "E") {
-      return index === arg.length - 1 ? "skip-next" : "done";
-    }
-    if (option === "0") {
-      // Perl accepts an optional octal record-separator value directly
-      // after -0 (e.g. -0777i, -00i, -0i); keep scanning the bundle so a
-      // trailing in-place flag is not skipped (#828).
-      index += 1;
-      while (index < arg.length) {
-        const digit = arg.charAt(index);
-        if (digit < "0" || digit > "7") break;
-        index += 1;
-      }
-      continue;
-    }
-    if (
-      option === "I" ||
-      option === "M" ||
-      option === "m" ||
-      option === "F" ||
-      option === "C" ||
-      option === "D" ||
-      option === "K"
-    ) {
-      return "done";
-    }
-    index += 1;
+    const step = verifierSedShortFlagAt(command, arg, index);
+    if (step.verdict !== "continue") return step.verdict;
+    index = step.next;
   }
   return "done";
+}
+
+function verifierSedLongOptionEffect(command: string, arg: string): "in-place" | 1 | 2 | null {
+  if (arg === "--in-place" || arg.startsWith("--in-place=")) return "in-place";
+  if (command !== "sed") return null;
+  if (arg === "--expression" || arg === "--file" || arg === "--line-length") return 2;
+  if (
+    arg.startsWith("--expression=") ||
+    arg.startsWith("--file=") ||
+    arg.startsWith("--line-length=")
+  ) {
+    return 1;
+  }
+  return null;
+}
+
+function verifierSedShortMutationStep(
+  command: string,
+  arg: string,
+): { inPlace: boolean; advance: number } {
+  const verdict = verifierSedPerlShortFlag(command, arg);
+  if (verdict === "in-place") return { inPlace: true, advance: 0 };
+  if (verdict === "skip-next") return { inPlace: false, advance: 2 };
+  return { inPlace: false, advance: 1 };
 }
 
 function verifierSedPerlMutation(command: string, args: string[]): string | null {
@@ -11555,27 +13941,17 @@ function verifierSedPerlMutation(command: string, args: string[]): string | null
   while (index < args.length) {
     const arg = args[index] ?? "";
     if (arg === "--") break;
-    if (arg === "--in-place" || arg.startsWith("--in-place=")) {
-      return "in-place editor (sed/perl --in-place)";
-    }
-    if (command === "sed" && (arg === "--expression" || arg === "--file" || arg === "--line-length")) {
-      index += 2;
-      continue;
-    }
-    if (
-      command === "sed" &&
-      (arg.startsWith("--expression=") || arg.startsWith("--file=") || arg.startsWith("--line-length="))
-    ) {
-      index += 1;
+    const effect = verifierSedLongOptionEffect(command, arg);
+    if (effect === "in-place") return "in-place editor (sed/perl --in-place)";
+    if (effect !== null) {
+      index += effect;
       continue;
     }
     if (arg.startsWith("-") && !arg.startsWith("--") && arg.length > 1) {
-      const verdict = verifierSedPerlShortFlag(command, arg);
-      if (verdict === "in-place") return "in-place editor (sed/perl -i)";
-      if (verdict === "skip-next") {
-        index += 2;
-        continue;
-      }
+      const step = verifierSedShortMutationStep(command, arg);
+      if (step.inPlace) return "in-place editor (sed/perl -i)";
+      index += step.advance;
+      continue;
     }
     index += 1;
   }
@@ -11617,6 +13993,32 @@ function verifierClangFormatMutation(args: string[]): string | null {
   return null;
 }
 
+type VerifierFormatterArgStep =
+  | { kind: "return"; value: string | null }
+  | { kind: "continue"; next: number };
+
+function verifierFormatterOptionStep(
+  args: string[],
+  index: number,
+  arg: string,
+  valueOptions: ReadonlySet<string>,
+  valueShort: string,
+): VerifierFormatterArgStep {
+  if (arg === "--") return { kind: "return", value: args[index + 1] ?? null };
+  if (arg.startsWith("--") && arg.length > 2) {
+    const equals = arg.indexOf("=");
+    const name = equals >= 0 ? arg.slice(2, equals) : arg.slice(2);
+    if (equals < 0 && valueOptions.has(name)) return { kind: "continue", next: index + 2 };
+    return { kind: "continue", next: index + 1 };
+  }
+  if (arg.startsWith("-") && arg.length > 1) {
+    const scan = verifierShortOptionValueScan(arg, valueShort);
+    if (scan !== null && !scan.attached) return { kind: "continue", next: index + 2 };
+    return { kind: "continue", next: index + 1 };
+  }
+  return { kind: "return", value: arg };
+}
+
 function verifierFirstFormatterSubcommand(
   args: string[],
   valueOptions: ReadonlySet<string>,
@@ -11625,60 +14027,55 @@ function verifierFirstFormatterSubcommand(
   let index = 0;
   while (index < args.length) {
     const arg = args[index] ?? "";
-    if (arg === "--") return args[index + 1] ?? null;
-    if (arg.startsWith("--") && arg.length > 2) {
-      const equals = arg.indexOf("=");
-      const name = equals >= 0 ? arg.slice(2, equals) : arg.slice(2);
-      if (equals < 0 && valueOptions.has(name)) {
-        index += 2;
-        continue;
-      }
-      index += 1;
-      continue;
-    }
-    if (arg.startsWith("-") && arg.length > 1) {
-      const scan = verifierShortOptionValueScan(arg, valueShort);
-      if (scan !== null && !scan.attached) {
-        index += 2;
-        continue;
-      }
-      index += 1;
-      continue;
-    }
-    return arg;
+    const step = verifierFormatterOptionStep(args, index, arg, valueOptions, valueShort);
+    if (step.kind === "return") return step.value;
+    index = step.next;
   }
   return null;
 }
 
-function verifierFormatterMutation(command: string, args: string[]): string | null {
-  if (!VERIFIER_FORMATTER_COMMANDS.has(command)) return null;
+function verifierFormatterArgIsWriteFlag(command: string, arg: string): boolean {
+  if (
+    arg === "--write" ||
+    arg === "--fix" ||
+    arg === "--fix-only" ||
+    arg === "--apply" ||
+    arg === "--apply-unsafe" ||
+    arg.startsWith("--write=") ||
+    arg.startsWith("--fix=") ||
+    arg.startsWith("--fix-only=") ||
+    arg.startsWith("--apply=") ||
+    arg.startsWith("--apply-unsafe=")
+  ) {
+    return true;
+  }
+  return command === "oxlint" && (arg === "--fix-suggestions" || arg === "--fix-dangerously");
+}
+
+function verifierFormatterScanFlags(
+  command: string,
+  args: string[],
+): { sawWriteFlag: boolean; sawPrettierShortWrite: boolean; sawReadOnlyCheckMode: boolean } {
   let sawWriteFlag = false;
   let sawPrettierShortWrite = false;
   let sawReadOnlyCheckMode = false;
   for (const arg of args) {
     if (arg === "--") break;
-    if (
-      arg === "--write" ||
-      arg === "--fix" ||
-      arg === "--fix-only" ||
-      arg === "--apply" ||
-      arg === "--apply-unsafe" ||
-      arg.startsWith("--write=") ||
-      arg.startsWith("--fix=") ||
-      arg.startsWith("--fix-only=") ||
-      arg.startsWith("--apply=") ||
-      arg.startsWith("--apply-unsafe=")
-    ) {
-      sawWriteFlag = true;
-    }
-    if (command === "oxlint" && (arg === "--fix-suggestions" || arg === "--fix-dangerously")) {
-      sawWriteFlag = true;
-    }
+    if (verifierFormatterArgIsWriteFlag(command, arg)) sawWriteFlag = true;
     if (arg === "--check" || arg === "--diff") sawReadOnlyCheckMode = true;
     if (command === "prettier" && verifierShortFlagPresent(arg, "w", "")) {
       sawPrettierShortWrite = true;
     }
   }
+  return { sawWriteFlag, sawPrettierShortWrite, sawReadOnlyCheckMode };
+}
+
+function verifierFormatterMutation(command: string, args: string[]): string | null {
+  if (!VERIFIER_FORMATTER_COMMANDS.has(command)) return null;
+  const { sawWriteFlag, sawPrettierShortWrite, sawReadOnlyCheckMode } = verifierFormatterScanFlags(
+    command,
+    args,
+  );
   if (sawWriteFlag) return "formatter write flag (--write/--fix)";
   if (sawPrettierShortWrite) return "formatter write flag (-w/--write)";
   if (command === "ruff") {
@@ -11752,12 +14149,91 @@ function verifierShortFlagPresent(
   return false;
 }
 
+type VerifierOptionScanStep =
+  | { kind: "continue"; nextIndex: number }
+  | { kind: "result"; result: VerifierOptionScan };
+
+function verifierScanLongOptionPrefix(
+  args: string[],
+  index: number,
+  arg: string,
+  config: VerifierOptionScanConfig,
+  state: { shellMode: boolean },
+): VerifierOptionScanStep {
+  const equals = arg.indexOf("=");
+  const name = equals >= 0 ? arg.slice(2, equals) : arg.slice(2);
+  const next = args[index + 1];
+  if (config.shellModeLong?.has(name) === true) {
+    state.shellMode = equals < 0 || arg.slice(equals + 1) !== "false";
+  }
+  if (config.longScript?.has(name) === true) {
+    if (equals >= 0) {
+      return {
+        kind: "result",
+        result: { index: index + 1, scriptSeen: true, script: arg.slice(equals + 1), shellMode: state.shellMode },
+      };
+    }
+    return {
+      kind: "result",
+      result: { index: index + 2, scriptSeen: true, script: next ?? null, shellMode: state.shellMode },
+    };
+  }
+  if (equals >= 0) return { kind: "continue", nextIndex: index + 1 };
+  if (config.longValue.has(name) || config.longValueIf?.(name, next) === true) {
+    return { kind: "continue", nextIndex: index + verifierOptionValueConsumesNext(args, index) };
+  }
+  if (config.consumeBooleanLiterals === true && (next === "true" || next === "false")) {
+    return { kind: "continue", nextIndex: index + 2 };
+  }
+  return { kind: "continue", nextIndex: index + 1 };
+}
+
+function verifierScanShortOptionPrefix(
+  args: string[],
+  index: number,
+  arg: string,
+  config: VerifierOptionScanConfig,
+  shortLetters: string,
+  state: { shellMode: boolean },
+): VerifierOptionScanStep {
+  if (
+    config.shellModeShort !== undefined &&
+    config.shellModeShort.length > 0 &&
+    verifierShortFlagPresent(arg, config.shellModeShort, config.shortValue)
+  ) {
+    state.shellMode = true;
+  }
+  const scan = verifierShortOptionValueScan(arg, shortLetters);
+  if (scan === null) {
+    const next = args[index + 1];
+    if (config.consumeBooleanLiterals === true && (next === "true" || next === "false")) {
+      return { kind: "continue", nextIndex: index + 2 };
+    }
+    return { kind: "continue", nextIndex: index + 1 };
+  }
+  if (config.shortScript?.includes(scan.option) === true) {
+    if (scan.attached) {
+      return {
+        kind: "result",
+        result: { index: index + 1, scriptSeen: true, script: scan.value, shellMode: state.shellMode },
+      };
+    }
+    const script = args[index + 1];
+    return {
+      kind: "result",
+      result: { index: index + 2, scriptSeen: true, script: script ?? null, shellMode: state.shellMode },
+    };
+  }
+  if (scan.attached) return { kind: "continue", nextIndex: index + 1 };
+  return { kind: "continue", nextIndex: index + verifierOptionValueConsumesNext(args, index) };
+}
+
 function verifierScanOptionPrefix(
   args: string[],
   config: VerifierOptionScanConfig,
 ): VerifierOptionScan {
   const shortLetters = config.shortValue + (config.shortScript ?? "");
-  let shellMode = false;
+  const state = { shellMode: false };
   let index = 0;
   while (index < args.length) {
     const arg = args[index] ?? "";
@@ -11765,126 +14241,86 @@ function verifierScanOptionPrefix(
       index += 1;
       break;
     }
+    let step: VerifierOptionScanStep | null = null;
     if (arg.startsWith("--") && arg.length > 2) {
-      const equals = arg.indexOf("=");
-      const name = equals >= 0 ? arg.slice(2, equals) : arg.slice(2);
-      const next = args[index + 1];
-      if (config.shellModeLong?.has(name) === true) {
-        shellMode = equals < 0 || arg.slice(equals + 1) !== "false";
-      }
-      if (config.longScript?.has(name) === true) {
-        if (equals >= 0) {
-          return {
-            index: index + 1,
-            scriptSeen: true,
-            script: arg.slice(equals + 1),
-            shellMode,
-          };
-        }
-        return { index: index + 2, scriptSeen: true, script: next ?? null, shellMode };
-      }
-      if (equals >= 0) {
-        index += 1;
-        continue;
-      }
-      if (config.longValue.has(name) || config.longValueIf?.(name, next) === true) {
-        index += verifierOptionValueConsumesNext(args, index);
-        continue;
-      }
-      if (config.consumeBooleanLiterals === true && (next === "true" || next === "false")) {
-        index += 2;
-        continue;
-      }
-      index += 1;
-      continue;
+      step = verifierScanLongOptionPrefix(args, index, arg, config, state);
+    } else if (arg.startsWith("-") && arg.length > 1) {
+      step = verifierScanShortOptionPrefix(args, index, arg, config, shortLetters, state);
     }
-    if (arg.startsWith("-") && arg.length > 1) {
-      if (
-        config.shellModeShort !== undefined &&
-        config.shellModeShort.length > 0 &&
-        verifierShortFlagPresent(arg, config.shellModeShort, config.shortValue)
-      ) {
-        shellMode = true;
-      }
-      const scan = verifierShortOptionValueScan(arg, shortLetters);
-      if (scan === null) {
-        const next = args[index + 1];
-        if (config.consumeBooleanLiterals === true && (next === "true" || next === "false")) {
-          index += 2;
-          continue;
-        }
-        index += 1;
-        continue;
-      }
-      if (config.shortScript?.includes(scan.option) === true) {
-        if (scan.attached) {
-          return { index: index + 1, scriptSeen: true, script: scan.value, shellMode };
-        }
-        const script = args[index + 1];
-        return { index: index + 2, scriptSeen: true, script: script ?? null, shellMode };
-      }
-      if (scan.attached) {
-        index += 1;
-        continue;
-      }
-      index += verifierOptionValueConsumesNext(args, index);
-      continue;
-    }
-    break;
+    if (step === null) break;
+    if (step.kind === "result") return step.result;
+    index = step.nextIndex;
   }
-  return { index, scriptSeen: false, script: null, shellMode };
+  return { index, scriptSeen: false, script: null, shellMode: state.shellMode };
+}
+
+type VerifierEnvOptionStep =
+  | { kind: "continue"; nextIndex: number }
+  | { kind: "result"; result: VerifierShellResolution };
+
+function verifierEnvLongOption(
+  args: string[],
+  index: number,
+  arg: string,
+): VerifierEnvOptionStep {
+  const equals = arg.indexOf("=");
+  const name = equals >= 0 ? arg.slice(2, equals) : arg.slice(2);
+  if (name === "split-string") {
+    if (equals >= 0) return { kind: "result", result: { kind: "script", script: arg.slice(equals + 1) } };
+    const script = args[index + 1];
+    return {
+      kind: "result",
+      result: script === undefined ? { kind: "none" } : { kind: "script", script },
+    };
+  }
+  if (equals >= 0) return { kind: "continue", nextIndex: index + 1 };
+  if (VERIFIER_ENV_VALUE_OPTIONS.has(name)) {
+    return { kind: "continue", nextIndex: index + verifierOptionValueConsumesNext(args, index) };
+  }
+  return { kind: "continue", nextIndex: index + 1 };
+}
+
+function verifierEnvShortOption(
+  args: string[],
+  index: number,
+  arg: string,
+): VerifierEnvOptionStep {
+  const scan = verifierShortOptionValueScan(arg, "auCS");
+  if (scan !== null && scan.option === "S") {
+    if (scan.attached) return { kind: "result", result: { kind: "script", script: scan.value } };
+    const script = args[index + 1];
+    return {
+      kind: "result",
+      result: script === undefined ? { kind: "none" } : { kind: "script", script },
+    };
+  }
+  if (scan !== null && !scan.attached) {
+    return { kind: "continue", nextIndex: index + verifierOptionValueConsumesNext(args, index) };
+  }
+  return { kind: "continue", nextIndex: index + 1 };
+}
+
+type VerifierEnvWrapperStep =
+  | { kind: "break"; nextIndex: number }
+  | VerifierEnvOptionStep;
+
+function verifierEnvWrapperArgStep(args: string[], index: number, arg: string): VerifierEnvWrapperStep {
+  if (arg === "--") return { kind: "break", nextIndex: index + 1 };
+  if (arg === "-") return { kind: "continue", nextIndex: index + 1 };
+  if (arg.startsWith("--") && arg.length > 2) return verifierEnvLongOption(args, index, arg);
+  if (arg.startsWith("-") && arg.length > 1) return verifierEnvShortOption(args, index, arg);
+  if (verifierIsShellAssignment(arg)) return { kind: "continue", nextIndex: index + 1 };
+  return { kind: "break", nextIndex: index };
 }
 
 function verifierResolveEnvWrapper(args: string[]): VerifierShellResolution {
   let index = 0;
   while (index < args.length) {
     const arg = args[index] ?? "";
-    if (arg === "--") {
-      index += 1;
-      break;
-    }
-    if (arg === "-") {
-      index += 1;
-      continue;
-    }
-    if (arg.startsWith("--") && arg.length > 2) {
-      const equals = arg.indexOf("=");
-      const name = equals >= 0 ? arg.slice(2, equals) : arg.slice(2);
-      if (name === "split-string") {
-        if (equals >= 0) return { kind: "script", script: arg.slice(equals + 1) };
-        const script = args[index + 1];
-        return script === undefined ? { kind: "none" } : { kind: "script", script };
-      }
-      if (equals >= 0) {
-        index += 1;
-        continue;
-      }
-      if (VERIFIER_ENV_VALUE_OPTIONS.has(name)) {
-        index += verifierOptionValueConsumesNext(args, index);
-        continue;
-      }
-      index += 1;
-      continue;
-    }
-    if (arg.startsWith("-") && arg.length > 1) {
-      const scan = verifierShortOptionValueScan(arg, "auCS");
-      if (scan !== null && scan.option === "S") {
-        if (scan.attached) return { kind: "script", script: scan.value };
-        const script = args[index + 1];
-        return script === undefined ? { kind: "none" } : { kind: "script", script };
-      }
-      if (scan !== null && !scan.attached) {
-        index += verifierOptionValueConsumesNext(args, index);
-        continue;
-      }
-      index += 1;
-      continue;
-    }
-    if (verifierIsShellAssignment(arg)) {
-      index += 1;
-      continue;
-    }
-    break;
+    const step = verifierEnvWrapperArgStep(args, index, arg);
+    if (step.kind === "result") return step.result;
+    index = step.nextIndex;
+    if (step.kind === "break") break;
   }
   return verifierCommandResolution(args.slice(index));
 }
@@ -11954,51 +14390,64 @@ function verifierResolveExecWrapper(args: string[]): VerifierShellResolution {
 }
 
 
+type VerifierTimeMutationStep =
+  | { kind: "continue"; nextIndex: number }
+  | { kind: "result"; value: string | null };
+
+function verifierTimeShortOptionMutation(
+  args: string[],
+  index: number,
+  arg: string,
+): VerifierTimeMutationStep {
+  const scan = verifierShortOptionValueScan(arg, "of");
+  if (scan?.option === "o") {
+    const target = scan.attached ? scan.value : args[index + 1];
+    if (target !== undefined && !verifierAllowedShellTarget(target)) {
+      return { kind: "result", value: "time output file write (-o/--output)" };
+    }
+    return { kind: "continue", nextIndex: index + (scan.attached ? 1 : 2) };
+  }
+  if (scan?.option === "f" && !scan.attached) {
+    return { kind: "continue", nextIndex: index + 2 };
+  }
+  return { kind: "continue", nextIndex: index + 1 };
+}
+
+function verifierTimeOutputMutationStep(
+  args: string[],
+  index: number,
+  arg: string,
+): VerifierTimeMutationStep {
+  if (arg === "--") return { kind: "result", value: null };
+  if (arg === "-o" || arg === "--output") {
+    const target = args[index + 1];
+    if (target !== undefined && !verifierAllowedShellTarget(target)) {
+      return { kind: "result", value: "time output file write (-o/--output)" };
+    }
+    return { kind: "continue", nextIndex: index + 2 };
+  }
+  if (arg.startsWith("--output=")) {
+    const target = arg.slice("--output=".length);
+    if (!verifierAllowedShellTarget(target)) {
+      return { kind: "result", value: "time output file write (-o/--output)" };
+    }
+    return { kind: "continue", nextIndex: index + 1 };
+  }
+  if (arg === "-f" || arg === "--format") return { kind: "continue", nextIndex: index + 2 };
+  if (arg.startsWith("--format=")) return { kind: "continue", nextIndex: index + 1 };
+  if (arg.startsWith("-") && !arg.startsWith("--") && arg.length > 1) {
+    return verifierTimeShortOptionMutation(args, index, arg);
+  }
+  return { kind: "result", value: null };
+}
+
 function verifierTimeOutputMutation(args: string[]): string | null {
   let index = 0;
   while (index < args.length) {
     const arg = args[index] ?? "";
-    if (arg === "--") return null;
-    if (arg === "-o" || arg === "--output") {
-      const target = args[index + 1];
-      if (target !== undefined && !verifierAllowedShellTarget(target)) {
-        return "time output file write (-o/--output)";
-      }
-      index += 2;
-      continue;
-    }
-    if (arg.startsWith("--output=")) {
-      const target = arg.slice("--output=".length);
-      if (!verifierAllowedShellTarget(target)) return "time output file write (-o/--output)";
-      index += 1;
-      continue;
-    }
-    if (arg === "-f" || arg === "--format") {
-      index += 2;
-      continue;
-    }
-    if (arg.startsWith("--format=")) {
-      index += 1;
-      continue;
-    }
-    if (arg.startsWith("-") && !arg.startsWith("--") && arg.length > 1) {
-      const scan = verifierShortOptionValueScan(arg, "of");
-      if (scan?.option === "o") {
-        const target = scan.attached ? scan.value : args[index + 1];
-        if (target !== undefined && !verifierAllowedShellTarget(target)) {
-          return "time output file write (-o/--output)";
-        }
-        index += scan.attached ? 1 : 2;
-        continue;
-      }
-      if (scan?.option === "f" && !scan.attached) {
-        index += 2;
-        continue;
-      }
-      index += 1;
-      continue;
-    }
-    return null;
+    const step = verifierTimeOutputMutationStep(args, index, arg);
+    if (step.kind === "result") return step.value;
+    index = step.nextIndex;
   }
   return null;
 }
@@ -12322,7 +14771,7 @@ function verifierResolveWatchWrapper(args: string[]): VerifierShellResolution {
   return { kind: "script", script: commandWords.join(" ") };
 }
 
-function verifierResolveTasksetWrapper(args: string[]): VerifierShellResolution {
+function verifierTasksetOptions(args: string[]): { index: number; pidMode: boolean } {
   let index = 0;
   let pidMode = false;
   while (index < args.length) {
@@ -12343,16 +14792,90 @@ function verifierResolveTasksetWrapper(args: string[]): VerifierShellResolution 
     }
     break;
   }
+  return { index, pidMode };
+}
+
+function verifierResolveTasksetWrapper(args: string[]): VerifierShellResolution {
+  const { index, pidMode } = verifierTasksetOptions(args);
   if (pidMode) return { kind: "none" };
   if (index >= args.length) return { kind: "none" };
   // taskset [options] <mask|cpu-list> <command> [args...]
   return verifierCommandResolution(args.slice(index + 1));
 }
 
+function verifierFlockLongOption(
+  args: string[],
+  index: number,
+  arg: string,
+  valueLongOptions: ReadonlySet<string>,
+  state: { script: string | null },
+): number {
+  const equals = arg.indexOf("=");
+  const name = equals >= 0 ? arg.slice(2, equals) : arg.slice(2);
+  if (name === "command") {
+    state.script = equals >= 0 ? arg.slice(equals + 1) : (args[index + 1] ?? "");
+    return index + (equals >= 0 ? 1 : 2);
+  }
+  if (valueLongOptions.has(name) && equals < 0) return index + 2;
+  return index + 1;
+}
+
+function verifierFlockShortOption(
+  args: string[],
+  index: number,
+  arg: string,
+  state: { script: string | null },
+): number {
+  let consumedNext = 0;
+  for (let position = 1; position < arg.length; position += 1) {
+    const option = arg.charAt(position);
+    if (option === "c") {
+      if (position < arg.length - 1) {
+        state.script = arg.slice(position + 1);
+      } else {
+        state.script = args[index + 1] ?? "";
+        consumedNext = 1;
+      }
+      break;
+    }
+    if (option === "w" || option === "E") {
+      if (position === arg.length - 1) consumedNext = 1;
+      break;
+    }
+  }
+  return index + 1 + consumedNext;
+}
+
+function verifierFlockArgStep(
+  args: string[],
+  index: number,
+  state: { script: string | null; targetSkipped: boolean },
+  valueLongOptions: ReadonlySet<string>,
+): { kind: "break" | "continue"; nextIndex: number } {
+  const arg = args[index] ?? "";
+  if (arg === "--") return { kind: "break", nextIndex: index + 1 };
+  if (arg.startsWith("--") && arg.length > 2) {
+    return {
+      kind: "continue",
+      nextIndex: verifierFlockLongOption(args, index, arg, valueLongOptions, state),
+    };
+  }
+  if (arg.startsWith("-") && arg.length > 1) {
+    return { kind: "continue", nextIndex: verifierFlockShortOption(args, index, arg, state) };
+  }
+  if (!state.targetSkipped) {
+    state.targetSkipped = true;
+    return { kind: "continue", nextIndex: index + 1 };
+  }
+  return { kind: "break", nextIndex: index };
+}
+
 function verifierResolveFlockWrapper(args: string[]): VerifierShellResolution {
   let index = 0;
-  let targetSkipped = false;
-  let script: string | null = null;
+  const state: { script: string | null; targetSkipped: boolean } = {
+    script: null,
+    targetSkipped: false,
+  };
   const valueLongOptions: ReadonlySet<string> = new Set([
     "command",
     "timeout",
@@ -12362,66 +14885,64 @@ function verifierResolveFlockWrapper(args: string[]): VerifierShellResolution {
     "length",
   ]);
   while (index < args.length) {
-    const arg = args[index] ?? "";
-    if (arg === "--") {
-      index += 1;
-      break;
-    }
-    if (arg.startsWith("--") && arg.length > 2) {
-      const equals = arg.indexOf("=");
-      const name = equals >= 0 ? arg.slice(2, equals) : arg.slice(2);
-      if (name === "command") {
-        script = equals >= 0 ? arg.slice(equals + 1) : (args[index + 1] ?? "");
-        index += equals >= 0 ? 1 : 2;
-        continue;
-      }
-      if (valueLongOptions.has(name) && equals < 0) {
-        index += 2;
-        continue;
-      }
-      index += 1;
-      continue;
-    }
-    if (arg.startsWith("-") && arg.length > 1) {
-      let consumedNext = 0;
-      for (let position = 1; position < arg.length; position += 1) {
-        const option = arg.charAt(position);
-        if (option === "c") {
-          if (position < arg.length - 1) {
-            script = arg.slice(position + 1);
-          } else {
-            script = args[index + 1] ?? "";
-            consumedNext = 1;
-          }
-          break;
-        }
-        if (option === "w" || option === "E") {
-          if (position === arg.length - 1) consumedNext = 1;
-          break;
-        }
-      }
-      index += 1 + consumedNext;
-      continue;
-    }
-    if (!targetSkipped) {
-      targetSkipped = true;
-      index += 1;
-      continue;
-    }
-    break;
+    const step = verifierFlockArgStep(args, index, state, valueLongOptions);
+    index = step.nextIndex;
+    if (step.kind === "break") break;
   }
-  if (!targetSkipped && index < args.length) index += 1;
-  if (script !== null) {
-    return script.trim() === "" ? { kind: "none" } : { kind: "script", script };
+  if (!state.targetSkipped && index < args.length) index += 1;
+  if (state.script !== null) {
+    return state.script.trim() === "" ? { kind: "none" } : { kind: "script", script: state.script };
   }
   return verifierCommandResolution(args.slice(index));
 }
 
+interface VerifierChrtState {
+  pidMode: boolean;
+  policyFlag: boolean;
+}
+
+function verifierChrtLongOption(
+  args: string[],
+  index: number,
+  arg: string,
+  state: VerifierChrtState,
+): number {
+  const equals = arg.indexOf("=");
+  const name = equals >= 0 ? arg.slice(2, equals) : arg.slice(2);
+  if (name === "pid") state.pidMode = true;
+  else if (["batch", "deadline", "ext", "fifo", "idle", "other", "rr"].includes(name)) {
+    state.policyFlag = true;
+  }
+  if (
+    equals < 0 &&
+    (name === "sched-runtime" || name === "sched-period" || name === "sched-deadline")
+  ) {
+    return index + 2;
+  }
+  return index + 1;
+}
+
+function verifierChrtShortOption(
+  index: number,
+  arg: string,
+  state: VerifierChrtState,
+): number {
+  let consumedNext = 0;
+  for (let position = 1; position < arg.length; position += 1) {
+    const option = arg.charAt(position);
+    if (option === "T" || option === "P" || option === "D") {
+      if (position === arg.length - 1) consumedNext = 1;
+      break;
+    }
+    if (option === "p") state.pidMode = true;
+    else if ("bdefior".includes(option)) state.policyFlag = true;
+  }
+  return index + 1 + consumedNext;
+}
+
 function verifierResolveChrtWrapper(args: string[]): VerifierShellResolution {
   let index = 0;
-  let pidMode = false;
-  let policyFlag = false;
-  const policyLetters = "bdefior";
+  const state: VerifierChrtState = { pidMode: false, policyFlag: false };
   while (index < args.length) {
     const arg = args[index] ?? "";
     if (arg === "--") {
@@ -12429,58 +14950,104 @@ function verifierResolveChrtWrapper(args: string[]): VerifierShellResolution {
       break;
     }
     if (arg.startsWith("--") && arg.length > 2) {
-      const equals = arg.indexOf("=");
-      const name = equals >= 0 ? arg.slice(2, equals) : arg.slice(2);
-      if (name === "pid") pidMode = true;
-      else if (
-        name === "batch" ||
-        name === "deadline" ||
-        name === "ext" ||
-        name === "fifo" ||
-        name === "idle" ||
-        name === "other" ||
-        name === "rr"
-      ) {
-        policyFlag = true;
-      }
-      if (
-        equals < 0 &&
-        (name === "sched-runtime" || name === "sched-period" || name === "sched-deadline")
-      ) {
-        index += 2;
-      } else {
-        index += 1;
-      }
+      index = verifierChrtLongOption(args, index, arg, state);
       continue;
     }
     if (arg.startsWith("-") && arg.length > 1) {
-      let consumedNext = 0;
-      for (let position = 1; position < arg.length; position += 1) {
-        const option = arg.charAt(position);
-        if (option === "T" || option === "P" || option === "D") {
-          if (position === arg.length - 1) consumedNext = 1;
-          break;
-        }
-        if (option === "p") pidMode = true;
-        else if (policyLetters.includes(option)) policyFlag = true;
-      }
-      index += 1 + consumedNext;
+      index = verifierChrtShortOption(index, arg, state);
       continue;
     }
     break;
   }
-  if (pidMode) return { kind: "none" };
-  if (index < args.length && (!policyFlag || /^[+-]?\d+$/.test(args[index] ?? ""))) {
+  if (state.pidMode) return { kind: "none" };
+  if (index < args.length && (!state.policyFlag || /^[+-]?\d+$/.test(args[index] ?? ""))) {
     index += 1;
   }
   if (args[index] === "--") index += 1;
   return verifierCommandResolution(args.slice(index));
 }
 
+interface VerifierScriptState {
+  script: string | null;
+  commandWords: string[] | null;
+}
+
+function verifierScriptLongOption(
+  args: string[],
+  index: number,
+  arg: string,
+  valueLongOptions: ReadonlySet<string>,
+  state: VerifierScriptState,
+): number {
+  const equals = arg.indexOf("=");
+  const name = equals >= 0 ? arg.slice(2, equals) : arg.slice(2);
+  if (name === "command") {
+    state.script = equals >= 0 ? arg.slice(equals + 1) : (args[index + 1] ?? "");
+    return index + (equals >= 0 ? 1 : 2);
+  }
+  if (valueLongOptions.has(name) && equals < 0) return index + 2;
+  if (name === "timing" && equals < 0) {
+    const next = args[index + 1];
+    return next !== undefined && !next.startsWith("-") ? index + 2 : index + 1;
+  }
+  return index + 1;
+}
+
+function verifierScriptShortOption(
+  args: string[],
+  index: number,
+  arg: string,
+  state: VerifierScriptState,
+): number {
+  let consumedNext = 0;
+  for (let position = 1; position < arg.length; position += 1) {
+    const option = arg.charAt(position);
+    if (option === "c") {
+      if (position < arg.length - 1) {
+        state.script = arg.slice(position + 1);
+      } else {
+        state.script = args[index + 1] ?? "";
+        consumedNext = 1;
+      }
+      break;
+    }
+    if ("IOBTmEo".includes(option)) {
+      if (position === arg.length - 1) consumedNext = 1;
+      break;
+    }
+    if (option === "t") break;
+  }
+  return index + 1 + consumedNext;
+}
+
+function verifierScriptArgStep(
+  args: string[],
+  index: number,
+  state: VerifierScriptState,
+  valueLongOptions: ReadonlySet<string>,
+): { kind: "break" | "continue"; nextIndex: number } {
+  const arg = args[index] ?? "";
+  if (arg === "--") {
+    const rest = args.slice(index + 1);
+    if (rest.length > 0) state.commandWords = rest;
+    return { kind: "break", nextIndex: index };
+  }
+  if (arg.startsWith("--") && arg.length > 2) {
+    return {
+      kind: "continue",
+      nextIndex: verifierScriptLongOption(args, index, arg, valueLongOptions, state),
+    };
+  }
+  if (arg.startsWith("-") && arg.length > 1) {
+    return { kind: "continue", nextIndex: verifierScriptShortOption(args, index, arg, state) };
+  }
+  // Positional [<file>] typescript target before -- is not a command.
+  return { kind: "continue", nextIndex: index + 1 };
+}
+
 function verifierResolveScriptWrapper(args: string[]): VerifierShellResolution {
   let index = 0;
-  let script: string | null = null;
-  let commandWords: string[] | null = null;
+  const state: VerifierScriptState = { script: null, commandWords: null };
   const valueLongOptions: ReadonlySet<string> = new Set([
     "log-in",
     "log-out",
@@ -12492,65 +15059,28 @@ function verifierResolveScriptWrapper(args: string[]): VerifierShellResolution {
     "output-limit",
   ]);
   while (index < args.length) {
-    const arg = args[index] ?? "";
-    if (arg === "--") {
-      const rest = args.slice(index + 1);
-      if (rest.length > 0) commandWords = rest;
-      break;
-    }
-    if (arg.startsWith("--") && arg.length > 2) {
-      const equals = arg.indexOf("=");
-      const name = equals >= 0 ? arg.slice(2, equals) : arg.slice(2);
-      if (name === "command") {
-        script = equals >= 0 ? arg.slice(equals + 1) : (args[index + 1] ?? "");
-        index += equals >= 0 ? 1 : 2;
-        continue;
-      }
-      if (valueLongOptions.has(name) && equals < 0) {
-        index += 2;
-        continue;
-      }
-      if (name === "timing" && equals < 0) {
-        const next = args[index + 1];
-        if (next !== undefined && !next.startsWith("-")) index += 2;
-        else index += 1;
-        continue;
-      }
-      index += 1;
-      continue;
-    }
-    if (arg.startsWith("-") && arg.length > 1) {
-      let consumedNext = 0;
-      for (let position = 1; position < arg.length; position += 1) {
-        const option = arg.charAt(position);
-        if (option === "c") {
-          if (position < arg.length - 1) {
-            script = arg.slice(position + 1);
-          } else {
-            script = args[index + 1] ?? "";
-            consumedNext = 1;
-          }
-          break;
-        }
-        if ("IOBTmEo".includes(option)) {
-          if (position === arg.length - 1) consumedNext = 1;
-          break;
-        }
-        if (option === "t") {
-          break;
-        }
-      }
-      index += 1 + consumedNext;
-      continue;
-    }
-    // Positional [<file>] typescript target before -- is not a command.
-    index += 1;
+    const step = verifierScriptArgStep(args, index, state, valueLongOptions);
+    index = step.nextIndex;
+    if (step.kind === "break") break;
   }
-  if (commandWords !== null) return verifierCommandResolution(commandWords);
-  if (script !== null) {
-    return script.trim() === "" ? { kind: "none" } : { kind: "script", script };
+  if (state.commandWords !== null) return verifierCommandResolution(state.commandWords);
+  if (state.script !== null) {
+    return state.script.trim() === "" ? { kind: "none" } : { kind: "script", script: state.script };
   }
   return { kind: "none" };
+}
+
+function verifierSetprivLongOption(
+  index: number,
+  arg: string,
+  valueLongOptions: ReadonlySet<string>,
+  noExecLongOptions: ReadonlySet<string>,
+): number | null {
+  const equals = arg.indexOf("=");
+  const name = equals >= 0 ? arg.slice(2, equals) : arg.slice(2);
+  if (noExecLongOptions.has(name)) return null;
+  if ((valueLongOptions.has(name) || name.endsWith("-caps")) && equals < 0) return index + 2;
+  return index + 1;
 }
 
 function verifierResolveSetprivWrapper(args: string[]): VerifierShellResolution {
@@ -12587,14 +15117,9 @@ function verifierResolveSetprivWrapper(args: string[]): VerifierShellResolution 
       break;
     }
     if (arg.startsWith("--") && arg.length > 2) {
-      const equals = arg.indexOf("=");
-      const name = equals >= 0 ? arg.slice(2, equals) : arg.slice(2);
-      if (noExecLongOptions.has(name)) return { kind: "none" };
-      if ((valueLongOptions.has(name) || name.endsWith("-caps")) && equals < 0) {
-        index += 2;
-        continue;
-      }
-      index += 1;
+      const next = verifierSetprivLongOption(index, arg, valueLongOptions, noExecLongOptions);
+      if (next === null) return { kind: "none" };
+      index = next;
       continue;
     }
     if (arg.startsWith("-") && arg.length > 1) {
@@ -12634,6 +15159,45 @@ function verifierResolveXargsWrapper(args: string[]): VerifierShellResolution {
   return verifierCommandResolution(args.slice(index));
 }
 
+function verifierFindWriteMarkerStep(
+  args: string[],
+  index: number,
+  marker: string,
+): { error?: string; nextIndex: number } {
+  const target = args[index + 1];
+  if (target !== undefined && !verifierAllowedShellTarget(target)) {
+    return { error: `find ${marker} writes a file`, nextIndex: index };
+  }
+  return { nextIndex: index + (marker === "-fprintf" ? 3 : 2) };
+}
+
+function verifierInspectFindExecAt(
+  args: string[],
+  index: number,
+  depth: number,
+  splitArgv: boolean,
+  variables: VerifierShellVariables,
+): { label: string | null; nextIndex: number } {
+  let cursor = index;
+  const commandWords: string[] = [];
+  while (cursor < args.length) {
+    const word = args[cursor] ?? "";
+    if (word === ";" || word === "+") break;
+    commandWords.push(word);
+    cursor += 1;
+  }
+  if (cursor < args.length) cursor += 1;
+  if (commandWords.length === 0) return { label: null, nextIndex: cursor };
+  const label = verifierContinueInspection(
+    { kind: "command", words: commandWords },
+    depth,
+    [],
+    splitArgv,
+    variables,
+  );
+  return { label, nextIndex: cursor };
+}
+
 function verifierFindExecMutation(
   args: string[],
   depth: number,
@@ -12645,11 +15209,9 @@ function verifierFindExecMutation(
     const marker = args[index] ?? "";
     if (marker === "-delete") return "find -delete";
     if (VERIFIER_FIND_WRITE_MARKERS.has(marker)) {
-      const target = args[index + 1];
-      if (target !== undefined && !verifierAllowedShellTarget(target)) {
-        return `find ${marker} writes a file`;
-      }
-      index += marker === "-fprintf" ? 3 : 2;
+      const step = verifierFindWriteMarkerStep(args, index, marker);
+      if (step.error !== undefined) return step.error;
+      index = step.nextIndex;
       continue;
     }
     if (VERIFIER_FIND_VALUE_PREDICATES.has(marker)) {
@@ -12660,25 +15222,9 @@ function verifierFindExecMutation(
       index += 1;
       continue;
     }
-    index += 1;
-    const commandWords: string[] = [];
-    while (index < args.length) {
-      const word = args[index] ?? "";
-      if (word === ";" || word === "+") break;
-      commandWords.push(word);
-      index += 1;
-    }
-    if (index < args.length) index += 1;
-    if (commandWords.length > 0) {
-      const label = verifierContinueInspection(
-        { kind: "command", words: commandWords },
-        depth,
-        [],
-        splitArgv,
-        variables,
-      );
-      if (label !== null) return label;
-    }
+    const inspected = verifierInspectFindExecAt(args, index + 1, depth, splitArgv, variables);
+    index = inspected.nextIndex;
+    if (inspected.label !== null) return inspected.label;
   }
   return null;
 }
@@ -12713,6 +15259,24 @@ function verifierNormalizeShellPath(word: string): string {
   return stack.length > 0 ? stack.join("/") : ".";
 }
 
+function verifierStaticCommandSubstitution(
+  command: string,
+  index: number,
+  backtick: boolean,
+): { replacement: string; next: number } | null {
+  if (backtick) {
+    const scan = verifierReadBacktick(command, index);
+    const output = verifierShellOutputScript(scan.body);
+    if (output === null) return null;
+    return { replacement: stripTrailingNewlines(output), next: scan.next };
+  }
+  if (command.charAt(index + 2) === "(") return null;
+  const scan = verifierReadDollarParen(command, index, 0);
+  const output = verifierShellOutputScript(scan.body);
+  if (output === null) return null;
+  return { replacement: stripTrailingNewlines(output), next: scan.next };
+}
+
 function verifierResolveStaticCommandSubstitutions(word: string): string | null {
   let out = "";
   let index = 0;
@@ -12724,20 +15288,17 @@ function verifierResolveStaticCommandSubstitutions(word: string): string | null 
       continue;
     }
     if (ch === "$" && word.charAt(index + 1) === "(") {
-      if (word.charAt(index + 2) === "(") return null;
-      const scan = verifierReadDollarParen(word, index, 0);
-      const output = verifierShellOutputScript(scan.body);
-      if (output === null) return null;
-      out += stripTrailingNewlines(output);
-      index = scan.next;
+      const substitution = verifierStaticCommandSubstitution(word, index, false);
+      if (substitution === null) return null;
+      out += substitution.replacement;
+      index = substitution.next;
       continue;
     }
     if (ch === "`") {
-      const scan = verifierReadBacktick(word, index);
-      const output = verifierShellOutputScript(scan.body);
-      if (output === null) return null;
-      out += stripTrailingNewlines(output);
-      index = scan.next;
+      const substitution = verifierStaticCommandSubstitution(word, index, true);
+      if (substitution === null) return null;
+      out += substitution.replacement;
+      index = substitution.next;
       continue;
     }
     out += ch;
@@ -12759,39 +15320,61 @@ function verifierSourceOperandConsumesStdin(word: string): boolean {
   return resolved === "-" || VERIFIER_STDIN_SCRIPT_PATHS.has(verifierNormalizeShellPath(resolved));
 }
 
+interface VerifierShellOptionStep {
+  kind: "break" | "continue";
+  nextIndex: number;
+  hasCommandFlag?: boolean;
+  stdinFlag?: boolean;
+}
+
+function verifierShellFlagWordFlags(arg: string): {
+  hasCommandFlag: boolean;
+  stdinFlag: boolean;
+  consumesNext: number;
+} {
+  let hasCommandFlag = false;
+  let stdinFlag = false;
+  let consumesNext = 0;
+  for (let position = 1; position < arg.length; position += 1) {
+    const option = arg.charAt(position);
+    if (option === "c") hasCommandFlag = true;
+    else if (option === "s") stdinFlag = true;
+    else if (option === "o" || option === "O") consumesNext += 1;
+  }
+  return { hasCommandFlag, stdinFlag, consumesNext };
+}
+
+function verifierShellOptionStep(args: string[], index: number, arg: string): VerifierShellOptionStep {
+  if (arg === "--") return { kind: "break", nextIndex: index + 1 };
+  if (arg === "-") return { kind: "break", nextIndex: index + 1, stdinFlag: true };
+  if (arg === "+") return { kind: "break", nextIndex: index };
+  if (arg.startsWith("--") && arg.length > 2) {
+    const consumes = arg === "--rcfile" || arg === "--init-file" ? 2 : 1;
+    return { kind: "continue", nextIndex: index + consumes };
+  }
+  if ((arg.startsWith("-") || arg.startsWith("+")) && arg.length > 1) {
+    const flags = verifierShellFlagWordFlags(arg);
+    return {
+      kind: "continue",
+      nextIndex: index + 1 + flags.consumesNext,
+      hasCommandFlag: flags.hasCommandFlag,
+      stdinFlag: flags.stdinFlag,
+    };
+  }
+  return { kind: "break", nextIndex: index };
+}
+
 function verifierScanShellOptions(args: string[]): VerifierShellOptionScan {
   let index = 0;
   let hasCommandFlag = false;
   let stdinFlag = false;
   while (index < args.length) {
     const arg = args[index] ?? "";
-    if (arg === "--") {
-      index += 1;
-      break;
-    }
-    if (arg === "-") {
-      stdinFlag = true;
-      index += 1;
-      break;
-    }
-    if (arg === "+") break;
-    if (arg.startsWith("--") && arg.length > 2) {
-      if (arg === "--rcfile" || arg === "--init-file") index += 2;
-      else index += 1;
-      continue;
-    }
-    if ((arg.startsWith("-") || arg.startsWith("+")) && arg.length > 1) {
-      let consumesNext = 0;
-      for (let position = 1; position < arg.length; position += 1) {
-        const option = arg.charAt(position);
-        if (option === "c") hasCommandFlag = true;
-        else if (option === "s") stdinFlag = true;
-        else if (option === "o" || option === "O") consumesNext += 1;
-      }
-      index += 1 + consumesNext;
-      continue;
-    }
-    break;
+    const step = verifierShellOptionStep(args, index, arg);
+    if (step.hasCommandFlag === true) hasCommandFlag = true;
+    if (step.stdinFlag === true) stdinFlag = true;
+    index = step.nextIndex;
+    if (step.kind === "break") break;
   }
   return {
     hasCommandFlag,
@@ -12855,6 +15438,31 @@ interface VerifierPrintfSpec {
   precision: number | null;
 }
 
+function verifierApplyPrintfFlag(flag: string, parsed: VerifierPrintfSpec): boolean {
+  if (flag === "-") parsed.leftAlign = true;
+  else if (flag === "+") parsed.plus = true;
+  else if (flag === " ") parsed.space = true;
+  else if (flag === "0") parsed.zeroPad = true;
+  else if (flag === "#") parsed.alternate = true;
+  else return false;
+  return true;
+}
+
+function verifierReadPrintfDecimal(
+  spec: string,
+  start: number,
+): { value: number; seen: boolean; index: number } {
+  let value = 0;
+  let seen = false;
+  let index = start;
+  while (index < spec.length && /\d/.test(spec.charAt(index))) {
+    value = value * 10 + (spec.codePointAt(index)! - 48);
+    seen = true;
+    index += 1;
+  }
+  return { value, seen, index };
+}
+
 function verifierParsePrintfSpec(spec: string): VerifierPrintfSpec | null {
   const parsed: VerifierPrintfSpec = {
     leftAlign: false,
@@ -12866,36 +15474,19 @@ function verifierParsePrintfSpec(spec: string): VerifierPrintfSpec | null {
     precision: null,
   };
   let index = 0;
-  while (index < spec.length) {
-    const flag = spec.charAt(index);
-    if (flag === "-") parsed.leftAlign = true;
-    else if (flag === "+") parsed.plus = true;
-    else if (flag === " ") parsed.space = true;
-    else if (flag === "0") parsed.zeroPad = true;
-    else if (flag === "#") parsed.alternate = true;
-    else break;
+  while (index < spec.length && verifierApplyPrintfFlag(spec.charAt(index), parsed)) {
     index += 1;
   }
   if (spec.charAt(index) === "*") return null;
-  let width = 0;
-  let widthSeen = false;
-  while (index < spec.length && /\d/.test(spec.charAt(index))) {
-    width = width * 10 + (spec.codePointAt(index)! - 48);
-    widthSeen = true;
-    index += 1;
-  }
-  parsed.width = widthSeen ? width : null;
+  const width = verifierReadPrintfDecimal(spec, index);
+  parsed.width = width.seen ? width.value : null;
+  index = width.index;
   if (spec.charAt(index) === ".") {
     index += 1;
     if (spec.charAt(index) === "*") return null;
-    let precision = 0;
-    let precisionSeen = false;
-    while (index < spec.length && /\d/.test(spec.charAt(index))) {
-      precision = precision * 10 + (spec.codePointAt(index)! - 48);
-      precisionSeen = true;
-      index += 1;
-    }
-    parsed.precision = precisionSeen ? precision : 0;
+    const precision = verifierReadPrintfDecimal(spec, index);
+    parsed.precision = precision.seen ? precision.value : 0;
+    index = precision.index;
   }
   if (index !== spec.length) return null;
   return parsed;
@@ -12928,25 +15519,21 @@ function verifierParsePrintfInteger(raw: string): bigint | null {
 
 const VERIFIER_PRINTF_OUTPUT_MAX = 65536;
 
-function verifierApplyPrintfNumericPlan(
-  digits: string,
-  negative: boolean,
+function verifierApplyPrintfPrecision(digits: string, precision: number | null): string | null {
+  if (precision === null) return digits;
+  if (precision === 0 && digits === "0") return "";
+  if (digits.length >= precision) return digits;
+  if (precision - digits.length > VERIFIER_PRINTF_OUTPUT_MAX) return null;
+  return "0".repeat(precision - digits.length) + digits;
+}
+
+function verifierApplyPrintfWidth(
+  combined: string,
+  sign: string,
   prefix: string,
+  adjustedDigits: string,
   spec: VerifierPrintfSpec,
 ): string | null {
-  let adjustedDigits = digits;
-  if (spec.precision !== null) {
-    if (spec.precision === 0 && adjustedDigits === "0") adjustedDigits = "";
-    else if (adjustedDigits.length < spec.precision) {
-      if (spec.precision - adjustedDigits.length > VERIFIER_PRINTF_OUTPUT_MAX) return null;
-      adjustedDigits = "0".repeat(spec.precision - adjustedDigits.length) + adjustedDigits;
-    }
-  }
-  let sign = "";
-  if (negative) sign = "-";
-  else if (spec.plus) sign = "+";
-  else if (spec.space) sign = " ";
-  const combined = sign + prefix + adjustedDigits;
   if (combined.length > VERIFIER_PRINTF_OUTPUT_MAX) return null;
   if (spec.width === null || combined.length >= spec.width) return combined;
   const padding = spec.width - combined.length;
@@ -12956,6 +15543,22 @@ function verifierApplyPrintfNumericPlan(
     return sign + prefix + "0".repeat(padding) + adjustedDigits;
   }
   return " ".repeat(padding) + combined;
+}
+
+function verifierApplyPrintfNumericPlan(
+  digits: string,
+  negative: boolean,
+  prefix: string,
+  spec: VerifierPrintfSpec,
+): string | null {
+  const adjustedDigits = verifierApplyPrintfPrecision(digits, spec.precision);
+  if (adjustedDigits === null) return null;
+  let sign = "";
+  if (negative) sign = "-";
+  else if (spec.plus) sign = "+";
+  else if (spec.space) sign = " ";
+  const combined = sign + prefix + adjustedDigits;
+  return verifierApplyPrintfWidth(combined, sign, prefix, adjustedDigits, spec);
 }
 
 function verifierApplyPrintfTextPlan(text: string, spec: VerifierPrintfSpec): string | null {
@@ -12968,25 +15571,11 @@ function verifierApplyPrintfTextPlan(text: string, spec: VerifierPrintfSpec): st
   return spec.leftAlign ? adjusted + " ".repeat(padding) : " ".repeat(padding) + adjusted;
 }
 
-function verifierFormatPrintfConversion(
+function verifierFormatPrintfIntegerConversion(
   conversion: string,
   rawValue: string | undefined,
   spec: VerifierPrintfSpec,
 ): string | null {
-  if (conversion === "s") return verifierApplyPrintfTextPlan(rawValue ?? "", spec);
-  if (conversion === "q") return rawValue ?? "";
-  if (conversion === "b") return verifierDecodePrintfEscapes(rawValue ?? "");
-  if (conversion === "c") return verifierApplyPrintfTextPlan((rawValue ?? "").charAt(0), spec);
-  if (
-    conversion !== "d" &&
-    conversion !== "i" &&
-    conversion !== "u" &&
-    conversion !== "o" &&
-    conversion !== "x" &&
-    conversion !== "X"
-  ) {
-    return null;
-  }
   if (rawValue === undefined) return null;
   const parsed = verifierParsePrintfInteger(rawValue);
   if (parsed === null) return null;
@@ -13009,57 +15598,96 @@ function verifierFormatPrintfConversion(
   return verifierApplyPrintfNumericPlan(formatted, false, prefix, spec);
 }
 
+function verifierFormatPrintfConversion(
+  conversion: string,
+  rawValue: string | undefined,
+  spec: VerifierPrintfSpec,
+): string | null {
+  if (conversion === "s") return verifierApplyPrintfTextPlan(rawValue ?? "", spec);
+  if (conversion === "q") return rawValue ?? "";
+  if (conversion === "b") return verifierDecodePrintfEscapes(rawValue ?? "");
+  if (conversion === "c") return verifierApplyPrintfTextPlan((rawValue ?? "").charAt(0), spec);
+  if (!["d", "i", "u", "o", "x", "X"].includes(conversion)) return null;
+  return verifierFormatPrintfIntegerConversion(conversion, rawValue, spec);
+}
+
+interface VerifierPrintfFormatState {
+  out: string;
+  argIndex: number;
+  conversionSeen: boolean;
+  advancedArg: boolean;
+}
+
+function verifierPrintfConversionAt(
+  format: string,
+  index: number,
+  args: string[],
+  state: VerifierPrintfFormatState,
+): { text: string; next: number } | null {
+  if (format.charAt(index + 1) === "%") return { text: "%", next: index + 2 };
+  let position = index + 1;
+  while (position < format.length && !/[A-Za-z%]/.test(format.charAt(position))) {
+    position += 1;
+  }
+  if (position >= format.length) return null;
+  const conversion = format.charAt(position);
+  if (conversion === "%") return null;
+  const spec = verifierParsePrintfSpec(format.slice(index + 1, position));
+  if (spec === null) return null;
+  state.conversionSeen = true;
+  const value = args[state.argIndex];
+  if (value !== undefined) {
+    state.argIndex += 1;
+    state.advancedArg = true;
+  }
+  const formatted = verifierFormatPrintfConversion(conversion, value, spec);
+  if (formatted === null) return null;
+  if (state.out.length + formatted.length > VERIFIER_PRINTF_OUTPUT_MAX) return null;
+  return { text: formatted, next: position + 1 };
+}
+
+function verifierScanPrintfFormat(
+  format: string,
+  args: string[],
+  state: VerifierPrintfFormatState,
+): boolean {
+  let index = 0;
+  while (index < format.length) {
+    const ch = format.charAt(index);
+    if (ch === "\\") {
+      const decoded = verifierDecodeAnsiCEscape(format, index);
+      state.out += decoded.value;
+      index = decoded.next;
+      continue;
+    }
+    if (ch === "%") {
+      const conversion = verifierPrintfConversionAt(format, index, args, state);
+      if (conversion === null) return false;
+      state.out += conversion.text;
+      index = conversion.next;
+      continue;
+    }
+    if (state.out.length >= VERIFIER_PRINTF_OUTPUT_MAX) return false;
+    state.out += ch;
+    index += 1;
+  }
+  return true;
+}
+
 function verifierPrintfFormatOutput(format: string, args: string[]): string | null {
   if (format.length > VERIFIER_PRINTF_OUTPUT_MAX * 2) return null;
-  let out = "";
-  let argIndex = 0;
-  let conversionSeen = false;
+  const state: VerifierPrintfFormatState = {
+    out: "",
+    argIndex: 0,
+    conversionSeen: false,
+    advancedArg: false,
+  };
   do {
-    let advancedArg = false;
-    let index = 0;
-    while (index < format.length) {
-      const ch = format.charAt(index);
-      if (ch === "\\") {
-        const decoded = verifierDecodeAnsiCEscape(format, index);
-        out += decoded.value;
-        index = decoded.next;
-        continue;
-      }
-      if (ch === "%") {
-        if (format.charAt(index + 1) === "%") {
-          out += "%";
-          index += 2;
-          continue;
-        }
-        let position = index + 1;
-        while (position < format.length && !/[A-Za-z%]/.test(format.charAt(position))) {
-          position += 1;
-        }
-        if (position >= format.length) return null;
-        const conversion = format.charAt(position);
-        if (conversion === "%") return null;
-        const spec = verifierParsePrintfSpec(format.slice(index + 1, position));
-        if (spec === null) return null;
-        conversionSeen = true;
-        const value = args[argIndex];
-        if (value !== undefined) {
-          argIndex += 1;
-          advancedArg = true;
-        }
-        const formatted = verifierFormatPrintfConversion(conversion, value, spec);
-        if (formatted === null) return null;
-        if (out.length + formatted.length > VERIFIER_PRINTF_OUTPUT_MAX) return null;
-        out += formatted;
-        index = position + 1;
-        continue;
-      }
-      if (out.length >= VERIFIER_PRINTF_OUTPUT_MAX) return null;
-      out += ch;
-      index += 1;
-    }
-    if (!conversionSeen || !advancedArg || argIndex >= args.length) break;
+    state.advancedArg = false;
+    if (!verifierScanPrintfFormat(format, args, state)) return null;
+    if (!state.conversionSeen || !state.advancedArg || state.argIndex >= args.length) break;
   } while (true);
-  return out;
+  return state.out;
 }
 
 function verifierEchoOutput(args: string[]): string {
@@ -13266,6 +15894,35 @@ function verifierStripCommandPrefix(words: string[]): number {
   return index;
 }
 
+const VERIFIER_WRAPPER_RESOLVERS: ReadonlyMap<string, (args: string[]) => VerifierShellResolution> = new Map([
+  ["env", verifierResolveEnvWrapper],
+  ["command", verifierResolveCommandWrapper],
+  ["exec", verifierResolveExecWrapper],
+  ["nohup", verifierResolveFlagOnlyWrapper],
+  ["time", verifierResolveTimeWrapper],
+  ["sudo", verifierResolveSudoWrapper],
+  ["doas", verifierResolveSudoWrapper],
+  ["nice", verifierResolveNiceWrapper],
+  ["ionice", verifierResolveIoniceWrapper],
+  ["timeout", verifierResolveTimeoutWrapper],
+  ["stdbuf", verifierResolveStdbufWrapper],
+  ["setsid", verifierResolveFlagOnlyWrapper],
+  ["taskset", verifierResolveTasksetWrapper],
+  ["flock", verifierResolveFlockWrapper],
+  ["chrt", verifierResolveChrtWrapper],
+  ["script", verifierResolveScriptWrapper],
+  ["setpriv", verifierResolveSetprivWrapper],
+  ["busybox", verifierResolveFlagOnlyWrapper],
+  ["xargs", verifierResolveXargsWrapper],
+  ["npx", (args) => verifierResolveNpxLike(args, "npm")],
+  ["bunx", (args) => verifierResolveNpxLike(args, "bun")],
+  ["bun", verifierResolveBunWrapper],
+  ["npm", verifierResolveNpmWrapper],
+  ["pnpm", verifierResolvePnpmWrapper],
+  ["yarn", verifierResolveYarnWrapper],
+  ["watch", verifierResolveWatchWrapper],
+]);
+
 function verifierResolvedCommandWords(words: string[], limit = 8): string[] {
   let current = words;
   for (let depth = 0; depth < limit; depth += 1) {
@@ -13273,33 +15930,9 @@ function verifierResolvedCommandWords(words: string[], limit = 8): string[] {
     if (index >= current.length) return [];
     const command = verifierShellBasename(current[index] ?? "");
     const args = current.slice(index + 1);
-    let resolved: VerifierShellResolution | null = null;
-    if (command === "env") resolved = verifierResolveEnvWrapper(args);
-    else if (command === "command") resolved = verifierResolveCommandWrapper(args);
-    else if (command === "exec") resolved = verifierResolveExecWrapper(args);
-    else if (command === "nohup") resolved = verifierResolveFlagOnlyWrapper(args);
-    else if (command === "time") resolved = verifierResolveTimeWrapper(args);
-    else if (command === "sudo" || command === "doas") resolved = verifierResolveSudoWrapper(args);
-    else if (command === "nice") resolved = verifierResolveNiceWrapper(args);
-    else if (command === "ionice") resolved = verifierResolveIoniceWrapper(args);
-    else if (command === "timeout") resolved = verifierResolveTimeoutWrapper(args);
-    else if (command === "stdbuf") resolved = verifierResolveStdbufWrapper(args);
-    else if (command === "setsid") resolved = verifierResolveFlagOnlyWrapper(args);
-    else if (command === "taskset") resolved = verifierResolveTasksetWrapper(args);
-    else if (command === "flock") resolved = verifierResolveFlockWrapper(args);
-    else if (command === "chrt") resolved = verifierResolveChrtWrapper(args);
-    else if (command === "script") resolved = verifierResolveScriptWrapper(args);
-    else if (command === "setpriv") resolved = verifierResolveSetprivWrapper(args);
-    else if (command === "busybox") resolved = verifierResolveFlagOnlyWrapper(args);
-    else if (command === "xargs") resolved = verifierResolveXargsWrapper(args);
-    else if (command === "npx") resolved = verifierResolveNpxLike(args, "npm");
-    else if (command === "bunx") resolved = verifierResolveNpxLike(args, "bun");
-    else if (command === "bun") resolved = verifierResolveBunWrapper(args);
-    else if (command === "npm") resolved = verifierResolveNpmWrapper(args);
-    else if (command === "pnpm") resolved = verifierResolvePnpmWrapper(args);
-    else if (command === "yarn") resolved = verifierResolveYarnWrapper(args);
-    else if (command === "watch") resolved = verifierResolveWatchWrapper(args);
-    if (resolved === null) return current.slice(index);
+    const resolver = VERIFIER_WRAPPER_RESOLVERS.get(command);
+    if (resolver === undefined) return current.slice(index);
+    const resolved = resolver(args);
     if (resolved.kind === "none") return [];
     if (resolved.kind === "script") return ["sh", "-c", resolved.script];
     current = resolved.words;
@@ -13375,16 +16008,24 @@ function verifierFindTopLevelColon(text: string): number {
   return -1;
 }
 
-function verifierResolvePositionalExpansion(
-  inner: string,
+function verifierPositionalExpansionResult(
+  kind: "@" | "*",
+  values: string[],
+): VerifierPositionalExpansion {
+  return kind === "@" ? { kind: "separate", values } : { kind: "joined", values };
+}
+
+function verifierParsePositionalNumber(text: string): number | null {
+  if (!/^[+-]?\d+$/.test(text)) return null;
+  const value = Number(text);
+  return Number.isSafeInteger(value) ? value : null;
+}
+
+function verifierResolvePositionalSlice(
+  kind: "@" | "*",
+  rest: string,
   positionalArgs: readonly string[],
 ): VerifierPositionalExpansion | null {
-  if (inner === "@") return { kind: "separate", values: positionalArgs.slice(1) };
-  if (inner === "*") return { kind: "joined", values: positionalArgs.slice(1) };
-  const source = inner.charAt(0);
-  if (source !== "@" && source !== "*") return null;
-  const kind: "@" | "*" = source === "@" ? "@" : "*";
-  const rest = inner.slice(1);
   const operator = /^(?::)?([-+?=])([\s\S]*)$/.exec(rest);
   if (operator !== null) {
     return verifierPositionalExpansionDefault(
@@ -13401,29 +16042,79 @@ function verifierResolvePositionalExpansion(
   const offsetText = (colonIndex >= 0 ? sliceBody.slice(0, colonIndex) : sliceBody).trim();
   if (offsetText === "") return null;
   const lengthText = colonIndex >= 0 ? sliceBody.slice(colonIndex + 1).trim() : undefined;
-  const toResult = (values: string[]): VerifierPositionalExpansion =>
-    kind === "@" ? { kind: "separate", values } : { kind: "joined", values };
-  if (!/^[+-]?\d+$/.test(offsetText)) {
+  let offset = verifierParsePositionalNumber(offsetText);
+  if (offset === null) {
     // Dynamic offsets (e.g. ${@:$n}) are ambiguous at expansion time: fail
     // closed with the full positional array so no hidden argument is missed.
-    return toResult(positionalArgs.slice());
+    return verifierPositionalExpansionResult(kind, positionalArgs.slice());
   }
-  const offset = Number(offsetText);
-  if (!Number.isSafeInteger(offset)) return toResult(positionalArgs.slice());
-  if (lengthText !== undefined && lengthText !== "" && !/^[+-]?\d+$/.test(lengthText)) {
-    return toResult(verifierPositionalSliceValues(positionalArgs, { kind, offset }));
-  }
-  const length = lengthText === undefined || lengthText === "" ? undefined : Number(lengthText);
-  if (length !== undefined && !Number.isSafeInteger(length)) {
-    return toResult(verifierPositionalSliceValues(positionalArgs, { kind, offset }));
+  let length: number | undefined;
+  if (lengthText !== undefined && lengthText !== "") {
+    const parsedLength = verifierParsePositionalNumber(lengthText);
+    if (parsedLength === null) {
+      return verifierPositionalExpansionResult(
+        kind,
+        verifierPositionalSliceValues(positionalArgs, { kind, offset }),
+      );
+    }
+    length = parsedLength;
   }
   const slice: VerifierPositionalSlice =
     length === undefined ? { kind, offset } : { kind, offset, length };
-  return toResult(verifierPositionalSliceValues(positionalArgs, slice));
+  return verifierPositionalExpansionResult(kind, verifierPositionalSliceValues(positionalArgs, slice));
+}
+
+function verifierResolvePositionalExpansion(
+  inner: string,
+  positionalArgs: readonly string[],
+): VerifierPositionalExpansion | null {
+  if (inner === "@") return { kind: "separate", values: positionalArgs.slice(1) };
+  if (inner === "*") return { kind: "joined", values: positionalArgs.slice(1) };
+  const source = inner.charAt(0);
+  if (source !== "@" && source !== "*") return null;
+  const kind: "@" | "*" = source === "@" ? "@" : "*";
+  return verifierResolvePositionalSlice(kind, inner.slice(1), positionalArgs);
 }
 
 function verifierEscapeDoubleQuotedValue(value: string): string {
   return value.replaceAll("\\", "\\\\").replaceAll('"', String.raw`\"`).replaceAll("$", String.raw`\$`).replaceAll("`", "\\`");
+}
+
+function verifierExpandDoubleQuotedBrace(
+  segment: string,
+  index: number,
+  positionalArgs: readonly string[],
+): { replacement: string | null; consumed: number } {
+  const close = segment.indexOf("}", index + 2);
+  if (close <= index + 2) return { replacement: null, consumed: 0 };
+  const inner = segment.slice(index + 2, close);
+  if (/^\d+$/.test(inner)) {
+    const value = positionalArgs[Number(inner)];
+    return value === undefined
+      ? { replacement: null, consumed: 0 }
+      : { replacement: value, consumed: close + 1 - index };
+  }
+  const expansion = verifierResolvePositionalExpansion(inner, positionalArgs);
+  if (expansion === null) return { replacement: null, consumed: 0 };
+  return {
+    replacement: expansion.kind === "scalar" ? expansion.value : expansion.values.join(" "),
+    consumed: close + 1 - index,
+  };
+}
+
+function verifierExpandDoubleQuotedDollar(
+  segment: string,
+  index: number,
+  positionalArgs: readonly string[],
+): { replacement: string | null; consumed: number } {
+  const next = segment.charAt(index + 1);
+  if (next >= "0" && next <= "9") {
+    const value = positionalArgs[Number(next)];
+    return { replacement: value ?? null, consumed: 2 };
+  }
+  if (next === "*") return { replacement: positionalArgs.slice(1).join(" "), consumed: 2 };
+  if (next === "{") return verifierExpandDoubleQuotedBrace(segment, index, positionalArgs);
+  return { replacement: null, consumed: 0 };
 }
 
 /** Expand positional $N and $* tokens plus escapes in one double-quoted segment (no $@ splitting). */
@@ -13431,7 +16122,6 @@ function verifierExpandDoubleQuotedSegment(
   segment: string,
   positionalArgs: readonly string[],
 ): string {
-  const escapeForDouble = verifierEscapeDoubleQuotedValue;
   let out = "";
   let index = 0;
   while (index < segment.length) {
@@ -13446,39 +16136,10 @@ function verifierExpandDoubleQuotedSegment(
       continue;
     }
     if (ch === "$") {
-      const next = segment.charAt(index + 1);
-      let consumed = 0;
-      let replacement: string | null = null;
-      if (next >= "0" && next <= "9") {
-        consumed = 2;
-        const value = positionalArgs[Number(next)];
-        if (value !== undefined) replacement = value;
-      } else if (next === "*") {
-        consumed = 2;
-        replacement = positionalArgs.slice(1).join(" ");
-      } else if (next === "{") {
-        const close = segment.indexOf("}", index + 2);
-        if (close > index + 2) {
-          const inner = segment.slice(index + 2, close);
-          if (/^\d+$/.test(inner)) {
-            const value = positionalArgs[Number(inner)];
-            if (value !== undefined) {
-              consumed = close + 1 - index;
-              replacement = value;
-            }
-          } else {
-            const expansion = verifierResolvePositionalExpansion(inner, positionalArgs);
-            if (expansion !== null) {
-              consumed = close + 1 - index;
-              if (expansion.kind === "scalar") replacement = expansion.value;
-              else replacement = expansion.values.join(" ");
-            }
-          }
-        }
-      }
-      if (replacement !== null && consumed > 0) {
-        out += escapeForDouble(replacement);
-        index += consumed;
+      const expansion = verifierExpandDoubleQuotedDollar(segment, index, positionalArgs);
+      if (expansion.replacement !== null && expansion.consumed > 0) {
+        out += verifierEscapeDoubleQuotedValue(expansion.replacement);
+        index += expansion.consumed;
         continue;
       }
     }
@@ -13499,104 +16160,132 @@ interface VerifierPositionalExpansionContext {
   unknownIfsSplit: boolean;
 }
 
+type VerifierDoubleQuotedItem =
+  | { kind: "text"; value: string }
+  | { kind: "args"; values: string[] };
+
+interface VerifierDoubleQuotedCollectState {
+  items: VerifierDoubleQuotedItem[];
+  text: string;
+}
+
+function verifierFlushDoubleQuotedText(state: VerifierDoubleQuotedCollectState): void {
+  if (state.text !== "") {
+    state.items.push({ kind: "text", value: state.text });
+    state.text = "";
+  }
+}
+
+function verifierCollectDoubleQuotedSpecial(
+  content: string,
+  index: number,
+  positionalArgs: readonly string[],
+  context: VerifierPositionalExpansionContext,
+  state: VerifierDoubleQuotedCollectState,
+): number | null {
+  const ch = content.charAt(index);
+  if (ch === "$" && content.charAt(index + 1) === "(") {
+    if (content.charAt(index + 2) === "(") {
+      const scan = verifierReadArithmeticExpansion(content, index, 0);
+      state.text += content.slice(index, scan.next);
+      return scan.next;
+    }
+    const scan = verifierReadDollarParen(content, index, 0);
+    state.text += `$(${verifierExpandShellPositionals(scan.body, positionalArgs, context)})`;
+    return scan.next;
+  }
+  if (ch === "`") {
+    const scan = verifierReadBacktick(content, index);
+    state.text += `\`${verifierExpandShellPositionals(scan.body, positionalArgs, context)}\``;
+    return scan.next;
+  }
+  if (ch !== "$") return null;
+  if (content.startsWith("$@", index)) {
+    verifierFlushDoubleQuotedText(state);
+    state.items.push({ kind: "args", values: positionalArgs.slice(1) });
+    return index + 2;
+  }
+  if (!content.startsWith("${", index)) return null;
+  const close = content.indexOf("}", index + 2);
+  if (close <= index + 2) return null;
+  const expansion = verifierResolvePositionalExpansion(content.slice(index + 2, close), positionalArgs);
+  if (expansion === null) return null;
+  if (expansion.kind === "separate") {
+    verifierFlushDoubleQuotedText(state);
+    state.items.push({ kind: "args", values: expansion.values });
+  } else {
+    state.text += content.slice(index, close + 1);
+  }
+  return close + 1;
+}
+
+function verifierCollectDoubleQuotedItems(
+  content: string,
+  positionalArgs: readonly string[],
+  context: VerifierPositionalExpansionContext,
+): VerifierDoubleQuotedItem[] {
+  const state: VerifierDoubleQuotedCollectState = { items: [], text: "" };
+  let index = 0;
+  while (index < content.length) {
+    const ch = content.charAt(index);
+    if (ch === "\\") {
+      state.text += ch;
+      index += 1;
+      if (index < content.length) {
+        state.text += content.charAt(index);
+        index += 1;
+      }
+      continue;
+    }
+    const nextIndex = verifierCollectDoubleQuotedSpecial(content, index, positionalArgs, context, state);
+    if (nextIndex !== null) {
+      index = nextIndex;
+      continue;
+    }
+    state.text += ch;
+    index += 1;
+  }
+  verifierFlushDoubleQuotedText(state);
+  return state.items;
+}
+
+function verifierApplyDoubleQuotedItem(
+  fields: string[],
+  item: VerifierDoubleQuotedItem,
+  positionalArgs: readonly string[],
+  flags: { sawArgs: boolean; hadLiteralText: boolean },
+): void {
+  if (item.kind === "text") {
+    const processed = verifierExpandDoubleQuotedSegment(item.value, positionalArgs);
+    const last = fields.length - 1;
+    fields[last] = (fields[last] ?? "") + processed;
+    if (item.value !== "") flags.hadLiteralText = true;
+    return;
+  }
+  flags.sawArgs = true;
+  if (item.values.length === 0) return;
+  const escaped = item.values.map(verifierEscapeDoubleQuotedValue);
+  const last = fields.length - 1;
+  fields[last] = (fields[last] ?? "") + (escaped[0] ?? "");
+  for (let valueIndex = 1; valueIndex < escaped.length; valueIndex += 1) {
+    fields.push(escaped[valueIndex] ?? "");
+  }
+  flags.hadLiteralText = true;
+}
+
 function verifierExpandDoubleQuotedContent(
   content: string,
   positionalArgs: readonly string[],
   context: VerifierPositionalExpansionContext,
 ): string {
-  type Item = { kind: "text"; value: string } | { kind: "args"; values: string[] };
-  const items: Item[] = [];
-  let text = "";
-  const flushText = (): void => {
-    if (text !== "") {
-      items.push({ kind: "text", value: text });
-      text = "";
-    }
-  };
-  let index = 0;
-  while (index < content.length) {
-    const ch = content.charAt(index);
-    if (ch === "\\") {
-      text += ch;
-      index += 1;
-      if (index < content.length) {
-        text += content.charAt(index);
-        index += 1;
-      }
-      continue;
-    }
-    if (ch === "$" && content.charAt(index + 1) === "(") {
-      if (content.charAt(index + 2) === "(") {
-        const scan = verifierReadArithmeticExpansion(content, index, 0);
-        text += content.slice(index, scan.next);
-        index = scan.next;
-        continue;
-      }
-      const scan = verifierReadDollarParen(content, index, 0);
-      text += `$(${verifierExpandShellPositionals(scan.body, positionalArgs, context)})`;
-      index = scan.next;
-      continue;
-    }
-    if (ch === "`") {
-      const scan = verifierReadBacktick(content, index);
-      text += `\`${verifierExpandShellPositionals(scan.body, positionalArgs, context)}\``;
-      index = scan.next;
-      continue;
-    }
-    if (ch === "$") {
-      if (content.startsWith("$@", index)) {
-        flushText();
-        items.push({ kind: "args", values: positionalArgs.slice(1) });
-        index += 2;
-        continue;
-      }
-      if (content.startsWith("${", index)) {
-        const close = content.indexOf("}", index + 2);
-        if (close > index + 2) {
-          const expansion = verifierResolvePositionalExpansion(
-            content.slice(index + 2, close),
-            positionalArgs,
-          );
-          if (expansion !== null) {
-            if (expansion.kind === "separate") {
-              flushText();
-              items.push({ kind: "args", values: expansion.values });
-            } else {
-              text += content.slice(index, close + 1);
-            }
-            index = close + 1;
-            continue;
-          }
-        }
-      }
-    }
-    text += ch;
-    index += 1;
-  }
-  flushText();
+  const items = verifierCollectDoubleQuotedItems(content, positionalArgs, context);
   const fields: string[] = [""];
-  let sawArgs = false;
-  let hadLiteralText = false;
+  const flags = { sawArgs: false, hadLiteralText: false };
   for (const item of items) {
-    if (item.kind === "text") {
-      const processed = verifierExpandDoubleQuotedSegment(item.value, positionalArgs);
-      const last = fields.length - 1;
-      fields[last] = (fields[last] ?? "") + processed;
-      if (item.value !== "") hadLiteralText = true;
-      continue;
-    }
-    sawArgs = true;
-    if (item.values.length === 0) continue;
-    const escaped = item.values.map(verifierEscapeDoubleQuotedValue);
-    const last = fields.length - 1;
-    fields[last] = (fields[last] ?? "") + (escaped[0] ?? "");
-    for (let valueIndex = 1; valueIndex < escaped.length; valueIndex += 1) {
-      fields.push(escaped[valueIndex] ?? "");
-    }
-    hadLiteralText = true;
+    verifierApplyDoubleQuotedItem(fields, item, positionalArgs, flags);
   }
-  if (!sawArgs) return `"${fields[0] ?? ""}"`;
-  if (fields.length === 1 && (fields[0] ?? "") === "" && !hadLiteralText) return "";
+  if (!flags.sawArgs) return `"${fields[0] ?? ""}"`;
+  if (fields.length === 1 && (fields[0] ?? "") === "" && !flags.hadLiteralText) return "";
   return fields.map((field) => `"${field}"`).join(" ");
 }
 
@@ -13628,59 +16317,56 @@ function verifierExpandUnquotedPositionals(
   return fields.join(" ");
 }
 
-function verifierScriptIfsAssignmentValue(script: string, equalsIndex: number): string | null {
-  let cursor = equalsIndex + 1;
-  if (cursor >= script.length) return "";
-  const first = script.charAt(cursor);
-  if (first === "'") {
+function verifierScriptSingleQuotedIfsValue(script: string, cursor: number): string | null {
+  let value = "";
+  while (cursor < script.length && script.charAt(cursor) !== "'") {
+    value += script.charAt(cursor);
     cursor += 1;
-    let value = "";
-    while (cursor < script.length && script.charAt(cursor) !== "'") {
-      value += script.charAt(cursor);
-      cursor += 1;
-    }
-    return cursor < script.length ? value : null;
   }
-  if (first === '"') {
-    cursor += 1;
-    let value = "";
-    while (cursor < script.length && script.charAt(cursor) !== '"') {
-      const ch = script.charAt(cursor);
-      if (ch === "\\" && cursor + 1 < script.length) {
-        const escaped = script.charAt(cursor + 1);
-        if (escaped === "$" || escaped === "`" || escaped === '"' || escaped === "\\") {
-          value += escaped;
-        } else {
-          value += ch + escaped;
-        }
-        cursor += 2;
-        continue;
+  return cursor < script.length ? value : null;
+}
+
+function verifierScriptDoubleQuotedIfsValue(script: string, cursor: number): string | null {
+  let value = "";
+  while (cursor < script.length && script.charAt(cursor) !== '"') {
+    const ch = script.charAt(cursor);
+    if (ch === "\\" && cursor + 1 < script.length) {
+      const escaped = script.charAt(cursor + 1);
+      if (escaped === "$" || escaped === "`" || escaped === '"' || escaped === "\\") {
+        value += escaped;
+      } else {
+        value += ch + escaped;
       }
-      if (ch === "$" || ch === "`") return null;
-      value += ch;
-      cursor += 1;
+      cursor += 2;
+      continue;
     }
-    return cursor < script.length ? value : null;
+    if (ch === "$" || ch === "`") return null;
+    value += ch;
+    cursor += 1;
   }
+  return cursor < script.length ? value : null;
+}
+
+const VERIFIER_IFS_VALUE_BREAKS: ReadonlySet<string> = new Set([
+  " ",
+  "\t",
+  "\n",
+  ";",
+  "&",
+  "|",
+  "(",
+  ")",
+  "<",
+  ">",
+  "'",
+  '"',
+]);
+
+function verifierScriptUnquotedIfsValue(script: string, cursor: number): string | null {
   let value = "";
   while (cursor < script.length) {
     const ch = script.charAt(cursor);
-    if (
-      ch === " " ||
-      ch === "\t" ||
-      ch === "\n" ||
-      ch === ";" ||
-      ch === "&" ||
-      ch === "|" ||
-      ch === "(" ||
-      ch === ")" ||
-      ch === "<" ||
-      ch === ">" ||
-      ch === "'" ||
-      ch === '"'
-    ) {
-      break;
-    }
+    if (VERIFIER_IFS_VALUE_BREAKS.has(ch)) break;
     if (ch === "$" || ch === "`") return null;
     value += ch;
     cursor += 1;
@@ -13688,9 +16374,36 @@ function verifierScriptIfsAssignmentValue(script: string, equalsIndex: number): 
   return value;
 }
 
+function verifierScriptIfsAssignmentValue(script: string, equalsIndex: number): string | null {
+  let cursor = equalsIndex + 1;
+  if (cursor >= script.length) return "";
+  const first = script.charAt(cursor);
+  if (first === "'") return verifierScriptSingleQuotedIfsValue(script, cursor + 1);
+  if (first === '"') return verifierScriptDoubleQuotedIfsValue(script, cursor + 1);
+  return verifierScriptUnquotedIfsValue(script, cursor);
+}
+
 interface VerifierPrintfVAssignment {
   target: string;
   formatIndex: number;
+}
+
+function verifierSkipCommandPrefixOptions(
+  words: readonly string[],
+  start: number,
+): { index: number; disabled: boolean } {
+  let index = start;
+  while (index < words.length) {
+    const option = words[index] ?? "";
+    if (option === "--") return { index: index + 1, disabled: false };
+    if (/^-[pvV]+$/.test(option)) {
+      if (option.includes("v") || option.includes("V")) return { index, disabled: true };
+      index += 1;
+      continue;
+    }
+    break;
+  }
+  return { index, disabled: false };
 }
 
 function verifierUnwrapCommandPrefixWords(words: readonly string[]): string[] {
@@ -13702,20 +16415,9 @@ function verifierUnwrapCommandPrefixWords(words: readonly string[]): string[] {
       continue;
     }
     if (word === "command") {
-      index += 1;
-      while (index < words.length) {
-        const option = words[index] ?? "";
-        if (option === "--") {
-          index += 1;
-          break;
-        }
-        if (/^-[pvV]+$/.test(option)) {
-          if (option.includes("v") || option.includes("V")) return [];
-          index += 1;
-          continue;
-        }
-        break;
-      }
+      const skipped = verifierSkipCommandPrefixOptions(words, index + 1);
+      if (skipped.disabled) return [];
+      index = skipped.index;
       continue;
     }
     break;
@@ -13834,6 +16536,160 @@ function verifierIsAssignmentBoundary(script: string, index: number): boolean {
   );
 }
 
+function verifierTrackShellIfsAssignment(
+  script: string,
+  index: number,
+  currentIfs: string | null,
+): string | null {
+  let nextIfs = currentIfs;
+  const ch = script.charAt(index);
+  if (
+    ch === "I" &&
+    script.startsWith("IFS=", index) &&
+    verifierIsAssignmentBoundary(script, index)
+  ) {
+    nextIfs = verifierScriptIfsAssignmentValue(script, index + 3);
+  }
+  if (
+    verifierIsAssignmentBoundary(script, index) &&
+    (ch === "p" || ch === "c" || ch === "b") &&
+    verifierScriptPrintfsIfsAssignmentAt(script, index)
+  ) {
+    nextIfs = null;
+  }
+  return nextIfs;
+}
+
+function verifierUnquotedPositionalReplacement(
+  values: readonly string[],
+  currentIfs: string | null,
+  context: VerifierPositionalExpansionContext,
+): string {
+  if (currentIfs === null && values.some((value) => value !== "")) {
+    context.unknownIfsSplit = true;
+  }
+  return verifierExpandUnquotedPositionals(values, currentIfs);
+}
+
+function verifierExpandShellPositionalBrace(
+  script: string,
+  index: number,
+  positionalArgs: readonly string[],
+  context: VerifierPositionalExpansionContext,
+  currentIfs: string | null,
+): { replacement: string | null; consumed: number } {
+  const close = script.indexOf("}", index + 2);
+  if (close <= index + 2) return { replacement: null, consumed: 0 };
+  const inner = script.slice(index + 2, close);
+  if (/^\d+$/.test(inner)) {
+    const value = positionalArgs[Number(inner)];
+    if (value === undefined) return { replacement: null, consumed: 0 };
+    return {
+      replacement: verifierUnquotedPositionalReplacement([value], currentIfs, context),
+      consumed: close + 1 - index,
+    };
+  }
+  const expansion = verifierResolvePositionalExpansion(inner, positionalArgs);
+  if (expansion === null) return { replacement: null, consumed: 0 };
+  const values = expansion.kind === "scalar" ? [expansion.value] : expansion.values;
+  return {
+    replacement: verifierUnquotedPositionalReplacement(values, currentIfs, context),
+    consumed: close + 1 - index,
+  };
+}
+
+function verifierExpandShellPositionalDollar(
+  script: string,
+  index: number,
+  positionalArgs: readonly string[],
+  context: VerifierPositionalExpansionContext,
+  currentIfs: string | null,
+): { replacement: string | null; consumed: number } {
+  const next = script.charAt(index + 1);
+  if (next >= "0" && next <= "9") {
+    const value = positionalArgs[Number(next)];
+    if (value === undefined) return { replacement: null, consumed: 0 };
+    return {
+      replacement: verifierUnquotedPositionalReplacement([value], currentIfs, context),
+      consumed: 2,
+    };
+  }
+  if (next === "@" || next === "*") {
+    const values = positionalArgs.slice(1);
+    return {
+      replacement: verifierUnquotedPositionalReplacement(values, currentIfs, context),
+      consumed: 2,
+    };
+  }
+  if (next === "{") {
+    return verifierExpandShellPositionalBrace(script, index, positionalArgs, context, currentIfs);
+  }
+  return { replacement: null, consumed: 0 };
+}
+
+function verifierExpandShellDoubleQuotedAt(
+  script: string,
+  index: number,
+  positionalArgs: readonly string[],
+  context: VerifierPositionalExpansionContext,
+): { text: string; next: number } {
+  let end = index + 1;
+  let content = "";
+  while (end < script.length) {
+    const inner = script.charAt(end);
+    if (inner === "\\") {
+      content += inner;
+      end += 1;
+      if (end < script.length) {
+        content += script.charAt(end);
+        end += 1;
+      }
+      continue;
+    }
+    if (inner === '"') break;
+    content += inner;
+    end += 1;
+  }
+  const text = verifierExpandDoubleQuotedContent(content, positionalArgs, context);
+  return { text, next: end < script.length ? end + 1 : script.length };
+}
+
+function verifierExpandShellPositionalAt(
+  script: string,
+  index: number,
+  positionalArgs: readonly string[],
+  context: VerifierPositionalExpansionContext,
+  currentIfs: string | null,
+): { text: string; next: number } {
+  const ch = script.charAt(index);
+  if (ch === "\\") {
+    const next = index + 1 < script.length ? index + 2 : index + 1;
+    return { text: script.slice(index, next), next };
+  }
+  if (ch === "'") {
+    let end = index + 1;
+    while (end < script.length && script.charAt(end) !== "'") end += 1;
+    if (end < script.length) end += 1;
+    return { text: script.slice(index, end), next: end };
+  }
+  if (ch === '"') {
+    return verifierExpandShellDoubleQuotedAt(script, index, positionalArgs, context);
+  }
+  if (ch === "$") {
+    const dollar = verifierExpandShellPositionalDollar(
+      script,
+      index,
+      positionalArgs,
+      context,
+      currentIfs,
+    );
+    if (dollar.replacement !== null && dollar.consumed > 0) {
+      return { text: dollar.replacement, next: index + dollar.consumed };
+    }
+  }
+  return { text: ch, next: index + 1 };
+}
+
 function verifierExpandShellPositionals(
   script: string,
   positionalArgs: readonly string[],
@@ -13842,121 +16698,17 @@ function verifierExpandShellPositionals(
   let out = "";
   let index = 0;
   let currentIfs: string | null = " \t\n";
-  const noteIfsSplit = (values: readonly string[]): void => {
-    if (currentIfs === null && values.some((value) => value !== "")) {
-      context.unknownIfsSplit = true;
-    }
-  };
   while (index < script.length) {
-    const ch = script.charAt(index);
-    if (
-      ch === "I" &&
-      script.startsWith("IFS=", index) &&
-      verifierIsAssignmentBoundary(script, index)
-    ) {
-      currentIfs = verifierScriptIfsAssignmentValue(script, index + 3);
-    }
-    if (
-      verifierIsAssignmentBoundary(script, index) &&
-      (ch === "p" || ch === "c" || ch === "b") &&
-      verifierScriptPrintfsIfsAssignmentAt(script, index)
-    ) {
-      currentIfs = null;
-    }
-    if (ch === "\\") {
-      out += ch;
-      index += 1;
-      if (index < script.length) {
-        out += script.charAt(index);
-        index += 1;
-      }
-      continue;
-    }
-    if (ch === "'") {
-      out += ch;
-      index += 1;
-      while (index < script.length && script.charAt(index) !== "'") {
-        out += script.charAt(index);
-        index += 1;
-      }
-      if (index < script.length) {
-        out += "'";
-        index += 1;
-      }
-      continue;
-    }
-    if (ch === '"') {
-      let end = index + 1;
-      let content = "";
-      while (end < script.length) {
-        const inner = script.charAt(end);
-        if (inner === "\\") {
-          content += inner;
-          end += 1;
-          if (end < script.length) {
-            content += script.charAt(end);
-            end += 1;
-          }
-          continue;
-        }
-        if (inner === '"') break;
-        content += inner;
-        end += 1;
-      }
-      out += verifierExpandDoubleQuotedContent(content, positionalArgs, context);
-      index = end < script.length ? end + 1 : script.length;
-      continue;
-    }
-    if (ch === "$") {
-      const next = script.charAt(index + 1);
-      let consumed = 0;
-      let replacement: string | null = null;
-      if (next >= "0" && next <= "9") {
-        consumed = 2;
-        const value = positionalArgs[Number(next)];
-        if (value !== undefined) {
-          noteIfsSplit([value]);
-          replacement = verifierExpandUnquotedPositionals([value], currentIfs);
-        }
-      } else if (next === "@" || next === "*") {
-        const values = positionalArgs.slice(1);
-        noteIfsSplit(values);
-        consumed = 2;
-        replacement = verifierExpandUnquotedPositionals(values, currentIfs);
-      } else if (next === "{") {
-        const close = script.indexOf("}", index + 2);
-        if (close > index + 2) {
-          const inner = script.slice(index + 2, close);
-          if (/^\d+$/.test(inner)) {
-            const value = positionalArgs[Number(inner)];
-            if (value !== undefined) {
-              noteIfsSplit([value]);
-              consumed = close + 1 - index;
-              replacement = verifierExpandUnquotedPositionals([value], currentIfs);
-            }
-          } else {
-            const expansion = verifierResolvePositionalExpansion(inner, positionalArgs);
-            if (expansion !== null) {
-              consumed = close + 1 - index;
-              if (expansion.kind === "scalar") {
-                noteIfsSplit([expansion.value]);
-                replacement = verifierExpandUnquotedPositionals([expansion.value], currentIfs);
-              } else {
-                noteIfsSplit(expansion.values);
-                replacement = verifierExpandUnquotedPositionals(expansion.values, currentIfs);
-              }
-            }
-          }
-        }
-      }
-      if (replacement !== null && consumed > 0) {
-        out += replacement;
-        index += consumed;
-        continue;
-      }
-    }
-    out += ch;
-    index += 1;
+    currentIfs = verifierTrackShellIfsAssignment(script, index, currentIfs);
+    const step = verifierExpandShellPositionalAt(
+      script,
+      index,
+      positionalArgs,
+      context,
+      currentIfs,
+    );
+    out += step.text;
+    index = step.next;
   }
   return out;
 }
@@ -14015,6 +16767,77 @@ interface VerifierWordExpansion {
  * words and eval/trap scripts treat that as fail-closed, while ordinary data
  * arguments keep the literal text (e.g. benign `echo "$HOME"`).
  */
+interface VerifierWordTextStep {
+  text: string;
+  next: number;
+  changed: boolean;
+  unresolved: boolean;
+}
+
+function verifierIsWordIdentStart(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95;
+}
+
+function verifierIsWordIdentPart(code: number): boolean {
+  return verifierIsWordIdentStart(code) || (code >= 48 && code <= 57);
+}
+
+function verifierExpandWordTextBrace(
+  word: string,
+  index: number,
+  variables: VerifierShellVariables,
+): VerifierWordTextStep {
+  const close = word.indexOf("}", index + 2);
+  if (close <= index + 2) {
+    return { text: "$", next: index + 1, changed: false, unresolved: true };
+  }
+  const inner = word.slice(index + 2, close);
+  const literal = word.slice(index, close + 1);
+  if (!/^[A-Za-z_]\w*$/.test(inner)) {
+    return { text: literal, next: close + 1, changed: false, unresolved: true };
+  }
+  const resolved = variables.get(inner);
+  if (typeof resolved === "string") {
+    return { text: resolved, next: close + 1, changed: true, unresolved: false };
+  }
+  return { text: literal, next: close + 1, changed: false, unresolved: true };
+}
+
+function verifierExpandWordTextIdent(
+  word: string,
+  index: number,
+  variables: VerifierShellVariables,
+): VerifierWordTextStep {
+  let end = index + 2;
+  while (end < word.length && verifierIsWordIdentPart(word.codePointAt(end)!)) end += 1;
+  const name = word.slice(index + 1, end);
+  const resolved = variables.get(name);
+  if (typeof resolved === "string") {
+    return { text: resolved, next: end, changed: true, unresolved: false };
+  }
+  return { text: word.slice(index, end), next: end, changed: false, unresolved: true };
+}
+
+function verifierExpandWordTextStep(
+  word: string,
+  index: number,
+  variables: VerifierShellVariables,
+): VerifierWordTextStep {
+  const ch = word.charAt(index);
+  if (ch !== "$") return { text: ch, next: index + 1, changed: false, unresolved: false };
+  const next = word.charAt(index + 1);
+  if (next === "{") return verifierExpandWordTextBrace(word, index, variables);
+  const code = word.codePointAt(index + 1)!;
+  if (verifierIsWordIdentStart(code)) return verifierExpandWordTextIdent(word, index, variables);
+  if (["(", "`", "", "?", "$", "!", "#", "-"].includes(next)) {
+    return { text: ch, next: index + 1, changed: false, unresolved: false };
+  }
+  if ((next >= "0" && next <= "9") || next === "@" || next === "*") {
+    return { text: ch, next: index + 1, changed: false, unresolved: true };
+  }
+  return { text: ch, next: index + 1, changed: false, unresolved: false };
+}
+
 function verifierExpandWordText(
   word: string,
   variables: VerifierShellVariables,
@@ -14024,90 +16847,11 @@ function verifierExpandWordText(
   let unresolved = false;
   let index = 0;
   while (index < word.length) {
-    const ch = word.charAt(index);
-    if (ch !== "$") {
-      value += ch;
-      index += 1;
-      continue;
-    }
-    const next = word.charAt(index + 1);
-    if (next === "{") {
-      const close = word.indexOf("}", index + 2);
-      if (close > index + 2) {
-        const inner = word.slice(index + 2, close);
-        if (/^[A-Za-z_]\w*$/.test(inner)) {
-          const resolved = variables.get(inner);
-          if (typeof resolved === "string") {
-            value += resolved;
-            changed = true;
-          } else {
-            unresolved = true;
-            value += word.slice(index, close + 1);
-          }
-        } else {
-          unresolved = true;
-          value += word.slice(index, close + 1);
-        }
-        index = close + 1;
-        continue;
-      }
-      unresolved = true;
-      value += ch;
-      index += 1;
-      continue;
-    }
-    const code = word.codePointAt(index + 1)!;
-    const startsIdent =
-      (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95;
-    if (startsIdent) {
-      let end = index + 2;
-      while (end < word.length) {
-        const c = word.codePointAt(end)!;
-        const valid =
-          (c >= 65 && c <= 90) ||
-          (c >= 97 && c <= 122) ||
-          (c >= 48 && c <= 57) ||
-          c === 95;
-        if (!valid) break;
-        end += 1;
-      }
-      const name = word.slice(index + 1, end);
-      const resolved = variables.get(name);
-      if (typeof resolved === "string") {
-        value += resolved;
-        changed = true;
-      } else {
-        unresolved = true;
-        value += word.slice(index, end);
-      }
-      index = end;
-      continue;
-    }
-    if (
-      next === "(" ||
-      next === "`" ||
-      next === "" ||
-      next === "?" ||
-      next === "$" ||
-      next === "!" ||
-      next === "#" ||
-      next === "-"
-    ) {
-      // Command/arithmetic substitution and special parameters are inspected
-      // elsewhere; leave the literal text for parser/token checks.
-      value += ch;
-      index += 1;
-      continue;
-    }
-    if (
-      (next >= "0" && next <= "9") ||
-      next === "@" ||
-      next === "*"
-    ) {
-      unresolved = true;
-    }
-    value += ch;
-    index += 1;
+    const step = verifierExpandWordTextStep(word, index, variables);
+    value += step.text;
+    changed = changed || step.changed;
+    unresolved = unresolved || step.unresolved;
+    index = step.next;
   }
   return { value, changed, unresolved };
 }
@@ -14129,31 +16873,22 @@ function verifierEscapeRegexClassChar(ch: string): string {
   return ch.replace(/[\\\]^-]/g, String.raw`\$&`);
 }
 
-function verifierSplitIfsFields(value: string, ifs: string): string[] {
-  if (value === "") return [];
-  if (ifs === "") return [value];
-  const whitespaceChars: ReadonlySet<string> = new Set([" ", "\t", "\n"]);
-  const ifsWhitespace = [...ifs].filter((ch) => whitespaceChars.has(ch)).join("");
-  const ifsOther = [...new Set([...ifs].filter((ch) => !whitespaceChars.has(ch)))];
-  if (ifsOther.length === 0) {
-    if (ifsWhitespace === "") return [value];
-    const wsClass = [...ifsWhitespace].map(verifierEscapeRegexClassChar).join("");
-    return value
-      .split(new RegExp(`[${wsClass}]+`))
-      .filter((part) => part !== "");
-  }
-  const otherClass = ifsOther.map(verifierEscapeRegexClassChar).join("");
-  const rawSegments = value.split(new RegExp(`[${otherClass}]`));
-  while (rawSegments.length > 0 && rawSegments.at(-1) === "") {
-    rawSegments.pop();
-  }
-  if (rawSegments.length === 0) return [];
+const VERIFIER_IFS_WHITESPACE: ReadonlySet<string> = new Set([" ", "\t", "\n"]);
+
+function verifierSplitIfsClasses(ifs: string): { whitespace: string; other: string[] } {
+  const whitespace = [...ifs].filter((ch) => VERIFIER_IFS_WHITESPACE.has(ch)).join("");
+  const other = [...new Set([...ifs].filter((ch) => !VERIFIER_IFS_WHITESPACE.has(ch)))];
+  return { whitespace, other };
+}
+
+function verifierSplitIfsMixedSegments(
+  rawSegments: string[],
+  ifsWhitespace: string,
+): string[] {
   const wsRegex =
     ifsWhitespace === ""
       ? null
-      : new RegExp(
-          `[${[...ifsWhitespace].map(verifierEscapeRegexClassChar).join("")}]+`,
-        );
+      : new RegExp(`[${[...ifsWhitespace].map(verifierEscapeRegexClassChar).join("")}]+`);
   const fields: string[] = [];
   for (const segment of rawSegments) {
     if (segment === "") {
@@ -14171,122 +16906,165 @@ function verifierSplitIfsFields(value: string, ifs: string): string[] {
   return fields;
 }
 
+function verifierSplitIfsFields(value: string, ifs: string): string[] {
+  if (value === "") return [];
+  if (ifs === "") return [value];
+  const { whitespace: ifsWhitespace, other: ifsOther } = verifierSplitIfsClasses(ifs);
+  if (ifsOther.length === 0) {
+    if (ifsWhitespace === "") return [value];
+    const wsClass = [...ifsWhitespace].map(verifierEscapeRegexClassChar).join("");
+    return value
+      .split(new RegExp(`[${wsClass}]+`))
+      .filter((part) => part !== "");
+  }
+  const otherClass = ifsOther.map(verifierEscapeRegexClassChar).join("");
+  const rawSegments = value.split(new RegExp(`[${otherClass}]`));
+  while (rawSegments.length > 0 && rawSegments.at(-1) === "") {
+    rawSegments.pop();
+  }
+  if (rawSegments.length === 0) return [];
+  return verifierSplitIfsMixedSegments(rawSegments, ifsWhitespace);
+}
+
+interface VerifierWordFieldsState {
+  ifs: string | null;
+  current: string;
+  active: boolean;
+  fields: string[];
+  changed: boolean;
+  unresolved: boolean;
+  ambiguousIfs: boolean;
+}
+
+function verifierWordFieldsAppendLiteral(state: VerifierWordFieldsState, text: string): void {
+  state.current += text;
+  state.active = true;
+}
+
+function verifierWordFieldsAppendExpansion(state: VerifierWordFieldsState, resolved: string): void {
+  state.changed = true;
+  if (state.ifs === null) {
+    if (resolved !== "") {
+      state.ambiguousIfs = true;
+      state.unresolved = true;
+    }
+    verifierWordFieldsAppendLiteral(state, resolved);
+    return;
+  }
+  const splitFields = verifierSplitIfsFields(resolved, state.ifs);
+  if (splitFields.length === 0) return;
+  verifierWordFieldsAppendLiteral(state, splitFields[0] ?? "");
+  for (let partIndex = 1; partIndex < splitFields.length; partIndex += 1) {
+    state.fields.push(state.current);
+    state.current = splitFields[partIndex] ?? "";
+    state.active = true;
+  }
+}
+
+function verifierExpandWordFieldsBrace(
+  word: string,
+  index: number,
+  variables: VerifierShellVariables,
+  state: VerifierWordFieldsState,
+): number {
+  const close = word.indexOf("}", index + 2);
+  if (close <= index + 2) {
+    state.unresolved = true;
+    verifierWordFieldsAppendLiteral(state, "$");
+    return index + 1;
+  }
+  const inner = word.slice(index + 2, close);
+  const literal = word.slice(index, close + 1);
+  if (/^[A-Za-z_]\w*$/.test(inner)) {
+    const resolved = variables.get(inner);
+    if (typeof resolved === "string") {
+      verifierWordFieldsAppendExpansion(state, resolved);
+    } else {
+      state.unresolved = true;
+      verifierWordFieldsAppendLiteral(state, literal);
+    }
+  } else {
+    state.unresolved = true;
+    verifierWordFieldsAppendLiteral(state, literal);
+  }
+  return close + 1;
+}
+
+function verifierExpandWordFieldsIdent(
+  word: string,
+  index: number,
+  variables: VerifierShellVariables,
+  state: VerifierWordFieldsState,
+): number {
+  let end = index + 2;
+  while (end < word.length && verifierIsWordIdentPart(word.codePointAt(end)!)) end += 1;
+  const name = word.slice(index + 1, end);
+  const resolved = variables.get(name);
+  if (typeof resolved === "string") {
+    verifierWordFieldsAppendExpansion(state, resolved);
+  } else {
+    state.unresolved = true;
+    verifierWordFieldsAppendLiteral(state, word.slice(index, end));
+  }
+  return end;
+}
+
+function verifierExpandWordFieldsStep(
+  word: string,
+  index: number,
+  variables: VerifierShellVariables,
+  state: VerifierWordFieldsState,
+): number {
+  const ch = word.charAt(index);
+  if (ch !== "$") {
+    verifierWordFieldsAppendLiteral(state, ch);
+    return index + 1;
+  }
+  const next = word.charAt(index + 1);
+  if (next === "{") return verifierExpandWordFieldsBrace(word, index, variables, state);
+  const code = word.codePointAt(index + 1)!;
+  if (verifierIsWordIdentStart(code)) return verifierExpandWordFieldsIdent(word, index, variables, state);
+  if (["(", "`", "", "?", "$", "!", "#", "-"].includes(next)) {
+    verifierWordFieldsAppendLiteral(state, ch);
+    return index + 1;
+  }
+  if ((next >= "0" && next <= "9") || next === "@" || next === "*") state.unresolved = true;
+  verifierWordFieldsAppendLiteral(state, ch);
+  return index + 1;
+}
+
 function verifierExpandWordFields(
   word: string,
   variables: VerifierShellVariables,
 ): VerifierWordFieldsExpansion {
-  const ifs = verifierIfsSplittingDelimiters(variables);
-  let current = "";
-  let active = false;
-  const fields: string[] = [];
-  let changed = false;
-  let unresolved = false;
-  let ambiguousIfs = false;
-  const appendLiteral = (text: string): void => {
-    current += text;
-    active = true;
-  };
-  const appendExpansionValue = (resolved: string): void => {
-    changed = true;
-    if (ifs === null) {
-      if (resolved !== "") {
-        ambiguousIfs = true;
-        unresolved = true;
-      }
-      appendLiteral(resolved);
-      return;
-    }
-    const splitFields = verifierSplitIfsFields(resolved, ifs);
-    if (splitFields.length === 0) return;
-    appendLiteral(splitFields[0] ?? "");
-    for (let partIndex = 1; partIndex < splitFields.length; partIndex += 1) {
-      fields.push(current);
-      current = splitFields[partIndex] ?? "";
-      active = true;
-    }
+  const state: VerifierWordFieldsState = {
+    ifs: verifierIfsSplittingDelimiters(variables),
+    current: "",
+    active: false,
+    fields: [],
+    changed: false,
+    unresolved: false,
+    ambiguousIfs: false,
   };
   let index = 0;
   while (index < word.length) {
-    const ch = word.charAt(index);
-    if (ch !== "$") {
-      appendLiteral(ch);
-      index += 1;
-      continue;
-    }
-    const next = word.charAt(index + 1);
-    if (next === "{") {
-      const close = word.indexOf("}", index + 2);
-      if (close > index + 2) {
-        const inner = word.slice(index + 2, close);
-        if (/^[A-Za-z_]\w*$/.test(inner)) {
-          const resolved = variables.get(inner);
-          if (typeof resolved === "string") appendExpansionValue(resolved);
-          else {
-            unresolved = true;
-            appendLiteral(word.slice(index, close + 1));
-          }
-        } else {
-          unresolved = true;
-          appendLiteral(word.slice(index, close + 1));
-        }
-        index = close + 1;
-        continue;
-      }
-      unresolved = true;
-      appendLiteral(ch);
-      index += 1;
-      continue;
-    }
-    const code = word.codePointAt(index + 1)!;
-    const startsIdent =
-      (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95;
-    if (startsIdent) {
-      let end = index + 2;
-      while (end < word.length) {
-        const c = word.codePointAt(end)!;
-        const valid =
-          (c >= 65 && c <= 90) ||
-          (c >= 97 && c <= 122) ||
-          (c >= 48 && c <= 57) ||
-          c === 95;
-        if (!valid) break;
-        end += 1;
-      }
-      const name = word.slice(index + 1, end);
-      const resolved = variables.get(name);
-      if (typeof resolved === "string") appendExpansionValue(resolved);
-      else {
-        unresolved = true;
-        appendLiteral(word.slice(index, end));
-      }
-      index = end;
-      continue;
-    }
-    if (
-      next === "(" ||
-      next === "`" ||
-      next === "" ||
-      next === "?" ||
-      next === "$" ||
-      next === "!" ||
-      next === "#" ||
-      next === "-"
-    ) {
-      appendLiteral(ch);
-      index += 1;
-      continue;
-    }
-    if ((next >= "0" && next <= "9") || next === "@" || next === "*") {
-      unresolved = true;
-    }
-    appendLiteral(ch);
-    index += 1;
+    index = verifierExpandWordFieldsStep(word, index, variables, state);
   }
-  if (active || fields.length > 0) fields.push(current);
-  if (fields.length === 0 && !changed) {
-    return { fields: [word], changed, unresolved, ambiguousIfs };
+  if (state.active || state.fields.length > 0) state.fields.push(state.current);
+  if (state.fields.length === 0 && !state.changed) {
+    return {
+      fields: [word],
+      changed: state.changed,
+      unresolved: state.unresolved,
+      ambiguousIfs: state.ambiguousIfs,
+    };
   }
-  return { fields, changed, unresolved, ambiguousIfs };
+  return {
+    fields: state.fields,
+    changed: state.changed,
+    unresolved: state.unresolved,
+    ambiguousIfs: state.ambiguousIfs,
+  };
 }
 
 const VERIFIER_ASSIGNMENT_BUILTINS: ReadonlySet<string> = new Set([
@@ -14320,6 +17098,37 @@ function verifierRecordShellAssignment(
   return true;
 }
 
+function verifierAfterFunctionKeyword(words: readonly string[], index: number): number {
+  let next = index + 1;
+  const name = words[next];
+  if (
+    name !== undefined &&
+    name !== "{" &&
+    !VERIFIER_SHELL_RESERVED_PREFIXES.has(name) &&
+    !verifierIsShellAssignment(name)
+  ) {
+    next += 1;
+  }
+  return next;
+}
+
+function verifierRecordAssignmentBuiltinArgs(
+  words: readonly string[],
+  start: number,
+  variables: VerifierShellVariables,
+): void {
+  let index = start;
+  while (index < words.length) {
+    const arg = words[index] ?? "";
+    if (arg === "--" || /^[-+][A-Za-z]+$/.test(arg)) {
+      index += 1;
+      continue;
+    }
+    verifierRecordShellAssignment(arg, variables);
+    index += 1;
+  }
+}
+
 /** Record shell variable assignments in a command prefix for later word resolution (#967). */
 function verifierUpdateShellAssignments(
   words: string[],
@@ -14333,16 +17142,7 @@ function verifierUpdateShellAssignments(
       continue;
     }
     if (word === "function") {
-      index += 1;
-      const name = words[index];
-      if (
-        name !== undefined &&
-        name !== "{" &&
-        !VERIFIER_SHELL_RESERVED_PREFIXES.has(name) &&
-        !verifierIsShellAssignment(name)
-      ) {
-        index += 1;
-      }
+      index = verifierAfterFunctionKeyword(words, index);
       continue;
     }
     if (verifierRecordShellAssignment(word, variables)) {
@@ -14350,16 +17150,7 @@ function verifierUpdateShellAssignments(
       continue;
     }
     if (VERIFIER_ASSIGNMENT_BUILTINS.has(word)) {
-      index += 1;
-      while (index < words.length) {
-        const arg = words[index] ?? "";
-        if (arg === "--" || /^[-+][A-Za-z]+$/.test(arg)) {
-          index += 1;
-          continue;
-        }
-        verifierRecordShellAssignment(arg, variables);
-        index += 1;
-      }
+      verifierRecordAssignmentBuiltinArgs(words, index + 1, variables);
       break;
     }
     break;
@@ -14419,6 +17210,253 @@ function verifierTrapAction(args: string[]): string | null {
   return args[index] ?? null;
 }
 
+interface VerifierInspectPrepared {
+  error?: string;
+  working?: string[];
+}
+
+function verifierExpandInspectCommandWord(
+  rawWord: string,
+  allowFieldSplit: boolean,
+  variables: VerifierShellVariables,
+  firstExpandedWord: boolean,
+): { error?: string; fields?: string[] } {
+  if (allowFieldSplit) {
+    const expansion = verifierExpandWordFields(rawWord, variables);
+    if (expansion.ambiguousIfs) return { error: "unquoted expansion under unknown IFS" };
+    if (expansion.unresolved && firstExpandedWord) {
+      return { error: "unresolved shell variable command word" };
+    }
+    return { fields: expansion.fields };
+  }
+  const expansion = verifierExpandWordText(rawWord, variables);
+  if (expansion.unresolved && firstExpandedWord) {
+    return { error: "unresolved shell variable command word" };
+  }
+  return { fields: [expansion.value] };
+}
+
+function verifierPrepareInspectCommandWords(
+  words: string[],
+  prefixIndex: number,
+  variables: VerifierShellVariables,
+  wordQuoted: readonly boolean[] | undefined,
+): VerifierInspectPrepared {
+  const originalCommandWord = words[prefixIndex] ?? "";
+  if (originalCommandWord.includes("$(") || originalCommandWord.includes("`")) {
+    return { error: "unresolved computed command word" };
+  }
+  const commandExpansion = verifierExpandWordText(originalCommandWord, variables);
+  if (commandExpansion.unresolved) return { error: "unresolved shell variable command word" };
+  const working = words.slice();
+  const expandedWords: string[] = [];
+  for (let wordIndex = prefixIndex; wordIndex < working.length; wordIndex += 1) {
+    const rawWord = working[wordIndex] ?? "";
+    const allowFieldSplit = wordIndex === prefixIndex || wordQuoted?.[wordIndex] === false;
+    const expanded = verifierExpandInspectCommandWord(
+      rawWord,
+      allowFieldSplit,
+      variables,
+      expandedWords.length === 0,
+    );
+    if (expanded.error !== undefined) return { error: expanded.error };
+    for (const field of expanded.fields ?? []) expandedWords.push(field);
+  }
+  working.splice(prefixIndex, working.length - prefixIndex, ...expandedWords);
+  let commandWord = working[prefixIndex] ?? "";
+  if (/\s/.test(commandWord)) {
+    // #967: unquoted variable/wrapper expansion can splice multiple words into
+    // command position; split them so `c=sed; $c -i ...` and `find -exec $x`
+    // resolve to the real command name instead of one opaque token.
+    const splitWords = commandWord
+      .trim()
+      .split(/\s+/)
+      .filter((part) => part !== "");
+    if (splitWords.length === 0) return {};
+    working.splice(prefixIndex, 1, ...splitWords);
+    commandWord = working[prefixIndex] ?? "";
+  }
+  if (commandWord.includes("$(") || commandWord.includes("`")) {
+    return { error: "unresolved computed command word" };
+  }
+  return { working };
+}
+
+function verifierInspectEvalPositionalArgs(
+  scriptInfo: { script: string; positionalArgs: string[] },
+  expandedScript: string,
+  depth: number,
+  variables: VerifierShellVariables,
+): string | null {
+  if (scriptInfo.positionalArgs.length === 0) return null;
+  if (!verifierScriptHasExecutableEval(expandedScript)) return null;
+  // #913: when a quoted -c script invokes eval, positional arguments
+  // ($0, $1, ...) may be executed as shell code even in single-string mode.
+  for (const posArg of scriptInfo.positionalArgs) {
+    if (posArg.trim() === "") continue;
+    const posLabel = verifierContinueInspection(
+      { kind: "script", script: posArg },
+      depth,
+      [],
+      false,
+      variables,
+    );
+    if (posLabel !== null) return posLabel;
+  }
+  return null;
+}
+
+function verifierInspectInterpreterCommand(
+  args: string[],
+  splitArgv: boolean,
+  depth: number,
+  stdinScripts: string[],
+  processSubScripts: VerifierProcessSubstitutionScripts,
+  variables: VerifierShellVariables,
+): string | null {
+  const scriptInfo = verifierShellScriptInfoFromArgs(args, splitArgv);
+  if (scriptInfo !== null) {
+    const positionalContext: VerifierPositionalExpansionContext = { unknownIfsSplit: false };
+    const expandedScript = verifierExpandShellPositionals(
+      scriptInfo.script,
+      scriptInfo.positionalArgs,
+      positionalContext,
+    );
+    if (positionalContext.unknownIfsSplit) return "unquoted positional expansion under unknown IFS";
+    const scriptLabel = verifierContinueInspection(
+      { kind: "script", script: expandedScript },
+      depth,
+      [],
+      splitArgv,
+      variables,
+    );
+    if (scriptLabel !== null) return scriptLabel;
+    if (verifierScriptHasUnresolvedExecutablePositional(expandedScript)) {
+      return "unresolved executable script argument";
+    }
+    const posLabel = verifierInspectEvalPositionalArgs(scriptInfo, expandedScript, depth, variables);
+    if (posLabel !== null) return posLabel;
+    if (!verifierScriptSourcesStdin(expandedScript)) return null;
+    return verifierInspectInterpreterInputScripts(
+      processSubScripts,
+      stdinScripts,
+      depth,
+      splitArgv,
+      variables,
+    );
+  }
+  const processSubLabel = verifierInspectInterpreterInputScripts(
+    processSubScripts,
+    [],
+    depth,
+    splitArgv,
+    variables,
+  );
+  if (processSubLabel !== null) return processSubLabel;
+  if (!verifierShellReadsScriptFromStdin(args)) return null;
+  return verifierInspectInterpreterInputScripts([], stdinScripts, depth, splitArgv, variables);
+}
+
+function verifierInspectSourceCommand(
+  args: string[],
+  processSubScripts: VerifierProcessSubstitutionScripts,
+  stdinScripts: string[],
+  depth: number,
+  splitArgv: boolean,
+  variables: VerifierShellVariables,
+): string | null {
+  const processSubLabel = verifierInspectInterpreterInputScripts(
+    processSubScripts,
+    [],
+    depth,
+    splitArgv,
+    variables,
+  );
+  if (processSubLabel !== null) return processSubLabel;
+  if (!args.some((arg) => verifierSourceOperandConsumesStdin(arg))) return null;
+  return verifierInspectInterpreterInputScripts([], stdinScripts, depth, splitArgv, variables);
+}
+
+function verifierInspectEvalOrTrapCommand(
+  command: string,
+  args: string[],
+  depth: number,
+  splitArgv: boolean,
+  variables: VerifierShellVariables,
+): string | null {
+  const script =
+    command === "eval" ? args.join(" ") : (verifierTrapAction(args) ?? "");
+  if (script.trim() === "") return null;
+  return verifierContinueInspection({ kind: "script", script }, depth, [], splitArgv, variables);
+}
+
+function verifierInspectMutationCommand(command: string, args: string[]): string | null {
+  if (command === "sed" || command === "perl") return verifierSedPerlMutation(command, args);
+  if (command === "tee") return verifierTeeMutation(args);
+  if (command === "gofmt") return verifierGofmtMutation(args);
+  if (command === "clang-format") return verifierClangFormatMutation(args);
+  return verifierFormatterMutation(command, args);
+}
+
+function verifierInspectResolvedCommand(
+  command: string,
+  args: string[],
+  depth: number,
+  stdinScripts: string[],
+  splitArgv: boolean,
+  variables: VerifierShellVariables,
+  processSubScripts: VerifierProcessSubstitutionScripts,
+): string | null {
+  if (command === "time") {
+    const outputMutation = verifierTimeOutputMutation(args);
+    if (outputMutation !== null) return outputMutation;
+    return verifierContinueInspection(
+      verifierResolveTimeWrapper(args),
+      depth,
+      stdinScripts,
+      splitArgv,
+      variables,
+      processSubScripts,
+    );
+  }
+  const wrapperResolver = VERIFIER_WRAPPER_RESOLVERS.get(command);
+  if (wrapperResolver !== undefined) {
+    return verifierContinueInspection(
+      wrapperResolver(args),
+      depth,
+      stdinScripts,
+      splitArgv,
+      variables,
+      processSubScripts,
+    );
+  }
+  if (command === "find") return verifierFindExecMutation(args, depth, splitArgv, variables);
+  if (VERIFIER_SHELL_INTERPRETERS.has(command)) {
+    return verifierInspectInterpreterCommand(
+      args,
+      splitArgv,
+      depth,
+      stdinScripts,
+      processSubScripts,
+      variables,
+    );
+  }
+  if (command === "source" || command === ".") {
+    return verifierInspectSourceCommand(
+      args,
+      processSubScripts,
+      stdinScripts,
+      depth,
+      splitArgv,
+      variables,
+    );
+  }
+  if (command === "eval" || command === "trap") {
+    return verifierInspectEvalOrTrapCommand(command, args, depth, splitArgv, variables);
+  }
+  return verifierInspectMutationCommand(command, args);
+}
+
 function verifierInspectCommand(
   words: string[],
   depth: number,
@@ -14435,250 +17473,38 @@ function verifierInspectCommand(
     verifierRecordPrintfAssignment(words.slice(prefixIndex), variables);
   }
   if (prefixIndex >= words.length) return null;
-  const originalCommandWord = words[prefixIndex] ?? "";
-  if (originalCommandWord.includes("$(") || originalCommandWord.includes("`")) {
-    return "unresolved computed command word";
-  }
-  const commandExpansion = verifierExpandWordText(originalCommandWord, variables);
-  if (commandExpansion.unresolved) return "unresolved shell variable command word";
-  const working = words.slice();
-  const expandedWords: string[] = [];
-  for (let wordIndex = prefixIndex; wordIndex < working.length; wordIndex += 1) {
-    const rawWord = working[wordIndex] ?? "";
-    const allowFieldSplit =
-      wordIndex === prefixIndex || (wordQuoted?.[wordIndex] === false);
-    if (allowFieldSplit) {
-      const expansion = verifierExpandWordFields(rawWord, variables);
-      if (expansion.ambiguousIfs) {
-        return "unquoted expansion under unknown IFS";
-      }
-      if (expansion.unresolved && expandedWords.length === 0) {
-        return "unresolved shell variable command word";
-      }
-      for (const field of expansion.fields) expandedWords.push(field);
-      continue;
-    }
-    const expansion = verifierExpandWordText(rawWord, variables);
-    if (expansion.unresolved && expandedWords.length === 0) {
-      return "unresolved shell variable command word";
-    }
-    expandedWords.push(expansion.value);
-  }
-  working.splice(prefixIndex, working.length - prefixIndex, ...expandedWords);
-  let commandWord = working[prefixIndex] ?? "";
-  if (/\s/.test(commandWord)) {
-    // #967: unquoted variable/wrapper expansion can splice multiple words into
-    // command position; split them so `c=sed; $c -i ...` and `find -exec $x`
-    // resolve to the real command name instead of one opaque token.
-    const splitWords = commandWord
-      .trim()
-      .split(/\s+/)
-      .filter((part) => part !== "");
-    if (splitWords.length === 0) return null;
-    working.splice(prefixIndex, 1, ...splitWords);
-    commandWord = working[prefixIndex] ?? "";
-  }
-  if (commandWord.includes("$(") || commandWord.includes("`")) {
-    return "unresolved computed command word";
-  }
+  const prepared = verifierPrepareInspectCommandWords(words, prefixIndex, variables, wordQuoted);
+  if (prepared.error !== undefined) return prepared.error;
+  if (prepared.working === undefined) return null;
+  const working = prepared.working;
+  const commandWord = working[prefixIndex] ?? "";
   const command = verifierShellBasename(commandWord);
   const args = working.slice(prefixIndex + 1);
-
-  if (command === "env") {
-    return verifierContinueInspection(verifierResolveEnvWrapper(args), depth, stdinScripts, splitArgv, variables, processSubScripts);
-  }
-  if (command === "command") {
-    return verifierContinueInspection(verifierResolveCommandWrapper(args), depth, stdinScripts, splitArgv, variables, processSubScripts);
-  }
-  if (command === "exec") {
-    return verifierContinueInspection(verifierResolveExecWrapper(args), depth, stdinScripts, splitArgv, variables, processSubScripts);
-  }
-  if (command === "nohup") {
-    return verifierContinueInspection(verifierResolveFlagOnlyWrapper(args), depth, stdinScripts, splitArgv, variables, processSubScripts);
-  }
-  if (command === "time") {
-    const outputMutation = verifierTimeOutputMutation(args);
-    if (outputMutation !== null) return outputMutation;
-    return verifierContinueInspection(verifierResolveTimeWrapper(args), depth, stdinScripts, splitArgv, variables, processSubScripts);
-  }
-  if (command === "sudo" || command === "doas") {
-    return verifierContinueInspection(verifierResolveSudoWrapper(args), depth, stdinScripts, splitArgv, variables, processSubScripts);
-  }
-  if (command === "nice") {
-    return verifierContinueInspection(verifierResolveNiceWrapper(args), depth, stdinScripts, splitArgv, variables, processSubScripts);
-  }
-  if (command === "ionice") {
-    return verifierContinueInspection(verifierResolveIoniceWrapper(args), depth, stdinScripts, splitArgv, variables, processSubScripts);
-  }
-  if (command === "timeout") {
-    return verifierContinueInspection(verifierResolveTimeoutWrapper(args), depth, stdinScripts, splitArgv, variables, processSubScripts);
-  }
-  if (command === "stdbuf") {
-    return verifierContinueInspection(verifierResolveStdbufWrapper(args), depth, stdinScripts, splitArgv, variables, processSubScripts);
-  }
-  if (command === "setsid") {
-    return verifierContinueInspection(verifierResolveFlagOnlyWrapper(args), depth, stdinScripts, splitArgv, variables, processSubScripts);
-  }
-  if (command === "taskset") {
-    return verifierContinueInspection(verifierResolveTasksetWrapper(args), depth, stdinScripts, splitArgv, variables, processSubScripts);
-  }
-  if (command === "flock") {
-    return verifierContinueInspection(verifierResolveFlockWrapper(args), depth, stdinScripts, splitArgv, variables, processSubScripts);
-  }
-  if (command === "chrt") {
-    return verifierContinueInspection(verifierResolveChrtWrapper(args), depth, stdinScripts, splitArgv, variables, processSubScripts);
-  }
-  if (command === "script") {
-    return verifierContinueInspection(verifierResolveScriptWrapper(args), depth, stdinScripts, splitArgv, variables, processSubScripts);
-  }
-  if (command === "setpriv") {
-    return verifierContinueInspection(verifierResolveSetprivWrapper(args), depth, stdinScripts, splitArgv, variables, processSubScripts);
-  }
-  if (command === "watch") {
-    return verifierContinueInspection(verifierResolveWatchWrapper(args), depth, stdinScripts, splitArgv, variables, processSubScripts);
-  }
-  if (command === "busybox") {
-    return verifierContinueInspection(verifierResolveFlagOnlyWrapper(args), depth, stdinScripts, splitArgv, variables, processSubScripts);
-  }
-  if (command === "xargs") {
-    return verifierContinueInspection(verifierResolveXargsWrapper(args), depth, stdinScripts, splitArgv, variables, processSubScripts);
-  }
-  if (command === "find") return verifierFindExecMutation(args, depth, splitArgv, variables);
-  if (command === "npx") {
-    return verifierContinueInspection(verifierResolveNpxLike(args, "npm"), depth, stdinScripts, splitArgv, variables, processSubScripts);
-  }
-  if (command === "bunx") {
-    return verifierContinueInspection(verifierResolveNpxLike(args, "bun"), depth, stdinScripts, splitArgv, variables, processSubScripts);
-  }
-  if (command === "bun") {
-    return verifierContinueInspection(verifierResolveBunWrapper(args), depth, stdinScripts, splitArgv, variables, processSubScripts);
-  }
-  if (command === "npm") {
-    return verifierContinueInspection(verifierResolveNpmWrapper(args), depth, stdinScripts, splitArgv, variables, processSubScripts);
-  }
-  if (command === "pnpm") {
-    return verifierContinueInspection(verifierResolvePnpmWrapper(args), depth, stdinScripts, splitArgv, variables, processSubScripts);
-  }
-  if (command === "yarn") {
-    return verifierContinueInspection(verifierResolveYarnWrapper(args), depth, stdinScripts, splitArgv, variables, processSubScripts);
-  }
-  if (VERIFIER_SHELL_INTERPRETERS.has(command)) {
-    const scriptInfo = verifierShellScriptInfoFromArgs(args, splitArgv);
-    if (scriptInfo !== null) {
-      const positionalContext: VerifierPositionalExpansionContext = { unknownIfsSplit: false };
-      const expandedScript = verifierExpandShellPositionals(
-        scriptInfo.script,
-        scriptInfo.positionalArgs,
-        positionalContext,
-      );
-      if (positionalContext.unknownIfsSplit) {
-        return "unquoted positional expansion under unknown IFS";
-      }
-      const scriptLabel = verifierContinueInspection(
-        { kind: "script", script: expandedScript },
-        depth,
-        [],
-        splitArgv,
-        variables,
-      );
-      if (scriptLabel !== null) return scriptLabel;
-      if (verifierScriptHasUnresolvedExecutablePositional(expandedScript)) {
-        return "unresolved executable script argument";
-      }
-      // #913: when a quoted -c script invokes eval, positional arguments
-      // ($0, $1, ...) may be executed as shell code even in single-string mode.
-      if (
-        scriptInfo.positionalArgs.length > 0 &&
-        verifierScriptHasExecutableEval(expandedScript)
-      ) {
-        for (const posArg of scriptInfo.positionalArgs) {
-          if (posArg.trim() === "") continue;
-          const posLabel = verifierContinueInspection(
-            { kind: "script", script: posArg },
-            depth,
-            [],
-            false,
-            variables,
-          );
-          if (posLabel !== null) return posLabel;
-        }
-      }
-      if (verifierScriptSourcesStdin(expandedScript)) {
-        const stdinLabel = verifierInspectInterpreterInputScripts(
-          processSubScripts,
-          stdinScripts,
-          depth,
-          splitArgv,
-          variables,
-        );
-        if (stdinLabel !== null) return stdinLabel;
-      }
-      return null;
-    }
-    const processSubLabel = verifierInspectInterpreterInputScripts(
-      processSubScripts,
-      [],
-      depth,
-      splitArgv,
-      variables,
-    );
-    if (processSubLabel !== null) return processSubLabel;
-    if (!verifierShellReadsScriptFromStdin(args)) return null;
-    return verifierInspectInterpreterInputScripts(
-      [],
-      stdinScripts,
-      depth,
-      splitArgv,
-      variables,
-    );
-  }
-  if (command === "source" || command === ".") {
-    const processSubLabel = verifierInspectInterpreterInputScripts(
-      processSubScripts,
-      [],
-      depth,
-      splitArgv,
-      variables,
-    );
-    if (processSubLabel !== null) return processSubLabel;
-    if (args.some((arg) => verifierSourceOperandConsumesStdin(arg))) {
-      return verifierInspectInterpreterInputScripts(
-        [],
-        stdinScripts,
-        depth,
-        splitArgv,
-        variables,
-      );
-    }
-    return null;
-  }
-  if (command === "eval") {
-    const script = args.join(" ");
-    if (script.trim() === "") return null;
-    return verifierContinueInspection({ kind: "script", script }, depth, [], splitArgv, variables);
-  }
-  if (command === "trap") {
-    const action = verifierTrapAction(args);
-    if (action === null || action.trim() === "") return null;
-    return verifierContinueInspection({ kind: "script", script: action }, depth, [], splitArgv, variables);
-  }
-  if (command === "sed" || command === "perl") return verifierSedPerlMutation(command, args);
-  if (command === "tee") return verifierTeeMutation(args);
-  if (command === "gofmt") return verifierGofmtMutation(args);
-  if (command === "clang-format") return verifierClangFormatMutation(args);
-  return verifierFormatterMutation(command, args);
+  return verifierInspectResolvedCommand(
+    command,
+    args,
+    depth,
+    stdinScripts,
+    splitArgv,
+    variables,
+    processSubScripts,
+  );
 }
 
-function verifierAnalyzeShellSegment(
-  segment: VerifierShellSegment,
-  depth: number,
-  splitArgv = false,
-  variables: VerifierShellVariables = new Map(),
-): string | null {
+function verifierValidateSegmentRedirects(segment: VerifierShellSegment): string | null {
   for (const redirect of segment.redirects) {
     if (redirect.fdDup && (verifierIsDigits(redirect.target) || redirect.target === "-")) continue;
     if (!verifierAllowedShellTarget(redirect.target)) return "output redirection into a file";
   }
+  return null;
+}
+
+function verifierAnalyzeSegmentSubstitutions(
+  segment: VerifierShellSegment,
+  depth: number,
+  splitArgv: boolean,
+  variables: VerifierShellVariables,
+): string | null {
   for (const substitution of segment.substitutions) {
     if (substitution.trim() === "") continue;
     const label = verifierContinueInspection(
@@ -14690,6 +17516,15 @@ function verifierAnalyzeShellSegment(
     );
     if (label !== null) return label;
   }
+  return null;
+}
+
+function verifierAnalyzeSegmentProcessSubstitutions(
+  segment: VerifierShellSegment,
+  depth: number,
+  splitArgv: boolean,
+  variables: VerifierShellVariables,
+): { label: string | null; processSubScripts: VerifierProcessSubstitutionScripts } {
   const processSubScripts: VerifierProcessSubstitutionScripts = [];
   for (const processSubstitution of segment.processSubstitutions) {
     if (processSubstitution.body.trim() === "") continue;
@@ -14700,20 +17535,78 @@ function verifierAnalyzeShellSegment(
       splitArgv,
       new Map(variables),
     );
-    if (label !== null) return label;
+    if (label !== null) return { label, processSubScripts };
     if (processSubstitution.direction === "<") {
       processSubScripts.push(verifierShellOutputScript(processSubstitution.body, variables));
     }
   }
+  return { label: null, processSubScripts };
+}
+
+function verifierAnalyzeShellSegment(
+  segment: VerifierShellSegment,
+  depth: number,
+  splitArgv = false,
+  variables: VerifierShellVariables = new Map(),
+): string | null {
+  const redirectLabel = verifierValidateSegmentRedirects(segment);
+  if (redirectLabel !== null) return redirectLabel;
+  const substitutionLabel = verifierAnalyzeSegmentSubstitutions(segment, depth, splitArgv, variables);
+  if (substitutionLabel !== null) return substitutionLabel;
+  const processSubResult = verifierAnalyzeSegmentProcessSubstitutions(segment, depth, splitArgv, variables);
+  if (processSubResult.label !== null) return processSubResult.label;
   return verifierInspectCommand(
     segment.words,
     depth,
     segment.stdinScripts,
     splitArgv,
     variables,
-    processSubScripts,
+    processSubResult.processSubScripts,
     segment.wordQuoted,
   );
+}
+
+function verifierNextShellPipeline(
+  segments: VerifierShellSegment[],
+  start: number,
+  first: VerifierShellSegment,
+): { group: VerifierShellSegment[]; nextIndex: number } {
+  const group: VerifierShellSegment[] = [first];
+  let index = start + 1;
+  let segment = first;
+  while (segment.pipeToNext && index < segments.length) {
+    segment = segments[index] as VerifierShellSegment;
+    if (segment === undefined) break;
+    group.push(segment);
+    index += 1;
+  }
+  return { group, nextIndex: index };
+}
+
+function verifierAnalyzePipelineStdinStages(
+  group: VerifierShellSegment[],
+  depth: number,
+  splitArgv: boolean,
+  variables: VerifierShellVariables,
+): string | null {
+  if (group.length <= 1) return null;
+  for (let stageIndex = 1; stageIndex < group.length; stageIndex += 1) {
+    const stage = group[stageIndex];
+    if (stage === undefined) continue;
+    if (!verifierSegmentReadsStdinShell(stage, splitArgv)) continue;
+    const upstreamScript = verifierPipelineOutputScript(group, stageIndex, variables);
+    if (upstreamScript === null) return "uninspectable shell script from pipeline";
+    if (upstreamScript.trim() === "") continue;
+    const label = verifierContinueInspection(
+      { kind: "script", script: upstreamScript },
+      depth,
+      [],
+      splitArgv,
+      new Map(variables),
+    );
+    if (label !== null) return label;
+  }
+  return null;
 }
 
 function verifierAnalyzeShellScript(
@@ -14726,38 +17619,16 @@ function verifierAnalyzeShellScript(
   const segments = verifierParseShell(script);
   let index = 0;
   while (index < segments.length) {
-    let segment = segments[index];
-    if (segment === undefined) break;
-    const group: VerifierShellSegment[] = [segment];
-    index += 1;
-    while (segment.pipeToNext && index < segments.length) {
-      segment = segments[index];
-      if (segment === undefined) break;
-      group.push(segment);
-      index += 1;
-    }
+    const first = segments[index];
+    if (first === undefined) break;
+    const { group, nextIndex } = verifierNextShellPipeline(segments, index, first);
+    index = nextIndex;
     for (const groupSegment of group) {
       const label = verifierAnalyzeShellSegment(groupSegment, depth, splitArgv, variables);
       if (label !== null) return label;
     }
-    if (group.length > 1) {
-      for (let stageIndex = 1; stageIndex < group.length; stageIndex += 1) {
-        const stage = group[stageIndex];
-        if (stage === undefined) continue;
-        if (!verifierSegmentReadsStdinShell(stage, splitArgv)) continue;
-        const upstreamScript = verifierPipelineOutputScript(group, stageIndex, variables);
-        if (upstreamScript === null) return "uninspectable shell script from pipeline";
-        if (upstreamScript.trim() === "") continue;
-        const label = verifierContinueInspection(
-          { kind: "script", script: upstreamScript },
-          depth,
-          [],
-          splitArgv,
-          new Map(variables),
-        );
-        if (label !== null) return label;
-      }
-    }
+    const pipelineLabel = verifierAnalyzePipelineStdinStages(group, depth, splitArgv, variables);
+    if (pipelineLabel !== null) return pipelineLabel;
   }
   return null;
 }
@@ -14782,7 +17653,13 @@ function verifierAnalyzeShellScript(
  * before/after `git status` check.
  * Returns a short pattern label, or null when no mutation is visible.
  */
-function verifierShellMutation(event: unknown): string | null {
+interface VerifierShellResources {
+  error?: string;
+  parts: string[];
+  splitArgv: boolean;
+}
+
+function verifierExtractShellResources(event: unknown): VerifierShellResources {
   // #664: fail closed on uninspectable resources — a revoked proxy
   // (`Array.isArray` throws), a throwing `resources` getter, a throwing
   // array iterator/element getter, or a present-but-non-string/non-array
@@ -14793,29 +17670,33 @@ function verifierShellMutation(event: unknown): string | null {
   try {
     resources = (event as Record<string, unknown>)["resources"];
   } catch {
-    return "unreadable shell resources";
+    return { error: "unreadable shell resources", parts: [], splitArgv: false };
   }
   const parts: string[] = [];
-  let splitArgv = false;
   try {
     if (Array.isArray(resources)) {
       for (const r of resources) {
         // #820: a non-string element means the shell command cannot be
         // fully inspected (matching the scalar non-string fail-closed path).
-        if (typeof r !== "string") return "unreadable shell resources";
+        if (typeof r !== "string") {
+          return { error: "unreadable shell resources", parts: [], splitArgv: false };
+        }
         parts.push(r);
       }
-      // #913: a 1-element array retains intact shell quoting just like a
-      // single string; only multi-element argv arrays lose quoting.
-      splitArgv = parts.length > 1;
     } else if (typeof resources === "string") {
       parts.push(resources);
     } else if (resources !== undefined) {
-      return "unreadable shell resources";
+      return { error: "unreadable shell resources", parts: [], splitArgv: false };
     }
   } catch {
-    return "unreadable shell resources";
+    return { error: "unreadable shell resources", parts: [], splitArgv: false };
   }
+  // #913: a 1-element array retains intact shell quoting just like a
+  // single string; only multi-element argv arrays lose quoting.
+  return { parts, splitArgv: parts.length > 1 };
+}
+
+function verifierInspectShellMutationParts(parts: string[], splitArgv: boolean): string | null {
   const joined = parts.join(" ");
   if (joined.trim() !== "") {
     const mutation = verifierAnalyzeShellScript(joined, 0, splitArgv);
@@ -14832,6 +17713,12 @@ function verifierShellMutation(event: unknown): string | null {
     if (mutation !== null) return mutation;
   }
   return null;
+}
+
+function verifierShellMutation(event: unknown): string | null {
+  const resources = verifierExtractShellResources(event);
+  if (resources.error !== undefined) return resources.error;
+  return verifierInspectShellMutationParts(resources.parts, resources.splitArgv);
 }
 
 /**
@@ -14940,6 +17827,128 @@ function snapshotHookEventFields(event: Record<string, unknown>): Record<string,
   return snapshot;
 }
 
+function evaluatePermissionShellDenials(
+  event: HookEvent,
+  source: Record<string, unknown>,
+  action: string,
+  tool: string,
+  display: string,
+  notes: string[],
+  hostCtx: unknown,
+): void {
+  // Deny-direction extraction (#169): object-shaped agents and
+  // bash/shell.execute/tool-field shell variants must not slip past.
+  const readOnly = agentTokensForDeny(source).some((token) => READ_ONLY_SHELL_AGENTS.has(token));
+  if (readOnly && (valueHintsShell(action) || valueHintsShell(tool))) {
+    markDenied(event, notes, `permission shell denied for read-only agent ${display}`, hostCtx, "permission.evaluate");
+  }
+  // #385: verifier shell stays available for tests, but obvious
+  // in-place mutations are denied here (permission.evaluate deny is
+  // the split-proven enforced surface, GT §9).
+  const isVerifier = agentTokensForDeny(source).includes("verifier");
+  if (isVerifier && (valueHintsShell(action) || valueHintsShell(tool))) {
+    // #664 resources keep their own fail-closed read on the original event;
+    // non-shell decisions must not touch (or reject) hostile resources.
+    const mutation = verifierShellMutation(event);
+    if (mutation !== null) {
+      markDenied(event, notes, `permission shell denied for verifier (${mutation})`, hostCtx, "permission.evaluate");
+    }
+  }
+}
+
+interface PermissionSpawnDenialContext {
+  event: HookEvent;
+  source: Record<string, unknown>;
+  action: string;
+  tool: string;
+  display: string;
+  notes: string[];
+  setupState: PluginSetupState;
+  hostCtx: unknown;
+}
+
+function evaluatePermissionSpawnDenial(input: PermissionSpawnDenialContext): void {
+  const { event, source, action, tool, display, notes, setupState, hostCtx } = input;
+  // Spawn denial (#243): swarm subagent-role agents must not spawn.
+  // Primary/default/coordinator sessions keep the host spawn contract.
+  const spawnAction = isSpawnTool(action) || isSpawnTool(tool);
+  if (spawnAction && isSwarmSubagentRoleAgent(source)) {
+    markDenied(event, notes, `subagent spawn denied for swarm subagent role agent ${display}`, hostCtx, "permission.evaluate");
+    return;
+  }
+  if (!spawnAction) return;
+  // #243-residual (3D1): a session this process bound to a member
+  // must not spawn regardless of its agent name (e.g. `general`).
+  // Missing sessionID in the event falls through to the role rule.
+  const boundSessionID = eventSessionID(source);
+  // #551: plugin-accounted workflow depth is parentless on the host,
+  // so host subagent/task spawn hooks must consult the depth map —
+  // at the host subagent_depth budget any agent identity is denied.
+  if (boundSessionID !== null && hookSessionIsBoundMember(setupState, hostCtx, boundSessionID)) {
+    markDenied(
+      event,
+      notes,
+      `subagent spawn denied for bound member session ${boundedEcho(boundSessionID)} (agent ${display})`,
+      hostCtx,
+      "permission.evaluate",
+    );
+    return;
+  }
+  const depthDenied = hookSpawnDepthDenial(setupState, hostCtx, boundSessionID, `(agent ${display})`);
+  if (depthDenied !== null) {
+    markDenied(event, notes, depthDenied, hostCtx, "permission.evaluate");
+  }
+}
+
+function evaluatePermissionHookDecision(
+  event: HookEvent,
+  source: Record<string, unknown>,
+  notes: string[],
+  setupState: PluginSetupState,
+  hostCtx: unknown,
+): void {
+  const agent = agentOf(source);
+  const display = boundedEcho(agent === "" ? (agentNameCandidates(source)[0] ?? "<unknown>") : agent);
+  const action = asString(safeGet(source, "action"));
+  const tool = toolNameOf(source);
+  evaluatePermissionShellDenials(event, source, action, tool, display, notes, hostCtx);
+  evaluatePermissionSpawnDenial({
+    event,
+    source,
+    action,
+    tool,
+    display,
+    notes,
+    setupState,
+    hostCtx,
+  });
+}
+
+function permissionHookFallbackDeny(
+  eventFieldsUnreadable: boolean,
+  eventSnapshot: Record<string, unknown> | undefined,
+  event: HookEvent,
+): boolean {
+  let denyCandidate = eventFieldsUnreadable;
+  try {
+    const candidate = eventSnapshot ?? event;
+    const tokens = agentTokensForDeny(candidate);
+    const shellHint =
+      valueHintsShell(asString(safeGet(candidate, "action"))) || valueHintsShell(toolNameOf(candidate));
+    const gatedShellAgent =
+      tokens.length === 0 ||
+      tokens.some((token) => READ_ONLY_SHELL_AGENTS.has(token) || token === "verifier");
+    denyCandidate =
+      denyCandidate ||
+      (shellHint && gatedShellAgent) ||
+      isSpawnTool(asString(safeGet(candidate, "action"))) ||
+      isSpawnTool(toolNameOf(candidate));
+  } catch {
+    denyCandidate = eventFieldsUnreadable;
+  }
+  return denyCandidate;
+}
+
 function permissionEvaluateHandler(
   notes: string[],
   setupState: PluginSetupState,
@@ -14960,62 +17969,7 @@ function permissionEvaluateHandler(
         eventFieldsUnreadable = true;
         throw error;
       }
-      const source = eventSnapshot;
-      const agent = agentOf(source);
-      const display = boundedEcho(agent === "" ? (agentNameCandidates(source)[0] ?? "<unknown>") : agent);
-      const action = asString(safeGet(source, "action"));
-      const tool = toolNameOf(source);
-      // Deny-direction extraction (#169): object-shaped agents and
-      // bash/shell.execute/tool-field shell variants must not slip past.
-      const readOnly = agentTokensForDeny(source).some((token) => READ_ONLY_SHELL_AGENTS.has(token));
-      if (readOnly && (valueHintsShell(action) || valueHintsShell(tool))) {
-        markDenied(event, notes, `permission shell denied for read-only agent ${display}`, hostCtx, "permission.evaluate");
-      }
-      // #385: verifier shell stays available for tests, but obvious
-      // in-place mutations are denied here (permission.evaluate deny is
-      // the split-proven enforced surface, GT §9).
-      const isVerifier = agentTokensForDeny(source).includes("verifier");
-      if (isVerifier && (valueHintsShell(action) || valueHintsShell(tool))) {
-        // #664 resources keep their own fail-closed read on the original event;
-        // non-shell decisions must not touch (or reject) hostile resources.
-        const mutation = verifierShellMutation(event);
-        if (mutation !== null) {
-          markDenied(event, notes, `permission shell denied for verifier (${mutation})`, hostCtx, "permission.evaluate");
-        }
-      }
-      // Spawn denial (#243): swarm subagent-role agents must not spawn.
-      // Primary/default/coordinator sessions keep the host spawn contract.
-      const spawnAction = isSpawnTool(action) || isSpawnTool(tool);
-      if (spawnAction && isSwarmSubagentRoleAgent(source)) {
-        markDenied(event, notes, `subagent spawn denied for swarm subagent role agent ${display}`, hostCtx, "permission.evaluate");
-      } else if (spawnAction) {
-        // #243-residual (3D1): a session this process bound to a member
-        // must not spawn regardless of its agent name (e.g. `general`).
-        // Missing sessionID in the event falls through to the role rule.
-        const boundSessionID = eventSessionID(source);
-        // #551: plugin-accounted workflow depth is parentless on the host,
-        // so host subagent/task spawn hooks must consult the depth map —
-        // at the host subagent_depth budget any agent identity is denied.
-        if (boundSessionID !== null && hookSessionIsBoundMember(setupState, hostCtx, boundSessionID)) {
-          markDenied(
-            event,
-            notes,
-            `subagent spawn denied for bound member session ${boundedEcho(boundSessionID)} (agent ${display})`,
-            hostCtx,
-            "permission.evaluate",
-          );
-        } else {
-          const depthDenied = hookSpawnDepthDenial(
-            setupState,
-            hostCtx,
-            boundSessionID,
-            `(agent ${display})`,
-          );
-          if (depthDenied !== null) {
-            markDenied(event, notes, depthDenied, hostCtx, "permission.evaluate");
-          }
-        }
-      }
+      evaluatePermissionHookDecision(event, eventSnapshot, notes, setupState, hostCtx);
     } catch (error) {
       if (isCleanupCalled()) return;
       const detail = errorMessage(error);
@@ -15026,23 +17980,7 @@ function permissionEvaluateHandler(
       // any spawn evaluation, were being decided for denial — markDenied.
       // Genuinely allowed evaluations keep their allow, but the failure is
       // always loud, never notes-only.
-      let denyCandidate = eventFieldsUnreadable;
-      try {
-        const candidate = eventSnapshot ?? event;
-        const tokens = agentTokensForDeny(candidate);
-        const shellHint =
-          valueHintsShell(asString(safeGet(candidate, "action"))) || valueHintsShell(toolNameOf(candidate));
-        const gatedShellAgent =
-          tokens.length === 0 ||
-          tokens.some((token) => READ_ONLY_SHELL_AGENTS.has(token) || token === "verifier");
-        denyCandidate =
-          denyCandidate ||
-          (shellHint && gatedShellAgent) ||
-          isSpawnTool(asString(safeGet(candidate, "action"))) ||
-          isSpawnTool(toolNameOf(candidate));
-      } catch {
-        denyCandidate = eventFieldsUnreadable;
-      }
+      const denyCandidate = permissionHookFallbackDeny(eventFieldsUnreadable, eventSnapshot, event);
       if (denyCandidate) {
         markDenied(
           event,
@@ -15067,6 +18005,123 @@ function permissionEvaluateHandler(
   };
 }
 
+function evaluateToolExecuteBeforeGateDenials(
+  event: HookEvent,
+  source: Record<string, unknown>,
+  toolName: string,
+  agent: string,
+  display: string,
+  notes: string[],
+  hostCtx: unknown,
+): void {
+  // #238/#384: narrator is files-only (GT §4.1) — deny board_post and
+  // board_wait in the hook as well as in the tool bodies, because
+  // custom-tool actions may not be permission-checked by the host.
+  // Narrator lifecycle is one-shot-per-dispatch with coordinator-driven
+  // refresh (#384); the mentionsOnly:false any-post park (#321) is the
+  // dormant monitor's revival mechanism, not the narrator's. All other
+  // agents keep their existing rules (no general role table here).
+  if (isBoardPostTool(toolName) && eventIsNarrator(source)) {
+    markDenied(event, notes, `board_post denied for narrator (agent: ${display})`, hostCtx, "tool.execute.before");
+  }
+  if (isBoardWaitTool(toolName) && eventIsNarrator(source)) {
+    markDenied(event, notes, `board_wait denied for narrator (agent: ${display})`, hostCtx, "tool.execute.before");
+  }
+  if (isViewWriteTool(toolName) && !isViewWriteAgent(agent)) {
+    markDenied(
+      event,
+      notes,
+      `view_write requires narrator/coordinator (agent: ${display})`,
+      hostCtx,
+      "tool.execute.before",
+    );
+  }
+  if (isPlanWriteTool(toolName) && !isPlanWriteAgent(agent)) {
+    markDenied(event, notes, `plan_write requires coordinator (agent: ${display})`, hostCtx, "tool.execute.before");
+  }
+}
+
+function evaluateToolExecuteBeforeSpawnDenial(
+  event: HookEvent,
+  source: Record<string, unknown>,
+  toolName: string,
+  display: string,
+  notes: string[],
+  setupState: PluginSetupState,
+  hostCtx: unknown,
+): void {
+  // Swarm subagent-role agents must not spawn subagents (#243).
+  if (!isSpawnTool(toolName)) return;
+  if (isSwarmSubagentRoleAgent(source)) {
+    markDenied(
+      event,
+      notes,
+      `subagent spawn denied for swarm subagent role agent ${display} (tool ${boundedEcho(toolName)})`,
+      hostCtx,
+      "tool.execute.before",
+    );
+    return;
+  }
+  // #243-residual (3D1): bound member sessions never spawn, any agent.
+  const boundSessionID = eventSessionID(source);
+  // #551: workflow-created sessions are parentless host roots; the
+  // plugin depth map enforces the host subagent_depth budget here too.
+  if (boundSessionID !== null && hookSessionIsBoundMember(setupState, hostCtx, boundSessionID)) {
+    markDenied(
+      event,
+      notes,
+      `subagent spawn denied for bound member session ${boundedEcho(boundSessionID)} (tool ${boundedEcho(toolName)})`,
+      hostCtx,
+      "tool.execute.before",
+    );
+    return;
+  }
+  const depthDenied = hookSpawnDepthDenial(
+    setupState,
+    hostCtx,
+    boundSessionID,
+    `(tool ${boundedEcho(toolName)})`,
+  );
+  if (depthDenied !== null) markDenied(event, notes, depthDenied, hostCtx, "tool.execute.before");
+}
+
+function evaluateToolExecuteBeforeDecision(
+  event: HookEvent,
+  source: Record<string, unknown>,
+  notes: string[],
+  setupState: PluginSetupState,
+  hostCtx: unknown,
+): void {
+  const toolName = toolNameOf(source);
+  const agent = agentOf(source);
+  const display = boundedEcho(agent === "" ? "<unknown>" : agent);
+  evaluateToolExecuteBeforeGateDenials(event, source, toolName, agent, display, notes, hostCtx);
+  evaluateToolExecuteBeforeSpawnDenial(event, source, toolName, display, notes, setupState, hostCtx);
+}
+
+function toolExecuteBeforeFallbackDeny(
+  eventFieldsUnreadable: boolean,
+  eventSnapshot: Record<string, unknown> | undefined,
+  event: HookEvent,
+): boolean {
+  let denyCandidate = eventFieldsUnreadable;
+  try {
+    const candidate = eventSnapshot ?? event;
+    const candidateTool = toolNameOf(candidate);
+    const candidateAgent = agentOf(candidate);
+    denyCandidate =
+      denyCandidate ||
+      ((isBoardPostTool(candidateTool) || isBoardWaitTool(candidateTool)) &&
+        eventIsNarrator(candidate)) ||
+      (isViewWriteTool(candidateTool) && !isViewWriteAgent(candidateAgent)) ||
+      (isPlanWriteTool(candidateTool) && !isPlanWriteAgent(candidateAgent)) ||
+      isSpawnTool(candidateTool);
+  } catch {
+    denyCandidate = eventFieldsUnreadable;
+  }
+  return denyCandidate;
+}
+
 function toolExecuteBeforeHandler(
   notes: string[],
   setupState: PluginSetupState,
@@ -15087,69 +18142,7 @@ function toolExecuteBeforeHandler(
         eventFieldsUnreadable = true;
         throw error;
       }
-      const source = eventSnapshot;
-      const toolName = toolNameOf(source);
-      const agent = agentOf(source);
-      const display = boundedEcho(agent === "" ? "<unknown>" : agent);
-      // #238/#384: narrator is files-only (GT §4.1) — deny board_post and
-      // board_wait in the hook as well as in the tool bodies, because
-      // custom-tool actions may not be permission-checked by the host.
-      // Narrator lifecycle is one-shot-per-dispatch with coordinator-driven
-      // refresh (#384); the mentionsOnly:false any-post park (#321) is the
-      // dormant monitor's revival mechanism, not the narrator's. All other
-      // agents keep their existing rules (no general role table here).
-      if (isBoardPostTool(toolName) && eventIsNarrator(source)) {
-        markDenied(event, notes, `board_post denied for narrator (agent: ${display})`, hostCtx, "tool.execute.before");
-      }
-      if (isBoardWaitTool(toolName) && eventIsNarrator(source)) {
-        markDenied(event, notes, `board_wait denied for narrator (agent: ${display})`, hostCtx, "tool.execute.before");
-      }
-      if (isViewWriteTool(toolName) && !isViewWriteAgent(agent)) {
-        markDenied(
-          event,
-          notes,
-          `view_write requires narrator/coordinator (agent: ${display})`,
-          hostCtx,
-          "tool.execute.before",
-        );
-      }
-      if (isPlanWriteTool(toolName) && !isPlanWriteAgent(agent)) {
-        markDenied(event, notes, `plan_write requires coordinator (agent: ${display})`, hostCtx, "tool.execute.before");
-      }
-      // Swarm subagent-role agents must not spawn subagents (#243).
-      if (isSpawnTool(toolName) && isSwarmSubagentRoleAgent(source)) {
-        markDenied(
-          event,
-          notes,
-          `subagent spawn denied for swarm subagent role agent ${display} (tool ${boundedEcho(toolName)})`,
-          hostCtx,
-          "tool.execute.before",
-        );
-      } else if (isSpawnTool(toolName)) {
-        // #243-residual (3D1): bound member sessions never spawn, any agent.
-        const boundSessionID = eventSessionID(source);
-        // #551: workflow-created sessions are parentless host roots; the
-        // plugin depth map enforces the host subagent_depth budget here too.
-        if (boundSessionID !== null && hookSessionIsBoundMember(setupState, hostCtx, boundSessionID)) {
-          markDenied(
-            event,
-            notes,
-            `subagent spawn denied for bound member session ${boundedEcho(boundSessionID)} (tool ${boundedEcho(toolName)})`,
-            hostCtx,
-            "tool.execute.before",
-          );
-        } else {
-          const depthDenied = hookSpawnDepthDenial(
-            setupState,
-            hostCtx,
-            boundSessionID,
-            `(tool ${boundedEcho(toolName)})`,
-          );
-          if (depthDenied !== null) {
-            markDenied(event, notes, depthDenied, hostCtx, "tool.execute.before");
-          }
-        }
-      }
+      evaluateToolExecuteBeforeDecision(event, eventSnapshot, notes, setupState, hostCtx);
     } catch (error) {
       if (isCleanupCalled()) return;
       const detail = errorMessage(error);
@@ -15158,21 +18151,7 @@ function toolExecuteBeforeHandler(
       // with the safe helpers and deny evaluations this handler was
       // deciding for denial (narrator board ops, view/plan write gates,
       // spawn); other evaluations keep their allow, always loudly.
-      let denyCandidate = eventFieldsUnreadable;
-      try {
-        const candidate = eventSnapshot ?? event;
-        const candidateTool = toolNameOf(candidate);
-        const candidateAgent = agentOf(candidate);
-        denyCandidate =
-          denyCandidate ||
-          ((isBoardPostTool(candidateTool) || isBoardWaitTool(candidateTool)) &&
-            eventIsNarrator(candidate)) ||
-          (isViewWriteTool(candidateTool) && !isViewWriteAgent(candidateAgent)) ||
-          (isPlanWriteTool(candidateTool) && !isPlanWriteAgent(candidateAgent)) ||
-          isSpawnTool(candidateTool);
-      } catch {
-        denyCandidate = eventFieldsUnreadable;
-      }
+      const denyCandidate = toolExecuteBeforeFallbackDeny(eventFieldsUnreadable, eventSnapshot, event);
       if (denyCandidate) {
         markDenied(
           event,
@@ -15195,6 +18174,108 @@ function toolExecuteBeforeHandler(
       }
     }
   };
+}
+
+
+type HookRegistrationAttempt = { label: string; kind: "permission" | "tool"; run: () => unknown };
+
+interface HookRegistrationCallbacks {
+  isRegistered: () => boolean;
+  markRegistered: () => void;
+  recordFailure: (label: string, error: unknown) => void;
+  recordSuccess: (label: string) => void;
+  retainResolved: (label: string, registration: unknown) => void;
+}
+
+type HookAttemptOutcome =
+  | { status: "stop" }
+  | { status: "continue" }
+  | { status: "ok"; result: unknown };
+
+function attemptHookRegistration(
+  attempt: HookRegistrationAttempt,
+  cleanupCalled: () => boolean,
+  recordFailure: (label: string, error: unknown) => void,
+): HookAttemptOutcome {
+  try {
+    return { status: "ok", result: attempt.run() };
+  } catch (error) {
+    if (cleanupCalled()) return { status: "stop" };
+    recordFailure(attempt.label, error);
+    return { status: "continue" };
+  }
+}
+
+function settleHookThenableRegistration(
+  attempt: HookRegistrationAttempt,
+  result: unknown,
+  cleanupCalled: () => boolean,
+  callbacks: HookRegistrationCallbacks,
+  retry: () => void,
+): void {
+  Promise.resolve(result).then(
+    (registration: unknown) => {
+      // #819: late settlement after cleanup must not signal
+      // success or mutate notes; still dispose the stale handle.
+      callbacks.retainResolved(attempt.label, registration);
+      if (cleanupCalled() || callbacks.isRegistered()) return;
+      callbacks.markRegistered();
+      callbacks.recordSuccess(attempt.label);
+    },
+    (error: unknown) => {
+      if (cleanupCalled()) return;
+      callbacks.recordFailure(attempt.label, error);
+      retry();
+    },
+  );
+}
+
+function settleHookAttemptOutcome(
+  attempt: HookRegistrationAttempt,
+  attempted: HookAttemptOutcome,
+  cleanupCalled: () => boolean,
+  callbacks: HookRegistrationCallbacks,
+  retry: () => void,
+): "stop" | "continue" | "done" {
+  if (attempted.status === "stop") return "stop";
+  if (attempted.status === "continue") return "continue";
+  // #1313: a throwing `then` getter is a rejecting thenable — route it
+  // through the same async settlement path (Promise.resolve rejects,
+  // the chain advances, never a false registered claim).
+  const thenRead = safeGetStrict(attempted.result, "then");
+  if (thenRead.threw || typeof thenRead.value === "function") {
+    settleHookThenableRegistration(attempt, attempted.result, cleanupCalled, callbacks, retry);
+    return "done";
+  }
+  callbacks.retainResolved(attempt.label, attempted.result);
+  if (cleanupCalled()) return "stop";
+  callbacks.markRegistered();
+  callbacks.recordSuccess(attempt.label);
+  return "done";
+}
+
+function runHookRegistrationAttempts(
+  kindAttempts: HookRegistrationAttempt[],
+  cleanupCalled: () => boolean,
+  callbacks: HookRegistrationCallbacks,
+): void {
+  let index = 0;
+  function step(): void {
+    if (cleanupCalled()) return;
+    while (index < kindAttempts.length) {
+      if (callbacks.isRegistered()) return;
+      if (cleanupCalled()) return;
+      const attempt = kindAttempts[index];
+      if (attempt === undefined) return;
+      index += 1;
+      const attempted = attemptHookRegistration(attempt, cleanupCalled, callbacks.recordFailure);
+      const outcome = settleHookAttemptOutcome(attempt, attempted, cleanupCalled, callbacks, step);
+      if (outcome === "stop") return;
+      if (outcome === "continue") continue;
+      return;
+    }
+  }
+  step();
 }
 
 /**
@@ -15344,75 +18425,26 @@ function registerHooks(
       );
     }
   };
-  const runKindAttempts = (
-    kindAttempts: typeof attempts,
-    markRegistered: () => void,
-    isRegistered: () => boolean,
-  ): void => {
-    let index = 0;
-    function step(): void {
-      if (lifecycle.cleanupCalled()) return;
-      while (index < kindAttempts.length) {
-        if (isRegistered()) return;
-        if (lifecycle.cleanupCalled()) return;
-        const attempt = kindAttempts[index];
-        if (attempt === undefined) return;
-        index += 1;
-        let result: unknown;
-        try {
-          result = attempt.run();
-        } catch (error) {
-          if (lifecycle.cleanupCalled()) return;
-          recordRegistrationFailure(attempt.label, error);
-          continue;
-        }
-        // #1313: a throwing `then` getter is a rejecting thenable — route it
-        // through the same async settlement path (Promise.resolve rejects,
-        // the chain advances, never a false registered claim).
-        const thenRead = safeGetStrict(result, "then");
-        if (thenRead.threw || typeof thenRead.value === "function") {
-          Promise.resolve(result).then(
-            (registration: unknown) => {
-              // #819: late settlement after cleanup must not signal
-              // success or mutate notes; still dispose the stale handle.
-              retainResolvedRegistration(attempt.label, registration);
-              if (lifecycle.cleanupCalled() || isRegistered()) return;
-              markRegistered();
-              recordRegistrationSuccess(attempt.label);
-            },
-            (error: unknown) => {
-              if (lifecycle.cleanupCalled()) return;
-              recordRegistrationFailure(attempt.label, error);
-              step();
-            },
-          );
-          return;
-        }
-        retainResolvedRegistration(attempt.label, result);
-        if (lifecycle.cleanupCalled()) return;
-        markRegistered();
-        recordRegistrationSuccess(attempt.label);
-        return;
-      }
-    }
-    step();
-  };
   const permissionAttempts = attempts.filter((attempt) => attempt.kind === "permission");
   const toolAttempts = attempts.filter((attempt) => attempt.kind === "tool");
-  runKindAttempts(
-    permissionAttempts,
-    () => {
+  runHookRegistrationAttempts(permissionAttempts, lifecycle.cleanupCalled, {
+    markRegistered: () => {
       permissionRegistered = true;
     },
-    () => permissionRegistered,
-  );
-  runKindAttempts(
-    toolAttempts,
-    () => {
+    isRegistered: () => permissionRegistered,
+    recordFailure: recordRegistrationFailure,
+    recordSuccess: recordRegistrationSuccess,
+    retainResolved: retainResolvedRegistration,
+  });
+  runHookRegistrationAttempts(toolAttempts, lifecycle.cleanupCalled, {
+    markRegistered: () => {
       toolRegistered = true;
     },
-    () => toolRegistered,
-  );
+    isRegistered: () => toolRegistered,
+    recordFailure: recordRegistrationFailure,
+    recordSuccess: recordRegistrationSuccess,
+    retainResolved: retainResolvedRegistration,
+  });
   if (permissionAttempts.length === 0 && toolAttempts.length === 0) {
     notes.push("hook registration degraded: no hook registrar available");
     loudSignal(
@@ -16633,7 +19665,8 @@ function sleepWorkflow(record: WorkflowRecord, ms: number): Promise<void> {
 async function refreshSnapshots(rt: WorkflowRuntime, record: WorkflowRecord): Promise<void> {
   const getFn = hostFn(rt.hostCtx, "session", "get");
   if (getFn === undefined) return;
-  for (const sessionID of [...record.sessions]) {
+  const sessionSnapshot = Array.from(record.sessions);
+  for (const sessionID of sessionSnapshot) {
     assertBudgetScopeActive();
     assertNotCancelled(record);
     try {
@@ -16660,6 +19693,38 @@ async function refreshSnapshots(rt: WorkflowRuntime, record: WorkflowRecord): Pr
  * enforces its own scope-local counts/snapshots (#1125); a breach throws
  * `BudgetExceeded` after interrupting in-flight sessions.
  */
+function agentBudgetBreaches(scope: BudgetScopeState, mode: "start" | "complete"): string[] {
+  const breaches: string[] = [];
+  if (scope.maxAgents === undefined) return breaches;
+  const created = scope.created;
+  // Start-mode cap counts live reservations so parallel calls cannot double-pass.
+  const counted = mode === "start" ? created + scope.reserved : created;
+  if (mode === "start" && counted >= scope.maxAgents) {
+    breaches.push(`max_agents=${scope.maxAgents} reached (${created} created)`);
+  }
+  if (mode === "complete" && created > scope.maxAgents) {
+    breaches.push(`max_agents=${scope.maxAgents} exceeded (${created} created)`);
+  }
+  return breaches;
+}
+
+function budgetBreachesForScope(
+  scope: BudgetScopeState,
+  mode: "start" | "complete",
+  skipAgentCap: boolean,
+): string[] {
+  const breaches: string[] = [];
+  if (scope.deadlineMs !== undefined && Date.now() > scope.deadlineMs) {
+    breaches.push("max_seconds deadline exceeded");
+  }
+  if (!skipAgentCap) breaches.push(...agentBudgetBreaches(scope, mode));
+  if (mode === "complete" && scope.maxTokens !== undefined) {
+    const used = scope.tokens.total;
+    if (used > scope.maxTokens) breaches.push(`max_tokens=${scope.maxTokens} exceeded (used ${used})`);
+  }
+  return breaches;
+}
+
 async function checkBudgets(
   rt: WorkflowRuntime,
   record: WorkflowRecord,
@@ -16667,25 +19732,9 @@ async function checkBudgets(
   options?: { skipAgentCap?: boolean },
 ): Promise<void> {
   const breaches: string[] = [];
+  const skipAgentCap = options?.skipAgentCap === true;
   for (const scope of activeBudgetScopes()) {
-    if (scope.deadlineMs !== undefined && Date.now() > scope.deadlineMs) {
-      breaches.push("max_seconds deadline exceeded");
-    }
-    if (scope.maxAgents !== undefined && options?.skipAgentCap !== true) {
-      const created = scope.created;
-      // Start-mode cap counts live reservations so parallel calls cannot double-pass.
-      const counted = mode === "start" ? created + scope.reserved : created;
-      if (mode === "start" && counted >= scope.maxAgents) {
-        breaches.push(`max_agents=${scope.maxAgents} reached (${created} created)`);
-      }
-      if (mode === "complete" && created > scope.maxAgents) {
-        breaches.push(`max_agents=${scope.maxAgents} exceeded (${created} created)`);
-      }
-    }
-    if (mode === "complete" && scope.maxTokens !== undefined) {
-      const used = scope.tokens.total;
-      if (used > scope.maxTokens) breaches.push(`max_tokens=${scope.maxTokens} exceeded (used ${used})`);
-    }
+    breaches.push(...budgetBreachesForScope(scope, mode, skipAgentCap));
   }
   if (breaches.length > 0) {
     notifyActiveParallelScopeCancelled();
@@ -16843,11 +19892,18 @@ function commitFirstTouchBindingPlan(
  * the structured `{id,providerID,variant?}` ref. Resolve a selector string
  * against the live ctx.model.list() roster; ambiguity/absence fail loudly.
  */
-async function resolveModelSelector(
-  ctx: unknown,
-  raw: string,
-  field: string,
-): Promise<MemberModelRef> {
+interface SelectorMatch {
+  id: string;
+  providerID: string;
+}
+
+interface SelectorEntryInfo {
+  providerID: string;
+  id: string;
+  key: string;
+}
+
+function validateModelSelectorText(raw: string, field: string): string {
   const selector = raw.trim();
   if (selector === "") throw new InputError(`${field} must be a non-empty model name`);
   if (hasControlChars(selector)) {
@@ -16858,6 +19914,14 @@ async function resolveModelSelector(
       `${field} must be at most ${MAX_REGISTRY_STRING_BYTES} bytes (persisted JSON string bytes)`,
     );
   }
+  return selector;
+}
+
+async function fetchSelectorModelEntries(
+  ctx: unknown,
+  selector: string,
+  field: string,
+): Promise<unknown[]> {
   const listFn = hostFn(ctx, "model", "list");
   if (listFn === undefined) {
     throw new InputError(
@@ -16878,45 +19942,78 @@ async function resolveModelSelector(
       `${field} selector "${boundedEcho(selector)}" cannot be resolved: ctx.model.list returned no model records`,
     );
   }
-  interface SelectorMatch {
-    id: string;
-    providerID: string;
+  return entries;
+}
+
+function selectorEntryInfo(entry: unknown): SelectorEntryInfo | null {
+  if (!isRecord(entry)) return null;
+  const providerRaw = safeGet(entry, "providerID");
+  const idRaw = safeGet(entry, "id") ?? safeGet(entry, "modelID");
+  if (typeof providerRaw !== "string" || providerRaw.trim() === "") return null;
+  if (typeof idRaw !== "string" || idRaw.trim() === "") return null;
+  const providerID = providerRaw.trim();
+  const id = idRaw.trim();
+  const key = `${providerID}\u0000${id}`;
+  return { providerID, id, key };
+}
+
+function selectorEntryCandidates(entry: unknown, providerID: string, id: string): string[] {
+  const candidates: string[] = [id, `${providerID}/${id}`];
+  for (const nameKey of ["name", "displayName", "display_name", "label"]) {
+    const value = safeGet(entry, nameKey);
+    if (typeof value === "string" && value.trim() !== "") candidates.push(value.trim());
   }
+  return candidates;
+}
+
+function selectorMatchKind(
+  candidates: string[],
+  selector: string,
+  selectorLower: string,
+): { exact: boolean; ci: boolean } {
+  let exact = false;
+  let ci = false;
+  for (const candidate of candidates) {
+    if (candidate === selector) exact = true;
+    else if (candidate.toLowerCase() === selectorLower) ci = true;
+  }
+  return { exact, ci };
+}
+
+function collectSelectorMatches(
+  entries: unknown[],
+  selector: string,
+): { matches: SelectorMatch[]; ciMatches: SelectorMatch[] } {
   const matches: SelectorMatch[] = [];
   const ciMatches: SelectorMatch[] = [];
   const seen = new Set<string>();
   const selectorLower = selector.toLowerCase();
   for (const entry of entries) {
-    if (!isRecord(entry)) continue;
-    const providerRaw = safeGet(entry, "providerID");
-    const idRaw = safeGet(entry, "id") ?? safeGet(entry, "modelID");
-    if (typeof providerRaw !== "string" || providerRaw.trim() === "") continue;
-    if (typeof idRaw !== "string" || idRaw.trim() === "") continue;
-    const providerID = providerRaw.trim();
-    const id = idRaw.trim();
-    const key = `${providerID}\u0000${id}`;
-    if (seen.has(key)) continue;
-    const candidates: string[] = [id, `${providerID}/${id}`];
-    for (const nameKey of ["name", "displayName", "display_name", "label"]) {
-      const value = safeGet(entry, nameKey);
-      if (typeof value === "string" && value.trim() !== "") candidates.push(value.trim());
-    }
-    let exact = false;
-    let ci = false;
-    for (const candidate of candidates) {
-      if (candidate === selector) exact = true;
-      else if (candidate.toLowerCase() === selectorLower) ci = true;
-    }
+    const info = selectorEntryInfo(entry);
+    if (info === null || seen.has(info.key)) continue;
+    const candidates = selectorEntryCandidates(entry, info.providerID, info.id);
+    const { exact, ci } = selectorMatchKind(candidates, selector, selectorLower);
     if (exact) {
-      seen.add(key);
-      matches.push({ id, providerID });
+      seen.add(info.key);
+      matches.push({ id: info.id, providerID: info.providerID });
     } else if (ci) {
-      seen.add(key);
-      if (!ciMatches.some((entry) => entry.id === id && entry.providerID === providerID)) {
-        ciMatches.push({ id, providerID });
+      seen.add(info.key);
+      if (!ciMatches.some((entryMatch) => entryMatch.id === info.id && entryMatch.providerID === info.providerID)) {
+        ciMatches.push({ id: info.id, providerID: info.providerID });
       }
     }
   }
+  return { matches, ciMatches };
+}
+
+async function resolveModelSelector(
+  ctx: unknown,
+  raw: string,
+  field: string,
+): Promise<MemberModelRef> {
+  const selector = validateModelSelectorText(raw, field);
+  const entries = await fetchSelectorModelEntries(ctx, selector, field);
+  const { matches, ciMatches } = collectSelectorMatches(entries, selector);
   const chosen = matches.length > 0 ? matches : ciMatches;
   if (chosen.length === 0) {
     throw new InputError(
@@ -17106,6 +20203,37 @@ interface FanoutPlan {
  * agree), or `tasks` as a 1..16 string-array of per-worker brief slices
  * (#632; `n`, when both given, must equal the slice count).
  */
+function parseFanoutTaskSlices(rawTasks: unknown[]): string[] {
+  if (rawTasks.length < 1 || rawTasks.length > 16) {
+    throw new InputError(`tasks must contain between 1 and 16 slices (got ${rawTasks.length})`);
+  }
+  const parsed: string[] = [];
+  for (const entry of rawTasks) {
+    if (typeof entry !== "string" || entry.trim() === "") {
+      throw new InputError(`tasks slices must be non-empty strings: ${boundedEcho(entry)}`);
+    }
+    parsed.push(entry);
+  }
+  return parsed;
+}
+
+function parseFanoutTaskCount(rawTasks: unknown): number {
+  if (typeof rawTasks !== "number" || !Number.isInteger(rawTasks) || rawTasks < 1 || rawTasks > 16) {
+    throw new InputError(
+      `tasks must be an integer between 1 and 16 or an array of 1..16 non-empty strings: ${boundedEcho(rawTasks)}`,
+    );
+  }
+  return rawTasks;
+}
+
+function parseFanoutN(rawN: unknown, seen: boolean, count: number): number {
+  if (typeof rawN !== "number" || !Number.isInteger(rawN) || rawN < 1 || rawN > 16) {
+    throw new InputError(`n must be an integer between 1 and 16: ${boundedEcho(rawN)}`);
+  }
+  if (seen && rawN !== count) throw new InputError("tasks and n must agree when both are given");
+  return rawN;
+}
+
 function parseFanoutPlan(input: Record<string, unknown>): FanoutPlan {
   let count = 1;
   let seen = false;
@@ -17113,37 +20241,15 @@ function parseFanoutPlan(input: Record<string, unknown>): FanoutPlan {
   const rawTasks = Object.hasOwn(input, "tasks") ? input["tasks"] : undefined;
   if (rawTasks !== undefined) {
     if (Array.isArray(rawTasks)) {
-      if (rawTasks.length < 1 || rawTasks.length > 16) {
-        throw new InputError(`tasks must contain between 1 and 16 slices (got ${rawTasks.length})`);
-      }
-      const parsed: string[] = [];
-      for (const entry of rawTasks) {
-        if (typeof entry !== "string" || entry.trim() === "") {
-          throw new InputError(`tasks slices must be non-empty strings: ${boundedEcho(entry)}`);
-        }
-        parsed.push(entry);
-      }
-      slices = parsed;
-      count = parsed.length;
-      seen = true;
+      slices = parseFanoutTaskSlices(rawTasks);
+      count = slices.length;
     } else {
-      if (typeof rawTasks !== "number" || !Number.isInteger(rawTasks) || rawTasks < 1 || rawTasks > 16) {
-        throw new InputError(
-          `tasks must be an integer between 1 and 16 or an array of 1..16 non-empty strings: ${boundedEcho(rawTasks)}`,
-        );
-      }
-      count = rawTasks;
-      seen = true;
+      count = parseFanoutTaskCount(rawTasks);
     }
+    seen = true;
   }
   const rawN = Object.hasOwn(input, "n") ? input["n"] : undefined;
-  if (rawN !== undefined) {
-    if (typeof rawN !== "number" || !Number.isInteger(rawN) || rawN < 1 || rawN > 16) {
-      throw new InputError(`n must be an integer between 1 and 16: ${boundedEcho(rawN)}`);
-    }
-    if (seen && rawN !== count) throw new InputError("tasks and n must agree when both are given");
-    count = rawN;
-  }
+  if (rawN !== undefined) count = parseFanoutN(rawN, seen, count);
   return { count, slices };
 }
 
