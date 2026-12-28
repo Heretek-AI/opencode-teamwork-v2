@@ -54,7 +54,7 @@ into a human-readable `view.json`. Files only.
 write). `teamwork_board_wait` denied (#384 one-shot below).
 
 Required parameters (plugin schemas; extra fields rejected): `teamwork_board_read` — required `runId`, optional `sinceSeq`
-(non-negative integer, default 0), `member`, and `channel` (omitted: own
+(omitted: most-recent-`limit`(default-20); given: oldest-`limit`-after-cursor), `member`, and `channel` (omitted: own
 view; `"*"`: every channel); `member` annotates `wakes`;
 without `channel` it selects that member's view (`main`+subscriptions;
 all-channel: only coordinator/narrator/monitor (incl. `narrator-N`/`monitor-N`
