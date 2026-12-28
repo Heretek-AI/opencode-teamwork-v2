@@ -3915,7 +3915,7 @@ function collectMentionsAndChannels(input: BoardMessageInput): { mentions: strin
   }
   for (const raw of explicitMentions ?? []) {
     if (typeof raw === "string" && raw.trim().startsWith("@#")) {
-      addChannel(requireChannelName(raw, "mention channel"));
+      const channel = requireChannelName(raw, "mention channel"); if (channel !== "all" && channel !== "here") addChannel(channel);
       continue;
     }
     const name = trimHyphensEnd(requireMemberName(raw, "mention")); // #656: explicit alice- → alice
@@ -3940,7 +3940,7 @@ function collectMentionsAndChannels(input: BoardMessageInput): { mentions: strin
     mentions.push(mention);
   }
   for (const channel of channelsFromText(text)) {
-    if (CHANNEL_PATTERN.test(channel)) addChannel(channel);
+    if (channel !== "all" && channel !== "here" && CHANNEL_PATTERN.test(channel)) addChannel(channel);
   }
   return { mentions, channels };
 }
@@ -5216,7 +5216,7 @@ function appendUnderLock(
   const effectiveChannel =
     validated.channel ??
     (authorRecord !== undefined && authorRecord.channels.length > 0 ? authorRecord.channels[0]! : "main");
-  assertOpenBoardChannel(registry, effectiveChannel);
+  assertOpenBoardChannel(registry, effectiveChannel); assertAddressedBoardChannels(registry, validated.channels); assertAddressedBoardMentions(registry, validated.mentions);
   // #306 + #572: appendable must imply readable, but the whole-board
   // validation (same parser/fail-closed semantics as readBoard; torn
   // unterminated tail after valid lines still heals below, garbage-only
@@ -5509,10 +5509,11 @@ export function repairRun(
   if (typeof input !== "object" || input === null) {
     fail("invalid_input", "repairRun input must be an object with a projectDir");
   }
-  if (typeof input.projectDir !== "string" || input.projectDir.trim() === "") {
+  const projectDirRaw = ownField(input, "projectDir");
+  if (typeof projectDirRaw !== "string" || projectDirRaw.trim() === "") {
     fail("invalid_input", "repairRun projectDir must be a non-empty string");
   }
-  const canonicalProject = canonicalProjectDir(input.projectDir);
+  const canonicalProject = canonicalProjectDir(projectDirRaw);
   const projectDirFailure = runRecordPathStringFailure(canonicalProject, "projectDir");
   if (projectDirFailure !== null) fail("invalid_input", projectDirFailure);
   const storeKey = basename(dirname(dir));
@@ -5522,9 +5523,8 @@ export function repairRun(
       `repairRun projectDir ${boundedEcho(canonicalProject)} does not own store segment ${boundedEcho(storeKey)} of ${dir}`,
     );
   }
-  if (input.goal !== undefined) validateGoalOption({ goal: input.goal });
-  const createdAt =
-    input.createdAt === undefined ? resolveCreatedAt() : resolveCreatedAt({ now: input.createdAt });
+  const goal = ownRepairGoal(input);
+  const createdAt = ownRepairCreatedAt(input);
   const runPath = join(dir, "run.json");
   return withBoardLock(dir, (lock, lockPath) => {
     try {
@@ -5547,7 +5547,7 @@ export function repairRun(
       projectDir: canonicalProject,
       createdAt,
     };
-    if (input.goal !== undefined) rebuilt.goal = input.goal;
+    if (goal !== undefined) rebuilt.goal = goal;
     writeJsonAtomic(runPath, rebuilt);
     return { restored: true, quarantinePath };
   });
@@ -6807,7 +6807,7 @@ export function bindMemberSession(
     boundRole = options.role;
   }
   const now = resolveCreatedAt(options);
-  return mutateMembers(dir, (registry) => {
+  return withProjectSessionBindingLock(dir, () => mutateMembers(dir, (registry) => {
     const member = registry.members[requireMemberIndex(registry, name)] as MemberRecord;
     if (isReservedMemberName(member.name) && boundRole !== undefined && boundRole !== member.role) {
       // #969: the trusted coordinator record parses only as the exact
@@ -6847,7 +6847,7 @@ export function bindMemberSession(
     if (boundRole !== undefined) member.role = boundRole;
     member.updatedAt = now;
     return { value: cloneMember(member), changed: true };
-  }, options);
+  }, options));
 }
 
 interface ValidatedMemberPatch {
@@ -6986,20 +6986,20 @@ export function createChannel(
   if (typeof input !== "object" || input === null || Array.isArray(input)) {
     return failInvalidMember("channel input must be an object");
   }
-  const name = requireRegistryChannelName(input.name, "channel name");
-  const topic = input.topic === undefined ? "" : (() => {
-    if (typeof input.topic !== "string") return failInvalidMember("channel topic must be a string");
-    if (hasControlChars(input.topic)) return failInvalidMember("channel topic must not contain control characters");
-    const topicBytes = persistedJsonStringBytes(input.topic);
+  const name = requireRegistryChannelName(ownField(input, "name"), "channel name");
+  const rawTopic = ownField(input, "topic"); const topic = rawTopic === undefined ? "" : (() => {
+    if (typeof rawTopic !== "string") return failInvalidMember("channel topic must be a string");
+    if (hasControlChars(rawTopic)) return failInvalidMember("channel topic must not contain control characters");
+    const topicBytes = persistedJsonStringBytes(rawTopic);
     if (topicBytes > MAX_CHANNEL_TOPIC_BYTES) {
       return failInvalidMember(
         `channel topic must be at most ${MAX_CHANNEL_TOPIC_BYTES} bytes (persisted JSON string bytes, got ${topicBytes})`,
       );
     }
-    return input.topic;
+    return rawTopic;
   })();
-  const creator =
-    input.creator === undefined ? "coordinator" : requireRegistryMemberName(input.creator, "channel creator");
+  const rawCreator = ownField(input, "creator");
+  const creator = rawCreator === undefined ? "coordinator" : requireRegistryMemberName(rawCreator, "channel creator");
   return mutateMembers(dir, (registry) => {
     if (isReservedMemberName(creator) && creator !== "coordinator") return failInvalidMember(`channel creator "${creator}" is reserved`);
     if (registry.members.some((member) => member.name === creator && member.state === "killed")) return failInvalidMember(`killed member cannot create a channel: ${creator}`);
@@ -10335,11 +10335,15 @@ export function assertModelAvailable(input: ModelAvailabilityInput): void {
   if (typeof input !== "object" || input === null) {
     fail("invalid_input", "model availability input must be an object");
   }
-  const remaining = input.quotaRemaining;
+  const remaining = ownField(input, "quotaRemaining");
   if (typeof remaining !== "number" || Number.isNaN(remaining) || !Number.isFinite(remaining)) {
     fail("invalid_input", `quotaRemaining must be a finite number: ${boundedEcho(remaining)}`);
   }
-  if (remaining <= 0 && input.useCredits !== true && input.creditsAvailable !== true) {
+  if (
+    remaining <= 0 &&
+    ownField(input, "useCredits") !== true &&
+    ownField(input, "creditsAvailable") !== true
+  ) {
     fail("quota_exhausted", `model quota exhausted (quotaRemaining=${remaining})`);
   }
 }
@@ -10482,9 +10486,11 @@ export function detectStall(
   input: StallContext,
   options?: { now?: string; workingStaleMs?: number },
 ): StallReport {
-  const members = input.members ?? [];
-  const board = [...(input.board ?? [])].sort((a, b) => a.seq - b.seq);
-  const channels = input.channels ?? [];
+  const own = <K extends keyof StallContext>(key: K): StallContext[K] | undefined =>
+    Object.hasOwn(input, key) ? input[key] : undefined;
+  const members = own("members") ?? [];
+  const board = [...(own("board") ?? [])].sort((a, b) => a.seq - b.seq);
+  const channels = own("channels") ?? [];
   const memberByNormName = new Map<string, MemberRecord>();
   for (const member of members) memberByNormName.set(normalizeWakeIdentity(member.name), member);
   const isMonitorIdentity = (name: string): boolean => name === "monitor" || /^monitor-\d+$/.test(name);
@@ -10500,7 +10506,7 @@ export function detectStall(
   // head used for [done] detection, lagging receipts, or idle citation.
   const nonMonitorBoard = board.filter((message) => !isMonitorPost(message));
   const headSeq = nonMonitorBoard.length > 0 ? (nonMonitorBoard[nonMonitorBoard.length - 1]?.seq ?? 0) : 0;
-  const doneSeq = input.doneSeq ?? null;
+  const doneSeq = own("doneSeq") ?? null;
   const finished = doneSeq !== null && headSeq === doneSeq;
 
   const live = members.filter((member) => member.state !== "killed");
@@ -11783,4 +11789,109 @@ function branchExtraRefsContainedInProject(
     if (!shaContainedInProject(dir, extraRef.tipSha, memberName, options)) return false;
   }
   return true;
+}
+
+/**
+ * #1112: agy 1.6.4 `board.CheckChannelMentions` refuses text-addressed
+ * `@#main` (that is `@all`) and unknown/archived `@#channel` targets before
+ * the post lands. Checked under the board lock against the current registry
+ * so a concurrent create/archive is honoured and nothing is written on
+ * refusal. Reserved `@#all`/`@#here` are filtered at collection; `main` is
+ * kept so it fails closed here.
+ */
+function assertAddressedBoardChannels(registry: MembersFile, channels: readonly string[]): void {
+  for (const channel of channels) {
+    if (channel === "main") {
+      fail("invalid_board_message", "@#main is everyone; write @all");
+    }
+    const record = registry.channels.find((entry) => entry.name === channel);
+    if (record === undefined) {
+      fail("invalid_board_message", `@#${channel} addressed nobody (unknown channel)`);
+    }
+    if (record.archived) {
+      fail("invalid_board_message", `@#${channel} addressed nobody (archived channel)`);
+    }
+  }
+}
+
+function isShardMemberFor(mention: string, memberName: string): boolean {
+  const prefix = `${mention}-`;
+  if (!memberName.startsWith(prefix)) return false;
+  return /^[0-9]+$/.test(memberName.slice(prefix.length));
+}
+
+/**
+ * #1113: agy 1.6.4 `board.CheckMemberMentions` refuses directly addressed
+ * unknown, inactive, or killed member names before the post lands. Mentions
+ * are checked against the current registry under the board lock; `@all` is
+ * the universal address and sharded `name-N` members accept their `@name`
+ * prefix, matching wake semantics. Inactive covers stopped/error states.
+ */
+function assertAddressedBoardMentions(registry: MembersFile, mentions: readonly string[]): void {
+  for (const mention of mentions) {
+    if (mention === "all") continue;
+    const exact = registry.members.find((member) => member.name === mention);
+    const matching =
+      exact !== undefined ? [exact] : registry.members.filter((member) => isShardMemberFor(mention, member.name));
+    if (matching.length === 0) {
+      // System board authors (coordinator/monitor) may be absent from legacy
+      // records (#370) or shells; keep them addressable when no record
+      // exists, while a present killed/inactive record still refuses below.
+      if (SYSTEM_BOARD_AUTHORS.has(mention)) continue;
+      fail(
+        "invalid_board_message",
+        `@${mention} addressed nobody (unknown member); name a swarm member or @all (wrap placeholders in backticks to quote them)`,
+      );
+    }
+    const active = matching.some(
+      (member) => member.state !== "killed" && member.state !== "stopped" && member.state !== "error",
+    );
+    if (active) continue;
+    const reason = matching.some((member) => member.state === "killed") ? "killed" : "inactive";
+    fail(
+      "invalid_board_message",
+      `@${mention} addressed nobody (${reason} member); name a swarm member or @all (wrap placeholders in backticks to quote them)`,
+    );
+  }
+}
+
+/**
+ * #1111: project-wide serialization for cross-run session binding. The
+ * per-run board lock cannot serialize a check that scans sibling runs of the
+ * same project, so bindMemberSession takes this project-store lock outside
+ * the target run's registry lock. The dot-prefixed name is not a valid runId,
+ * so listRunsDetailed and orphan sweeps ignore the lock path.
+ */
+function withProjectSessionBindingLock<T>(runDir: string, operation: () => T): T {
+  const lockPath = join(dirname(runDir), ".session-binding.lock");
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  const lock = acquireBoardLock(lockPath, noFollow);
+  try {
+    assertBoardLockOwned(lock, lockPath);
+    return operation();
+  } finally {
+    releaseBoardLock(lock, lockPath);
+  }
+}
+
+/** #1143: own-property goal read/validation for repairRun. */
+function ownRepairGoal(input: RunRepairInput): string | undefined {
+  const goal = ownField(input, "goal");
+  if (goal === undefined) return undefined;
+  if (typeof goal !== "string") fail("invalid_input", "goal must be a string when provided");
+  validateGoalOption({ goal });
+  return goal;
+}
+
+/** #1143: own-property createdAt read/validation for repairRun. */
+function ownRepairCreatedAt(input: RunRepairInput): string {
+  const createdAtRaw = ownField(input, "createdAt");
+  if (
+    createdAtRaw !== undefined &&
+    typeof createdAtRaw !== "string" &&
+    !(createdAtRaw instanceof Date)
+  ) {
+    fail("invalid_input", "now must be a Date or non-empty string");
+  }
+  return createdAtRaw === undefined ? resolveCreatedAt() : resolveCreatedAt({ now: createdAtRaw });
 }

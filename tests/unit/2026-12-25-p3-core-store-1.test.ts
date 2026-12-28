@@ -246,7 +246,12 @@ describe("P3 core-store-1 regressions", () => {
     const { project, opts } = makeTemp();
     const run = createRun(project, { runId: "run-stall-ghost", ...opts });
     addMember(run.runDir, { name: "bob" }, opts);
-    appendBoardMessage(run.runDir, { from: "bob", text: "@#ghost anyone?" }, opts);
+    // Legacy board line (unknown @#channel posts are refused on the current
+    // write path by #1112; detectStall still has to tolerate stored history).
+    writeFileSync(
+      join(run.runDir, "board.jsonl"),
+      `${JSON.stringify({ seq: 1, from: "bob", text: "@#ghost anyone?" })}\n`,
+    );
     expect(messagesFor("coordinator", run.runDir, 0, opts)).toEqual([]);
 
     const report = detectStall({
@@ -265,7 +270,11 @@ describe("P3 core-store-1 regressions", () => {
     createChannel(run.runDir, { name: "ops" }, opts);
     addMember(run.runDir, { name: "bob", channels: ["ops"] }, opts);
     archiveChannel(run.runDir, "ops", opts);
-    appendBoardMessage(run.runDir, { from: "bob", text: "@#ops anyone?", channel: "main" }, opts);
+    // Legacy stored line (archived @#channel posts are refused on write by #1112).
+    writeFileSync(
+      join(run.runDir, "board.jsonl"),
+      `${JSON.stringify({ seq: 1, from: "bob", text: "@#ops anyone?", channel: "main" })}\n`,
+    );
     expect(messagesFor("coordinator", run.runDir, 0, opts)).toEqual([]);
     expect(messagesFor("bob", run.runDir, 0, opts)).toEqual([]);
 

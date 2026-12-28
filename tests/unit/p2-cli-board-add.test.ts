@@ -29,6 +29,7 @@ describe("P2 #585: CLI post/wake/add brief author receipt parity", () => {
   test("post as coordinator updates its receipt and monitor reports no stall", async () => {
     const { xdg, env, handle } = realHandle("p2-585-post");
     try {
+      addMember(handle.runDir, { name: "alpha", role: "worker" }, { xdgDataHome: xdg });
       const before = getMember(handle.runDir, "coordinator", { xdgDataHome: xdg });
       expect(before.state).toBe("waiting");
       expect(before.lastPostSeq).toBeNull();

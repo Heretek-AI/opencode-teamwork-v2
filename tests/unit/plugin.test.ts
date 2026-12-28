@@ -513,6 +513,7 @@ describe("run + board roundtrip (temp XDG store)", () => {
     expect(typeof created.path).toBe("string");
     expect(created.path).toContain(created.runId as string);
     const runId = created.runId as string;
+    addMember(created.path as string, { name: "alice" });
 
     const posted = parseJsonText(
       await toolByName(tools, "board_post").execute(
@@ -571,6 +572,7 @@ describe("run + board roundtrip (temp XDG store)", () => {
     ) as { runId: string; path: string };
     const runId = created.runId;
     addMember(created.path, { name: "alice" });
+    addMember(created.path, { name: "bob" });
     const post = toolByName(tools, "board_post").execute;
     const postResults = [
       await post({ runId, from: "coordinator", text: "@alice hello alice" }, { agent: "coordinator" }),
@@ -630,6 +632,7 @@ describe("run + board roundtrip (temp XDG store)", () => {
     ) as { runId: string };
     const runId = created.runId;
     addMember((created as unknown as { path: string }).path, { name: "alice" });
+    addMember((created as unknown as { path: string }).path, { name: "bob" });
     const post = toolByName(tools, "board_post").execute;
     await post({ runId, from: "coordinator", text: "@alice hello alice" }, { agent: "coordinator" });
     await post({ runId, from: "coordinator", text: "@bob for bob only" }, { agent: "coordinator" });
@@ -2202,6 +2205,7 @@ describe("Tier 2C #216: board_read over a directly core-seeded store", () => {
   test("peer brief visible by seq, per-message wakes exact, sinceSeq slicing exact", async () => {
     const handle = createRun(projectDir, { goal: "tier2c-seed" });
     addMember(handle.runDir, { name: "alice" });
+    addMember(handle.runDir, { name: "bob" });
     const seed: Array<[string, string]> = [
       ["coordinator", "@alice first brief"],
       ["coordinator", "@bob peer brief for bob"],
@@ -2699,6 +2703,7 @@ describe("Tier 3C: blocking board_wait park + first-touch binding (#206 #233 #24
   test("timeoutMs=0 is a single snapshot (compat): pending brief wakes, empty board times out", async () => {
     const tools = setupTools();
     const handle = createRun(projectDir, { goal: "tier3c-snapshot" });
+    addMember(handle.runDir, { name: "alice" });
     appendBoardMessage(handle.runDir, { from: "coordinator", text: "@alice brief one" });
     const wait = toolByName(tools, "board_wait").execute;
 
@@ -2718,6 +2723,7 @@ describe("Tier 3C: blocking board_wait park + first-touch binding (#206 #233 #24
   test("brief-first (#182): first board_wait{sinceSeq: briefSeq-1} returns the brief as the wake", async () => {
     const tools = setupTools();
     const handle = createRun(projectDir, { goal: "tier3c-brief-first" });
+    addMember(handle.runDir, { name: "alice" });
     const brief = appendBoardMessage(handle.runDir, { from: "coordinator", text: "@alice do the thing" });
     appendBoardMessage(handle.runDir, { from: "coordinator", text: "@alice later context" });
 
@@ -2768,6 +2774,7 @@ describe("Tier 3C: blocking board_wait park + first-touch binding (#206 #233 #24
   test("absent timeoutMs defaults to blocking (park returns on wake, not an instant snapshot)", async () => {
     const tools = setupTools();
     const handle = createRun(projectDir, { goal: "tier3c-default-blocking" });
+    addMember(handle.runDir, { name: "alice" });
     const wait = toolByName(tools, "board_wait").execute;
     const t0 = Date.now();
     const pending = wait({ runId: handle.runId, member: "alice", sinceSeq: 0 }, { agent: "worker" });
@@ -2783,6 +2790,7 @@ describe("Tier 3C: blocking board_wait park + first-touch binding (#206 #233 #24
   test("timeout outcome at the deadline; headSeq is the board head past non-waking posts", async () => {
     const tools = setupTools();
     const handle = createRun(projectDir, { goal: "tier3c-timeout" });
+    addMember(handle.runDir, { name: "bob" });
     appendBoardMessage(handle.runDir, { from: "coordinator", text: "@bob for bob only" });
 
     const wait = toolByName(tools, "board_wait").execute;
@@ -2928,7 +2936,12 @@ describe("Tier 3C: blocking board_wait park + first-touch binding (#206 #233 #24
   test("legacy unregistered member parks fine (no registry record, no binding, no error)", async () => {
     const tools = setupTools();
     const handle = createRun(projectDir, { goal: "tier3c-legacy" });
-    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@ghost boo" });
+    // Legacy board line: unknown @mentions are refused on the current write
+    // path (#1113), but board_wait still has to read stored history.
+    writeFileSync(
+      join(handle.runDir, "board.jsonl"),
+      `${JSON.stringify({ seq: 1, from: "coordinator", text: "@ghost boo" })}\n`,
+    );
 
     const wait = toolByName(tools, "board_wait").execute;
     const outcome = parseWait(
@@ -3103,7 +3116,7 @@ describe("Tier 3C: blocking board_wait park + first-touch binding (#206 #233 #24
   test("#380: board_wait narrator gate sees object/sharded/slashed identities and wait-as-narrator member", async () => {
     const tools = setupTools();
     const handle = createRun(projectDir, { goal: "issue380" });
-    appendBoardMessage(handle.runDir, { from: "coordinator", text: "@narrator hello narrator" });
+    appendBoardMessage(handle.runDir, { from: "coordinator", text: "narrator gate seed" });
     const wait = toolByName(tools, "board_wait").execute;
     const shapes: Array<Record<string, unknown>> = [
       { agent: "narrator", sessionID: "ses_380_a" },
@@ -6049,6 +6062,7 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     // side effects. Proof: the host stub executes board_post once (seq 1)
     // and then throws; the board must hold exactly that one post.
     const runHandle = createRun(projectDir, { goal: "issue398-calltool" });
+    addMember(runHandle.runDir, { name: "alpha" });
     const boardPost = toolByName(captured.tools, "board_post").execute;
     const throwingCtx = {
       sessionID: "ses_wfcaller",
