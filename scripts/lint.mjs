@@ -130,6 +130,18 @@ function isWhitespace(ch) {
 }
 
 /**
+ * Opening bracket matching a closing bracket character (unmatched-char
+ * fallback keeps the historical `{` default for `}`).
+ * @param {string} ch
+ * @returns {string}
+ */
+function matchingOpenChar(ch) {
+  if (ch === ")") return "(";
+  if (ch === "]") return "[";
+  return "{";
+}
+
+/**
  * @param {string} text
  * @param {number} i
  * @returns {number}
@@ -337,10 +349,10 @@ function scanNonCode(text) {
     }
   }
   while (i < text.length) {
-    const top = stack[stack.length - 1];
+    const top = stack.at(-1);
     const ch = text[i] ?? "";
 
-    if (top !== undefined && top.kind === "template") {
+    if (top?.kind === "template") {
       if (ch === "\\") {
         blank(i);
         blank(i + 1);
@@ -429,7 +441,7 @@ function scanNonCode(text) {
         continue;
       }
     }
-    if (top !== undefined && top.kind === "interp") {
+    if (top?.kind === "interp") {
       if (ch === "{") {
         top.depth += 1;
       } else if (ch === "}") {
@@ -462,9 +474,9 @@ export function maskNonCode(text) {
  */
 function hexDigitValue(ch) {
   if (ch === undefined) return -1;
-  if (ch >= "0" && ch <= "9") return ch.charCodeAt(0) - 48;
-  if (ch >= "a" && ch <= "f") return ch.charCodeAt(0) - 87;
-  if (ch >= "A" && ch <= "F") return ch.charCodeAt(0) - 55;
+  if (ch >= "0" && ch <= "9") return (ch.codePointAt(0) ?? Number.NaN) - 48;
+  if (ch >= "a" && ch <= "f") return (ch.codePointAt(0) ?? Number.NaN) - 87;
+  if (ch >= "A" && ch <= "F") return (ch.codePointAt(0) ?? Number.NaN) - 55;
   return -1;
 }
 
@@ -508,7 +520,7 @@ function decodeUnicodeEscapeAt(text, at) {
     if (digit < 0) return undefined;
     value = value * 16 + digit;
   }
-  return { ch: String.fromCharCode(value), end: at + 6 };
+  return { ch: String.fromCodePoint(value), end: at + 6 };
 }
 
 /**
@@ -522,7 +534,7 @@ function decodeHexEscapeAt(text, at) {
   const hi = hexDigitValue(text[at + 2]);
   const lo = hexDigitValue(text[at + 3]);
   if (hi < 0 || lo < 0) return undefined;
-  return { ch: String.fromCharCode(hi * 16 + lo), end: at + 4 };
+  return { ch: String.fromCodePoint(hi * 16 + lo), end: at + 4 };
 }
 
 /**
@@ -752,15 +764,15 @@ function isSimpleIdentifierWord(s) {
  */
 function isSimpleOperand(raw) {
   let s = trimWhitespace(raw);
-  while (s.length >= 2 && s[0] === "(" && s[s.length - 1] === ")") {
+  while (s.length >= 2 && s.startsWith("(") && s.endsWith(")")) {
     if (findMatching(s, 0, "(", ")") !== s.length - 1) break;
-    s = trimWhitespace(s.slice(1, s.length - 1));
+    s = trimWhitespace(s.slice(1, -1));
     if (s === "") return false;
   }
   if (s === "") return false;
   const first = s[0] ?? "";
   if (first === "'" || first === '"' || first === "`") {
-    if (s.length < 2 || s[s.length - 1] !== first) return false;
+    if (s.length < 2 || !s.endsWith(first)) return false;
     for (let i = 1; i < s.length - 1; i += 1) {
       if (!isWhitespace(s[i])) return false;
     }
@@ -844,9 +856,9 @@ function callCalleesUnambiguous(body, noopNames, bindingCounts) {
 function isNoopCallStatement(raw, noopNames) {
   if (noopNames === undefined || noopNames.size === 0) return false;
   let s = trimWhitespace(raw);
-  while (s.length >= 2 && s[0] === "(" && s[s.length - 1] === ")") {
+  while (s.length >= 2 && s.startsWith("(") && s.endsWith(")")) {
     if (findMatching(s, 0, "(", ")") !== s.length - 1) break;
-    s = trimWhitespace(s.slice(1, s.length - 1));
+    s = trimWhitespace(s.slice(1, -1));
     if (s === "") return false;
   }
   if (startsWithWord(s, 0, "void")) {
@@ -940,13 +952,13 @@ function isNoopStatement(raw, noopNames) {
   if (s === "") return true;
   // #1195: redundant grouping parentheses around a noop expression
   // (`(void 0);`, `({});`) make it an expression statement, not a block.
-  if (s[0] === "(" && findMatching(s, 0, "(", ")") === s.length - 1) {
-    const inner = trimWhitespace(s.slice(1, s.length - 1));
+  if (s.startsWith("(") && findMatching(s, 0, "(", ")") === s.length - 1) {
+    const inner = trimWhitespace(s.slice(1, -1));
     if (inner === "") return false;
     if (isNoopCallStatement(inner, noopNames)) return true;
     return isPureLiteralExpression(inner);
   }
-  if (s[0] === "{") {
+  if (s.startsWith("{")) {
     const close = findMatching(s, 0, "{", "}");
     if (close !== s.length - 1) return false;
     return isNoopBody(s.slice(1, close), noopNames);
@@ -1092,9 +1104,9 @@ function isPureObjectEntry(raw) {
  */
 function isPureLiteralExpression(raw) {
   let s = trimWhitespace(raw);
-  while (s.length >= 2 && s[0] === "(" && s[s.length - 1] === ")") {
+  while (s.length >= 2 && s.startsWith("(") && s.endsWith(")")) {
     if (findMatching(s, 0, "(", ")") !== s.length - 1) break;
-    s = trimWhitespace(s.slice(1, s.length - 1));
+    s = trimWhitespace(s.slice(1, -1));
     if (s === "") return false;
   }
   if (s === "") return false;
@@ -1428,7 +1440,7 @@ function isNoopPromiseHandler(rawArg, noopNames) {
   // #775: redundant grouping parentheses around a handler (`p.catch((() => {}))`)
   // do not change the handler shape. Peel only when the matching `)` for the
   // first `(` is the exact last char, so arrow params `(e) => ...` stay intact.
-  while (s.length >= 2 && s[0] === "(" && findMatching(s, 0, "(", ")") === s.length - 1) {
+  while (s.length >= 2 && s.startsWith("(") && findMatching(s, 0, "(", ")") === s.length - 1) {
     const inner = trimWhitespace(s.slice(1, -1));
     if (inner === "") break;
     s = inner;
@@ -1454,7 +1466,7 @@ function isNoopPromiseHandler(rawArg, noopNames) {
   if (arrow === -1) return false;
   const rhs = trimWhitespace(s.slice(arrow + 2));
   if (rhs === "") return false;
-  if (rhs[0] === "{") {
+  if (rhs.startsWith("{")) {
     const close = findMatching(rhs, 0, "{", "}");
     if (close === -1 || trimWhitespace(rhs.slice(close + 1)) !== "") return false;
     return isNoopBody(rhs.slice(1, close), noopNames);
@@ -2230,7 +2242,7 @@ function collectNoopHandlerNames(masked) {
         let trimmed = trimWhitespace(init);
         while (
           trimmed.length >= 2 &&
-          trimmed[0] === "(" &&
+          trimmed.startsWith("(") &&
           findMatching(trimmed, 0, "(", ")") === trimmed.length - 1
         ) {
           const inner = trimWhitespace(trimmed.slice(1, -1));
@@ -3244,8 +3256,8 @@ function innermostEnclosingBraceRange(masked, at) {
   while (i >= 0) {
     const ch = masked[i] ?? "";
     if (ch === ")" || ch === "]" || ch === "}") {
-      const openChar = ch === ")" ? "(" : ch === "]" ? "[" : "{";
-      const closeChar = ch === ")" ? ")" : ch === "]" ? "]" : "}";
+      const openChar = matchingOpenChar(ch);
+      const closeChar = ch;
       const open = findMatchingBackward(masked, i, openChar, closeChar);
       if (open < 0) break;
       i = open - 1;
@@ -3271,7 +3283,7 @@ function innermostEnclosingBraceRange(masked, at) {
  */
 function forHeaderScopeRange(masked, at) {
   const opener = findEnclosingOpenerBackward(masked, at - 1);
-  if (opener === null || opener.ch !== "(") return null;
+  if (opener?.ch !== "(") return null;
   const beforeParen = prevSignificantIndex(masked, opener.index - 1);
   if (beforeParen < 0 || !isIdChar(masked[beforeParen])) return null;
   let wordStart = beforeParen;
@@ -3572,7 +3584,7 @@ function parseModuleCallAt(original, masked, start, limit, depth = 0) {
     const close = findMatching(masked, i, "(", ")");
     if (close === -1 || close >= limit) return undefined;
     const inner = parseModuleCallAt(original, masked, i + 1, close, depth + 1);
-    if (inner === undefined || inner.end !== close) return undefined;
+    if (inner?.end !== close) return undefined;
     return { specifier: inner.specifier, end: close + 1 };
   }
   const isImport = startsWithWord(masked, i, "import");
@@ -3611,11 +3623,11 @@ function parseModuleHeadAt(original, masked, start, limit) {
     const close = findMatching(masked, i, "(", ")");
     if (close === -1 || close >= limit) return undefined;
     const inner = parseModuleCallAt(original, masked, i + 1, close);
-    if (inner !== undefined && inner.end === close) {
+    if (inner?.end === close) {
       return { specifier: inner.specifier, end: close + 1 };
     }
     const nested = parseModuleHeadAt(original, masked, i + 1, close);
-    if (nested !== undefined && nested.end === close) {
+    if (nested?.end === close) {
       return { specifier: nested.specifier, end: close + 1 };
     }
     return undefined;
@@ -3738,7 +3750,7 @@ function parseAliasValue(original, masked, start, limit, depth) {
       refs,
       moduleRefs,
       namespace:
-        (left !== undefined && left.namespace) || (right !== undefined && right.namespace),
+        left?.namespace === true || right?.namespace === true,
     };
   }
   const logical = findAliasLogical(masked, lo, hi);
@@ -3758,7 +3770,7 @@ function parseAliasValue(original, masked, start, limit, depth) {
       refs,
       moduleRefs,
       namespace:
-        (left !== undefined && left.namespace) || (right !== undefined && right.namespace),
+        left?.namespace === true || right?.namespace === true,
     };
   }
   const moduleExpr = parseModuleExpressionChain(original, masked, lo, hi, depth);
@@ -3947,7 +3959,7 @@ function collectTestishNames(original, masked) {
     const starAt = seg.indexOf("*");
     if (starAt >= 0) {
       const asWord = readIdentifierAt(seg, skipWhitespace(seg, starAt + 1));
-      if (asWord !== undefined && asWord.value === "as") {
+      if (asWord?.value === "as") {
         const ns = readIdentifierAt(seg, skipWhitespace(seg, asWord.end));
         if (ns !== undefined) namespaces.add(ns.value);
       }
@@ -3987,7 +3999,9 @@ function collectTestishNames(original, masked) {
       }
     }
     // Default import: first binding word before `{`/`*`.
-    const headEnd = braceOpen >= 0 ? braceOpen : starAt >= 0 ? starAt : seg.length;
+    let headEnd = seg.length;
+    if (starAt >= 0) headEnd = starAt;
+    if (braceOpen >= 0) headEnd = braceOpen;
     const headFirst = readIdentifierAt(seg, skipWhitespace(seg, 0));
     if (headFirst !== undefined && headFirst.value !== "type" && headFirst.end <= headEnd) {
       names.add(headFirst.value);
@@ -4675,7 +4689,7 @@ function findEnclosingOpenerBackward(masked, start) {
   while (i >= limit) {
     const ch = masked[i] ?? "";
     if (ch === ")" || ch === "]" || ch === "}") {
-      const openChar = ch === ")" ? "(" : ch === "]" ? "[" : "{";
+      const openChar = matchingOpenChar(ch);
       const open = findMatchingBackward(masked, i, openChar, ch);
       if (open < 0) return null;
       i = open - 1;
@@ -4710,7 +4724,7 @@ function hasTopLevelQuestionBefore(masked, colonAt) {
       continue;
     }
     if (ch === ")" || ch === "]" || ch === "}") {
-      const openChar = ch === ")" ? "(" : ch === "]" ? "[" : "{";
+      const openChar = matchingOpenChar(ch);
       const open = findMatchingBackward(masked, i, openChar, ch);
       if (open < 0) return false;
       i = open - 1;
@@ -4759,7 +4773,7 @@ function statementHasTypeDeclarationKeyword(masked, boundary, colonAt) {
       continue;
     }
     if (ch === ")" || ch === "]" || ch === "}") {
-      const openChar = ch === ")" ? "(" : ch === "]" ? "[" : "{";
+      const openChar = matchingOpenChar(ch);
       const open = findMatchingBackward(masked, i, openChar, ch);
       if (open < limit) return false;
       i = open - 1;
@@ -4853,7 +4867,7 @@ function classifyDeclarationHeaderBrace(masked, startIndex, depth) {
       continue;
     }
     if (ch === ")" || ch === "]" || ch === "}") {
-      const openChar = ch === ")" ? "(" : ch === "]" ? "[" : "{";
+      const openChar = matchingOpenChar(ch);
       const open = findMatchingBackward(masked, i, openChar, ch);
       if (open < 0) return "other";
       i = prevSignificantIndex(masked, open - 1);
@@ -4953,7 +4967,7 @@ function hasConditionalTypeExtendsBefore(masked, qAt, depth) {
       continue;
     }
     if (ch === ")" || ch === "]" || ch === "}") {
-      const openChar = ch === ")" ? "(" : ch === "]" ? "[" : "{";
+      const openChar = matchingOpenChar(ch);
       const open = findMatchingBackward(masked, i, openChar, ch);
       if (open < 0) return false;
       i = open - 1;
@@ -5035,7 +5049,7 @@ function isConditionalTypeColon(masked, colonAt, depth) {
       continue;
     }
     if (ch === ")" || ch === "]" || ch === "}") {
-      const openChar = ch === ")" ? "(" : ch === "]" ? "[" : "{";
+      const openChar = matchingOpenChar(ch);
       const open = findMatchingBackward(masked, i, openChar, ch);
       if (open < 0) return false;
       i = open - 1;
@@ -5887,7 +5901,7 @@ function lineOfOffset(text, offset) {
  * @returns {string}
  */
 function normalizeShippedPattern(entry) {
-  let rel = entry.split("\\").join("/");
+  let rel = entry.replaceAll("\\", "/");
   while (rel.startsWith("./")) rel = rel.slice(2);
   while (rel.startsWith("/")) rel = rel.slice(1);
   while (rel.endsWith("/")) rel = rel.slice(0, -1);
