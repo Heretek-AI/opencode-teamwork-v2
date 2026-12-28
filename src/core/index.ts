@@ -3601,17 +3601,28 @@ function loadListedRunEntry(
   }
 }
 
-function handleRunStoreEntry(
-  projectStore: string,
-  entry: RunStoreEntry,
-  storeIndex: number,
-  key: string,
-  seenRunIds: Set<string>,
-  storeKeysForRecord: (recordProjectDir: string) => string[] | null,
-  runs: RunHandle[],
-  corrupt: CorruptRun[],
-  options?: StoreOptions,
-): void {
+interface RunStoreEntryContext {
+  projectStore: string;
+  storeIndex: number;
+  key: string;
+  seenRunIds: Set<string>;
+  storeKeysForRecord: (recordProjectDir: string) => string[] | null;
+  runs: RunHandle[];
+  corrupt: CorruptRun[];
+  options: StoreOptions | undefined;
+}
+
+function handleRunStoreEntry(entry: RunStoreEntry, context: RunStoreEntryContext): void {
+  const {
+    projectStore,
+    storeIndex,
+    key,
+    seenRunIds,
+    storeKeysForRecord,
+    runs,
+    corrupt,
+    options,
+  } = context;
   const trashIssue = sweepOrphanTrashDir(projectStore, entry.name);
   if (trashIssue !== null) {
     corrupt.push(trashIssue);
@@ -3697,18 +3708,18 @@ function listRunsDetailedInner(projectDir: string, options?: StoreOptions): RunL
       if (errorCode(error) === "ENOENT") continue;
       fail("io", `cannot list runs in ${projectStore}: ${errorMessage(error)}`);
     }
+    const entryContext: RunStoreEntryContext = {
+      projectStore,
+      storeIndex,
+      key,
+      seenRunIds,
+      storeKeysForRecord,
+      runs,
+      corrupt,
+      options,
+    };
     for (const entry of entries) {
-      handleRunStoreEntry(
-        projectStore,
-        entry,
-        storeIndex,
-        key,
-        seenRunIds,
-        storeKeysForRecord,
-        runs,
-        corrupt,
-        options,
-      );
+      handleRunStoreEntry(entry, entryContext);
     }
   }
   runs.sort((a, b) => {
