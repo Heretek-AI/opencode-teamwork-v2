@@ -811,3 +811,21 @@ Remediated all **21/21** Wave-2 verified findings on branch `remediation/2026-12
   - **Leg B (#1311/#1313/#1314/#1315 plugin — `src/plugin/index.ts` reverted to `24b7960`):** `2026-12-28-p3-plugin.test.ts` → `2 pass / 11 fail` (exit 1); restore → `13 pass / 0 fail`.
   - **Leg C (#1316–#1321 core — `src/core/index.ts` reverted to `24b7960`):** `2026-12-28-p3-core.test.ts` → `7 pass / 14 fail` (exit 1, incl. two real 10s lock deadlines); restore → `21 pass / 0 fail`.
 - **Final verification & hygiene:** full gate rerun green (see PR); `git worktree list` shows only the main checkout; no `agy-sandbox` containers left running by remediation (fake-harness tests only, no live `agy`); only `.audit-traces/bin/trace-agy.sh` tracked under `.audit-traces/`; no quarantine remains. Docs synced: `SECURITY.md` anchors, GT citations above, `CHANGELOG.md` Unreleased, this section. `subagent_depth: 2` + `experimental.todo: true` confirmed in `~/.config/opencode/opencode.json`.
+
+## Release 1.3.0 (2026-12-28)
+
+Cut from `main` at `4111596` (PR #1325 merge) on branch `release/1.3.0`:
+`package.json` + core `VERSION` → `1.3.0` (description synced),
+`CHANGELOG.md` `[Unreleased]` → `[1.3.0] - 2026-12-28` covering the
+gateway sandbox (`contrib/agy-sandbox/`, PRs #888/#1283-era) and the
+2026-12-27 (PR #940 / Epic #939), 2026-12-27-r2 (Epic #1093 / Audit #941),
+2026-12-27-r3 + re (Epic #1282 / Audit Epics #1095 + #1273, PR #1283),
+and 2026-12-28 (PR #1325 / Epic #1324) remediation cycles plus the
+chainsaw test audit (#1284) and CI timing hardening. README
+current-release/header + history refreshed (incl. repair of a stray
+`##` fragment in the history paragraph); `SECURITY.md` heading/
+provenance labels synced to `1.3.0`. Release-pin guards updated in
+`tests/unit/packaging.test.ts` (5 CLI `--version` sites). GitHub
+release only (no npm publish), matching `v1.1.0`/`v1.2.0`; PR #1325
+review follow-ups (`40a17ab`) and the CI-identity test fix (`9a7c968`)
+are included. Verification at this tag is recorded in the PR.

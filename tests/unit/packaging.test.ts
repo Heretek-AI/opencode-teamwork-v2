@@ -282,7 +282,7 @@ describe("shipped dist entries load standalone", () => {
       env: { XDG_DATA_HOME: xdgDataHome },
     });
     expectRunOk(directExec, "direct exec of shipped bin --version");
-    expect(directExec.stdout.trim()).toBe("1.2.0");
+    expect(directExec.stdout.trim()).toBe("1.3.0");
     const script = [
       "const mod = await import(process.env.TEAMWORK_DIST_PLUGIN);",
       "const p = mod.default;",
@@ -301,7 +301,7 @@ describe("shipped dist entries load standalone", () => {
       env: { XDG_DATA_HOME: xdgDataHome },
     });
     expectRunOk(version, "exports bin --version");
-    expect(version.stdout.trim()).toBe("1.2.0");
+    expect(version.stdout.trim()).toBe("1.3.0");
   }, 60_000);
 
   test("package.json main/types fallback + exports.types exist and build emits declarations", () => {
@@ -376,7 +376,7 @@ describe("shipped dist entries load standalone", () => {
 
     const version = runCaptured(["bun", aloneCli, "--version"], { cwd: exitProject, env });
     expect(version.status, `stdout=${version.stdout} stderr=${version.stderr}`).toBe(0);
-    expect(version.stdout.trim()).toBe("1.2.0");
+    expect(version.stdout.trim()).toBe("1.3.0");
 
     const usage = runCaptured(["bun", aloneCli, "bogus-a5-cmd"], { cwd: exitProject, env });
     expect(usage.status, `stdout=${usage.stdout} stderr=${usage.stderr}`).toBe(2);
@@ -440,12 +440,12 @@ describe("shipped dist entries load standalone", () => {
       env: { XDG_DATA_HOME: xdgDataHome },
     });
     expectRunOk(viaBun, "unpacked bin via bun --version");
-    expect(viaBun.stdout.trim()).toBe("1.2.0");
+    expect(viaBun.stdout.trim()).toBe("1.3.0");
     const direct = runCaptured([unpackedBin, "--version"], {
       env: { XDG_DATA_HOME: xdgDataHome },
     });
     expectRunOk(direct, "unpacked bin direct exec --version");
-    expect(direct.stdout.trim()).toBe("1.2.0");
+    expect(direct.stdout.trim()).toBe("1.3.0");
   }, 180_000);
 
   test("scripts/build.mjs keeps stdout empty and routes build progress to stderr", () => {
