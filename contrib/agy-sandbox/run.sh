@@ -54,59 +54,59 @@ options:
 EOF
 }
 
-while [ "$#" -gt 0 ]; do
+while [[ "$#" -gt 0 ]]; do
   case "$1" in
   --backend)
-    [ "$#" -ge 2 ] || die "--backend needs a value"
+    [[ "$#" -ge 2 ]] || die "--backend needs a value"
     BACKEND="$2"; shift 2
     ;;
   --backend=*)
     BACKEND="${1#--backend=}"; shift
     ;;
   --team-id)
-    [ "$#" -ge 2 ] || die "--team-id needs a value"
+    [[ "$#" -ge 2 ]] || die "--team-id needs a value"
     TEAM_ID="$2"; shift 2
     ;;
   --team-id=*)
     TEAM_ID="${1#--team-id=}"; shift
     ;;
   --timeout)
-    [ "$#" -ge 2 ] || die "--timeout needs a value"
+    [[ "$#" -ge 2 ]] || die "--timeout needs a value"
     TIMEOUT="$2"; shift 2
     ;;
   --timeout=*)
     TIMEOUT="${1#--timeout=}"; shift
     ;;
   --model)
-    [ "$#" -ge 2 ] || die "--model needs a value"
+    [[ "$#" -ge 2 ]] || die "--model needs a value"
     MODEL="$2"; shift 2
     ;;
   --model=*)
     MODEL="${1#--model=}"; shift
     ;;
   --scenario)
-    [ "$#" -ge 2 ] || die "--scenario needs a value"
+    [[ "$#" -ge 2 ]] || die "--scenario needs a value"
     SCENARIO="$2"; shift 2
     ;;
   --scenario=*)
     SCENARIO="${1#--scenario=}"; shift
     ;;
   --workspace)
-    [ "$#" -ge 2 ] || die "--workspace needs a value"
+    [[ "$#" -ge 2 ]] || die "--workspace needs a value"
     WORKSPACE="$2"; shift 2
     ;;
   --workspace=*)
     WORKSPACE="${1#--workspace=}"; shift
     ;;
   --audit-traces)
-    [ "$#" -ge 2 ] || die "--audit-traces needs a value"
+    [[ "$#" -ge 2 ]] || die "--audit-traces needs a value"
     AUDIT_TRACES="$2"; shift 2
     ;;
   --audit-traces=*)
     AUDIT_TRACES="${1#--audit-traces=}"; shift
     ;;
   --run-dir)
-    [ "$#" -ge 2 ] || die "--run-dir needs a value"
+    [[ "$#" -ge 2 ]] || die "--run-dir needs a value"
     RUN_DIR="$2"; shift 2
     ;;
   --run-dir=*)
@@ -136,24 +136,24 @@ mock | magpie) ;;
 *) die "--backend must be 'mock' or 'magpie' (got '$BACKEND')" ;;
 esac
 
-if [ -z "$MODEL" ]; then MODEL="gemini-4-neon"; fi
-if [ -z "$TEAM_ID" ]; then
-  if [ "$BACKEND" = "magpie" ]; then TEAM_ID="sandbox-magpie"; else TEAM_ID="sandbox"; fi
+if [[ -z "$MODEL" ]]; then MODEL="gemini-4-neon"; fi
+if [[ -z "$TEAM_ID" ]]; then
+  if [[ "$BACKEND" = "magpie" ]]; then TEAM_ID="sandbox-magpie"; else TEAM_ID="sandbox"; fi
 fi
-if [ -z "$TIMEOUT" ]; then TIMEOUT="120"; fi
-if [ -z "$SCENARIO" ]; then SCENARIO="$SCRIPT_DIR/scenarios/teamwork-smoke.json"; fi
-if [ ! -f "$SCENARIO" ]; then die "scenario file not found: $SCENARIO"; fi
+if [[ -z "$TIMEOUT" ]]; then TIMEOUT="120"; fi
+if [[ -z "$SCENARIO" ]]; then SCENARIO="$SCRIPT_DIR/scenarios/teamwork-smoke.json"; fi
+if [[ ! -f "$SCENARIO" ]]; then die "scenario file not found: $SCENARIO"; fi
 SCENARIO="$(cd "$(dirname "$SCENARIO")" && pwd -P)/$(basename "$SCENARIO")"
 
-if [ -z "$RUN_DIR" ]; then
+if [[ -z "$RUN_DIR" ]]; then
   mkdir -p /tmp/opencode
   RUN_DIR="$(mktemp -d /tmp/opencode/agy-sandbox.XXXXXX)"
 fi
-if [ ! -d "$RUN_DIR" ]; then
+if [[ ! -d "$RUN_DIR" ]]; then
   mkdir -p "$RUN_DIR"
 fi
 RUN_DIR="$(cd "$RUN_DIR" && pwd -P)"
-if [ -z "$WORKSPACE" ]; then
+if [[ -z "$WORKSPACE" ]]; then
   WORKSPACE="$RUN_DIR/workspace"
 fi
 mkdir -p "$WORKSPACE" "$RUN_DIR/home" "$RUN_DIR/traces" "$AUDIT_TRACES"
@@ -178,23 +178,23 @@ export AGY_SANDBOX_INTERACTIVE="$INTERACTIVE"
 SERVICE="sandbox"
 COMPOSE=(docker compose -f "$SCRIPT_DIR/compose.yaml")
 RUN_FLAGS=()
-if [ "$NO_BUILD" -eq 1 ]; then
+if [[ "$NO_BUILD" -eq 1 ]]; then
   # Drop the build section and forbid pulls so a missing local image fails
   # instead of silently triggering a Compose build.
   COMPOSE+=(-f "$SCRIPT_DIR/compose.nobuild.yaml")
   RUN_FLAGS+=(--pull never)
 fi
-if [ "$BACKEND" = "magpie" ]; then
+if [[ "$BACKEND" = "magpie" ]]; then
   SERVICE="sandbox-magpie"
   COMPOSE+=(--profile magpie)
   # Forward the magpie key only at container runtime; compose.yaml never
   # declares it, so `docker compose config` cannot embed the secret.
-  if [ -n "${AGY_SANDBOX_MAGPIE_KEY+x}" ]; then
+  if [[ -n "${AGY_SANDBOX_MAGPIE_KEY+x}" ]]; then
     RUN_ENV+=(-e AGY_SANDBOX_MAGPIE_KEY)
   fi
 fi
 
-if [ "$NO_BUILD" -eq 0 ]; then
+if [[ "$NO_BUILD" -eq 0 ]]; then
   "${COMPOSE[@]}" build "$SERVICE"
 fi
 
@@ -204,15 +204,15 @@ echo "agy-sandbox: run_dir=$RUN_DIR"
 echo "agy-sandbox: audit_traces=$AUDIT_TRACES"
 
 set +e
-if [ "$INTERACTIVE" -eq 1 ]; then
+if [[ "$INTERACTIVE" -eq 1 ]]; then
   echo "agy-sandbox: interactive mode; run /teamwork inside the TUI (state lives in run_dir/home)"
-  if [ "${#AGY_ARGS[@]}" -gt 0 ]; then
+  if [[ "${#AGY_ARGS[@]}" -gt 0 ]]; then
     "${COMPOSE[@]}" run --rm --interactive "${RUN_ENV[@]}" "${RUN_FLAGS[@]}" "$SERVICE" "${AGY_ARGS[@]}"
   else
     "${COMPOSE[@]}" run --rm --interactive "${RUN_ENV[@]}" "${RUN_FLAGS[@]}" "$SERVICE"
   fi
 else
-  if [ "${#AGY_ARGS[@]}" -gt 0 ]; then
+  if [[ "${#AGY_ARGS[@]}" -gt 0 ]]; then
     "${COMPOSE[@]}" run --rm "${RUN_ENV[@]}" "${RUN_FLAGS[@]}" "$SERVICE" "${AGY_ARGS[@]}"
   else
     "${COMPOSE[@]}" run --rm "${RUN_ENV[@]}" "${RUN_FLAGS[@]}" "$SERVICE"
@@ -221,9 +221,7 @@ fi
 rc=$?
 set -e
 
-if [ "$INTERACTIVE" -eq 1 ]; then
-  if ! bash "$SCRIPT_DIR/dump.sh" --run-dir "$RUN_DIR" --workspace "$WORKSPACE" --team-id "$TEAM_ID" --audit-traces "$AUDIT_TRACES"; then
-    echo "WARN: interactive dump failed; raw data remains under $RUN_DIR" >&2
-  fi
+if [[ "$INTERACTIVE" -eq 1 ]] && ! bash "$SCRIPT_DIR/dump.sh" --run-dir "$RUN_DIR" --workspace "$WORKSPACE" --team-id "$TEAM_ID" --audit-traces "$AUDIT_TRACES"; then
+  echo "WARN: interactive dump failed; raw data remains under $RUN_DIR" >&2
 fi
 exit "$rc"
