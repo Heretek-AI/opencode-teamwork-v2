@@ -173,12 +173,12 @@ export function boundedEcho(value: unknown): string {
   } catch {
     return "<unprintable>";
   }
-  const escaped = text.replace(/\r/g, "\\r").replace(/\n/g, "\\n");
+  const escaped = text.replaceAll("\r", String.raw`\r`).replaceAll("\n", String.raw`\n`);
   return escaped.length > ERROR_ECHO_LIMIT ? `${escaped.slice(0, ERROR_ECHO_LIMIT)}…` : escaped;
 }
 
 function capRunErrorMessage(message: string): string {
-  const escaped = message.replace(/\r/g, "\\r").replace(/\n/g, "\\n");
+  const escaped = message.replaceAll("\r", String.raw`\r`).replaceAll("\n", String.raw`\n`);
   return escaped.length > RUN_ERROR_MESSAGE_LIMIT
     ? `${escaped.slice(0, RUN_ERROR_MESSAGE_LIMIT - 1)}…`
     : escaped;
@@ -1331,7 +1331,7 @@ function saveWorkflowDepthActiveIDsAt(
   if (active.size > MAX_WORKFLOW_DEPTH_ACTIVE_ENTRIES) {
     fail("invalid_input", `${WORKFLOW_DEPTH_ACTIVE_FILE} exceeds the ${MAX_WORKFLOW_DEPTH_ACTIVE_ENTRIES}-entry cap`);
   }
-  const serialized = `${JSON.stringify({ version: 1, active: [...active].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)) }, null, 2)}\n`;
+  const serialized = `${JSON.stringify({ version: 1, active: [...active].sort(compareCodeUnits) }, null, 2)}\n`;
   if (byteLength(serialized) > MAX_WORKFLOW_DEPTH_ACTIVE_BYTES) {
     fail("invalid_input", `${WORKFLOW_DEPTH_ACTIVE_FILE} exceeds the ${MAX_WORKFLOW_DEPTH_ACTIVE_BYTES}-byte cap`);
   }
@@ -2036,19 +2036,19 @@ function sweepStaleAtomicTemps(filePath: string, liveTmpPath: string): void {
   // exact filePath basename so a later artifact/quarantine write sweeps them.
   const fileBase = basename(filePath);
   const baseNames = new Set<string>([fileBase]);
-  const quarantineTarget = /^(.+)\.quarantine-[0-9]+-[0-9a-f]+\.log$/.exec(fileBase);
+  const quarantineTarget = /^(.+)\.quarantine-\d+-[0-9a-f]+\.log$/.exec(fileBase);
   if (quarantineTarget?.[1] !== undefined) baseNames.add(quarantineTarget[1]);
   const embeddedWriterPid = (name: string): number | null => {
     for (const base of baseNames) {
       const tmpPrefix = `${base}.tmp-`;
       if (name.startsWith(tmpPrefix)) {
-        const pidMatch = /^([0-9]+)-/.exec(name.slice(tmpPrefix.length));
+        const pidMatch = /^(\d+)-/.exec(name.slice(tmpPrefix.length));
         if (pidMatch?.[1] === undefined) return null;
         const pid = Number(pidMatch[1]);
         return Number.isSafeInteger(pid) && pid > 0 ? pid : null;
       }
       if (name.startsWith(`${base}.quarantine-`)) {
-        const match = /^[0-9]+-[0-9a-f]+\.log\.tmp-([0-9]+)-[0-9a-f]+$/.exec(
+        const match = /^\d+-[0-9a-f]+\.log\.tmp-(\d+)-[0-9a-f]+$/.exec(
           name.slice(base.length + ".quarantine-".length),
         );
         if (match?.[1] === undefined) return null;
@@ -2073,7 +2073,7 @@ function sweepStaleAtomicTemps(filePath: string, liveTmpPath: string): void {
       if (
         entry.name.startsWith(`${base}.tmp-`) ||
         (entry.name.startsWith(`${base}.quarantine-`) &&
-          /^[0-9]+-[0-9a-f]+\.log\.tmp-[0-9]+-[0-9a-f]+$/.test(
+          /^\d+-[0-9a-f]+\.log\.tmp-\d+-[0-9a-f]+$/.test(
             entry.name.slice(base.length + ".quarantine-".length),
           ))
       ) {
@@ -2504,7 +2504,8 @@ function readJsonFile(filePath: string): unknown {
 function resolveCreateRunId(options?: CreateRunOptions): string {
   const explicitRunId = ownCreateRunField(options, "runId"), generator = ownCreateRunField(options, "runIdGenerator");
   const runId = explicitRunId ?? (typeof generator === "function" ? (generator as () => string)() : undefined) ?? generateRunId();
-  if (!isValidRunId(runId)) fail("invalid_run_id", `invalid run id: ${boundedEcho(runId)}`); return runId;
+  if (!isValidRunId(runId)) { fail("invalid_run_id", `invalid run id: ${boundedEcho(runId)}`); }
+  return runId;
 }
 
 function validateGoalOption(options?: CreateRunOptions): void {
@@ -2568,7 +2569,7 @@ const CREATE_OWNER_FILE = "create-owner";
 const CREATE_ORPHAN_GRACE_MS = 60_000;
 const CREATE_ORPHAN_RECHECK_MS = 100;
 /** #578: rename-aside orphan trash sibling name (`<runId>.orphan-<pid>-<12hex>`). */
-const ORPHAN_TRASH_NAME_PATTERN = /^([a-z0-9-]{1,40})\.orphan-([0-9]+)-([0-9a-f]{12})$/;
+const ORPHAN_TRASH_NAME_PATTERN = /^([a-z0-9-]{1,40})\.orphan-(\d+)-([0-9a-f]{12})$/;
 
 function writeCreateOwnerMarker(runDir: string): string {
   const markerPath = join(runDir, CREATE_OWNER_FILE);
@@ -2647,7 +2648,7 @@ function orphanEntriesReapable(entries: readonly string[]): boolean {
         name === CREATE_OWNER_FILE ||
         name === "board.jsonl.lock" ||
         name.startsWith("board.jsonl.quarantine-") ||
-        /\.tmp-[0-9]+-[0-9a-f]+$/.test(name)),
+        /\.tmp-\d+-[0-9a-f]+$/.test(name)),
   );
 }
 
@@ -2711,8 +2712,8 @@ function tryReapOrphanRunDir(runDir: string): boolean {
     if (Date.now() - snap1.mtimeMs < CREATE_ORPHAN_GRACE_MS) return false;
     spinBoardLockWait(CREATE_ORPHAN_RECHECK_MS);
     const snap2 = orphanSnapshot(runDir);
+    if (snap2 === null) return false;
     if (
-      snap2 === null ||
       snap2.dev !== snap1.dev ||
       snap2.ino !== snap1.ino ||
       snap2.mtimeMs !== snap1.mtimeMs ||
@@ -2987,7 +2988,7 @@ function removeOwnedCreateDir(
         entries.some(
           (name) =>
             !createArtifacts.has(name) &&
-            !/\.tmp-[0-9]+-[0-9a-f]+$/.test(name),
+            !/\.tmp-\d+-[0-9a-f]+$/.test(name),
         ) ||
         entries.includes("run.json") ||
         (ownership.markerRemoved && entries.includes(CREATE_OWNER_FILE))
@@ -3244,7 +3245,7 @@ function surveyRunHeadInner(projectDir: string): RunHeadPin | null {
   if (statusResult.spawnErrorCode !== undefined || statusResult.signal !== null || statusResult.status !== 0) {
     fail(
       "io",
-      `git status --porcelain failed in ${boundedEcho(target)} (exit ${statusResult.status ?? "unknown"}${statusResult.spawnErrorCode !== undefined ? `, ${statusResult.spawnErrorCode}` : ""}): ${boundedEcho(statusResult.stderr.trim())}`,
+      `git status --porcelain failed in ${boundedEcho(target)} (exit ${statusResult.status ?? "unknown"}${statusResult.spawnErrorCode !== undefined ? ", " + statusResult.spawnErrorCode : ""}): ${boundedEcho(statusResult.stderr.trim())}`,
     );
   }
   pin.dirty = statusResult.stdout.trim() !== "";
@@ -3402,7 +3403,10 @@ export function listRunsDetailed(projectDir: string, options?: StoreOptions): Ru
 }
 
 function listRunsDetailedInner(projectDir: string, options?: StoreOptions): RunListing {
-  if (typeof projectDir !== "string" || projectDir.trim() === "") fail("invalid_project_dir", "projectDir must be a non-empty string"); const canonicalProject = canonicalIfExists(resolve(projectDir));
+  if (typeof projectDir !== "string" || projectDir.trim() === "") {
+    fail("invalid_project_dir", "projectDir must be a non-empty string");
+  }
+  const canonicalProject = canonicalIfExists(resolve(projectDir));
   const base = canonicalIfExists(xdgDataHome(options));
   // Dual-read (#183, widened #310, linked worktrees #750): enumerate the
   // wide write-key store first, then the legacy v2/v1 stores (identical
@@ -3517,7 +3521,7 @@ function listRunsDetailedInner(projectDir: string, options?: StoreOptions): RunL
     if (a.runId !== b.runId) return a.runId < b.runId ? -1 : 1;
     return 0;
   });
-  corrupt.sort((a, b) => (a.runId < b.runId ? -1 : a.runId > b.runId ? 1 : 0));
+  corrupt.sort((a, b) => compareCodeUnits(a.runId, b.runId));
   return { runs, corrupt };
 }
 
@@ -3655,7 +3659,7 @@ function normalizeChannelForCompare(raw: string): string {
  */
 export function mentionsFromText(text: string): string[] {
   const out: string[] = [];
-  for (const match of text.replace(/`[^`\n]*`/g, " ").matchAll(/(?:^|[^\p{L}\p{Decimal_Number}._%+\-@])@+([\p{L}\p{Decimal_Number}][\p{L}\p{Decimal_Number}_-]*)(?![\p{L}\p{Decimal_Number}_-])(?!\.[\p{L}])/gu)) {
+  for (const match of text.replace(/`[^`\n]*`/g, " ").matchAll(/(?:^|[^\p{L}\p{Decimal_Number}._%+\-@])@+([\p{L}\p{Decimal_Number}][\p{L}\p{Decimal_Number}_-]*)(?![\p{L}\p{Decimal_Number}_-])(?!\.\p{L})/gu)) {
     const name = match[1];
     if (name === undefined) continue;
     const normalized = trimHyphensEnd(name.toLowerCase()); // #656: @alice- → alice
@@ -3673,7 +3677,7 @@ export function mentionsFromText(text: string): string[] {
  */
 export function channelsFromText(text: string): string[] {
   const out: string[] = [];
-  for (const match of text.replace(/`[^`\n]*`/g, " ").matchAll(/(?:^|[^\p{L}\p{Decimal_Number}._%+\-@])@+#([\p{L}\p{Decimal_Number}][\p{L}\p{Decimal_Number}_-]*)(?![\p{L}\p{Decimal_Number}_-])(?!\.[\p{L}])/gu)) {
+  for (const match of text.replace(/`[^`\n]*`/g, " ").matchAll(/(?:^|[^\p{L}\p{Decimal_Number}._%+\-@])@+#([\p{L}\p{Decimal_Number}][\p{L}\p{Decimal_Number}_-]*)(?![\p{L}\p{Decimal_Number}_-])(?!\.\p{L})/gu)) {
     const name = match[1];
     if (name === undefined) continue;
     const normalized = name.toLowerCase();
@@ -4058,11 +4062,11 @@ export interface BoardLockStatus {
   ownerPid: number | null;
 }
 
-const LOCK_TOKEN_PATTERN = /^([0-9]+):([0-9a-fA-F]+)$/;
+const LOCK_TOKEN_PATTERN = /^(\d+):([0-9a-fA-F]+)$/;
 
 function parseLockTokenPid(content: string): number | null {
   const match = LOCK_TOKEN_PATTERN.exec(content.trim());
-  if (match === null || match[1] === undefined) return null;
+  if (match?.[1] === undefined) return null;
   const pid = Number(match[1]);
   if (!Number.isSafeInteger(pid) || pid <= 0) return null;
   return pid;
@@ -4287,7 +4291,9 @@ function lockStatusByPath(lockPath: string): BoardLockStatus {
     alive = true;
   } catch (error) {
     const code = errorCode(error);
-    alive = code === "EPERM" ? true : code === "ESRCH" ? false : null;
+    if (code === "EPERM") alive = true;
+    else if (code === "ESRCH") alive = false;
+    else alive = null;
   }
   if (alive === null) return { state: "unknown", lockPath, ownerPid: pid };
   return { state: alive ? "live" : "stale", lockPath, ownerPid: pid };
@@ -4471,7 +4477,7 @@ function sweepStaleLockTrash(lockPath: string): void {
   for (const entry of entries) {
     if (!entry.name.startsWith(prefix)) continue;
     const rest = entry.name.slice(prefix.length);
-    const match = /^([0-9]+)-([0-9a-f]{12})$/.exec(rest);
+    const match = /^(\d+)-([0-9a-f]{12})$/.exec(rest);
     if (match?.[1] === undefined) continue;
     const pid = Number(match[1]);
     if (!Number.isSafeInteger(pid) || pid <= 0) continue;
@@ -4555,9 +4561,10 @@ function acquireBoardLock(lockPath: string, noFollow: number): BoardLock {
         if (fdDev !== undefined && fdIno !== undefined) {
           removeOwnedBoardLockPath(lockPath, fdDev, fdIno, () => true);
         }
+        const closeSuffix = closeFailure !== undefined ? `; close failed: ${closeFailure}` : "";
         fail(
           "io",
-          `cannot write board lock ${lockPath}: ${errorMessage(writeError)}${closeFailure !== undefined ? `; close failed: ${closeFailure}` : ""}`,
+          `cannot write board lock ${lockPath}: ${errorMessage(writeError)}${closeSuffix}`,
         );
       }
       return { fd, token };
@@ -6400,7 +6407,8 @@ function parseStoredChannel(raw: unknown, index: number, path: string): ChannelR
   const creator = requireRegistryMemberName(ownField(raw, "creator"), `${what}.creator`); // #751: member rules, not channel rules
   if (isReservedMemberName(creator) && creator !== "coordinator") return failInvalidMember(`${what}.creator "${creator}" is reserved`);
   const archived = ownField(raw, "archived"); if (typeof archived !== "boolean") return failInvalidMember(`${what}.archived must be a boolean`);
-  if (name === "main" && archived) return failInvalidMember(`${what}.name "main" cannot be archived`); return { name, topic, creator, archived };
+  if (name === "main" && archived) { return failInvalidMember(`${what}.name "main" cannot be archived`); }
+  return { name, topic, creator, archived };
 }
 
 function parseMembersFile(raw: unknown, path: string): MembersFile {
@@ -6448,7 +6456,8 @@ function parseMembersFile(raw: unknown, path: string): MembersFile {
     }
     seenChannels.add(channel.name);
   }
-  if (!seenChannels.has("main")) return failInvalidMember(`members.json is missing the main channel in ${path}`); return { version: 1, members, channels };
+  if (!seenChannels.has("main")) { return failInvalidMember(`members.json is missing the main channel in ${path}`); }
+  return { version: 1, members, channels };
 }
 
 /**
@@ -6796,7 +6805,7 @@ function stableValueKey(value: unknown): string {
   const record = value as Record<string, unknown>;
   return `{${Object.keys(record)
     .filter((key) => record[key] !== undefined)
-    .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
+    .sort(compareCodeUnits)
     .map((key) => `${JSON.stringify(key)}:${stableValueKey(record[key])}`)
     .join(",")}}`;
 }
@@ -7238,18 +7247,13 @@ export type WorkspaceOptions = MembersOptions;
 const WORKSPACE_EXCLUDE_LINE = ".teamwork-workspaces/";
 
 function failGitIo(action: string, result: GitRunResult): never {
-  const detail =
-    result.spawnErrorCode === "ENOENT"
-      ? "git binary not found (ENOENT)"
-      : result.spawnErrorCode === "ETIMEDOUT"
-        ? "git timed out"
-        : result.spawnErrorCode === "ENOBUFS"
-          ? "git output exceeded buffer limit (ENOBUFS)"
-          : result.spawnErrorCode !== undefined
-            ? `git spawn failed (${result.spawnErrorCode})`
-            : result.signal !== null
-              ? `git terminated by signal ${result.signal}`
-              : `git exited ${result.status ?? "unknown"}: ${boundedEcho(result.stderr.trim())}`;
+  let detail: string;
+  if (result.spawnErrorCode === "ENOENT") detail = "git binary not found (ENOENT)";
+  else if (result.spawnErrorCode === "ETIMEDOUT") detail = "git timed out";
+  else if (result.spawnErrorCode === "ENOBUFS") detail = "git output exceeded buffer limit (ENOBUFS)";
+  else if (result.spawnErrorCode !== undefined) detail = `git spawn failed (${result.spawnErrorCode})`;
+  else if (result.signal !== null) detail = `git terminated by signal ${result.signal}`;
+  else detail = `git exited ${result.status ?? "unknown"}: ${boundedEcho(result.stderr.trim())}`;
   return fail("io", `${action}: ${detail}`);
 }
 
@@ -7552,7 +7556,7 @@ function countCommitsAhead(wsDir: string, baseHead: string, memberName: string, 
     return failGitIo(`cannot count adopted commits for member ${memberName}`, result);
   }
   const text = gitFirstLine(result);
-  if (!/^[0-9]+$/.test(text)) {
+  if (!/^\d+$/.test(text)) {
     return fail("io", `cannot count adopted commits for member ${memberName}: invalid rev-list count: ${boundedEcho(text)}`);
   }
   return Number(text);
@@ -7614,7 +7618,7 @@ function shareBranchSafeToDelete(
   // tip marker still equals the live branch tip is the branch known to
   // hold only already-landed work; otherwise fall through to the
   // baseHead/ancestor checks so new unmerged commits preserve the branch.
-  if (landed === true && landedHead !== undefined && tip.sha === landedHead.toLowerCase()) return true;
+  if (landed === true && tip.sha === landedHead?.toLowerCase()) return true;
   if (baseHead !== undefined && GIT_SHA_PATTERN.test(baseHead) && tip.sha === baseHead.toLowerCase()) return true;
   const ancestor = runGit(["-C", canonicalProject, "merge-base", "--is-ancestor", `refs/heads/${branch}`, "HEAD"]);
   return ancestor.spawnErrorCode === undefined && ancestor.signal === null && ancestor.status === 0;
@@ -7846,7 +7850,7 @@ function sparsePatternExcludes(cwd: string, path: string): boolean {
   ): boolean => {
     if (pattern.anchored) return globPathMatches(pattern.pat, subject);
     const subjectSegments = subject.split("/");
-    const base = subjectSegments[subjectSegments.length - 1] ?? subject;
+    const base = subjectSegments.at(-1) ?? subject;
     return globSegmentMatches(pattern.pat, base);
   };
   for (const pattern of patterns) {
@@ -8106,7 +8110,7 @@ function isCrashOrphanBranchClone(
   let canonicalOrigin: string;
   if (originUrl === canonicalProject) canonicalOrigin = canonicalProject;
   else if (isAbsolute(originUrl)) {
-    try { canonicalOrigin = canonicalIfExists(originUrl); } catch (error) { if (error instanceof RunError) return false; throw error; }
+    try { canonicalOrigin = canonicalIfExists(originUrl); } catch (error) { if (error instanceof RunError) { return false; } throw error; }
   } else return false;
   const cloneRoot = checkoutRootForWorktree(canonicalProject);
   if (canonicalOrigin !== canonicalProject && canonicalOrigin !== cloneRoot) return false;
@@ -8270,7 +8274,18 @@ function createMemberWorkspaceInner(
     return fail("containment", `workspace path escapes its root: ${boundedEcho(wsDir)}`);
   }
   // Non-VCS branch workspaces are isolated directory copies (#1261).
-  if (copyBranch) return createNonGitBranchWorkspaceRecord(dir, member.name, mode, wsDir, canonicalProject, wsRootParent, existedBefore, options);
+  if (copyBranch) {
+    return createNonGitBranchWorkspaceRecord({
+      dir,
+      memberName: member.name,
+      mode,
+      wsDir,
+      canonicalProject,
+      wsRootParent,
+      existedBefore,
+      options,
+    });
+  }
 
   const branch = `teamwork/${runId}/${member.name}`;
   // Branch ownership for failed-creation cleanup: only a branch this
@@ -8362,9 +8377,10 @@ function createMemberWorkspaceInner(
             }
             const closeDetail = closeSyncGuarded(pathspecFd);
             if (pathspecWriteFailure !== undefined) {
+              const closeSuffix = closeDetail !== undefined ? `; close failed: ${closeDetail}` : "";
               return fail(
                 "io",
-                `cannot snapshot project working tree for member ${member.name}: cannot write seed pathspec: ${pathspecWriteFailure}${closeDetail !== undefined ? `; close failed: ${closeDetail}` : ""}`,
+                `cannot snapshot project working tree for member ${member.name}: cannot write seed pathspec: ${pathspecWriteFailure}${closeSuffix}`,
               );
             }
             if (closeDetail !== undefined) {
@@ -8665,7 +8681,7 @@ function refreshMemberWorkspaceInner(
         return failGitIo(`cannot refresh workspace for member ${member.name}`, countResult);
       }
       const countText = gitFirstLine(countResult);
-      if (!/^[0-9]+$/.test(countText)) {
+      if (!/^\d+$/.test(countText)) {
         return fail("io", `cannot refresh workspace for member ${member.name}: invalid rev-list count: ${boundedEcho(countText)}`);
       }
       return Number(countText);
@@ -9236,15 +9252,15 @@ function parseGlobClass(
       rangeEnd < pattern.length &&
       pattern[rangeEnd] !== "]"
     ) {
-      const startCode = pattern.charCodeAt(index);
-      const endCode = pattern.charCodeAt(rangeEnd);
+      const startCode = pattern.codePointAt(index)!;
+      const endCode = pattern.codePointAt(rangeEnd)!;
       if (startCode <= endCode) {
         ranges.push([startCode, endCode]);
         index = rangeEnd + 1;
         continue;
       }
     }
-    chars.push(pattern.charCodeAt(index));
+    chars.push(pattern.codePointAt(index)!);
     index += 1;
   }
   return null;
@@ -9261,7 +9277,7 @@ function tokenizeGlobSegment(pattern: string): GlobToken[] {
     if (ch === "\\" && index + 1 < pattern.length) {
       // #1318 gitignore escape: `\x` matches literal x (covers \# \! `\ `
       // \* \? \[ \\). A trailing lone backslash falls through as a literal.
-      tokens.push({ kind: "literal", value: pattern.charCodeAt(index + 1) });
+      tokens.push({ kind: "literal", value: pattern.codePointAt(index + 1)! });
       index += 2;
     } else if (ch === "*") {
       // Collapse consecutive stars within one segment.
@@ -9274,14 +9290,14 @@ function tokenizeGlobSegment(pattern: string): GlobToken[] {
       const parsed =
         index >= lastClosingBracket ? null : parseGlobClass(pattern, index);
       if (parsed === null) {
-        tokens.push({ kind: "literal", value: pattern.charCodeAt(index) });
+        tokens.push({ kind: "literal", value: pattern.codePointAt(index)! });
         index += 1;
       } else {
         tokens.push(parsed.token);
         index = parsed.next;
       }
     } else {
-      tokens.push({ kind: "literal", value: pattern.charCodeAt(index) });
+      tokens.push({ kind: "literal", value: pattern.codePointAt(index)! });
       index += 1;
     }
   }
@@ -9321,8 +9337,8 @@ function globTokensMatch(tokens: readonly GlobToken[], text: string): boolean {
   let starT = -1;
   while (t < text.length) {
     const token = tokens[p];
-    const code = text.charCodeAt(t);
-    if (token !== undefined && token.kind === "star") {
+    const code = text.codePointAt(t)!;
+    if (token?.kind === "star") {
       starP = p;
       starT = t;
       p += 1;
@@ -9463,8 +9479,8 @@ function filterSafetyConfigArgs(
         // Git's valueless config records are implicit boolean true for
         // boolean keys (`required`) and empty strings otherwise; absent
         // separator is valid (`[fetch]\nprune`), never an EINVAL survey error.
-        const value =
-          newline === -1 ? (variable === "required" ? "true" : "") : record.slice(newline + 1);
+        const implicitValue = variable === "required" ? "true" : "";
+        const value = newline === -1 ? implicitValue : record.slice(newline + 1);
         values.set(variable, value);
         trustedSystem.set(filterName, values);
       } else {
@@ -9485,8 +9501,7 @@ function filterSafetyConfigArgs(
     const trusted = trustedSystem.get(filterName);
     for (const variable of variables) {
       const trustedValue = trusted?.get(variable);
-      const replacement =
-        trustedValue !== undefined ? trustedValue : variable === "required" ? "false" : "";
+      const replacement = trustedValue ?? (variable === "required" ? "false" : "");
       configOverrides.push([`filter.${filterName}.${variable}`, replacement]);
     }
   }
@@ -9666,7 +9681,7 @@ function assertLossFreeOwnProperties(
   for (const name of Object.getOwnPropertyNames(current)) {
     if (isArray && name === "length") continue;
     const descriptor = Object.getOwnPropertyDescriptor(current, name);
-    if (descriptor === undefined || !descriptor.enumerable) {
+    if (!descriptor?.enumerable) {
       notSerializable(`non-enumerable own property "${boundedEcho(name)}"`);
     }
   }
@@ -9746,7 +9761,7 @@ function assertJsonValue(value: unknown, code: RunErrorCode, what: string): void
 function jsonStringByteLength(text: string): number {
   let bytes = 2;
   for (let index = 0; index < text.length; index += 1) {
-    const codeUnit = text.charCodeAt(index);
+    const codeUnit = text.codePointAt(index)!;
     if (
       codeUnit === 0x22 ||
       codeUnit === 0x5c ||
@@ -9760,7 +9775,7 @@ function jsonStringByteLength(text: string): number {
     } else if (codeUnit < 0x20) {
       bytes += 6;
     } else if (codeUnit >= 0xd800 && codeUnit <= 0xdbff) {
-      const next = index + 1 < text.length ? text.charCodeAt(index + 1) : -1;
+      const next = index + 1 < text.length ? text.codePointAt(index + 1)! : -1;
       if (next >= 0xdc00 && next <= 0xdfff) {
         bytes += 4;
         index += 1;
@@ -9986,7 +10001,9 @@ function validatedArtifactSnapshot(
 
 /** Code-unit (UTF-16) key order: deterministic across hosts/locales (no localeCompare). */
 function compareCodeUnits(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
 }
 
 /**
@@ -10739,7 +10756,7 @@ export function detectStall(
   // #868: monitor posts are never stall evidence, so they must not move the
   // head used for [done] detection, lagging receipts, or idle citation.
   const nonMonitorBoard = board.filter((message) => !isMonitorPost(message));
-  const headSeq = nonMonitorBoard.length > 0 ? (nonMonitorBoard[nonMonitorBoard.length - 1]?.seq ?? 0) : 0;
+  const headSeq = nonMonitorBoard.length > 0 ? (nonMonitorBoard.at(-1)?.seq ?? 0) : 0;
   const doneSeq = own("doneSeq") ?? null;
   const finished = doneSeq !== null && headSeq === doneSeq;
 
@@ -10961,7 +10978,7 @@ export function setWorkflowTier(
   const dir = assertContainedRunDir(runDir, options);
   loadRun(dir, options);
   mutateRunRecord(dir, (record) => {
-    const tiers: Record<string, MemberModelRef> = { ...(record.workflowTiers ?? {}) };
+    const tiers: Record<string, MemberModelRef> = { ...record.workflowTiers };
     const next: RunRecord = { ...record };
     if (stored === null) delete tiers[tier];
     else tiers[tier] = { ...stored };
@@ -11084,16 +11101,7 @@ function withWorkflowDepthsLockAt<T>(
   filePath: string,
   operation: () => T,
 ): T {
-  ensureDirectoryWithin(base, dirname(filePath));
-  assertNoSymlinkComponents(base, filePath);
-  const lockPath = `${filePath}.lock`;
-  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
-  const lock = acquireBoardLock(lockPath, noFollow);
-  try {
-    assertBoardLockOwned(lock, lockPath); return operation();
-  } finally {
-    releaseBoardLock(lock, lockPath);
-  }
+  return withWorkflowDepthActiveLockAt(base, filePath, operation);
 }
 
 function prepareWorkflowDepthsForWrite(
@@ -11148,8 +11156,8 @@ function channelsAreInitial(channels: readonly ChannelRecord[]): boolean {
   if (channels.length !== 1) return false;
   const only = channels[0];
   const main = mainChannelRecord();
+  if (only === undefined) return false;
   return (
-    only !== undefined &&
     only.name === main.name &&
     only.topic === main.topic &&
     only.creator === main.creator &&
@@ -11267,7 +11275,7 @@ function repositoryLegacyV1Keys(
     paths.add(canonicalListed);
   }
   return [...paths]
-    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+    .sort(compareCodeUnits)
     .map((worktreePath) => projectKeyFromCanonical(worktreePath, 31, 8));
 }
 
@@ -11499,12 +11507,12 @@ function readBoundedLockToken(fd: number, isFile: boolean, size: number): string
 }
 
 const RELEASED_LOCK_PREFIX = "released:";
-const RELEASED_LOCK_TOKEN_PATTERN = /^released:([1-9][0-9]*):([0-9a-f]{32})$/;
+const RELEASED_LOCK_TOKEN_PATTERN = /^released:([1-9]\d*):([0-9a-f]{32})$/;
 
 function isReleasedLockToken(content: string): boolean {
   if (!content.startsWith(RELEASED_LOCK_PREFIX)) return false;
   const match = RELEASED_LOCK_TOKEN_PATTERN.exec(content);
-  if (match === null || match[1] === undefined) return false;
+  if (match?.[1] === undefined) return false;
   const pid = Number(match[1]);
   return Number.isSafeInteger(pid) && pid > 0;
 }
@@ -12305,9 +12313,7 @@ function aliasLegacyTrimmedWorkflowDepthKeys(
   for (const [sessionID, depth] of Object.entries(depths)) {
     const trimmed = sessionID.trim();
     if (trimmed === "" || trimmed === sessionID || Object.hasOwn(depths, trimmed)) continue;
-    if (aliased === null) {
-      aliased = Object.assign(Object.create(null) as object, depths) as Record<string, number>;
-    }
+    aliased ??= Object.assign(Object.create(null) as object, depths) as Record<string, number>;
     const existing = aliased[trimmed];
     aliased[trimmed] = existing === undefined ? depth : Math.max(existing, depth);
   }
@@ -12944,16 +12950,17 @@ function refreshNonGitBranchCopyWorkspace(
   return { ...updated.workspace };
 }
 
-function createNonGitBranchWorkspaceRecord(
-  dir: string,
-  memberName: string,
-  mode: WorkspaceMode,
-  wsDir: string,
-  canonicalProject: string,
-  wsRootParent: string,
-  existedBefore: boolean,
-  options?: WorkspaceOptions,
-): MemberWorkspace {
+function createNonGitBranchWorkspaceRecord(input: {
+  dir: string;
+  memberName: string;
+  mode: WorkspaceMode;
+  wsDir: string;
+  canonicalProject: string;
+  wsRootParent: string;
+  existedBefore: boolean;
+  options: WorkspaceOptions | undefined;
+}): MemberWorkspace {
+  const { dir, memberName, mode, wsDir, canonicalProject, wsRootParent, existedBefore, options } = input;
   if (existedBefore) {
     return fail(
       "invalid_input",

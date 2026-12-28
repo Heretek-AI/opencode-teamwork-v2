@@ -105,12 +105,12 @@ export function escapeControlChars(value: unknown): string {
   }
   let out = "";
   for (let index = 0; index < text.length; index += 1) {
-    const code = text.charCodeAt(index);
-    if (code === 0x0d) out += "\\r";
-    else if (code === 0x0a) out += "\\n";
-    else if (code === 0x09) out += "\\t";
+    const code = text.codePointAt(index)!;
+    if (code === 0x0d) out += String.raw`\r`;
+    else if (code === 0x0a) out += String.raw`\n`;
+    else if (code === 0x09) out += String.raw`\t`;
     else if (code < 0x20 || code === 0x7f || (code >= 0x80 && code <= 0x9f)) {
-      out += `\\x${code.toString(16).padStart(2, "0")}`;
+      out += String.raw`\x${code.toString(16).padStart(2, "0")}`;
     } else {
       out += text[index] as string;
     }
@@ -313,11 +313,30 @@ export type VersionProbeResult =
 // prefix class is disjoint from digits, digit groups are capped and
 // dot-separated, and the optional suffix starts with a fixed separator, so
 // matching is linear in the (already first-line, additionally 256-char
-// capped) probe output.
-const SEMVERISH = /^[^\d]{0,32}(?:0|[1-9]\d{0,5})\.(?:0|[1-9]\d{0,5})\.(?:0|[1-9]\d{0,5})(?:-[0-9A-Za-z][0-9A-Za-z.-]{0,31})?(?:\+[0-9A-Za-z][0-9A-Za-z.-]{0,31})?$/;
+// capped) probe output. Leading-zero validation for each numeric group is
+// done in matchVersionToken so the regular expression stays simple.
+const VERSION_TOKEN_PATTERN =
+  /^[^\d]{0,32}(\d{1,6})\.(\d{1,6})\.(\d{1,6})(?:-([0-9A-Za-z][0-9A-Za-z.-]{0,31}))?(?:\+([0-9A-Za-z][0-9A-Za-z.-]{0,31}))?$/;
+
+function isSemverNumberPart(part: string | undefined): boolean {
+  return part !== undefined && (part === "0" || !part.startsWith("0"));
+}
+
+function matchVersionToken(text: string): RegExpExecArray | null {
+  const match = VERSION_TOKEN_PATTERN.exec(text);
+  if (match === null) return null;
+  if (
+    !isSemverNumberPart(match[1]) ||
+    !isSemverNumberPart(match[2]) ||
+    !isSemverNumberPart(match[3])
+  ) {
+    return null;
+  }
+  return match;
+}
 
 function isVersionLine(line: string): boolean {
-  return SEMVERISH.test(line.slice(0, 256));
+  return matchVersionToken(line.slice(0, 256)) !== null;
 }
 
 function firstLine(text: string): string {
@@ -329,7 +348,7 @@ export const VERIFIED_OPENCODE_VERSION = "2.6.7";
 export const MINIMUM_BUN_VERSION = "1.4.4";
 
 function parseVersionTriple(text: string): readonly [number, number, number] | null {
-  const match = /(\d+)\.(\d+)\.(\d+)/.exec(text);
+  const match = /(\d{1,6})\.(\d{1,6})\.(\d{1,6})/.exec(text);
   if (match === null) return null;
   return [Number(match[1]), Number(match[2]), Number(match[3])];
 }
@@ -406,6 +425,10 @@ export function normalizeProbeResult(raw: unknown): VersionProbeResult {
   return { status: "unparsed", output: "" };
 }
 
+function probeStderrSuffix(probe: { stderrFirstLine: string }): string {
+  return probe.stderrFirstLine !== "" ? `: ${safeBoundedEcho(probe.stderrFirstLine)}` : "";
+}
+
 function probeDisplayLine(probe: VersionProbeResult, label = "opencode"): string {
   // #387: every interpolated fragment is bounded-echoed — an injected or
   // trojan-shaped probe must not flood/corrupt pasted doctor output.
@@ -415,7 +438,7 @@ function probeDisplayLine(probe: VersionProbeResult, label = "opencode"): string
     case "not_found":
       return `${label}: not found`;
     case "failed":
-      return `${label}: failed exit=${probe.exitCode ?? "unknown"}${probe.stderrFirstLine !== "" ? `: ${safeBoundedEcho(probe.stderrFirstLine)}` : ""}`;
+      return `${label}: failed exit=${probe.exitCode ?? "unknown"}${probeStderrSuffix(probe)}`;
     case "timeout":
       return `${label}: timeout (version probe exceeded its time budget)`;
     case "signal":
@@ -436,15 +459,14 @@ function probeCleanupLeakedPaths(info: DoctorInfo): string[] {
 }
 
 export function doctorLines(info: DoctorInfo): string[] {
+  let gitLines: string[] = [];
+  if (info.gitProbe !== undefined) gitLines = [probeDisplayLine(info.gitProbe, "git")];
+  else if (info.git !== undefined) gitLines = [`git: ${boundedEcho(info.git)}`];
   const lines = [
     info.opencodeProbe !== undefined ? probeDisplayLine(info.opencodeProbe) : `opencode: ${boundedEcho(info.opencode)}`,
     `bun: ${boundedEcho(info.bun)}`,
     ...doctorNodeLines(info),
-    ...(info.gitProbe !== undefined
-      ? [probeDisplayLine(info.gitProbe, "git")]
-      : info.git !== undefined
-        ? [`git: ${boundedEcho(info.git)}`]
-        : []),
+    ...gitLines,
     `config: ${escapeControlChars(info.configPath)} (${info.configFound ? "found" : "not found"})`,
   ];
   if (info.projectConfigPath !== undefined) {
@@ -496,7 +518,7 @@ export function doctorLines(info: DoctorInfo): string[] {
       lines.push("WARN: opencode not found on PATH (install OpenCode; doctor still exits 0)");
     } else if (probe.status === "failed") {
       lines.push(
-        `WARN: opencode --version failed (exit ${probe.exitCode ?? "unknown"}${probe.stderrFirstLine !== "" ? `: ${safeBoundedEcho(probe.stderrFirstLine)}` : ""}; binary present but not reporting a version; doctor still exits 0)`,
+        `WARN: opencode --version failed (exit ${probe.exitCode ?? "unknown"}${probeStderrSuffix(probe)}; binary present but not reporting a version; doctor still exits 0)`,
       );
     } else if (probe.status === "timeout") {
       lines.push("WARN: opencode --version timed out (binary present but hung; doctor still exits 0)");
@@ -519,12 +541,9 @@ export function doctorLines(info: DoctorInfo): string[] {
     );
   }
   // #354: name a host that is not the verified v2.6.7 baseline, and a missing/too-old bun (engines floor).
-  const opencodeVersionText =
-    probe?.status === "ok"
-      ? probe.version
-      : probe === undefined && info.opencode !== "not found"
-        ? info.opencode
-        : undefined;
+  let opencodeVersionText: string | undefined;
+  if (probe?.status === "ok") opencodeVersionText = probe.version;
+  else if (probe === undefined && info.opencode !== "not found") opencodeVersionText = info.opencode;
   if (opencodeVersionText !== undefined) {
     const parsedVersion = parseVersionToken(opencodeVersionText);
     const baselineVersion = parseVersionToken(VERIFIED_OPENCODE_VERSION);
@@ -555,7 +574,7 @@ export function doctorLines(info: DoctorInfo): string[] {
       lines.push("WARN: git not found on PATH (install git; doctor still exits 0)");
     } else if (gitProbe.status === "failed") {
       lines.push(
-        `WARN: git --version failed (exit ${gitProbe.exitCode ?? "unknown"}${gitProbe.stderrFirstLine !== "" ? `: ${safeBoundedEcho(gitProbe.stderrFirstLine)}` : ""}; doctor still exits 0)`,
+        `WARN: git --version failed (exit ${gitProbe.exitCode ?? "unknown"}${probeStderrSuffix(gitProbe)}; doctor still exits 0)`,
       );
     } else if (gitProbe.status === "timeout") {
       lines.push("WARN: git --version timed out (doctor still exits 0)");
@@ -606,12 +625,12 @@ export function doctorLines(info: DoctorInfo): string[] {
       );
     }
   }
-  const invalidCandidates: readonly InvalidPluginCandidate[] =
-    info.pluginInvalidCandidates !== undefined && info.pluginInvalidCandidates.length > 0
-      ? info.pluginInvalidCandidates
-      : info.pluginInvalidReason !== undefined && info.pluginPath !== undefined
-        ? [{ path: info.pluginPath, reason: info.pluginInvalidReason }]
-        : [];
+  let invalidCandidates: readonly InvalidPluginCandidate[] = [];
+  if (info.pluginInvalidCandidates !== undefined && info.pluginInvalidCandidates.length > 0) {
+    invalidCandidates = info.pluginInvalidCandidates;
+  } else if (info.pluginInvalidReason !== undefined && info.pluginPath !== undefined) {
+    invalidCandidates = [{ path: info.pluginPath, reason: info.pluginInvalidReason }];
+  }
   if (invalidCandidates.length > 0) {
     for (const candidate of invalidCandidates) {
       lines.push(
@@ -619,9 +638,9 @@ export function doctorLines(info: DoctorInfo): string[] {
       );
     }
   } else if ((info.pluginPath !== undefined || searched !== undefined) && info.pluginFound !== true) {
-    lines.push(
-      `WARN: plugin entry not found${searched !== undefined ? ` (searched: ${escapeControlChars(searched.join("; "))})` : ""} (doctor still exits 0)`,
-    );
+    const searchedSuffix =
+      searched !== undefined ? ` (searched: ${escapeControlChars(searched.join("; "))})` : "";
+    lines.push(`WARN: plugin entry not found${searchedSuffix} (doctor still exits 0)`);
   }
   return lines.map((line) => escapeControlChars(line));
 }
@@ -661,7 +680,7 @@ const PROBE_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
  * Written to a fresh 0600 temp dir per probe, removed afterwards; if it
  * cannot run, the caller falls back to the direct spawnSync path.
  */
-const PROBE_SUPERVISOR_SOURCE = `
+const PROBE_SUPERVISOR_SOURCE = String.raw`
 import { spawn } from "node:child_process";
 const argv = process.argv.slice(2);
 const cmd = argv[0];
@@ -687,7 +706,7 @@ function finish(code, signal) {
   clearTimeout(timer);
   try { child.stdout.destroy(); } catch (destroyError) { void destroyError; }
   try { child.stderr.destroy(); } catch (destroyError) { void destroyError; }
-  process.stdout.write(JSON.stringify({ status: code, signal: signal, timedOut: timedOut, overflow: overflow, errorCode: errorCode, errorMessage: errorMessage, stdoutBase64: Buffer.concat(stdoutChunks).toString("base64"), stderrBase64: Buffer.concat(stderrChunks).toString("base64") }) + "\\n");
+  process.stdout.write(JSON.stringify({ status: code, signal: signal, timedOut: timedOut, overflow: overflow, errorCode: errorCode, errorMessage: errorMessage, stdoutBase64: Buffer.concat(stdoutChunks).toString("base64"), stderrBase64: Buffer.concat(stderrChunks).toString("base64") }) + "\n");
 }
 let child;
 try {
@@ -737,83 +756,72 @@ function probeViaSupervisor(
   let dir: string | undefined;
   let outcome: VersionProbeResult | null = null;
   let cleanupLeakedPath: string | undefined;
-  try {
-    probe: {
-      dir = mkdtempSync(join(tmpdir(), "tw-probe-"));
-      const scriptPath = join(dir, "probe.mjs");
-      writeFileSync(scriptPath, PROBE_SUPERVISOR_SOURCE, { mode: 0o600 });
-      const result = spawnSync(
-        process.execPath,
-        [scriptPath, resolvedCommand, String(timeoutMs), String(PROBE_MAX_BUFFER_BYTES), ...args],
-        {
-          timeout: timeoutMs + 5000,
-          killSignal: "SIGKILL",
-          maxBuffer: PROBE_MAX_BUFFER_BYTES * 4 + 1024 * 1024,
-          encoding: "utf8",
-          shell: false,
-        },
-      );
-      const spawnErrCode = (result.error as NodeJS.ErrnoException | undefined)?.code;
-      if (spawnErrCode === "ENOBUFS") {
-        outcome = { status: "failed", exitCode: null, stderrFirstLine: "output exceeded buffer limit (ENOBUFS)" };
-        break probe;
-      }
-      const outText = typeof result.stdout === "string" ? result.stdout : "";
-      const lastLine = outText.trim().split("\n").pop() ?? "";
-      let report: unknown;
-      try {
-        report = JSON.parse(lastLine) as unknown;
-      } catch {
-        break probe;
-      }
-      if (typeof report !== "object" || report === null) break probe;
-      const rec = report as Record<string, unknown>;
-      const reportStdout = Buffer.from(typeof rec["stdoutBase64"] === "string" ? rec["stdoutBase64"] : "", "base64").toString("utf8");
-      const reportStderr = Buffer.from(typeof rec["stderrBase64"] === "string" ? rec["stderrBase64"] : "", "base64").toString("utf8");
-      if (rec["timedOut"] === true) {
-        outcome = { status: "timeout" };
-        break probe;
-      }
-      if (rec["errorCode"] === "ENOENT") {
-        outcome = { status: "not_found" };
-        break probe;
-      }
-      if (rec["overflow"] === true) {
-        // #1025: when the direct child exits cleanly with a parseable version
-        // line, a background grandchild flooding stdout past the cap (possibly
-        // before the exit event is delivered) must not turn the good exit into
-        // a false ENOBUFS failure. A killed/signalled or version-less output
-        // still fails closed as ENOBUFS below.
-        const overflowStatus = typeof rec["status"] === "number" ? rec["status"] : null;
-        const overflowSignal = rec["signal"];
-        const cleanExit =
-          overflowStatus === 0 &&
-          (overflowSignal === null || overflowSignal === undefined || overflowSignal === "");
-        const versionLine = firstLine(reportStdout.slice(0, 512));
-        if (cleanExit && isVersionLine(versionLine)) {
-          outcome = { status: "ok", version: versionLine };
-        } else {
-          outcome = { status: "failed", exitCode: null, stderrFirstLine: "output exceeded buffer limit (ENOBUFS)" };
-        }
-        break probe;
-      }
-      if (typeof rec["signal"] === "string" && rec["signal"] !== "") {
-        outcome = { status: "signal", signal: rec["signal"] };
-        break probe;
-      }
-      if (typeof rec["errorCode"] === "string" && rec["errorCode"] !== "") {
-        const message = typeof rec["errorMessage"] === "string" ? rec["errorMessage"] : rec["errorCode"];
-        outcome = { status: "failed", exitCode: null, stderrFirstLine: firstLine(message) };
-        break probe;
-      }
-      const status = typeof rec["status"] === "number" ? rec["status"] : null;
-      if (status !== 0) {
-        outcome = { status: "failed", exitCode: status, stderrFirstLine: firstLine(reportStderr) };
-        break probe;
-      }
-      const line = firstLine(reportStdout);
-      outcome = isVersionLine(line) ? { status: "ok", version: line } : { status: "unparsed", output: line };
+  const runProbe = (): VersionProbeResult | null => {
+    dir = mkdtempSync(join(tmpdir(), "tw-probe-"));
+    const scriptPath = join(dir, "probe.mjs");
+    writeFileSync(scriptPath, PROBE_SUPERVISOR_SOURCE, { mode: 0o600 });
+    const result = spawnSync(
+      process.execPath,
+      [scriptPath, resolvedCommand, String(timeoutMs), String(PROBE_MAX_BUFFER_BYTES), ...args],
+      {
+        timeout: timeoutMs + 5000,
+        killSignal: "SIGKILL",
+        maxBuffer: PROBE_MAX_BUFFER_BYTES * 4 + 1024 * 1024,
+        encoding: "utf8",
+        shell: false,
+      },
+    );
+    const spawnErrCode = (result.error as NodeJS.ErrnoException | undefined)?.code;
+    if (spawnErrCode === "ENOBUFS") {
+      return { status: "failed", exitCode: null, stderrFirstLine: "output exceeded buffer limit (ENOBUFS)" };
     }
+    const outText = typeof result.stdout === "string" ? result.stdout : "";
+    const lastLine = outText.trim().split("\n").pop() ?? "";
+    let report: unknown;
+    try {
+      report = JSON.parse(lastLine) as unknown;
+    } catch {
+      return null;
+    }
+    if (typeof report !== "object" || report === null) return null;
+    const rec = report as Record<string, unknown>;
+    const reportStdout = Buffer.from(typeof rec["stdoutBase64"] === "string" ? rec["stdoutBase64"] : "", "base64").toString("utf8");
+    const reportStderr = Buffer.from(typeof rec["stderrBase64"] === "string" ? rec["stderrBase64"] : "", "base64").toString("utf8");
+    if (rec["timedOut"] === true) return { status: "timeout" };
+    if (rec["errorCode"] === "ENOENT") return { status: "not_found" };
+    if (rec["overflow"] === true) {
+      // #1025: when the direct child exits cleanly with a parseable version
+      // line, a background grandchild flooding stdout past the cap (possibly
+      // before the exit event is delivered) must not turn the good exit into
+      // a false ENOBUFS failure. A killed/signalled or version-less output
+      // still fails closed as ENOBUFS below.
+      const overflowStatus = typeof rec["status"] === "number" ? rec["status"] : null;
+      const overflowSignal = rec["signal"];
+      const cleanExit =
+        overflowStatus === 0 &&
+        (overflowSignal === null || overflowSignal === undefined || overflowSignal === "");
+      const versionLine = firstLine(reportStdout.slice(0, 512));
+      if (cleanExit && isVersionLine(versionLine)) {
+        return { status: "ok", version: versionLine };
+      }
+      return { status: "failed", exitCode: null, stderrFirstLine: "output exceeded buffer limit (ENOBUFS)" };
+    }
+    if (typeof rec["signal"] === "string" && rec["signal"] !== "") {
+      return { status: "signal", signal: rec["signal"] };
+    }
+    if (typeof rec["errorCode"] === "string" && rec["errorCode"] !== "") {
+      const message = typeof rec["errorMessage"] === "string" ? rec["errorMessage"] : rec["errorCode"];
+      return { status: "failed", exitCode: null, stderrFirstLine: firstLine(message) };
+    }
+    const status = typeof rec["status"] === "number" ? rec["status"] : null;
+    if (status !== 0) {
+      return { status: "failed", exitCode: status, stderrFirstLine: firstLine(reportStderr) };
+    }
+    const line = firstLine(reportStdout);
+    return isVersionLine(line) ? { status: "ok", version: line } : { status: "unparsed", output: line };
+  };
+  try {
+    outcome = runProbe();
   } catch {
     outcome = null;
   } finally {
@@ -1124,12 +1132,12 @@ async function loadCore(io: CliIO): Promise<CoreSeam> {
   // exit 1) while every other command keeps working. Signatures are the
   // binding §3.5 ones: detectStall({members, board, doneSeq}, options?) and
   // setWorkflowTier(runDir, tier, ref|null, options?).
-  const listMembersT =
-    typeof mod["listMembers"] === "function"
-      ? (mod["listMembers"] as (runDir: string, options?: StoreOptions) => unknown)
-      : typeof mod["loadMembers"] === "function"
-        ? (mod["loadMembers"] as (runDir: string, options?: StoreOptions) => unknown)
-        : undefined;
+  let listMembersT: ((runDir: string, options?: StoreOptions) => unknown) | undefined;
+  if (typeof mod["listMembers"] === "function") {
+    listMembersT = mod["listMembers"] as (runDir: string, options?: StoreOptions) => unknown;
+  } else if (typeof mod["loadMembers"] === "function") {
+    listMembersT = mod["loadMembers"] as (runDir: string, options?: StoreOptions) => unknown;
+  }
   const loadMembersT =
     typeof mod["loadMembers"] === "function"
       ? (mod["loadMembers"] as (runDir: string, options?: StoreOptions) => unknown)
@@ -1402,7 +1410,7 @@ function errorMessageOf(error: unknown): string {
   } catch {
     return "<unprintable error>";
   }
-  const escaped = raw.replace(/\r/g, "\\r").replace(/\n/g, "\\n");
+  const escaped = raw.replaceAll("\r", String.raw`\r`).replaceAll("\n", String.raw`\n`);
   return escaped.length > 512 ? `${escaped.slice(0, 511)}…` : escaped;
 }
 
@@ -1495,7 +1503,10 @@ function pluginSyntaxError(path: string, code: string): string | null {
   type TranspilerCtor = new (options: { loader: string }) => { transformSync: (code: string) => unknown };
   const transpilerCtor = (globalThis as { Bun?: { Transpiler?: unknown } }).Bun?.Transpiler;
   if (typeof transpilerCtor !== "function") return "parse probe unavailable (Bun runtime required)";
-  const loader = path.endsWith(".tsx") ? "tsx" : path.endsWith(".ts") || path.endsWith(".mts") || path.endsWith(".cts") ? "ts" : path.endsWith(".jsx") ? "jsx" : "js";
+  let loader = "js";
+  if (path.endsWith(".tsx")) loader = "tsx";
+  else if (path.endsWith(".ts") || path.endsWith(".mts") || path.endsWith(".cts")) loader = "ts";
+  else if (path.endsWith(".jsx")) loader = "jsx";
   try {
     new (transpilerCtor as TranspilerCtor)({ loader }).transformSync(code);
     return null;
@@ -1737,18 +1748,14 @@ export function collectDoctorInfo(io: CliIO = {}): DoctorInfo {
   };
   const opencodeProbe = runProbe("opencode");
   const gitProbe = runProbe("git"); const nodeProbe = io.nodeVersion === undefined ? runProbe("node") : undefined;
-  const opencode =
-    opencodeProbe.status === "ok"
-      ? opencodeProbe.version
-      : opencodeProbe.status === "not_found"
-        ? "not found"
-        : probeDisplayLine(opencodeProbe).slice("opencode: ".length);
-  const git =
-    gitProbe.status === "ok"
-      ? gitProbe.version
-      : gitProbe.status === "not_found"
-        ? "not found"
-        : probeDisplayLine(gitProbe, "git").slice("git: ".length);
+  let opencode: string;
+  if (opencodeProbe.status === "ok") opencode = opencodeProbe.version;
+  else if (opencodeProbe.status === "not_found") opencode = "not found";
+  else opencode = probeDisplayLine(opencodeProbe).slice("opencode: ".length);
+  let git: string;
+  if (gitProbe.status === "ok") git = gitProbe.version;
+  else if (gitProbe.status === "not_found") git = "not found";
+  else git = probeDisplayLine(gitProbe, "git").slice("git: ".length);
   const store = probeStoreWritable(env);
 
   // Plugin locations (#142/#349/#299): the installed locations from README
@@ -2079,7 +2086,7 @@ function exactMentionTokensFromText(text: string): string[] {
   const out: string[] = [];
   // CR: core mentionsFromText strips backtick-quoted spans, so a quoted
   // `@alice-` is not a mention — token extraction must skip them too.
-  for (const match of text.replace(/`[^`\n]*`/g, " ").matchAll(/(?:^|[^\p{L}\p{Decimal_Number}._%+\-@])@+([\p{L}\p{Decimal_Number}][\p{L}\p{Decimal_Number}_-]*)(?![\p{L}\p{Decimal_Number}_-])(?!\.[\p{L}])/gu)) {
+  for (const match of text.replace(/`[^`\n]*`/g, " ").matchAll(/(?:^|[^\p{L}\p{Decimal_Number}._%+\-@])@+([\p{L}\p{Decimal_Number}][\p{L}\p{Decimal_Number}_-]*)(?![\p{L}\p{Decimal_Number}_-])(?!\.\p{L})/gu)) {
     const name = match[1];
     if (name === undefined) continue;
     const normalized = name.toLowerCase();
@@ -2162,11 +2169,16 @@ function resolveStatusMention(
 
 /** Parse the anchored `[done] brief=#<N>` binding; malformed binding tokens are not legacy unbound. */
 function parseDoneBriefBindingText(text: string): number | "malformed" | undefined {
-  const head = /^\s*(?:@coordinator\s+)?\[done\]\s+([\s\S]*)$/i.exec(text);
-  if (head === null) return undefined;
-  const rest = head[1] ?? "";
+  let rest = text.trimStart();
+  const coordinator = /^@coordinator\s+/i.exec(rest);
+  if (coordinator !== null) {
+    rest = rest.slice(coordinator[0].length);
+  }
+  const done = /^\[done\]\s+/i.exec(rest);
+  if (done === null) return undefined;
+  rest = rest.slice(done[0].length);
   if (!/^brief=#/i.test(rest)) return undefined;
-  const binding = /^brief=#(0|[1-9]\d*)(?![0-9A-Za-z._-])/i.exec(rest);
+  const binding = /^brief=#(0|[1-9]\d*)(?![0-9a-z._-])/i.exec(rest);
   if (binding === null) return "malformed";
   const seq = Number.parseInt(binding[1] ?? "", 10);
   return Number.isSafeInteger(seq) ? seq : "malformed";
@@ -2189,7 +2201,7 @@ function doctorNodeWarnLines(info: DoctorInfo): string[] {
       return ["WARN: node not found on PATH (optional Node.js runtime absent; doctor still exits 0)"];
     case "failed":
       return [
-        `WARN: node --version failed (exit ${probe.exitCode ?? "unknown"}${probe.stderrFirstLine !== "" ? `: ${safeBoundedEcho(probe.stderrFirstLine)}` : ""}; doctor still exits 0)`,
+        `WARN: node --version failed (exit ${probe.exitCode ?? "unknown"}${probeStderrSuffix(probe)}; doctor still exits 0)`,
       ];
     case "timeout":
       return ["WARN: node --version timed out (doctor still exits 0)"];
@@ -2424,7 +2436,7 @@ export type TierSpecParse = { ok: true; ref: TierModelRef } | { ok: false; error
 
 function hasControlChars(value: string): boolean {
   for (let index = 0; index < value.length; index += 1) {
-    const code = value.charCodeAt(index);
+    const code = value.codePointAt(index)!;
     if (code < 32 || (code >= 0x80 && code <= 0x9f) || code === 127) return true;
   }
   return false;
@@ -2670,9 +2682,11 @@ function flagErrorExit(io: ResolvedIO, message: string): number {
 function effectiveProjectDir(io: ResolvedIO, flagProject: string | undefined): string | undefined {
   const dir = flagProject ?? io.projectDir;
   if (dir === undefined || dir === "") {
-    io.stderr(
-      `ERROR: cannot determine project directory${flagProject === undefined ? `: ${boundedEcho(io.cwdError ?? "no --project given and cwd unavailable")}` : ": --project value is empty"}`,
-    );
+    const projectDetail =
+      flagProject === undefined
+        ? `: ${boundedEcho(io.cwdError ?? "no --project given and cwd unavailable")}`
+        : ": --project value is empty";
+    io.stderr(`ERROR: cannot determine project directory${projectDetail}`);
     return undefined;
   }
   return dir;
@@ -2809,7 +2823,7 @@ async function runStatus(args: string[], io: ResolvedIO): Promise<number> {
         );
         const incomplete = incompleteMembers(board);
         incompleteText = incomplete.length === 0 ? "none" : incomplete.join(",");
-        headText = String(board.length > 0 ? (board[board.length - 1]?.seq ?? 0) : 0);
+        headText = String(board.length > 0 ? (board.at(-1)?.seq ?? 0) : 0);
         if (s.messageCount === "unknown") messageText = String(board.length);
       } catch (error) {
         unhealthy = true;
@@ -2934,7 +2948,7 @@ function parseSinceFlag(arg: string, rest: string[], i: number): SinceParse | un
   if (!isFlagPresent(arg, "--since")) return undefined;
   const value = flagValue(arg, rest, i, "--since");
   // Strict decimal only (#146): Number() would also accept "", "1e2", "0x1".
-  if (value === undefined || !/^(0|[1-9][0-9]*)$/.test(value)) return { status: "error" };
+  if (value === undefined || !/^(0|[1-9]\d*)$/.test(value)) return { status: "error" };
   const n = Number(value);
   if (!Number.isSafeInteger(n)) return { status: "error" };
   return { status: "ok", since: n };
@@ -3171,7 +3185,7 @@ async function seamResolveRunDir(
   env: EnvMap,
 ): Promise<string> {
   if (typeof core.resolveRunDir !== "function") {
-    throw new Error("core seam: resolveRunDir not available (inject resolveRunDir or use the real core)");
+    throw new TypeError("core seam: resolveRunDir not available (inject resolveRunDir or use the real core)");
   }
   const raw = await core.resolveRunDir({ runId, projectDir, env });
   if (typeof raw !== "string" || raw === "") {
@@ -3182,7 +3196,7 @@ async function seamResolveRunDir(
 
 function seamRequired<T>(fn: T | undefined, name: string): T {
   if (typeof fn !== "function") {
-    throw new Error(`core seam: ${name} not available from the core module (Tier 3E-A pending integration)`);
+    throw new TypeError(`core seam: ${name} not available from the core module (Tier 3E-A pending integration)`);
   }
   return fn;
 }
@@ -3277,7 +3291,7 @@ async function updateAuthorReceipt(
       key !== "" &&
       members.some((member) => {
         const name = pickString(member, ["name"]);
-        return name !== undefined && name.trim().replace(/^@+/, "").toLowerCase() === key;
+        return name?.trim().replace(/^@+/, "").toLowerCase() === key;
       });
     if (!registered) return;
     await updateFn(runDir, author, { lastPostSeq: seq, state: "working" }, { projectDir, env });
@@ -3386,14 +3400,18 @@ async function runWake(args: string[], io: ResolvedIO): Promise<number> {
   if (memberRecord?.["state"] === "killed") {
     throw new Error(`cannot wake killed member: ${canonical}`);
   }
-  const doorbell =
-    text === undefined
-      ? `@${canonical} wake`
-      : text === `@${canonical}` ||
-          text.startsWith(`@${canonical} `) ||
-          text.startsWith(`@${canonical}\t`)
-        ? text
-        : `@${canonical} ${text}`;
+  let doorbell: string;
+  if (text === undefined) {
+    doorbell = `@${canonical} wake`;
+  } else if (
+    text === `@${canonical}` ||
+    text.startsWith(`@${canonical} `) ||
+    text.startsWith(`@${canonical}\t`)
+  ) {
+    doorbell = text;
+  } else {
+    doorbell = `@${canonical} ${text}`;
+  }
   await appendAndPrint(core, runDir, "coordinator", doorbell, projectDir, io.env, io);
   return 0;
 }
@@ -4043,22 +4061,17 @@ interface ParsedVersionToken {
 // checks. Prerelease and build suffixes are independent SemVer components
 // (`1.4.5-canary.1+build.1`); digit groups and suffix runs are bounded
 // (linear, CodeQL-safe).
-const PARSED_VERSION_PATTERN =
-  /^[^\d]{0,32}(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})(?:-([0-9A-Za-z][0-9A-Za-z.-]{0,31}))?(?:\+([0-9A-Za-z][0-9A-Za-z.-]{0,31}))?$/;
-
 function parseVersionToken(text: string): ParsedVersionToken | null {
-  const match = PARSED_VERSION_PATTERN.exec(text.trim().slice(0, 256));
+  const match = matchVersionToken(text.trim().slice(0, 256));
   if (match === null) return null;
   const prerelease = match[4];
   const build = match[5];
-  const suffix =
-    prerelease === undefined
-      ? build === undefined
-        ? undefined
-        : `+${build}`
-      : build === undefined
-        ? `-${prerelease}`
-        : `-${prerelease}+${build}`;
+  let suffix: string | undefined;
+  if (prerelease !== undefined) {
+    suffix = build === undefined ? `-${prerelease}` : `-${prerelease}+${build}`;
+  } else if (build !== undefined) {
+    suffix = `+${build}`;
+  }
   return {
     triple: [Number(match[1]), Number(match[2]), Number(match[3])],
     suffix,

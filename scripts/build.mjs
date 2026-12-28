@@ -147,7 +147,7 @@ function isIdStartChar(ch) {
     (ch >= "a" && ch <= "z") ||
     ch === "$" ||
     ch === "_" ||
-    ch.charCodeAt(0) > 127
+    (ch.codePointAt(0) ?? NaN) > 127
   );
 }
 
@@ -198,24 +198,26 @@ function skipTrivia(text, start) {
  */
 function decodeStringLiteralContent(raw) {
   let out = "";
-  for (let i = 0; i < raw.length; i += 1) {
+  let i = 0;
+  while (i < raw.length) {
     const ch = raw[i] ?? "";
+    i += 1;
     if (ch !== "\\") {
       out += ch;
       continue;
     }
-    i += 1;
     if (i >= raw.length) break;
     const esc = raw[i] ?? "";
+    i += 1;
     if (esc === "\r") {
-      if (raw[i + 1] === "\n") i += 1;
+      if (raw[i] === "\n") i += 1;
       continue;
     }
     if (esc === "\n" || esc === "\u2028" || esc === "\u2029") continue;
     if (esc === "x") {
-      const hex = raw.slice(i + 1, i + 3);
+      const hex = raw.slice(i, i + 2);
       if (/^[0-9a-fA-F]{2}$/.test(hex)) {
-        out += String.fromCharCode(Number.parseInt(hex, 16));
+        out += String.fromCodePoint(Number.parseInt(hex, 16));
         i += 2;
       } else {
         out += "x";
@@ -223,14 +225,14 @@ function decodeStringLiteralContent(raw) {
       continue;
     }
     if (esc === "u") {
-      if (raw[i + 1] === "{") {
-        const close = raw.indexOf("}", i + 2);
-        const hex = close === -1 ? "" : raw.slice(i + 2, close);
+      if (raw[i] === "{") {
+        const close = raw.indexOf("}", i + 1);
+        const hex = close === -1 ? "" : raw.slice(i + 1, close);
         if (/^[0-9a-fA-F]+$/.test(hex)) {
           const codePoint = Number.parseInt(hex, 16);
           if (codePoint <= 0x10ffff) {
             out += String.fromCodePoint(codePoint);
-            i = close;
+            i = close + 1;
           } else {
             out += "u";
           }
@@ -238,9 +240,9 @@ function decodeStringLiteralContent(raw) {
           out += "u";
         }
       } else {
-        const hex = raw.slice(i + 1, i + 5);
+        const hex = raw.slice(i, i + 4);
         if (/^[0-9a-fA-F]{4}$/.test(hex)) {
-          out += String.fromCharCode(Number.parseInt(hex, 16));
+          out += String.fromCodePoint(Number.parseInt(hex, 16));
           i += 4;
         } else {
           out += "u";
@@ -549,9 +551,9 @@ function collectSpecifierLiterals(text) {
   let i = 0;
   const n = text.length;
   while (i < n) {
-    const top = stack[stack.length - 1];
+    const top = stack.at(-1);
     const ch = text[i] ?? "";
-    if (top !== undefined && top.kind === "template") {
+    if (top?.kind === "template") {
       if (ch === "\\") {
         i += 2;
         continue;
@@ -652,10 +654,9 @@ function collectSpecifierLiterals(text) {
       const afterDot = lastToken === "dot";
       const declarationAfterLineBreak =
         (lineBreakBefore && lastToken === "value") || asiAfterRestricted;
-      const topParen = parenContext[parenContext.length - 1];
+      const topParen = parenContext.at(-1);
       const inForHeader =
-        topParen !== undefined &&
-        topParen.kind === "control" &&
+        topParen?.kind === "control" &&
         topParen.keyword === "for" &&
         topParen.braceDepth === braceContext.length &&
         !topParen.sawSemicolon;
@@ -768,7 +769,7 @@ function collectSpecifierLiterals(text) {
         inStatementStart = false;
         continue;
       } else if (!afterDot && (word === "case" || word === "default")) {
-        const switchDepth = switchBodyDepths[switchBodyDepths.length - 1];
+        const switchDepth = switchBodyDepths.at(-1);
         const isDefaultLabel =
           word !== "default" || text[skipTrivia(text, i)] === ":";
         if (
@@ -858,7 +859,7 @@ function collectSpecifierLiterals(text) {
       inStatementStart = false;
       continue;
     }
-    if (top !== undefined && top.kind === "interp") {
+    if (top?.kind === "interp") {
       if (ch === "{") {
         top.depth += 1;
       } else if (ch === "}") {
@@ -894,10 +895,9 @@ function collectSpecifierLiterals(text) {
       continue;
     }
     if (ch === ":") {
-      const pendingLabel = pendingSwitchLabels[pendingSwitchLabels.length - 1];
+      const pendingLabel = pendingSwitchLabels.at(-1);
       if (
-        pendingLabel !== undefined &&
-        pendingLabel.braceDepth === braceContext.length &&
+        pendingLabel?.braceDepth === braceContext.length &&
         pendingLabel.parenDepth === parenContext.length &&
         pendingLabel.ternaryDepth === ternaryDepths.length
       ) {
@@ -922,10 +922,9 @@ function collectSpecifierLiterals(text) {
         if (inModuleClause) inModuleClause = false;
         continue;
       }
-      const ternary = ternaryDepths[ternaryDepths.length - 1];
+      const ternary = ternaryDepths.at(-1);
       if (
-        ternary !== undefined &&
-        ternary.braceDepth === braceContext.length &&
+        ternary?.braceDepth === braceContext.length &&
         ternary.parenDepth === parenContext.length
       ) {
         ternaryDepths.pop();
@@ -1022,11 +1021,10 @@ function collectSpecifierLiterals(text) {
       // an expression operand (following `/` is division); statement blocks
       // end at statement position (following `/` starts a regex) (#776/#933).
       let isClassExprBrace = false;
-      const pendingClassExpr = pendingClassExprDepths[pendingClassExprDepths.length - 1];
+      const pendingClassExpr = pendingClassExprDepths.at(-1);
       if (
         !afterFuncExprParen &&
-        pendingClassExpr !== undefined &&
-        pendingClassExpr.parenDepth === parenContext.length &&
+        pendingClassExpr?.parenDepth === parenContext.length &&
         pendingClassExpr.braceDepth === braceContext.length
       ) {
         pendingClassExprDepths.pop();
@@ -1055,12 +1053,12 @@ function collectSpecifierLiterals(text) {
       const closingBraceDepth = braceContext.length;
       if (
         switchBodyDepths.length > 0 &&
-        switchBodyDepths[switchBodyDepths.length - 1] === closingBraceDepth
+        switchBodyDepths.at(-1) === closingBraceDepth
       ) {
         switchBodyDepths.pop();
         while (
           pendingSwitchLabels.length > 0 &&
-          (pendingSwitchLabels[pendingSwitchLabels.length - 1]?.braceDepth ?? 0) >=
+          (pendingSwitchLabels.at(-1)?.braceDepth ?? 0) >=
             closingBraceDepth
         ) {
           pendingSwitchLabels.pop();
@@ -1075,10 +1073,9 @@ function collectSpecifierLiterals(text) {
       continue;
     }
     if (ch === ";") {
-      const topForFrame = parenContext[parenContext.length - 1];
+      const topForFrame = parenContext.at(-1);
       if (
-        topForFrame !== undefined &&
-        topForFrame.kind === "control" &&
+        topForFrame?.kind === "control" &&
         topForFrame.keyword === "for" &&
         topForFrame.braceDepth === braceContext.length
       ) {
