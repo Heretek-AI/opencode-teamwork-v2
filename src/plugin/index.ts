@@ -2763,6 +2763,17 @@ interface BudgetScopeState {
   /** Enclosing budget scope (#961): an outer deadline also cancels nested scopes. */
   parent: BudgetScopeState | undefined;
   children: Set<BudgetScopeState>;
+  /** Workflow record that opened this with_budget scope. */
+  owner: WorkflowRecord;
+  maxTokens?: number;
+  maxAgents?: number;
+  deadlineMs?: number;
+  /** Scope-local agent creations charged while this scope is active (#1125). */
+  created: number;
+  /** Scope-local in-flight slot reservations held between cap check and creation. */
+  reserved: number;
+  /** Scope-local tokens charged from snapshots recorded while this scope is active (#1125). */
+  tokens: TokenSnapshot;
 }
 
 const workflowBudgetScope = new AsyncLocalStorage<BudgetScopeState>();
@@ -2807,6 +2818,10 @@ interface ParallelScopeState {
   parent: ParallelScopeState | undefined;
   waiters: Set<() => void>;
   children: Set<ParallelScopeState>;
+  /** Originating failure captured before sibling-cancellation errors can race it (#1263). */
+  primaryError: { value: unknown } | null;
+  /** Set when this parallel scope was cancelled by a budget breach rather than another failure. */
+  budgetExceeded: boolean;
 }
 
 const workflowParallelScope = new AsyncLocalStorage<ParallelScopeState>();
@@ -3039,12 +3054,6 @@ interface TokenSnapshot {
   total: number;
 }
 
-interface BudgetState {
-  maxTokens?: number;
-  maxAgents?: number;
-  deadlineMs?: number;
-}
-
 type WorkflowStatusValue = "running" | "completed" | "failed" | "cancelled";
 
 interface WorkflowRecord {
@@ -3084,7 +3093,6 @@ interface WorkflowRecord {
   reservedSessions: number;
   inFlight: Set<string>;
   snapshots: Map<string, TokenSnapshot>;
-  budgets: BudgetState[];
   callSeq: number;
   promise?: Promise<void>;
 }
@@ -3148,10 +3156,6 @@ function markWorkflowSessionInFlight(record: WorkflowRecord, sessionID: string):
 
 function clearWorkflowSessionInFlight(record: WorkflowRecord, sessionID: string): void {
   for (const owner of workflowChain(record)) owner.inFlight.delete(sessionID);
-}
-
-function setWorkflowSnapshot(record: WorkflowRecord, sessionID: string, snapshot: TokenSnapshot): void {
-  for (const owner of workflowChain(record)) owner.snapshots.set(sessionID, snapshot);
 }
 
 function appendWorkflowLog(record: WorkflowRecord, message: string): void {
@@ -4091,12 +4095,6 @@ function tokenSnapshotOf(rawTokens: unknown): TokenSnapshot {
   return { input: 0, output: 0, reasoning: 0, total: 0 };
 }
 
-function recordTokensTotal(record: WorkflowRecord): number {
-  let total = 0;
-  for (const snapshot of record.snapshots.values()) total += snapshot.total;
-  return total;
-}
-
 /** Host session fn or a loud script-visible WorkflowError when absent. */
 function wfSessionFn(rt: WorkflowRuntime, name: string, onLateResolve?: HostLateResolve): HostFn {
   const fn = hostFn(rt.hostCtx, "session", name, undefined, onLateResolve);
@@ -4115,21 +4113,30 @@ async function interruptSessionsBestEffort(
   const interruptFn = hostFn(rt.hostCtx, "session", "interrupt");
   // #333/#340: cleanup waits use the short kill deadline, never the 600s agent-turn bound.
   const waitFn = hostKillWaitFn(rt.hostCtx);
-  for (const sessionID of sessionIDs) {
-    if (interruptFn !== undefined) {
-      try {
-        await interruptFn({ sessionID });
-      } catch (error) {
-        reportWorkflowFailure(rt.hostCtx, record, `cleanup interrupt ${sessionID} failed: ${detailText(error)}`);
+  const ids = [...sessionIDs];
+  // #1264: fan out per session so N hung host calls cost one bound, not N x bound.
+  const failures = await Promise.all(
+    ids.map(async (sessionID) => {
+      const details: string[] = [];
+      if (interruptFn !== undefined) {
+        try {
+          await interruptFn({ sessionID });
+        } catch (error) {
+          details.push(`cleanup interrupt ${sessionID} failed: ${detailText(error)}`);
+        }
       }
-    }
-    if (waitFn !== undefined) {
-      try {
-        await waitFn({ sessionID });
-      } catch (error) {
-        reportWorkflowFailure(rt.hostCtx, record, `cleanup wait ${sessionID} failed: ${detailText(error)}`);
+      if (waitFn !== undefined) {
+        try {
+          await waitFn({ sessionID });
+        } catch (error) {
+          details.push(`cleanup wait ${sessionID} failed: ${detailText(error)}`);
+        }
       }
-    }
+      return details;
+    }),
+  );
+  for (const details of failures) {
+    for (const message of details) reportWorkflowFailure(rt.hostCtx, record, message);
   }
 }
 
@@ -4186,69 +4193,6 @@ function assertReusableSessionOwned(record: WorkflowRecord, rt: WorkflowRuntime,
   throw new WorkflowError(
     `agent opts.sessionID ${boundedEcho(sessionID)} is not owned by this workflow: it is neither the caller session nor a workflow-created session nor a member-bound session of the workflow run`,
   );
-}
-
-/**
- * Interruptible workflow sleep (#555): listens to the owning record's
- * cancellation waiters and (when inside a budget scope) its deadline
- * cancellation. Normal completion cleans up timer + waiters; cancellation
- * wakes immediately with WorkflowError/BudgetExceeded so the run's finally
- * cleanup removes sessions without waiting out long timers.
- */
-function sleepWorkflow(record: WorkflowRecord, ms: number): Promise<void> {
-  assertBudgetScopeActive();
-  assertNotCancelled(record);
-  if (ms <= 0) return Promise.resolve();
-  const scope = workflowBudgetScope.getStore();
-  const parallelScope = workflowParallelScope.getStore();
-  return new Promise<void>((resolve, reject) => {
-    let settled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const cleanup = (): void => {
-      if (timer !== undefined) {
-        clearTimeout(timer);
-        timer = undefined;
-      }
-      record.cancelWaiters.delete(onRecordCancel);
-      if (scope !== undefined) scope.waiters.delete(onScopeCancel);
-      if (parallelScope !== undefined) parallelScope.waiters.delete(onParallelCancel);
-    };
-    const finish = (settle: () => void): void => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      settle();
-    };
-    const onRecordCancel = (): void => {
-      finish(() => reject(new WorkflowError("workflow cancelled")));
-    };
-    const onScopeCancel = (): void => {
-      finish(() =>
-        reject(
-          new BudgetExceeded(
-            "workflow budget exceeded: max_seconds deadline passed in this with_budget scope (scope cancelled)",
-          ),
-        ),
-      );
-    };
-    const onParallelCancel = (): void => {
-      finish(() => reject(new WorkflowError("workflow parallel item cancelled after sibling failure")));
-    };
-    record.cancelWaiters.add(onRecordCancel);
-    if (scope !== undefined) scope.waiters.add(onScopeCancel);
-    if (parallelScope !== undefined) parallelScope.waiters.add(onParallelCancel);
-    const deadline = Date.now() + ms;
-    const tick = (): void => {
-      if (settled) return;
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) {
-        finish(resolve);
-        return;
-      }
-      timer = setTimeout(tick, Math.min(remaining, 60_000));
-    };
-    tick();
-  });
 }
 
 /**
@@ -4330,12 +4274,20 @@ async function cancelWorkflowRecord(rt: WorkflowRuntime, record: WorkflowRecord)
   // the just-ended turn and stall the cancel call itself.
   const interruptFn = hostFn(rt.hostCtx, "session", "interrupt");
   if (interruptFn !== undefined) {
-    for (const sessionID of sessions) {
-      try {
-        await interruptFn({ sessionID });
-      } catch (error) {
-        reportWorkflowFailure(rt.hostCtx, record, `cancel interrupt ${sessionID} failed: ${detailText(error)}`);
-      }
+    // #1264: dispatch all interrupts concurrently so a hung host
+    // session.interrupt costs one host-call bound, not N x bound.
+    const failures = await Promise.all(
+      [...sessions].map(async (sessionID) => {
+        try {
+          await interruptFn({ sessionID });
+          return null;
+        } catch (error) {
+          return `cancel interrupt ${sessionID} failed: ${detailText(error)}`;
+        }
+      }),
+    );
+    for (const failure of failures) {
+      if (failure !== null) reportWorkflowFailure(rt.hostCtx, record, failure);
     }
   }
   return true;
@@ -4474,14 +4426,30 @@ async function cleanupWorkflowInner(rt: WorkflowRuntime, record: WorkflowRecord)
     if (removeFn === undefined) {
       reportWorkflowFailure(rt.hostCtx, record, "cleanup remove failed: host session.remove unavailable");
     } else {
-      for (const sessionID of [...record.pendingSessionRemovals]) {
-        if (record.removedSessions.has(sessionID)) { record.pendingSessionRemovals.delete(sessionID); continue; }
-        try {
-          await removeFn({ sessionID });
-          markWorkflowSessionRemoved(rt, record, sessionID);
-          setWorkflowDepthActiveBestEffort(rt.setupLocationDir, sessionID, false);
-        } catch (error) {
-          reportWorkflowFailure(rt.hostCtx, record, `cleanup remove ${sessionID} failed: ${detailText(error)}`);
+      const ids = [...record.pendingSessionRemovals];
+      // #1264: issue removals concurrently so a hung session.remove costs
+      // one host-call bound rather than one per tracked session.
+      const outcomes = await Promise.all(
+        ids.map(async (sessionID) => {
+          if (record.removedSessions.has(sessionID)) {
+            return { sessionID, kind: "already-removed" as const };
+          }
+          try {
+            await removeFn({ sessionID });
+            return { sessionID, kind: "removed" as const };
+          } catch (error) {
+            return { sessionID, kind: "failed" as const, reason: detailText(error) };
+          }
+        }),
+      );
+      for (const outcome of outcomes) {
+        if (outcome.kind === "already-removed") {
+          record.pendingSessionRemovals.delete(outcome.sessionID);
+        } else if (outcome.kind === "removed") {
+          markWorkflowSessionRemoved(rt, record, outcome.sessionID);
+          setWorkflowDepthActiveBestEffort(rt.setupLocationDir, outcome.sessionID, false);
+        } else {
+          reportWorkflowFailure(rt.hostCtx, record, `cleanup remove ${outcome.sessionID} failed: ${outcome.reason}`);
         }
       }
     }
@@ -4538,85 +4506,31 @@ async function cleanupWorkflowInner(rt: WorkflowRuntime, record: WorkflowRecord)
   }
 }
 
-/** Refresh per-session token snapshots via `session.get` (best-effort per session). */
-async function refreshSnapshots(rt: WorkflowRuntime, record: WorkflowRecord): Promise<void> {
-  const getFn = hostFn(rt.hostCtx, "session", "get");
-  if (getFn === undefined) return;
-  for (const sessionID of record.sessions) {
-    try {
-      const raw = await getFn({ sessionID });
-      if (isRecord(raw) && safeGet(raw, "tokens") !== undefined) {
-        setWorkflowSnapshot(record, sessionID, tokenSnapshotOf(safeGet(raw, "tokens")));
-      }
-    } catch (error) {
-      record.logs.push(boundedEcho(`tokens snapshot ${sessionID} failed: ${detailText(error)}`));
-    }
-  }
-}
-
-/**
- * Budget checks (§3.4b): "start" enforces max_agents and deadline; "complete"
- * enforces max_tokens, max_agents, and deadline. Every record on `workflowChain(record)`
- * enforces its own budget against chain-accumulated counts/snapshots (#725); a breach
- * throws `BudgetExceeded` after interrupting in-flight sessions.
- */
-async function checkBudgets(
-  rt: WorkflowRuntime,
-  record: WorkflowRecord,
-  mode: "start" | "complete",
-  options?: { skipAgentCap?: boolean },
-): Promise<void> {
-  const breaches: string[] = [];
-  for (const owner of workflowChain(record)) {
-    for (const budget of owner.budgets) {
-      if (budget.deadlineMs !== undefined && Date.now() > budget.deadlineMs) {
-        breaches.push("max_seconds deadline exceeded");
-      }
-      if (budget.maxAgents !== undefined && options?.skipAgentCap !== true) {
-        const created = owner.createdSessions.size;
-        // Start-mode cap counts live reservations so parallel calls cannot double-pass.
-        const counted = mode === "start" ? created + owner.reservedSessions : created;
-        if (mode === "start" && counted >= budget.maxAgents) {
-          breaches.push(`max_agents=${budget.maxAgents} reached (${created} created)`);
-        }
-        if (mode === "complete" && created > budget.maxAgents) {
-          breaches.push(`max_agents=${budget.maxAgents} exceeded (${created} created)`);
-        }
-      }
-      if (mode === "complete" && budget.maxTokens !== undefined) {
-        const used = recordTokensTotal(owner);
-        if (used > budget.maxTokens) breaches.push(`max_tokens=${budget.maxTokens} exceeded (used ${used})`);
-      }
-    }
-  }
-  if (breaches.length > 0) {
-    await interruptInFlight(rt, record);
-    throw new BudgetExceeded(`workflow budget exceeded: ${breaches.join("; ")}`);
-  }
-}
-
 type WorkflowSlotAvailability = { allowed: true } | { allowed: false; breach: string };
 
 /**
- * Synchronous chain-wide creation-cap probe (#408/#553): every record from
- * `record` up through ancestors enforces its active max_agents budgets (or
- * the default per-call cap when it declares no max_agents), counting
- * created + reserved sessions across its whole nested subtree. A nested
- * workflow/swarm_add therefore charges the outer call's budget.
+ * Synchronous creation-cap probe (#408/#553/#1125/#1126): active with_budget
+ * scopes enforce their own scope-local max_agents caps; every record from
+ * `record` up through ancestors enforces the default per-call cap when it has
+ * no active max_agents scope. A nested workflow/swarm_add therefore charges
+ * the outer call's scope without pre-scope work consuming it.
  */
 function workflowSlotAvailability(record: WorkflowRecord): WorkflowSlotAvailability {
+  const scopes = activeBudgetScopes();
+  for (const scope of scopes) {
+    if (scope.maxAgents === undefined) continue;
+    const counted = scope.created + scope.reserved;
+    if (counted >= scope.maxAgents) {
+      return {
+        allowed: false,
+        breach: `max_agents=${scope.maxAgents} reached (${scope.created} created)`,
+      };
+    }
+  }
   for (const owner of workflowChain(record)) {
-    const counted = owner.createdSessions.size + owner.reservedSessions;
-    if (owner.budgets.some((budget) => budget.maxAgents !== undefined)) {
-      for (const budget of owner.budgets) {
-        if (budget.maxAgents !== undefined && counted >= budget.maxAgents) {
-          return {
-            allowed: false,
-            breach: `max_agents=${budget.maxAgents} reached (${owner.createdSessions.size} created)`,
-          };
-        }
-      }
-    } else if (counted >= DEFAULT_WORKFLOW_MAX_AGENTS) {
+    const ownerHasScopeCap = scopes.some((scope) => scope.owner === owner && scope.maxAgents !== undefined);
+    if (ownerHasScopeCap) continue;
+    if (owner.createdSessions.size + owner.reservedSessions >= DEFAULT_WORKFLOW_MAX_AGENTS) {
       return { allowed: false, breach: "default" };
     }
   }
@@ -4630,21 +4544,26 @@ function hasAgentSlot(record: WorkflowRecord): boolean {
 
 interface WorkflowSlotReservation {
   chain: WorkflowRecord[];
+  scopes: BudgetScopeState[];
   released: boolean;
 }
 
 /**
  * Atomically check and reserve one creation slot across the workflow chain
- * (#553): all ancestors' reservedSessions increment synchronously, so
- * concurrent parallel calls across nested workflows/swarm_add cannot both
- * pass the last slot. Release on failure; commit converts the reservation
- * into a tracked created session on every ancestor.
+ * and every active budget scope (#553/#1125/#1126): all ancestors'
+ * reservedSessions and active scopes' reserved counts increment
+ * synchronously, so concurrent parallel calls across nested workflows/swarm_add
+ * cannot both pass the last slot. Release on failure; commit converts the
+ * reservation into a tracked created session on every ancestor and charges
+ * the active scopes' scope-local created count.
  */
 function reserveAgentSlot(record: WorkflowRecord): WorkflowSlotReservation | null {
   if (!hasAgentSlot(record)) return null;
   const chain = workflowChain(record);
+  const scopes = activeBudgetScopes();
   for (const owner of chain) owner.reservedSessions += 1;
-  return { chain, released: false };
+  for (const scope of scopes) scope.reserved += 1;
+  return { chain, scopes, released: false };
 }
 
 function releaseAgentSlot(reservation: WorkflowSlotReservation): void {
@@ -4652,6 +4571,9 @@ function releaseAgentSlot(reservation: WorkflowSlotReservation): void {
   reservation.released = true;
   for (const owner of reservation.chain) {
     owner.reservedSessions = Math.max(0, owner.reservedSessions - 1);
+  }
+  for (const scope of reservation.scopes) {
+    scope.reserved = Math.max(0, scope.reserved - 1);
   }
 }
 
@@ -4662,6 +4584,10 @@ function commitAgentSlot(reservation: WorkflowSlotReservation, sessionID: string
     owner.reservedSessions = Math.max(0, owner.reservedSessions - 1);
     owner.sessions.add(sessionID);
     owner.createdSessions.add(sessionID);
+  }
+  for (const scope of reservation.scopes) {
+    scope.reserved = Math.max(0, scope.reserved - 1);
+    scope.created += 1;
   }
 }
 
@@ -5045,6 +4971,9 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       if (reservation === null) {
         const availability = workflowSlotAvailability(record);
         if (!availability.allowed && availability.breach !== "default") {
+          // #1263: a reserved parallel sibling must abort before creating,
+          // committing, or prompting once this breach is detected.
+          notifyActiveParallelScopeCancelled();
           await interruptInFlight(rt, record);
           throw new BudgetExceeded(`workflow budget exceeded: ${availability.breach}`);
         }
@@ -5060,6 +4989,16 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     const requestedType = opts.typeName ?? opts.role;
     const agentName =
       requestedType === undefined || requestedType === "self" ? (rt.callerAgent ?? "general") : requestedType;
+    // #1263: a sibling holding an atomic slot reservation when a parallel
+    // BudgetExceeded lands must finish creating/committing its already-
+    // reserved session for tracking/cleanup but still abort before prompting
+    // (the post-commit assertNotCancelled stops the agent turn).
+    const reservedUnderBudgetParallelAbort = (): boolean =>
+      slotReservation !== null &&
+      parallelScopeCancelledByBudget() &&
+      !record.cancelled &&
+      !record.settled &&
+      !budgetScopeCancelled();
 
     let sessionID: string;
     try {
@@ -5072,10 +5011,10 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     } else {
       const modelRef = await resolveTier(rt, opts.model);
       assertBudgetScopeActive();
-      assertNotCancelled(record);
+      if (!reservedUnderBudgetParallelAbort()) assertNotCancelled(record);
       const resolved = await resolveWorkspace(opts, agentName);
       assertBudgetScopeActive();
-      assertNotCancelled(record);
+      if (!reservedUnderBudgetParallelAbort()) assertNotCancelled(record);
       const createFn = wfSessionFn(rt, "create", async (created) => {
         const lateID = createdSessionID(created);
         if (lateID === null) {
@@ -5100,7 +5039,12 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       // must never commit a slot, enter record.sessions/createdSessions, or
       // prompt; remove the late session immediately (failed remove stays
       // pending on the record for retry).
-      if (record.cancelled || record.settled || budgetScopeCancelled() || parallelScopeCancelled()) {
+      if (
+        record.cancelled ||
+        record.settled ||
+        budgetScopeCancelled() ||
+        (parallelScopeCancelled() && !reservedUnderBudgetParallelAbort())
+      ) {
         if (slotReservation !== null) {
           releaseAgentSlot(slotReservation);
           slotReservation = null;
@@ -5299,6 +5243,8 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       parent: parentParallelScope,
       waiters: new Set(),
       children: new Set(),
+      primaryError: null,
+      budgetExceeded: false,
     };
     if (parentParallelScope !== undefined) {
       parentParallelScope.children.add(parallelState);
@@ -5308,27 +5254,29 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       Promise.resolve().then(async () => {
         assertBudgetScopeActive();
         assertNotCancelled(record);
-        return workflowParallelScope.run(parallelState, () => callItem(item, index));
+        try {
+          return await workflowParallelScope.run(parallelState, () => callItem(item, index));
+        } catch (error) {
+          if (parallelState.primaryError === null && !isParallelSiblingCancelledError(error)) {
+            parallelState.primaryError = { value: error };
+          }
+          throw error;
+        }
       }),
     );
     try {
       return (await Promise.all(promises)) as unknown[];
     } catch (error) {
-      // First failure cancels the rest (#1047): flag the parallel scope so
-      // siblings awaiting session.create/model/workspace resolution abort
-      // before committing or prompting, interrupt every still-in-flight
-      // tracked session and wake cancelled waiters, wait best-effort for
-      // all to settle, rethrow the original error unchanged. A
-      // BudgetExceeded already ran the dedicated budget path (interrupt
-      // in-flight + cap enforcement on every sibling's own checkBudgets),
-      // and #553/#725 keep siblings that won an atomic slot reservation
-      // finishing their checked work rather than dropping the reservation.
-      if (!(error instanceof BudgetExceeded)) {
-        notifyParallelScopeCancelled(parallelState);
-      }
+      // First failure cancels the rest (#1047/#1263): flag the parallel
+      // scope for every error (including BudgetExceeded) so siblings
+      // awaiting session.create/model/workspace resolution or holding a
+      // reservation abort before committing or prompting; interrupt every
+      // still-in-flight tracked session and wake cancelled waiters, wait
+      // best-effort for all to settle, rethrow the original error unchanged.
+      notifyParallelScopeCancelled(parallelState);
       await interruptInFlight(rt, record);
       await Promise.allSettled(promises);
-      throw error;
+      throw parallelState.primaryError?.value ?? error;
     } finally {
       if (parentParallelScope !== undefined) parentParallelScope.children.delete(parallelState);
     }
@@ -5356,6 +5304,8 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
 
   const wfTokensUsed = async (..._ignored: unknown[]): Promise<Record<string, number>> => {
     await refreshSnapshots(rt, record);
+    assertBudgetScopeActive();
+    assertNotCancelled(record);
     let input = 0;
     let output = 0;
     let reasoning = 0;
@@ -5417,16 +5367,13 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
         );
       }
     }
-    const scope = { tokens_used: () => wfTokensUsed() };
-    const budget: BudgetState = {};
     const budgetMaxTokens = limitNumber("max_tokens");
-    if (budgetMaxTokens !== undefined) budget.maxTokens = budgetMaxTokens;
     const budgetMaxAgents = limitNumber("max_agents");
-    if (budgetMaxAgents !== undefined) budget.maxAgents = budgetMaxAgents;
-    if (seconds !== undefined) budget.deadlineMs = Date.now() + seconds * 1000;
-    // The callback runs inside its budget scope (AsyncLocalStorage): when the deadline
-    // fires below, scopeState.cancelled stays observable to the callback's
-    // later primitive calls even after this budget leaves record.budgets.
+    const deadlineMs = seconds !== undefined ? Date.now() + seconds * 1000 : undefined;
+    // The callback runs inside its budget scope (AsyncLocalStorage): limits
+    // and scope-local counters live on the scope state itself, so later
+    // continuations of the callback and background workflows it launched
+    // keep observing this scope after with_budget returns (#961/#1125/#1126).
     // Nested scopes link to their parent so an outer deadline cancels all
     // inner scopes and their sleepers (#961).
     const parentScope = workflowBudgetScope.getStore();
@@ -5435,11 +5382,26 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       waiters: new Set(),
       parent: parentScope,
       children: new Set(),
+      owner: record,
+      created: 0,
+      reserved: 0,
+      tokens: { input: 0, output: 0, reasoning: 0, total: 0 },
+      ...(budgetMaxTokens !== undefined ? { maxTokens: budgetMaxTokens } : {}),
+      ...(budgetMaxAgents !== undefined ? { maxAgents: budgetMaxAgents } : {}),
+      ...(deadlineMs !== undefined ? { deadlineMs } : {}),
     };
     if (parentScope !== undefined) {
       parentScope.children.add(scopeState);
       if (parentScope.cancelled) scopeState.cancelled = true;
     }
+    const scope = {
+      tokens_used: async (): Promise<Record<string, number>> => {
+        await refreshSnapshots(rt, record);
+        assertBudgetScopeActive();
+        assertNotCancelled(record);
+        return scopeTokenPayload(scopeState);
+      },
+    };
     let fnPromise: Promise<unknown>;
     if (typeof fnArg === "function") {
       const callable = fnArg as (scopeArg: unknown) => unknown;
@@ -5449,11 +5411,10 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     } else {
       throw new WorkflowError("with_budget(fn, limits) requires a function or a promise");
     }
-    record.budgets.push(budget);
     try {
-      if (budget.deadlineMs === undefined) {
+      if (deadlineMs === undefined) {
         const result = await fnPromise;
-        await checkBudgets(rt, record, "complete");
+        await workflowBudgetScope.run(scopeState, () => checkBudgets(rt, record, "complete"));
         return result;
       }
       let fired = false;
@@ -5463,12 +5424,12 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
           fired = true;
           notifyBudgetScopeCancelled(scopeState);
           reject(new BudgetExceeded(`workflow budget exceeded: max_seconds=${seconds} deadline passed`));
-        }, Math.max(0, budget.deadlineMs as number - Date.now()));
+        }, Math.max(0, deadlineMs - Date.now()));
       });
       try {
         const result = await Promise.race([fnPromise, deadlinePromise]);
         if (timer !== undefined) clearTimeout(timer);
-        await checkBudgets(rt, record, "complete");
+        await workflowBudgetScope.run(scopeState, () => checkBudgets(rt, record, "complete"));
         return result;
       } catch (error) {
         if (timer !== undefined) clearTimeout(timer);
@@ -5477,8 +5438,6 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       }
     } finally {
       if (parentScope !== undefined) parentScope.children.delete(scopeState);
-      const at = record.budgets.indexOf(budget);
-      if (at >= 0) record.budgets.splice(at, 1);
     }
   };
 
@@ -7515,6 +7474,17 @@ function registerTools(
             // post the recovery brief or re-prompt this bound session. The
             // bound session itself is pre-existing — never discarded here.
             assertSwarmWorkflowActive();
+            // #1128: explicit channels are validated and applied on the
+            // bound-resume path too (never silently dropped).
+            if (channels !== undefined) {
+              try {
+                updateMember(runDir, memberName, { channels });
+              } catch (error) {
+                throw new InputError(
+                  `swarm_add channels update failed for member ${memberName}: ${detailText(error)}`,
+                );
+              }
+            }
             // #388 idempotent resume: an identical retry of a partially
             // failed fan-out finds earlier members already bound. When the
             // member's coordinator brief post matches this call's brief
@@ -7547,7 +7517,7 @@ function registerTools(
               try {
                 briefPost = appendCoordinatorBoardMessage(ctx, runDir, {
                   text: `@${memberName} ${memberBrief}`,
-                  channel: existing.channels[0] ?? "main",
+                  channel: (channels ?? existing.channels)[0] ?? "main",
                 });
               } catch (error) {
                 throw new InputError(
@@ -7618,6 +7588,17 @@ function registerTools(
           // when the workflow already tripped during a preceding await
           // (fork/model resolution or an earlier fan-out member).
           assertSwarmWorkflowActive();
+          // #1128: explicit channels are validated/applied on the unbound
+          // resume path too (core validates registration/archived state).
+          if (existing !== null && channels !== undefined) {
+            try {
+              updateMember(runDir, memberName, { channels });
+            } catch (error) {
+              throw new InputError(
+                `swarm_add channels update failed for member ${memberName}: ${detailText(error)}`,
+              );
+            }
+          }
           if (existing === null) {
             try {
               addMember(runDir, {
@@ -7773,7 +7754,7 @@ function registerTools(
               // first explicit subscription — the channels passed here for a
               // new member, the stored channels for a resumed unbound one;
               // "main" when it has none).
-              const memberChannels = existing !== null ? existing.channels : (channels ?? []);
+              const memberChannels = channels ?? existing?.channels ?? [];
               const briefChannel = memberChannels[0] ?? "main";
               briefMessage = appendCoordinatorBoardMessage(ctx, runDir, {
                 text: `@${memberName} ${memberBrief}`,
@@ -7958,6 +7939,7 @@ function registerTools(
     execute: (input, callCtx) =>
       guard(async () => {
         const record = requireInputObject(input);
+        const activeWorkflow = currentWorkflowRecord();
         assertAllowedKeys(record, ["runId", "name", "force"]);
         const runId = requireRunId(record);
         const name = requireNonEmptyString(record, "name");
@@ -8055,42 +8037,59 @@ function registerTools(
         const descendantNames = subtreePostOrder.filter((rec) => rec.name !== target.name).map((rec) => rec.name);
         const alreadyKilled = target.state === "killed";
         const details: string[] = [];
+        assertWorkflowToolCallActive(activeWorkflow);
         // #488 #15: stop the ENTIRE subtree first — mark -> interrupt -> wait
         // for every member (deepest descendants then target) — BEFORE any
         // destructive cleanup. A member can write during interrupt/wait, so
         // workspaces are refreshed again below before removal is decided.
+        // #1264: host interrupt/wait fan-out runs per member concurrently so
+        // a hung host call costs one kill-wait bound, not N x bound.
         const stoppedMembers = new Map<string, MemberRecord>();
-        let interrupted = false;
         for (const rec of subtreePostOrder) {
-          const isTarget = rec.name === target.name;
-          const prefix = isTarget ? "" : `${rec.name}: `;
-          const marked = markMemberKilled(runDir, rec.name);
-          stoppedMembers.set(rec.name, marked);
-          const sid = marked.sessionID;
-          if (sid === null) continue;
-          const interruptFn = hostFn(ctx, "session", "interrupt");
-          if (interruptFn === undefined) {
-            details.push(`${prefix}interrupt: host session API unavailable`);
-          } else {
-            try {
-              const interruptResult = await interruptFn({ sessionID: sid });
-              const interruptedValue = isRecord(interruptResult) ? safeGet(interruptResult, "interrupted") : undefined;
-              if (isTarget) interrupted = typeof interruptedValue === "boolean" ? interruptedValue : true;
-            } catch (error) {
-              details.push(`${prefix}interrupt: ${detailText(error)}`);
-            }
-          }
-          const waitFn = hostKillWaitFn(ctx);
-          if (waitFn === undefined) {
-            details.push(`${prefix}wait: host session API unavailable`);
-          } else {
-            try {
-              await waitFn({ sessionID: sid });
-            } catch (error) {
-              details.push(`${prefix}wait: ${detailText(error)}`);
-            }
-          }
+          stoppedMembers.set(rec.name, markMemberKilled(runDir, rec.name));
         }
+        const interruptFn = hostFn(ctx, "session", "interrupt");
+        const waitFn = hostKillWaitFn(ctx);
+        const stopOutcomes = await Promise.all(
+          subtreePostOrder.map(async (rec) => {
+            const marked = stoppedMembers.get(rec.name) ?? rec;
+            const isTarget = rec.name === target.name;
+            const prefix = isTarget ? "" : `${rec.name}: `;
+            const outcomeDetails: string[] = [];
+            let targetInterrupted = false;
+            const sid = marked.sessionID;
+            if (sid === null) return { outcomeDetails, targetInterrupted };
+            if (interruptFn === undefined) {
+              outcomeDetails.push(`${prefix}interrupt: host session API unavailable`);
+            } else {
+              try {
+                const interruptResult = await interruptFn({ sessionID: sid });
+                const interruptedValue = isRecord(interruptResult) ? safeGet(interruptResult, "interrupted") : undefined;
+                if (isTarget) targetInterrupted = typeof interruptedValue === "boolean" ? interruptedValue : true;
+              } catch (error) {
+                outcomeDetails.push(`${prefix}interrupt: ${detailText(error)}`);
+              }
+            }
+            if (waitFn === undefined) {
+              outcomeDetails.push(`${prefix}wait: host session API unavailable`);
+            } else {
+              try {
+                await waitFn({ sessionID: sid });
+              } catch (error) {
+                outcomeDetails.push(`${prefix}wait: ${detailText(error)}`);
+              }
+            }
+            return { outcomeDetails, targetInterrupted };
+          }),
+        );
+        let interrupted = false;
+        for (const outcome of stopOutcomes) {
+          details.push(...outcome.outcomeDetails);
+          if (outcome.targetInterrupted) interrupted = true;
+        }
+        // #1127: a workflow cancel/budget deadline that elapsed during the
+        // subtree wait must abort before workspace/session/board mutations.
+        assertWorkflowToolCallActive(activeWorkflow);
         // Re-check every stopped workspace after the subtree is quiet: a
         // write that landed during interrupt/wait must survive a non-force
         // kill. Refresh failures fail safe (retain workspace, report detail);
@@ -8134,6 +8133,7 @@ function registerTools(
         // abort the remaining safe cleanup.
         let targetWorkspaceRemoved = true;
         for (const rec of subtreePostOrder) {
+          assertWorkflowToolCallActive(activeWorkflow);
           const stopped = stoppedMembers.get(rec.name) ?? rec;
           const isTarget = rec.name === target.name;
           const prefix = isTarget ? "" : `${rec.name}: `;
@@ -8168,6 +8168,7 @@ function registerTools(
                 details.push(`${prefix}session.remove: ${detailText(error)}`);
               }
             }
+            assertWorkflowToolCallActive(activeWorkflow);
             // #325: forget the killed session locally (registry scan
             // remains the cross-process authority for its record).
             unregisterBoundSessionID(setupState, sid);
@@ -8228,6 +8229,7 @@ function registerTools(
     execute: (input, callCtx) =>
       guard(async () => {
         const record = requireInputObject(input);
+        const activeWorkflow = currentWorkflowRecord();
         assertAllowedKeys(record, ["runId", "name", "text"]);
         const runId = requireRunId(record);
         const name = requireNonEmptyString(record, "name");
@@ -8274,6 +8276,7 @@ function registerTools(
           );
         }
         const promptFn = requireHostSessionFn(ctx, "prompt");
+        assertWorkflowToolCallActive(activeWorkflow);
         try {
           await promptFn({ sessionID: target.sessionID, text });
         } catch (error) {
@@ -8281,6 +8284,9 @@ function registerTools(
             `swarm_prompt prompt step failed for member ${target.name} session ${boundedEcho(target.sessionID)}: ${detailText(error)}`,
           );
         }
+        // #1127: a workflow cancel/budget deadline that elapsed during the
+        // prompt await must not register the binding or flip state to working.
+        assertWorkflowToolCallActive(activeWorkflow);
         registerBoundSessionID(setupState, target.sessionID, target.name);
         // Best-effort receipt: the prompt already landed, so a registry
         // write failure never fails the revival (board/session are truth).
@@ -8313,6 +8319,7 @@ function registerTools(
     execute: (input, callCtx) =>
       guard(async () => {
         const record = requireInputObject(input);
+        const activeWorkflow = currentWorkflowRecord();
         assertAllowedKeys(record, ["runId", "name", "model", "effort", "quotaRemaining", "useCredits", "creditsAvailable"]);
         const runId = requireRunId(record);
         const effort = optionalEffort(record);
@@ -8363,6 +8370,7 @@ function registerTools(
             effort !== undefined
               ? await applyEffortVariant(ctx, effortBaseRef(selfBase, explicitRef !== undefined), effort, "swarm_model")
               : selfBase;
+          assertWorkflowToolCallActive(activeWorkflow);
           const switchFn = requireHostSessionFn(ctx, "switchModel");
           try {
             await switchFn({ sessionID: selfSessionID, model: modelRef });
@@ -8424,6 +8432,7 @@ function registerTools(
         }
         const modelRef =
           effort !== undefined ? await applyEffortVariant(ctx, targetBase, effort, "swarm_model") : targetBase;
+        assertWorkflowToolCallActive(activeWorkflow);
         if (target.sessionID !== null) {
           const getFn = requireHostSessionFn(ctx, "get");
           let parsedGet: ParsedSessionGet;
@@ -8434,6 +8443,9 @@ function registerTools(
               `swarm_model cannot verify member ${target.name} is not busy (session.get failed): ${detailText(error)}`,
             );
           }
+          // #1127: a cancel/budget expiry during the busy check must stop
+          // before switchModel is sent to the host.
+          assertWorkflowToolCallActive(activeWorkflow);
           if (parsedGet.busy === true && parsedGet.idle !== true) {
             throw new InputError(`swarm_model refused: member ${target.name} is busy; wait for it to stop`);
           }
@@ -8445,6 +8457,7 @@ function registerTools(
               `swarm_model switchModel failed for member ${target.name} session ${boundedEcho(target.sessionID)}: ${detailText(error)}`,
             );
           }
+          assertWorkflowToolCallActive(activeWorkflow);
           try {
             updateMember(runDir, target.name, { model: modelRef });
           } catch (error) {
@@ -9228,7 +9241,6 @@ function registerTools(
           reservedSessions: 0,
           inFlight: new Set(),
           snapshots: new Map(),
-          budgets: [],
           callSeq: 0,
         };
         // allowCode was rejected at the top of execute (#424), before the
@@ -13864,5 +13876,268 @@ const plugin = {
     return cleanup;
   },
 };
+
+// ---------------------------------------------------------------------------
+// Workflow runtime helpers (budget scopes, snapshots, sleep, cancellation).
+// Kept below tool registration to preserve the pinned #517 kill guard
+// citation at src/plugin/index.ts:8141 while keeping scope-local accounting
+// and guards in one cohesive section.
+// ---------------------------------------------------------------------------
+
+/** Active budget scopes from innermost outward. */
+function activeBudgetScopes(): BudgetScopeState[] {
+  const scopes: BudgetScopeState[] = [];
+  let scope = workflowBudgetScope.getStore();
+  while (scope !== undefined) {
+    scopes.push(scope);
+    scope = scope.parent;
+  }
+  return scopes;
+}
+
+/** #1263: cancel the current parallel sibling scope at the instant a budget breach is detected. */
+function notifyActiveParallelScopeCancelled(): void {
+  const scope = workflowParallelScope.getStore();
+  if (scope === undefined) return;
+  scope.budgetExceeded = true;
+  notifyParallelScopeCancelled(scope);
+}
+
+/** True when the active parallel scope chain is cancelled only by a budget breach (#1263). */
+function parallelScopeCancelledByBudget(): boolean {
+  let scope = workflowParallelScope.getStore();
+  let budgetCancelled = false;
+  while (scope !== undefined) {
+    if (scope.cancelled) {
+      if (!scope.budgetExceeded) return false;
+      budgetCancelled = true;
+    }
+    scope = scope.parent;
+  }
+  return budgetCancelled;
+}
+
+/** Sibling abort error thrown after another item in the same parallel scope already failed. */
+function isParallelSiblingCancelledError(error: unknown): boolean {
+  return (
+    error instanceof WorkflowError &&
+    error.message === "workflow parallel item cancelled after sibling failure"
+  );
+}
+
+function scopeTokenPayload(scope: BudgetScopeState): Record<string, number> {
+  return {
+    input_tokens: scope.tokens.input,
+    output_tokens: scope.tokens.output,
+    reasoning_tokens: scope.tokens.reasoning,
+    cache_read_tokens: 0,
+    total_tokens: scope.tokens.total,
+  };
+}
+
+/**
+ * #1127: workflow-owned tool calls must abort before mutating state once
+ * their owning workflow was cancelled, settled, or a with_budget scope
+ * expired while they awaited a host call.
+ */
+function assertWorkflowToolCallActive(activeWorkflow: WorkflowRecord | undefined): void {
+  if (activeWorkflow !== undefined && activeWorkflow.cancelled) {
+    throw new WorkflowError("workflow cancelled");
+  }
+  if (budgetScopeCancelled()) {
+    throw new BudgetExceeded(
+      "workflow budget exceeded: max_seconds deadline passed in this with_budget scope (scope cancelled)",
+    );
+  }
+  if (activeWorkflow !== undefined && activeWorkflow.settled) {
+    throw new WorkflowError("workflow settled");
+  }
+}
+
+function setWorkflowSnapshot(record: WorkflowRecord, sessionID: string, snapshot: TokenSnapshot): void {
+  const chain = workflowChain(record);
+  let previous: TokenSnapshot | undefined;
+  for (const owner of chain) {
+    const existing = owner.snapshots.get(sessionID);
+    if (existing !== undefined) {
+      previous = existing;
+      break;
+    }
+  }
+  for (const owner of chain) owner.snapshots.set(sessionID, snapshot);
+  const scopes = activeBudgetScopes();
+  if (scopes.length === 0) return;
+  // #1125: charge only the delta recorded while the scope is active, so
+  // reused/pre-scope session totals and pre-scope snapshots stay outside a
+  // nested scope's token cap.
+  const delta: TokenSnapshot = {
+    input: Math.max(0, snapshot.input - (previous?.input ?? 0)),
+    output: Math.max(0, snapshot.output - (previous?.output ?? 0)),
+    reasoning: Math.max(0, snapshot.reasoning - (previous?.reasoning ?? 0)),
+    total: Math.max(0, snapshot.total - (previous?.total ?? 0)),
+  };
+  for (const scope of scopes) {
+    scope.tokens.input += delta.input;
+    scope.tokens.output += delta.output;
+    scope.tokens.reasoning += delta.reasoning;
+    scope.tokens.total += delta.total;
+  }
+}
+
+/**
+ * Interruptible workflow sleep (#555): listens to the owning record's
+ * cancellation waiters and (when inside a budget scope) its deadline
+ * cancellation. Normal completion cleans up timer + waiters; cancellation
+ * wakes immediately with WorkflowError/BudgetExceeded so the run's finally
+ * cleanup removes sessions without waiting out long timers.
+ */
+function sleepWorkflow(record: WorkflowRecord, ms: number): Promise<void> {
+  assertBudgetScopeActive();
+  assertNotCancelled(record);
+  if (ms <= 0) return Promise.resolve();
+  const scope = workflowBudgetScope.getStore();
+  const parallelScope = workflowParallelScope.getStore();
+  const scopes = activeBudgetScopes();
+  let nearestDeadline: { scope: BudgetScopeState; at: number } | undefined;
+  const now = Date.now();
+  for (const activeScope of scopes) {
+    if (activeScope.deadlineMs === undefined) continue;
+    if (activeScope.deadlineMs <= now) {
+      // #1126: a background child's scope deadline may have arrived while
+      // its parent with_budget timer is already gone; wake/block immediately.
+      notifyBudgetScopeCancelled(activeScope);
+      assertBudgetScopeActive();
+    }
+    if (nearestDeadline === undefined || activeScope.deadlineMs < nearestDeadline.at) {
+      nearestDeadline = { scope: activeScope, at: activeScope.deadlineMs };
+    }
+  }
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+    const cleanup = (): void => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      if (deadlineTimer !== undefined) {
+        clearTimeout(deadlineTimer);
+        deadlineTimer = undefined;
+      }
+      record.cancelWaiters.delete(onRecordCancel);
+      if (scope !== undefined) scope.waiters.delete(onScopeCancel);
+      if (parallelScope !== undefined) parallelScope.waiters.delete(onParallelCancel);
+    };
+    const finish = (settle: () => void): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      settle();
+    };
+    const onRecordCancel = (): void => {
+      finish(() => reject(new WorkflowError("workflow cancelled")));
+    };
+    const onScopeCancel = (): void => {
+      finish(() =>
+        reject(
+          new BudgetExceeded(
+            "workflow budget exceeded: max_seconds deadline passed in this with_budget scope (scope cancelled)",
+          ),
+        ),
+      );
+    };
+    const onParallelCancel = (): void => {
+      finish(() => reject(new WorkflowError("workflow parallel item cancelled after sibling failure")));
+    };
+    record.cancelWaiters.add(onRecordCancel);
+    if (scope !== undefined) scope.waiters.add(onScopeCancel);
+    if (parallelScope !== undefined) parallelScope.waiters.add(onParallelCancel);
+    const pendingDeadline = nearestDeadline;
+    if (pendingDeadline !== undefined) {
+      deadlineTimer = setTimeout(() => {
+        deadlineTimer = undefined;
+        if (!pendingDeadline.scope.cancelled) notifyBudgetScopeCancelled(pendingDeadline.scope);
+        onScopeCancel();
+      }, Math.max(0, pendingDeadline.at - Date.now()));
+    }
+    const deadline = Date.now() + ms;
+    const tick = (): void => {
+      if (settled) return;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        finish(resolve);
+        return;
+      }
+      timer = setTimeout(tick, Math.min(remaining, 60_000));
+    };
+    tick();
+  });
+}
+
+/** Refresh per-session token snapshots via `session.get` (best-effort per session, cancel-aware #1265). */
+async function refreshSnapshots(rt: WorkflowRuntime, record: WorkflowRecord): Promise<void> {
+  const getFn = hostFn(rt.hostCtx, "session", "get");
+  if (getFn === undefined) return;
+  for (const sessionID of [...record.sessions]) {
+    assertBudgetScopeActive();
+    assertNotCancelled(record);
+    try {
+      // #1265: race each host get against cancel/settle/budget deadline so
+      // cleanup is not held behind a slow or hung session.get and no further
+      // gets start after cancellation.
+      const raw = await raceWorkflowCancellation(record, () => getFn({ sessionID }));
+      if (isRecord(raw) && safeGet(raw, "tokens") !== undefined) {
+        setWorkflowSnapshot(record, sessionID, tokenSnapshotOf(safeGet(raw, "tokens")));
+      }
+    } catch (error) {
+      if (record.cancelled || record.settled || budgetScopeCancelled() || parallelScopeCancelled()) {
+        throw error;
+      }
+      record.logs.push(boundedEcho(`tokens snapshot ${sessionID} failed: ${detailText(error)}`));
+    }
+  }
+}
+
+/**
+ * Budget checks (§3.4b): "start" enforces max_agents and deadline; "complete"
+ * enforces max_tokens, max_agents, and deadline. Every active with_budget scope
+ * (including ancestor scopes inherited by nested/background workflows, #725/#1126)
+ * enforces its own scope-local counts/snapshots (#1125); a breach throws
+ * `BudgetExceeded` after interrupting in-flight sessions.
+ */
+async function checkBudgets(
+  rt: WorkflowRuntime,
+  record: WorkflowRecord,
+  mode: "start" | "complete",
+  options?: { skipAgentCap?: boolean },
+): Promise<void> {
+  const breaches: string[] = [];
+  for (const scope of activeBudgetScopes()) {
+    if (scope.deadlineMs !== undefined && Date.now() > scope.deadlineMs) {
+      breaches.push("max_seconds deadline exceeded");
+    }
+    if (scope.maxAgents !== undefined && options?.skipAgentCap !== true) {
+      const created = scope.created;
+      // Start-mode cap counts live reservations so parallel calls cannot double-pass.
+      const counted = mode === "start" ? created + scope.reserved : created;
+      if (mode === "start" && counted >= scope.maxAgents) {
+        breaches.push(`max_agents=${scope.maxAgents} reached (${created} created)`);
+      }
+      if (mode === "complete" && created > scope.maxAgents) {
+        breaches.push(`max_agents=${scope.maxAgents} exceeded (${created} created)`);
+      }
+    }
+    if (mode === "complete" && scope.maxTokens !== undefined) {
+      const used = scope.tokens.total;
+      if (used > scope.maxTokens) breaches.push(`max_tokens=${scope.maxTokens} exceeded (used ${used})`);
+    }
+  }
+  if (breaches.length > 0) {
+    notifyActiveParallelScopeCancelled();
+    await interruptInFlight(rt, record);
+    throw new BudgetExceeded(`workflow budget exceeded: ${breaches.join("; ")}`);
+  }
+}
 
 export default plugin;
