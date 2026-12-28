@@ -8,7 +8,6 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
-  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -69,7 +68,6 @@ export interface RunOptions {
   env?: Record<string, string | undefined>;
   timeoutMs?: number;
   cwd?: string;
-  withoutStrace?: boolean;
   removeMarker?: boolean;
   versionProbe?: string;
 }
@@ -107,42 +105,6 @@ export function stubSource(body: string, version = "1.9.9-fake"): string {
 }
 
 const BASE_TMP = existsSync("/tmp/opencode") ? "/tmp/opencode" : tmpdir();
-
-let cachedNoStracePath: string | null = null;
-
-function pathWithoutStrace(): string {
-  if (cachedNoStracePath !== null) return cachedNoStracePath;
-  const dir = mkdtempSync(join(BASE_TMP, "trace-nostrace-"));
-  process.once("exit", () => {
-    try {
-      rmSync(dir, { recursive: true, force: true });
-    } catch {
-      // Best-effort cleanup at process exit.
-    }
-  });
-  for (const entry of (process.env["PATH"] ?? "").split(delimiter)) {
-    if (entry === "" || !existsSync(entry)) continue;
-    let items;
-    try {
-      items = readdirSync(entry, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const item of items) {
-      if (item.name === "strace") continue;
-      if (!item.isFile() && !item.isSymbolicLink()) continue;
-      const dest = join(dir, item.name);
-      if (existsSync(dest)) continue;
-      try {
-        symlinkSync(join(entry, item.name), dest);
-      } catch {
-        // Duplicate/unreadable PATH entries are skipped.
-      }
-    }
-  }
-  cachedNoStracePath = dir;
-  return dir;
-}
 
 export function createTraceFixture(
   stubBody: string,
@@ -234,11 +196,7 @@ export function runHarness(
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     HOME: fixture.home,
-    PATH: `${fixture.binDir}${delimiter}${
-      options.withoutStrace === false
-        ? (process.env["PATH"] ?? "")
-        : pathWithoutStrace()
-    }`,
+    PATH: `${fixture.binDir}${delimiter}${process.env["PATH"] ?? ""}`,
     QUIESCE_SECS: "0",
     TRACE_PROC_POLL_SECS: "0.01",
     STUB_INVOKED_MARKER: fixture.markerPath,

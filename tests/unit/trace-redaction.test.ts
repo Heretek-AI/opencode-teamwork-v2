@@ -762,9 +762,6 @@ describe("end-to-end trace bundle redaction", () => {
       "Authorization: Bearer SYNTH_FILE_BEARER",
       "cookie=sid=SYNTH_FILE_COOKIE",
       "EOF",
-      // Keep the stub alive long enough for the polling branch to capture
-      // /proc cmdlines even under full parallel-suite load.
-      "sleep 0.5",
     ].join("\n");
     const prompt = [
       'cookie=sid=ARG_SECRET1; csrf=ARG_SECRET2',
@@ -772,6 +769,31 @@ describe("end-to-end trace bundle redaction", () => {
       "Authorization: Bearer ARG_BEARER123",
       "-----BEGIN " + "PRIVATE KEY----- ARG_PEM_BODY",
     ].join(" | ");
+    const fakeStrace = [
+      "#!/usr/bin/env python3",
+      "import os, sys",
+      "argv = sys.argv[1:]",
+      "out = None",
+      "i = 0",
+      "while i < len(argv):",
+      "    a = argv[i]",
+      "    if a == '-o':",
+      "        out = argv[i + 1]; i += 2",
+      "    elif a in ('-e', '-s'):",
+      "        i += 2",
+      "    elif a == '-f' or a.startswith('-'):",
+      "        i += 1",
+      "    else:",
+      "        break",
+      "cmd = argv[i:]",
+      "def q(s):",
+      "    return '\"' + s.replace('\\\\', '\\\\\\\\').replace('\"', '\\\\\"') + '\"'",
+      "line = '4242 execve(%s, [%s], 0x0) = 0\\n' % (q(cmd[0]), ', '.join(q(x) for x in cmd))",
+      "with open(out, 'w', encoding='utf-8') as f:",
+      "    f.write(line)",
+      "os.execvp(cmd[0], cmd)",
+      "",
+    ].join("\n");
     withTraceFixture(
       stubBody,
       (fixture) => {
@@ -842,9 +864,13 @@ describe("end-to-end trace bundle redaction", () => {
         const apiKeyIndex = argv.indexOf("--api-key");
         expect(apiKeyIndex).toBeGreaterThanOrEqual(0);
         expect(argv[apiKeyIndex + 1]).toBe("[REDACTED]");
-        expect(outcome.subprocessesLog).toContain("proc pid=");
+        expect(outcome.subprocessesLog).toContain("# strace: present");
+        expect(outcome.subprocessesLog).toContain("execve(");
+        expect(outcome.subprocessesLog).toContain('"--password", "[REDACTED]"');
+        expect(outcome.subprocessesLog).toContain('"--api-key", "[REDACTED]"');
         expectManifest(outcome.bundle);
       },
+      { extraBin: { strace: fakeStrace } },
     );
   }, 30_000);
 

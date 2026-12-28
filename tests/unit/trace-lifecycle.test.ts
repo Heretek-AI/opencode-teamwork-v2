@@ -5,12 +5,14 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
   rmSync,
   symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import {
   LOCKED_MODEL,
@@ -435,7 +437,8 @@ describe("trace lifecycle, completeness markers and safety", () => {
     }
 
     const realSort = realToolPath("sort");
-    const counter = "/tmp/opencode/trace-z-sort-counter";
+    const counterDir = mkdtempSync(join(tmpdir(), "tw-trace-z-counter-"));
+    const counter = join(counterDir, "count");
     const failSecondZ = [
       "#!/usr/bin/env bash",
       'for _a in "$@"; do',
@@ -467,6 +470,7 @@ describe("trace lifecycle, completeness markers and safety", () => {
     } finally {
       rmSync(brainFixture.root, { recursive: true, force: true });
       rmSync(counter, { force: true });
+      rmSync(counterDir, { recursive: true, force: true });
     }
   }, 30_000);
 
