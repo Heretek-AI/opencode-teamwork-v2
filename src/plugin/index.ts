@@ -12520,7 +12520,11 @@ function verifierSegmentReadsStdinShell(
   const resolved = verifierResolvedCommandWords(segment.words);
   const command = resolved[0];
   if (command === undefined) return false;
-  if (!VERIFIER_SHELL_INTERPRETERS.has(verifierShellBasename(command))) return false;
+  const commandName = verifierShellBasename(command);
+  if (commandName === "source" || commandName === ".") {
+    return resolved.slice(1).some((arg) => verifierIsStdinScriptOperand(arg));
+  }
+  if (!VERIFIER_SHELL_INTERPRETERS.has(commandName)) return false;
   const args = resolved.slice(1);
   const scriptInfo = verifierShellScriptInfoFromArgs(args, splitArgv);
   if (scriptInfo !== null) return verifierScriptSourcesStdin(scriptInfo.script);
@@ -12843,9 +12847,14 @@ function verifierExpandDoubleQuotedSegment(
  * word. Emit separate quoted fields, keeping literal prefix/suffix attached to
  * the adjacent parameter the way shell field splitting does.
  */
+interface VerifierPositionalExpansionContext {
+  unknownIfsSplit: boolean;
+}
+
 function verifierExpandDoubleQuotedContent(
   content: string,
   positionalArgs: readonly string[],
+  context: VerifierPositionalExpansionContext,
 ): string {
   type Item = { kind: "text"; value: string } | { kind: "args"; values: string[] };
   const items: Item[] = [];
@@ -12876,13 +12885,13 @@ function verifierExpandDoubleQuotedContent(
         continue;
       }
       const scan = verifierReadDollarParen(content, index, 0);
-      text += `$(${verifierExpandShellPositionals(scan.body, positionalArgs)})`;
+      text += `$(${verifierExpandShellPositionals(scan.body, positionalArgs, context)})`;
       index = scan.next;
       continue;
     }
     if (ch === "`") {
       const scan = verifierReadBacktick(content, index);
-      text += `\`${verifierExpandShellPositionals(scan.body, positionalArgs)}\``;
+      text += `\`${verifierExpandShellPositionals(scan.body, positionalArgs, context)}\``;
       index = scan.next;
       continue;
     }
@@ -13074,10 +13083,19 @@ function verifierIsAssignmentBoundary(script: string, index: number): boolean {
   );
 }
 
-function verifierExpandShellPositionals(script: string, positionalArgs: readonly string[]): string {
+function verifierExpandShellPositionals(
+  script: string,
+  positionalArgs: readonly string[],
+  context: VerifierPositionalExpansionContext,
+): string {
   let out = "";
   let index = 0;
   let currentIfs: string | null = " \t\n";
+  const noteIfsSplit = (values: readonly string[]): void => {
+    if (currentIfs === null && values.some((value) => value !== "")) {
+      context.unknownIfsSplit = true;
+    }
+  };
   while (index < script.length) {
     const ch = script.charAt(index);
     if (
@@ -13086,6 +13104,14 @@ function verifierExpandShellPositionals(script: string, positionalArgs: readonly
       verifierIsAssignmentBoundary(script, index)
     ) {
       currentIfs = verifierScriptIfsAssignmentValue(script, index + 3);
+    }
+    if (
+      ch === "p" &&
+      script.startsWith("printf", index) &&
+      verifierIsAssignmentBoundary(script, index) &&
+      /^printf[ \t]+-v[ \t]+IFS(?:[ \t;|&()<>]|$)/.test(script.slice(index))
+    ) {
+      currentIfs = null;
     }
     if (ch === "\\") {
       out += ch;
@@ -13127,7 +13153,7 @@ function verifierExpandShellPositionals(script: string, positionalArgs: readonly
         content += inner;
         end += 1;
       }
-      out += verifierExpandDoubleQuotedContent(content, positionalArgs);
+      out += verifierExpandDoubleQuotedContent(content, positionalArgs, context);
       index = end < script.length ? end + 1 : script.length;
       continue;
     }
@@ -13139,11 +13165,14 @@ function verifierExpandShellPositionals(script: string, positionalArgs: readonly
         consumed = 2;
         const value = positionalArgs[Number(next)];
         if (value !== undefined) {
+          noteIfsSplit([value]);
           replacement = verifierExpandUnquotedPositionals([value], currentIfs);
         }
       } else if (next === "@" || next === "*") {
+        const values = positionalArgs.slice(1);
+        noteIfsSplit(values);
         consumed = 2;
-        replacement = verifierExpandUnquotedPositionals(positionalArgs.slice(1), currentIfs);
+        replacement = verifierExpandUnquotedPositionals(values, currentIfs);
       } else if (next === "{") {
         const close = script.indexOf("}", index + 2);
         if (close > index + 2) {
@@ -13151,6 +13180,7 @@ function verifierExpandShellPositionals(script: string, positionalArgs: readonly
           if (/^[0-9]+$/.test(inner)) {
             const value = positionalArgs[Number(inner)];
             if (value !== undefined) {
+              noteIfsSplit([value]);
               consumed = close + 1 - index;
               replacement = verifierExpandUnquotedPositionals([value], currentIfs);
             }
@@ -13159,8 +13189,10 @@ function verifierExpandShellPositionals(script: string, positionalArgs: readonly
             if (expansion !== null) {
               consumed = close + 1 - index;
               if (expansion.kind === "scalar") {
+                noteIfsSplit([expansion.value]);
                 replacement = verifierExpandUnquotedPositionals([expansion.value], currentIfs);
               } else {
+                noteIfsSplit(expansion.values);
                 replacement = verifierExpandUnquotedPositionals(expansion.values, currentIfs);
               }
             }
@@ -13194,12 +13226,12 @@ function verifierScriptHasExecutableEval(script: string): boolean {
 
 function verifierScriptSourcesStdin(script: string): boolean {
   for (const segment of verifierParseShell(script)) {
-    const prefixIndex = verifierStripCommandPrefix(segment.words);
-    if (prefixIndex >= segment.words.length) continue;
-    const command = verifierShellBasename(segment.words[prefixIndex] ?? "");
-    if (command !== "source" && command !== ".") continue;
-    const args = segment.words.slice(prefixIndex + 1);
-    if (args.some((arg) => verifierIsStdinScriptOperand(arg))) return true;
+    const resolved = verifierResolvedCommandWords(segment.words);
+    const command = resolved[0];
+    if (command === undefined) continue;
+    const commandName = verifierShellBasename(command);
+    if (commandName !== "source" && commandName !== ".") continue;
+    if (resolved.slice(1).some((arg) => verifierIsStdinScriptOperand(arg))) return true;
   }
   return false;
 }
@@ -13584,6 +13616,67 @@ function verifierUpdateShellAssignments(
   }
 }
 
+function verifierRecordPrintfAssignment(
+  words: string[],
+  variables: VerifierShellVariables,
+): void {
+  let commandIndex = 0;
+  if (words[commandIndex] === "command") {
+    commandIndex += 1;
+    while ((words[commandIndex] ?? "").startsWith("-")) commandIndex += 1;
+  }
+  if (verifierShellBasename(words[commandIndex] ?? "") !== "printf") return;
+  let index = commandIndex + 1;
+  let target: string | null = null;
+  while (index < words.length) {
+    const arg = words[index] ?? "";
+    if (arg === "--") {
+      index += 1;
+      break;
+    }
+    if (arg === "-v") {
+      target = words[index + 1] ?? null;
+      index += 2;
+      continue;
+    }
+    if (arg.startsWith("-v") && arg.length > 2) {
+      target = arg.slice(2);
+      index += 1;
+      continue;
+    }
+    break;
+  }
+  if (target === null || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(target)) return;
+  const formatRaw = words[index];
+  if (formatRaw === undefined) {
+    variables.set(target, "");
+    return;
+  }
+  if (formatRaw.includes("$(") || formatRaw.includes("`")) {
+    variables.set(target, null);
+    return;
+  }
+  const formatExpansion = verifierExpandWordText(formatRaw, variables);
+  if (formatExpansion.unresolved) {
+    variables.set(target, null);
+    return;
+  }
+  const expandedArgs: string[] = [];
+  for (const rawArg of words.slice(index + 1)) {
+    if (rawArg.includes("$(") || rawArg.includes("`")) {
+      variables.set(target, null);
+      return;
+    }
+    const expanded = verifierExpandWordText(rawArg, variables);
+    if (expanded.unresolved) {
+      variables.set(target, null);
+      return;
+    }
+    expandedArgs.push(expanded.value);
+  }
+  variables.set(target, verifierPrintfFormatOutput(formatExpansion.value, expandedArgs));
+}
+
 function verifierTrapAction(args: string[]): string | null {
   let index = 0;
   while (index < args.length) {
@@ -13611,6 +13704,9 @@ function verifierInspectCommand(
   if (depth > VERIFIER_SHELL_MAX_DEPTH) return VERIFIER_SHELL_DEPTH_LABEL;
   const prefixIndex = verifierStripCommandPrefix(words);
   verifierUpdateShellAssignments(words, variables);
+  if (prefixIndex < words.length) {
+    verifierRecordPrintfAssignment(words.slice(prefixIndex), variables);
+  }
   if (prefixIndex >= words.length) return null;
   const originalCommandWord = words[prefixIndex] ?? "";
   if (originalCommandWord.includes("$(") || originalCommandWord.includes("`")) {
@@ -13742,10 +13838,15 @@ function verifierInspectCommand(
   if (VERIFIER_SHELL_INTERPRETERS.has(command)) {
     const scriptInfo = verifierShellScriptInfoFromArgs(args, splitArgv);
     if (scriptInfo !== null) {
+      const positionalContext: VerifierPositionalExpansionContext = { unknownIfsSplit: false };
       const expandedScript = verifierExpandShellPositionals(
         scriptInfo.script,
         scriptInfo.positionalArgs,
+        positionalContext,
       );
+      if (positionalContext.unknownIfsSplit) {
+        return "unquoted positional expansion under unknown IFS";
+      }
       const scriptLabel = verifierContinueInspection(
         { kind: "script", script: expandedScript },
         depth,
@@ -13803,6 +13904,26 @@ function verifierInspectCommand(
       splitArgv,
       variables,
     );
+  }
+  if (command === "source" || command === ".") {
+    const processSubLabel = verifierInspectInterpreterInputScripts(
+      processSubScripts,
+      [],
+      depth,
+      splitArgv,
+      variables,
+    );
+    if (processSubLabel !== null) return processSubLabel;
+    if (args.some((arg) => verifierIsStdinScriptOperand(arg))) {
+      return verifierInspectInterpreterInputScripts(
+        [],
+        stdinScripts,
+        depth,
+        splitArgv,
+        variables,
+      );
+    }
+    return null;
   }
   if (command === "eval") {
     const script = args.join(" ");

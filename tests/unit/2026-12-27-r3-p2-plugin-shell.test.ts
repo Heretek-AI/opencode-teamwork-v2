@@ -87,6 +87,22 @@ describe("#1149 verifier shell guard models positional slice expansions", () => 
         ["dynamic offset ${@:$n} sed", "sh -c 'n=1; sed ${@:$n}' _ -i s/a/b/ victim.txt"],
         ["quoted dynamic offset ${@:$n} sed", "sh -c 'n=1; sed \"${@:$n}\"' _ -i s/a/b/ victim.txt"],
         ["IFS slice positional mutation", "sh -c 'IFS=:; sed ${@:1}' _ s/a/b/:-i victim.txt"],
+        [
+          "computed IFS slice positional mutation",
+          "sh -c 'IFS=$(printf x); sed ${@:1} victim.txt' _ s/a/b/x-i",
+        ],
+        [
+          "quoted computed IFS slice positional mutation",
+          "sh -c 'IFS=\"$(printf x)\"; sed ${@:1} victim.txt' _ s/a/b/x-i",
+        ],
+        [
+          "computed IFS unquoted at positional mutation",
+          "sh -c 'IFS=$(printf x); sed $@ victim.txt' _ s/a/b/x-i",
+        ],
+        [
+          "printf -v IFS slice positional mutation",
+          "sh -c 'printf -v IFS x; sed ${@:1} victim.txt' _ s/a/b/x-i",
+        ],
       ];
       for (const [label, resources] of denyCases) {
         expect(shellEffect(handler, resources), label).toBe("deny");
@@ -99,6 +115,14 @@ describe("#1149 verifier shell guard models positional slice expansions", () => 
         ["echo alternate benign", "sh -c 'echo \"${@:+set}\"' _ hello"],
         ["echo negative space slice benign", "sh -c 'echo \"${@: -1}\"' _ hello"],
         ["echo dynamic offset benign", "sh -c 'n=1; echo \"${@:$n}\"' _ hello"],
+        [
+          "literal IFS slice benign",
+          "sh -c 'IFS=:; echo ${@:1}' _ hello",
+        ],
+        [
+          "computed IFS quoted slice benign",
+          "sh -c 'IFS=$(printf x); echo \"${@:1}\"' _ hello",
+        ],
       ];
       for (const [label, resources] of allowCases) {
         expect(shellEffect(handler, resources), label).toBe("allow");
@@ -261,6 +285,26 @@ describe("#1165 verifier shell guard models IFS field splitting of unquoted expa
           "computed IFS tee command word",
           "IFS=$(printf ':'); c=tee:victim.txt; echo HACKED | $c",
         ],
+        [
+          "printf -v IFS command assembly",
+          "printf -v IFS ':' ; c=sed:-i; $c s/a/b/ victim.txt",
+        ],
+        [
+          "printf -v IFS format assignment",
+          "printf -v IFS '%s' ':' ; c=sed:-i; $c s/a/b/ victim.txt",
+        ],
+        [
+          "printf -v IFS arg field splitting",
+          "printf -v IFS ':' ; o=s/a/b/:-i; sed $o victim.txt",
+        ],
+        [
+          "builtin printf -v IFS command assembly",
+          "builtin printf -v IFS ':' ; c=sed:-i; $c s/a/b/ victim.txt",
+        ],
+        [
+          "command printf -v IFS command assembly",
+          "command printf -v IFS ':' ; c=sed:-i; $c s/a/b/ victim.txt",
+        ],
       ];
       for (const [label, resources] of denyCases) {
         expect(shellEffect(handler, resources), label).toBe("deny");
@@ -276,6 +320,11 @@ describe("#1165 verifier shell guard models IFS field splitting of unquoted expa
         ["declare IFS benign command", "declare IFS=:; c=echo; $c ok"],
         ["computed IFS benign literal command", "IFS=$(printf ':'); echo ok"],
         ["computed IFS benign quoted expansion", "IFS=$(printf ':'); c=hello; echo \"$c\""],
+        ["printf -v IFS benign literal command", "printf -v IFS ':' ; echo ok"],
+        ["printf -v IFS benign var command", "printf -v IFS ':' ; c=echo; $c ok"],
+        ["printf -v non-IFS variable use", "printf -v greeting hello; echo \"$greeting\""],
+        ["printf -v numeric then echo", "printf -v count '%d' 5; echo \"$count\""],
+        ["literal printf formatting", "printf 'hello %s\\n' world"],
       ];
       for (const [label, resources] of allowCases) {
         expect(shellEffect(handler, resources), label).toBe("allow");
@@ -310,6 +359,38 @@ describe("#1166 verifier shell guard inspects piped and process-substituted shel
           "pipe printf to sh -c dot /dev/stdin",
           "printf 'sed -i s/a/b/ victim.txt\\n' | sh -c '. /dev/stdin'",
         ],
+        [
+          "top-level source stdin here-string",
+          "source /dev/stdin <<< 'sed -i s/a/b/ victim.txt'",
+        ],
+        [
+          "top-level dot stdin here-string",
+          ". /dev/stdin <<< 'sed -i s/a/b/ victim.txt'",
+        ],
+        [
+          "top-level source process substitution",
+          "source <(printf 'sed -i s/a/b/ victim.txt\\n')",
+        ],
+        [
+          "top-level dot process substitution",
+          ". <(printf 'sed -i s/a/b/ victim.txt\\n')",
+        ],
+        [
+          "bash -c source process substitution",
+          "bash -c 'source <(printf \"sed -i s/a/b/ victim.txt\\n\")'",
+        ],
+        [
+          "pipe printf to bash -c command source /dev/stdin",
+          "printf 'sed -i s/a/b/ victim.txt\\n' | bash -c 'command source /dev/stdin'",
+        ],
+        [
+          "pipe printf to top-level source /dev/stdin",
+          "printf 'sed -i s/a/b/ victim.txt\\n' | source /dev/stdin",
+        ],
+        [
+          "pipe printf to top-level dot /dev/stdin",
+          "printf 'sed -i s/a/b/ victim.txt\\n' | . /dev/stdin",
+        ],
       ];
       for (const [label, command] of denyCases) {
         expect(shellEffect(handler, [command]), label).toBe("deny");
@@ -329,6 +410,36 @@ describe("#1166 verifier shell guard inspects piped and process-substituted shel
           "printf 'echo ok\\n' | bash -c 'source /dev/stdin'",
         ],
         ["literal source text in -c", "bash -c 'echo source /dev/stdin'"],
+        ["top-level source /dev/null", "source /dev/null"],
+        ["top-level dot /dev/null", ". /dev/null"],
+        [
+          "top-level source benign process substitution",
+          "source <(printf 'echo ok\\n')",
+        ],
+        [
+          "bash -c source benign process substitution",
+          "bash -c 'source <(printf \"echo ok\\n\")'",
+        ],
+        [
+          "top-level source benign here-string",
+          "source /dev/stdin <<< 'echo ok'",
+        ],
+        [
+          "top-level dot benign here-string",
+          ". /dev/stdin <<< 'echo ok'",
+        ],
+        [
+          "pipe printf benign to top-level source /dev/stdin",
+          "printf 'echo ok\\n' | source /dev/stdin",
+        ],
+        [
+          "pipe printf benign to bash -c command source /dev/stdin",
+          "printf 'echo ok\\n' | bash -c 'command source /dev/stdin'",
+        ],
+        [
+          "pipe printf benign to top-level dot /dev/stdin",
+          "printf 'echo ok\\n' | . /dev/stdin",
+        ],
       ];
       for (const [label, command] of allowCases) {
         expect(shellEffect(handler, [command]), label).toBe("allow");
