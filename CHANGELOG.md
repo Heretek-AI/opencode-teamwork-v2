@@ -2,6 +2,28 @@
 
 All notable changes documented here (Keep a Changelog, Semver).
 
+## [1.3.2] - 2026-12-28 — SonarCloud remediation release
+
+Clears all 647 open SonarCloud issues on `Heretek-AI_opencode-teamwork-v2`
+and makes the main Quality Gate green, with no API/CLI behavior or
+packaging-set changes:
+
+- **Security:** `contrib/agy-sandbox` path confinement for scenario, log and
+  upstream request paths; JSON response hardening (`<`/`>`/`&` escaping and
+  `X-Content-Type-Options: nosniff`); static 404/unknown-model bodies (no
+  request-path reflection); checksum-pinned `ADD --checksum` for the pinned
+  agy archive replacing `curl`. Two loopback-only clear-text server findings
+  (`python:S5332`) documented as false positives.
+- **Shell:** `contrib/agy-sandbox/{dump,run,entrypoint}.sh` use bash `[[ ]]`,
+  default `case` branches, local positional parameters and merged nested
+  conditionals. The 21 findings in fleet-synced `.claude/hooks/*.sh` were
+  reported upstream as `Heretek-AI/.github#93` and accepted pending sync.
+- **Code quality:** 296 mechanical TypeScript/JavaScript smell fixes and all
+  223 TypeScript/JavaScript + 5 Python cognitive-complexity findings (S3776)
+  refactored through in-file helpers (single-file packaging contract kept),
+  plus final iterable-spread (S7747) cleanups. Complexity queue #650 paid
+  down; local 1976-test suite, build and CI stayed green.
+
 ## [1.3.1] - 2026-12-28 — npm OIDC trusted-publishing release
 
 First npm release from the greenfield tree (the registry's previous

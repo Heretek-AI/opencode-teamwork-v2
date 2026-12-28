@@ -881,3 +881,16 @@ made the main Quality Gate green:
   closeout PR.
 - **Final state:** 0 open SonarCloud issues on `main`, Quality Gate PASS,
   `bun run check` (1976 pass / 0 fail) + CI + SonarCloud PR checks green.
+
+## Release 1.3.2 (2026-12-28)
+
+Cut from `main` at `598001c` (PR #1340 merge) on branch `release/1.3.2`:
+`package.json` + core `VERSION` → `1.3.2` (description synced),
+`CHANGELOG.md` adds the SonarCloud remediation summary, README
+current-release/history updated, `SECURITY.md` heading synced, and
+`tests/unit/packaging.test.ts` version pins → `1.3.2`. Behavior and
+packaged file set are unchanged from `v1.3.1` apart from the remediation
+already on main. `node scripts/check-release.mjs --tag v1.3.2` and
+`bun run check` pass. Pushing tag `v1.3.2` on the release merge commit
+triggers `.github/workflows/publish.yml` (npm Trusted Publishing OIDC) to
+publish `@heretek-ai/opencode-teamwork-v2@1.3.2` with `--tag latest`.
