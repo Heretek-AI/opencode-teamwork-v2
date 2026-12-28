@@ -97,6 +97,14 @@ case "$QUIESCE_SECS" in
 esac
 if [ "$QUIESCE_SECS" -gt 120 ]; then QUIESCE_SECS=120; fi
 QUIESCE_HARD_CAP_SECS=120
+# Subprocess /proc poll interval while the traced command runs. Production
+# default stays 0.5s; deterministic unit harnesses may set a smaller positive
+# decimal (e.g. 0.01) so fast stub commands do not pay a fixed sleep tax.
+# Invalid/non-positive values fall back to the default.
+TRACE_PROC_POLL_SECS="${TRACE_PROC_POLL_SECS:-0.5}"
+if ! awk -v v="$TRACE_PROC_POLL_SECS" 'BEGIN { exit !(v ~ /^[0-9]+(\.[0-9]+)?$/ && v + 0 > 0 && v + 0 <= 5) }'; then
+  TRACE_PROC_POLL_SECS=0.5
+fi
 # Snapshot bounds (#661 P2): a state dir containing a symlink farm into
 # /proc/self/fd, /proc/<pid>/root, or a dense symlink DAG previously
 # expanded unboundedly under `find -follow` (13.2M lines/60s in the wild,
@@ -137,7 +145,10 @@ GATEWAY_MODEL=""
 TIMEOUT_SECS=600
 # GNU timeout(1) sends SIGTERM at the deadline; after this grace period it
 # escalates to SIGKILL so a TERM-ignoring agy cannot outlive --timeout (#1088).
-KILL_AFTER_SECS=2
+KILL_AFTER_SECS="${TRACE_KILL_AFTER_SECS:-2}"
+if ! awk -v v="$KILL_AFTER_SECS" 'BEGIN { exit !(v ~ /^[0-9]+(\.[0-9]+)?$/ && v + 0 > 0 && v + 0 <= 60) }'; then
+  KILL_AFTER_SECS=2
+fi
 WORKSPACE=""
 STATE_DIRS=()
 TEAM_ID=""
@@ -283,6 +294,22 @@ SORT_FAILURES_TMP="$RAW_DIR/sort-failures.tmp"
 : >"$SORT_FAILURES_TMP"
 
 redact() { # redact <src> <dst>
+  # Fast path: every pattern below requires at least one of these literal
+  # markers (credential names, URI userinfo/PEM headers, or known token
+  # prefixes). Files without any marker cannot be changed by the regex
+  # pass, so skip the Python startup + pattern compilation. Binary decode
+  # replacement is irrelevant for marker-free text; a directory destination
+  # still fails closed exactly like the Python write path.
+  if [ -d "$2" ]; then
+    return 1
+  fi
+  if [ -e "$1" ] && ! LC_ALL=C grep -aqiE 'secret|key|token|passwd|password|auth|cookie|credential|sig|bearer|sk-|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|AIZA|ya29\.|xox[baprs]-|glpat-|npm_|eyJ|AKIA|ASIA|://|-----BEGIN' "$1" 2>/dev/null; then
+    if cp -- "$1" "$2" 2>/dev/null; then
+      return 0
+    fi
+  elif [ ! -e "$1" ]; then
+    : >"$2" 2>/dev/null && return 0
+  fi
   python3 - "$1" "$2" <<'PYEOF'
 import re, sys
 src, dst = sys.argv[1], sys.argv[2]
@@ -1529,7 +1556,7 @@ git_status_snapshot >"$RAW_DIR/git-before.txt"
       pstree -ap "$AGY_PID" 2>/dev/null | grep -vE -- '-{[A-Za-z0-9_.-]+\},[0-9]+[[:space:]]*$' >>"$RAW_DIR/subproc.log" || true
       echo "# /proc cmdlines (tree rooted at $AGY_PID; NUL-separated argv joined with spaces):" >>"$RAW_DIR/subproc.log"
       capture_proc_tree "$AGY_PID" "$RAW_DIR/subproc.log"
-      sleep 0.5
+      sleep "$TRACE_PROC_POLL_SECS"
     done
     wait "$AGY_PID"
   fi

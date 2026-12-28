@@ -428,9 +428,23 @@ const GIT_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 const GIT_OPERATION_DEADLINE_MS = 30_000;
 
 let activeGitDeadlineMs: number | null = null;
+let gitOperationDeadlineForTestMs: number | null = null;
+
+/**
+ * Test-only seam: shorten the #432 compound git deadline so the
+ * overall-deadline regression test does not spend a real 30s waiting
+ * for a hanging fake git. Pass null to restore the production 30s budget.
+ * Reachable only from in-process code, never ambient env or project files.
+ */
+export function setGitOperationDeadlineForTest(ms: number | null): void {
+  if (ms !== null && (!Number.isFinite(ms) || ms <= 0)) {
+    throw new RangeError("git operation deadline must be a positive finite number of ms");
+  }
+  gitOperationDeadlineForTestMs = ms;
+}
 
 function withGitDeadline<T>(fn: () => T): T {
-  const deadlineMs = Date.now() + GIT_OPERATION_DEADLINE_MS;
+  const deadlineMs = Date.now() + (gitOperationDeadlineForTestMs ?? GIT_OPERATION_DEADLINE_MS);
   const previous = activeGitDeadlineMs;
   activeGitDeadlineMs = previous === null ? deadlineMs : Math.min(previous, deadlineMs);
   try {
@@ -4445,9 +4459,23 @@ function sweepStaleLockTrash(lockPath: string): void {
   }
 }
 
+let boardLockWaitDeadlineForTestMs: number | null = null;
+
+/**
+ * Test-only seam: shorten the board-lock acquisition deadline so the #572
+ * starvation regression test can prove non-starvation with a small writer
+ * pool instead of 100 contended OS processes. Pass null to restore 10s.
+ */
+export function setBoardLockWaitDeadlineForTest(ms: number | null): void {
+  if (ms !== null && (!Number.isFinite(ms) || ms <= 0)) {
+    throw new RangeError("board lock wait deadline must be a positive finite number of ms");
+  }
+  boardLockWaitDeadlineForTestMs = ms;
+}
+
 function acquireBoardLock(lockPath: string, noFollow: number): BoardLock {
   sweepStaleLockTrash(lockPath);
-  const lockDeadline = Date.now() + 10_000;
+  const lockDeadline = Date.now() + (boardLockWaitDeadlineForTestMs ?? 10_000);
   for (;;) {
     const token = boardLockToken();
     try {
@@ -4461,8 +4489,10 @@ function acquireBoardLock(lockPath: string, noFollow: number): BoardLock {
         FILE_MODE,
       );
       try {
-        fchmodSync(fd, FILE_MODE);
+        // Write the ownership token immediately after O_EXCL create, before
+        // other syscalls widen the empty-lock window under CPU contention.
         writeAllSync(fd, Buffer.from(token, "utf8"));
+        fchmodSync(fd, FILE_MODE);
         // #304: a power loss must not leave an empty lock token behind a
         // supposedly-held lock; sync the token before publishing it.
         fsyncSync(fd);

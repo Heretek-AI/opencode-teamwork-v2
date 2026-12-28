@@ -5958,14 +5958,14 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
   test("with_budget: max_seconds breach interrupts the in-flight agent and throws BudgetExceeded", async () => {
     const captured = wfSetup();
     captured.host.assistantForPrompt = (_sid, text) => (text.includes("secslow") ? '{"n":1}' : undefined);
-    captured.host.waitDelayForPrompt = (text) => (text.includes("secslow") ? 600 : 0);
+    captured.host.waitDelayForPrompt = (text) => (text.includes("secslow") ? 1500 : 0);
     const out = await runWorkflow(captured, {
       description: "budget-seconds",
       script: JSON.stringify({
         steps: [
           {
             budget: {
-              limits: { max_seconds: 0.05 },
+              limits: { max_seconds: 0.5 },
               steps: [{ agent: { prompt: "secslow", schema: { type: "object" } } }],
             },
           },

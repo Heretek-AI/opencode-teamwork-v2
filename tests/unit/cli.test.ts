@@ -1,16 +1,19 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import {
   chmodSync,
+  closeSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -39,6 +42,7 @@ import {
   type VersionProbeResult,
 } from "../../src/cli/index.ts";
 import {
+  MAX_BOARD_TEXT_BYTES,
   MAX_GOAL_BYTES,
   addMember,
   appendBoardMessage,
@@ -46,14 +50,75 @@ import {
   createMemberWorkspace,
   createRun,
   getMember,
+  listMembers,
   loadRun,
   messagesFor,
   readBoard,
+  readBoardForChannel,
+  subscribeMember,
+  writePlan,
+  writeView,
   type BoardMessage,
   type MemberModelRef,
 } from "../../src/core/index.ts";
+import {
+  createRealRunFixture,
+  createTempTracker,
+  expectRunError,
+  expectRuntimeError,
+  gitExec,
+  type RealRunFixture,
+} from "./_helpers/cli.ts";
 
 const PLUGIN_PATH = join(import.meta.dir, "../../src/plugin/index.ts");
+const mergedTempTracker = createTempTracker("cli-merged");
+afterEach(() => mergedTempTracker.cleanup());
+
+function makeTemp(label: string): string {
+  return mergedTempTracker.makeTemp(label);
+}
+
+function makeRealRun(label: string, goal?: string): RealRunFixture {
+  return createRealRunFixture(makeTemp, label, goal);
+}
+
+function git(cwd: string, args: string[]): void {
+  gitExec(cwd, args);
+}
+
+function errorOf(fn: () => unknown): unknown {
+  try {
+    fn();
+  } catch (error) {
+    return error;
+  }
+  return undefined;
+}
+
+function validPlanFixture(): Record<string, unknown> {
+  return {
+    goal: { title: "four word plan title", line: "short line" },
+    tasks: { alice: "do" },
+    threads: [{ id: "t1", title: "T", goal: "G", tasks: "x" }],
+  };
+}
+
+function validViewFixture(): Record<string, unknown> {
+  return {
+    version: 1,
+    as_of_seq: 1,
+    updated_at: "2026-12-25T00:00:00.000Z",
+    headline: "h",
+    phase: { label: "p", index: 0, total: 1 },
+    attention: [],
+    workstreams: [],
+    milestones: [],
+    risks: [],
+    goal: "g",
+    running_summary: "s",
+    threads: [{ id: "t1" }],
+  };
+}
 
 function captureIO(extra: CliIO = {}): { io: CliIO; out: string[]; err: string[] } {
   const out: string[] = [];
@@ -3340,3 +3405,961 @@ describe("#392 broken-git subprocess (fake exit-128 / signal / missing git)", ()
     }
   }, 60_000);
 });
+
+describe("#658(B) wake refuses killed members", () => {
+  test("wake to a killed member exits 1 ERROR and posts nothing; wake to live member still posts (control)", async () => {
+    const fx = makeRealRun("wake-killed");
+    addMember(fx.handle.runDir, { name: "alice", role: "worker" }, { xdgDataHome: fx.xdg });
+    addMember(fx.handle.runDir, { name: "bob", role: "worker" }, { xdgDataHome: fx.xdg });
+
+    const kill = captureIO({ env: fx.env, projectDir: fx.project });
+    expect(await main(["kill", fx.handle.runId, "alice"], kill.io)).toBe(4);
+    expect(getMember(fx.handle.runDir, "alice", { xdgDataHome: fx.xdg }).state).toBe("killed");
+    expect(readBoard(fx.handle.runDir, 0, { xdgDataHome: fx.xdg })).toEqual([]);
+
+    const wakeKilled = captureIO({ env: fx.env, projectDir: fx.project });
+    const code = await main(["wake", fx.handle.runId, "alice"], wakeKilled.io);
+    expect(code, `wake killed must exit 1: out=${JSON.stringify(wakeKilled.out)}`).toBe(1);
+    expect(wakeKilled.out).toEqual([]);
+    expect(wakeKilled.err[0]).toContain("ERROR:");
+    expect(wakeKilled.err.join("\n")).toContain("killed");
+    expect(wakeKilled.err.join("\n")).toContain("alice");
+    expect(readBoard(fx.handle.runDir, 0, { xdgDataHome: fx.xdg })).toEqual([]);
+
+    const wakeLive = captureIO({ env: fx.env, projectDir: fx.project });
+    expect(await main(["wake", fx.handle.runId, "bob"], wakeLive.io)).toBe(0);
+    expect(wakeLive.out).toEqual(["#1 coordinator: @bob wake"]);
+  });
+});
+
+
+function membersPath(fx: RealRunFixture): string {
+  return join(fx.handle.runDir, "members.json");
+}
+
+function expectCoordinatorUnchanged(fx: RealRunFixture, beforeRaw: string): void {
+  expect(readFileSync(membersPath(fx), "utf8")).toBe(beforeRaw);
+  const coordinator = getMember(fx.handle.runDir, "coordinator", { xdgDataHome: fx.xdg });
+  expect(coordinator.state).toBe("waiting");
+  expect(coordinator.killedAt).toBeUndefined();
+}
+
+async function expectCoordinatorKillRefused(
+  fx: RealRunFixture,
+  memberArg: string,
+  extraArgs: string[] = [],
+): Promise<void> {
+  const beforeRaw = readFileSync(membersPath(fx), "utf8");
+  const cap = captureIO({ env: fx.env, projectDir: fx.project });
+  const code = await main(["kill", fx.handle.runId, memberArg, ...extraArgs], cap.io);
+  const label = `kill ${JSON.stringify(memberArg)}${extraArgs.length > 0 ? ` ${extraArgs.join(" ")}` : ""}`;
+  expect(
+    code,
+    `${label} must be refused (exit 1): out=${JSON.stringify(cap.out)} err=${JSON.stringify(cap.err)}`,
+  ).toBe(1);
+  expect(cap.out, `${label} must print no "flagged"/success stdout`).toEqual([]);
+  expect(cap.err.length, `${label} must report an ERROR on stderr`).toBeGreaterThan(0);
+  expect(cap.err[0], `${label} stderr must start with ERROR:`).toStartWith("ERROR:");
+  const err = cap.err.join("\n").toLowerCase();
+  expect(err, `${label} stderr must mention coordinator`).toContain("coordinator");
+  expect(err, `${label} stderr must mention refusal`).toMatch(
+    /cannot|refus|denied|forbidden|not allowed|not be killed/,
+  );
+  expectCoordinatorUnchanged(fx, beforeRaw);
+}
+
+describe("#702 CLI kill refuses the trusted coordinator record", () => {
+  test("kill coordinator exits 1 ERROR, prints no flagged stdout, and leaves members.json bytes unchanged; --force refused too", async () => {
+    const fx = makeRealRun("coord");
+    await expectCoordinatorKillRefused(fx, "coordinator");
+    await expectCoordinatorKillRefused(fx, "coordinator", ["--force"]);
+  });
+
+  test("normalized coordinator aliases (Coordinator, @coordinator, ' coordinator ') resolve to coordinator and are refused with no mutation", async () => {
+    for (const alias of ["Coordinator", "@coordinator", " coordinator "] as const) {
+      const fx = makeRealRun("alias");
+      // Root cause: core's normalized lookup resolves the alias to the
+      // trusted coordinator record, so the guard must key off the resolved
+      // record/identity rather than only the exact argv spelling.
+      const resolved = getMember(fx.handle.runDir, alias, { xdgDataHome: fx.xdg });
+      expect(resolved.name, `getMember(${JSON.stringify(alias)}) must resolve coordinator`).toBe(
+        "coordinator",
+      );
+      await expectCoordinatorKillRefused(fx, alias);
+    }
+  });
+
+  test("after a refused coordinator kill, monitor still reports the real stall (exit 3, stall: idle waitingOn=coordinator), not stall: none", async () => {
+    const fx = makeRealRun("stall");
+    const beforeRaw = readFileSync(membersPath(fx), "utf8");
+    const kill = captureIO({ env: fx.env, projectDir: fx.project });
+    const killCode = await main(["kill", fx.handle.runId, "coordinator"], kill.io);
+
+    const monitor = captureIO({ env: fx.env, projectDir: fx.project });
+    const monitorCode = await main(["monitor", fx.handle.runId], monitor.io);
+    expect(
+      monitorCode,
+      `monitor must report a stall (exit 3) after refused kill; out=${JSON.stringify(monitor.out)}`,
+    ).toBe(3);
+    expect(
+      monitor.out.some((line) => line.includes("stall: idle waitingOn=coordinator")),
+      `monitor stdout must include stall: idle waitingOn=coordinator; got ${JSON.stringify(monitor.out)}`,
+    ).toBe(true);
+    expect(monitor.out).not.toContain("stall: none");
+
+    expect(
+      killCode,
+      `kill coordinator must be refused (exit 1): out=${JSON.stringify(kill.out)} err=${JSON.stringify(kill.err)}`,
+    ).toBe(1);
+    expectCoordinatorUnchanged(fx, beforeRaw);
+  });
+
+  test("positive control: a regular registered non-coordinator member can still be killed (exit 4, state killed) without touching coordinator", async () => {
+    const fx = makeRealRun("regular");
+    addMember(fx.handle.runDir, { name: "alice", role: "worker" }, { xdgDataHome: fx.xdg });
+    const cap = captureIO({ env: fx.env, projectDir: fx.project });
+    const code = await main(["kill", fx.handle.runId, "alice"], cap.io);
+    expect(
+      code,
+      `kill alice must still flag the regular member (exit 4): out=${JSON.stringify(cap.out)} err=${JSON.stringify(cap.err)}`,
+    ).toBe(4);
+    expect(cap.out).toHaveLength(1);
+    expect(cap.out[0]).toContain("flagged alice killed");
+    expect(cap.err).toEqual([]);
+
+    const alice = getMember(fx.handle.runDir, "alice", { xdgDataHome: fx.xdg });
+    expect(alice.state).toBe("killed");
+    expect(typeof alice.killedAt).toBe("string");
+    const coordinator = getMember(fx.handle.runDir, "coordinator", { xdgDataHome: fx.xdg });
+    expect(coordinator.state).toBe("waiting");
+    expect(coordinator.killedAt).toBeUndefined();
+  });
+});
+
+
+describe("#704 CLI wake canonicalizes the resolved member identity", () => {
+  test("#704 wake rejects coordinator and every normalized alias with exit 1 ERROR and no board post", async () => {
+    const fx = makeRealRun("704-coord-alias");
+    // Every alias resolves to the trusted coordinator record through normalized
+    // getMember, and the guard must key off the resolved identity rather than argv.
+    const aliases = ["coordinator", "Coordinator", "@coordinator", "@@coordinator", " coordinator "];
+    for (const alias of aliases) {
+      const cap = captureIO({ env: fx.env, projectDir: fx.project });
+      const code = await main(["wake", fx.handle.runId, alias, "--project", fx.project], cap.io);
+      expect(
+        code,
+        `wake ${JSON.stringify(alias)} must exit 1: out=${JSON.stringify(cap.out)} err=${JSON.stringify(cap.err)}`,
+      ).toBe(1);
+      expect(cap.out, `wake ${JSON.stringify(alias)} must print nothing`).toEqual([]);
+      expect(cap.err[0], `wake ${JSON.stringify(alias)} must print ERROR`).toStartWith("ERROR:");
+      expect(
+        cap.err.join("\n").toLowerCase(),
+        `wake ${JSON.stringify(alias)} error must mention coordinator`,
+      ).toContain("coordinator");
+      expect(
+        readBoard(fx.handle.runDir, 0, { xdgDataHome: fx.xdg }),
+        `wake ${JSON.stringify(alias)} must post nothing`,
+      ).toEqual([]);
+    }
+  });
+
+  test("#704 wake \" alice\" posts canonical @alice wake doorbell and board --member alice sees it", async () => {
+    const fx = makeRealRun("704-space-alice");
+    addMember(fx.handle.runDir, { name: "alice", role: "worker" }, { xdgDataHome: fx.xdg });
+
+    const wake = captureIO({ env: fx.env, projectDir: fx.project });
+    const code = await main(["wake", fx.handle.runId, " alice", "--project", fx.project], wake.io);
+    expect(
+      code,
+      `wake " alice" must exit 0: out=${JSON.stringify(wake.out)} err=${JSON.stringify(wake.err)}`,
+    ).toBe(0);
+    expect(wake.err).toEqual([]);
+    expect(wake.out, "wake must use the resolved canonical member name").toEqual([
+      "#1 coordinator: @alice wake",
+    ]);
+
+    const messages = readBoard(fx.handle.runDir, 0, { xdgDataHome: fx.xdg });
+    expect(messages.map((m) => `${m.from}: ${m.text}`)).toEqual(["coordinator: @alice wake"]);
+    expect(messages[0]?.mentions, "the posted doorbell must parse as a wake mention").toContain(
+      "alice",
+    );
+
+    const board = captureIO({ env: fx.env, projectDir: fx.project });
+    const boardCode = await main(
+      ["board", fx.handle.runId, "--member", "alice", "--project", fx.project],
+      board.io,
+    );
+    expect(boardCode, `board --member alice must exit 0: err=${JSON.stringify(board.err)}`).toBe(0);
+    expect(board.out).toEqual(["#1 coordinator: @alice wake"]);
+    expect(board.err).toEqual([]);
+  });
+});
+
+
+describe("#726 CLI add --brief is atomic when the board append fails", () => {
+  test("#726 read-only board.jsonl leaves no partial member and retry succeeds after chmod 644", async () => {
+    const fx = makeRealRun("726-brief-readonly");
+    const membersPath = join(fx.handle.runDir, "members.json");
+    const boardPath = join(fx.handle.runDir, "board.jsonl");
+    const membersBefore = readFileSync(membersPath, "utf8");
+
+    chmodSync(boardPath, 0o444);
+    try {
+      const failed = captureIO({ env: fx.env, projectDir: fx.project });
+      const code = await main(
+        ["add", fx.handle.runId, "partial", "--brief", "hello partial", "--project", fx.project],
+        failed.io,
+      );
+      expectRuntimeError(
+        { code, out: failed.out, err: failed.err },
+        "add --brief on read-only board",
+      );
+      expect(failed.err.join("\n").toLowerCase()).toContain("board");
+      expect(
+        readFileSync(membersPath, "utf8"),
+        "failed add --brief must leave members.json unchanged",
+      ).toBe(membersBefore);
+      expect(listMembers(fx.handle.runDir, { xdgDataHome: fx.xdg }).map((m) => m.name)).toEqual([
+        "coordinator",
+      ]);
+      expect(readFileSync(boardPath, "utf8"), "brief must not land on read-only board").toBe("");
+    } finally {
+      chmodSync(boardPath, 0o644);
+    }
+
+    const retry = captureIO({ env: fx.env, projectDir: fx.project });
+    const retryCode = await main(
+      ["add", fx.handle.runId, "partial", "--brief", "retry partial", "--project", fx.project],
+      retry.io,
+    );
+    expect(
+      retryCode,
+      `retry after chmod 644 must exit 4: out=${JSON.stringify(retry.out)} err=${JSON.stringify(retry.err)}`,
+    ).toBe(4);
+    expect(retry.out[0]).toContain("added-unbound partial");
+    const member = getMember(fx.handle.runDir, "partial", { xdgDataHome: fx.xdg });
+    expect(member.state).toBe("waiting");
+    expect(
+      readBoard(fx.handle.runDir, 0, { xdgDataHome: fx.xdg }).map(
+        (m) => `${m.from}: ${m.text}`,
+      ),
+    ).toEqual(["coordinator: @partial retry partial"]);
+  });
+});
+
+
+describe("#745 board-health gate on CLI add/land and core writeView/writePlan", () => {
+  test("#745 CLI add (non-brief) and land fail closed on missing board.jsonl without mutation; recovery control", async () => {
+    const fx = makeRealRun("745-cli-missing");
+    const boardPath = join(fx.handle.runDir, "board.jsonl");
+    const membersPath = join(fx.handle.runDir, "members.json");
+
+    const healthyAdd = captureIO({ env: fx.env, projectDir: fx.project });
+    const healthyAddCode = await main(
+      ["add", fx.handle.runId, "alice", "--project", fx.project],
+      healthyAdd.io,
+    );
+    expect(
+      healthyAddCode,
+      `healthy add alice must stay exit 4: out=${JSON.stringify(healthyAdd.out)} err=${JSON.stringify(healthyAdd.err)}`,
+    ).toBe(4);
+    expect(healthyAdd.out[0]).toContain("added-unbound alice");
+    const before = readFileSync(membersPath, "utf8");
+
+    rmSync(boardPath);
+    const status = captureIO({ env: fx.env, projectDir: fx.project });
+    const statusCode = await main(["status", "--project", fx.project], status.io);
+    expect(
+      statusCode,
+      `status must exit 1 on missing board: out=${JSON.stringify(status.out)} err=${JSON.stringify(status.err)}`,
+    ).toBe(1);
+    expect(status.out.join("\n")).toContain("missing");
+
+    const addBob = captureIO({ env: fx.env, projectDir: fx.project });
+    const addBobCode = await main(
+      ["add", fx.handle.runId, "bob", "--project", fx.project],
+      addBob.io,
+    );
+    expectRuntimeError({ code: addBobCode, out: addBob.out, err: addBob.err }, "add bob missing board");
+    expect(addBob.err.join("\n").toLowerCase()).toContain("board");
+    expect(listMembers(fx.handle.runDir, { xdgDataHome: fx.xdg }).map((m) => m.name)).toEqual([
+      "coordinator",
+      "alice",
+    ]);
+    expect(
+      readFileSync(membersPath, "utf8"),
+      "failed add on missing board must not mutate members.json",
+    ).toBe(before);
+
+    const land = captureIO({ env: fx.env, projectDir: fx.project });
+    const landCode = await main(
+      ["land", fx.handle.runId, "alice", "--project", fx.project],
+      land.io,
+    );
+    expectRuntimeError({ code: landCode, out: land.out, err: land.err }, "land alice missing board");
+    expect(land.err.join("\n").toLowerCase()).toContain("board");
+    expect(
+      getMember(fx.handle.runDir, "alice", { xdgDataHome: fx.xdg }).workspace.landed,
+    ).not.toBe(true);
+    expect(
+      readFileSync(membersPath, "utf8"),
+      "failed land on missing board must not mutate members.json",
+    ).toBe(before);
+
+    // Recovery control: a healthy empty board restored makes land work and the
+    // member name remains reusable.
+    writeFileSync(boardPath, "");
+    const landOk = captureIO({ env: fx.env, projectDir: fx.project });
+    const landOkCode = await main(
+      ["land", fx.handle.runId, "alice", "--project", fx.project],
+      landOk.io,
+    );
+    expect(
+      landOkCode,
+      `healthy land alice must exit 0: out=${JSON.stringify(landOk.out)} err=${JSON.stringify(landOk.err)}`,
+    ).toBe(0);
+    expect(landOk.out[0]).toContain("marked alice landed");
+    expect(getMember(fx.handle.runDir, "alice", { xdgDataHome: fx.xdg }).workspace.landed).toBe(
+      true,
+    );
+    const addOk = captureIO({ env: fx.env, projectDir: fx.project });
+    const addOkCode = await main(
+      ["add", fx.handle.runId, "bob", "--project", fx.project],
+      addOk.io,
+    );
+    expect(addOkCode).toBe(4);
+    expect(listMembers(fx.handle.runDir, { xdgDataHome: fx.xdg }).map((m) => m.name)).toEqual([
+      "coordinator",
+      "alice",
+      "bob",
+    ]);
+  });
+
+  test("#745 CLI add and land fail closed on corrupt board.jsonl without mutation", async () => {
+    const fx = makeRealRun("745-cli-corrupt");
+    const boardPath = join(fx.handle.runDir, "board.jsonl");
+    const membersPath = join(fx.handle.runDir, "members.json");
+
+    const healthyAdd = captureIO({ env: fx.env, projectDir: fx.project });
+    expect(
+      await main(["add", fx.handle.runId, "alice", "--project", fx.project], healthyAdd.io),
+    ).toBe(4);
+    const before = readFileSync(membersPath, "utf8");
+    writeFileSync(boardPath, "not json\n");
+
+    const addBob = captureIO({ env: fx.env, projectDir: fx.project });
+    const addBobCode = await main(
+      ["add", fx.handle.runId, "bob", "--project", fx.project],
+      addBob.io,
+    );
+    expectRuntimeError({ code: addBobCode, out: addBob.out, err: addBob.err }, "add bob corrupt board");
+    expect(addBob.err.join("\n").toLowerCase()).toContain("board");
+    expect(listMembers(fx.handle.runDir, { xdgDataHome: fx.xdg }).map((m) => m.name)).toEqual([
+      "coordinator",
+      "alice",
+    ]);
+    expect(
+      readFileSync(membersPath, "utf8"),
+      "failed add on corrupt board must not mutate members.json",
+    ).toBe(before);
+
+    const land = captureIO({ env: fx.env, projectDir: fx.project });
+    const landCode = await main(
+      ["land", fx.handle.runId, "alice", "--project", fx.project],
+      land.io,
+    );
+    expectRuntimeError({ code: landCode, out: land.out, err: land.err }, "land alice corrupt board");
+    expect(land.err.join("\n").toLowerCase()).toContain("board");
+    expect(
+      getMember(fx.handle.runDir, "alice", { xdgDataHome: fx.xdg }).workspace.landed,
+    ).not.toBe(true);
+    expect(
+      readFileSync(membersPath, "utf8"),
+      "failed land on corrupt board must not mutate members.json",
+    ).toBe(before);
+  });
+
+  test("#745 core writePlan/writeView fail closed on missing and corrupt board.jsonl; healthy control succeeds", () => {
+    const fx = makeRealRun("745-core-view-plan");
+    const boardPath = join(fx.handle.runDir, "board.jsonl");
+    const planPath = join(fx.handle.runDir, "plan.json");
+    const viewPath = join(fx.handle.runDir, "view.json");
+    const opts = { xdgDataHome: fx.xdg };
+    const plan = validPlanFixture();
+    const view = validViewFixture();
+
+    // Healthy control: both core writers succeed and persist their artifacts.
+    expect(writePlan(fx.handle.runDir, plan, opts) as unknown).toEqual(plan);
+    expect(writeView(fx.handle.runDir, view, opts) as unknown).toEqual(view);
+    const planRaw = readFileSync(planPath, "utf8");
+    const viewRaw = readFileSync(viewPath, "utf8");
+
+    rmSync(boardPath);
+    expectRunError(
+      () => writePlan(fx.handle.runDir, plan, opts),
+      { code: "not_found", message: /board/i },
+      "writePlan missing board",
+    );
+    expect(readFileSync(planPath, "utf8"), "failed writePlan must not rewrite plan.json").toBe(
+      planRaw,
+    );
+    expectRunError(
+      () => writeView(fx.handle.runDir, view, opts),
+      { code: "not_found", message: /board/i },
+      "writeView missing board",
+    );
+    expect(readFileSync(viewPath, "utf8"), "failed writeView must not rewrite view.json").toBe(
+      viewRaw,
+    );
+
+    writeFileSync(boardPath, "not json\n");
+    expectRunError(
+      () => writePlan(fx.handle.runDir, plan, opts),
+      { code: "invalid_board_message", message: /board/i },
+      "writePlan corrupt board",
+    );
+    expect(readFileSync(planPath, "utf8")).toBe(planRaw);
+    expectRunError(
+      () => writeView(fx.handle.runDir, view, opts),
+      { code: "invalid_board_message", message: /board/i },
+      "writeView corrupt board",
+    );
+    expect(readFileSync(viewPath, "utf8")).toBe(viewRaw);
+  });
+});
+
+
+describe("#855 runKill canonical member resolution and fail-closed seam", () => {
+  function killSeam(options: {
+    getMember: (runDir: string, name: string) => unknown;
+    landed?: boolean;
+    commitsAhead?: number;
+  }): { core: CoreSeam; calls: { land: string[]; mark: string[] } } {
+    const calls = { land: [] as string[], mark: [] as string[] };
+    const core: CoreSeam = {
+      createRun: () => ({}),
+      listRuns: () => [],
+      readBoard: () => [],
+      resolveRunDir: () => "/fake/run",
+      loadRun: () => ({}),
+      getMember: (runDir, name) => options.getMember(runDir, name),
+      landMemberWorkspace: (_runDir, name) => {
+        calls.land.push(name);
+        return { landed: options.landed ?? true, commitsAhead: options.commitsAhead ?? 0 };
+      },
+      markMemberKilled: (_runDir, name) => {
+        calls.mark.push(name);
+        return { name, state: "killed" };
+      },
+    };
+    return { core, calls };
+  }
+
+  test("real core aliases echo canonical name for flagged and already-killed output", async () => {
+    const fx = makeRealRun("855-canonical");
+    addMember(fx.handle.runDir, { name: "alice", role: "worker" }, { xdgDataHome: fx.xdg });
+
+    const first = captureIO({ env: fx.env, projectDir: fx.project });
+    const code = await main(["kill", fx.handle.runId, " @Alice ", "--force"], first.io);
+    expect(code, `err=${JSON.stringify(first.err)}`).toBe(4);
+    expect(first.out).toHaveLength(1);
+    expect(first.out[0]).toStartWith("flagged alice killed");
+    expect(first.out[0]).not.toContain("@Alice");
+    expect(first.err).toEqual([]);
+    expect(getMember(fx.handle.runDir, "alice", { xdgDataHome: fx.xdg }).state).toBe("killed");
+
+    const again = captureIO({ env: fx.env, projectDir: fx.project });
+    expect(await main(["kill", fx.handle.runId, "@Alice"], again.io)).toBe(0);
+    expect(again.out).toEqual(["already killed alice"]);
+  });
+
+  test("seam: null/missing/blank or non-normalized coordinator records fail closed with no land/mark", async () => {
+    const fx = makeRealRun("855-seam");
+    const missingCases: Array<[string, unknown]> = [
+      ["null", null],
+      ["missing", {}],
+      ["blank name", { name: "   ", state: "waiting" }],
+      ["upper coordinator", { name: "COORDINATOR", state: "waiting" }],
+      ["padded coordinator", { name: " @Coordinator ", state: "waiting" }],
+    ];
+    for (const [label, record] of missingCases) {
+      const seam = killSeam({ getMember: () => record });
+      const cap = captureIO({ core: seam.core, projectDir: fx.project });
+      const code = await main(["kill", "run-1", label === "null" ? "ghost" : "@COORDINATOR"], cap.io);
+      expect(code, `${label} must fail closed exit 1`).toBe(1);
+      expect(cap.out, `${label} must print nothing`).toEqual([]);
+      expect(cap.err[0]).toStartWith("ERROR:");
+      expect(cap.err.join("\n").toLowerCase(), `${label} error must explain refusal`).toMatch(
+        /coordinator|no member record/,
+      );
+      expect(seam.calls.land, `${label} must not call land`).toEqual([]);
+      expect(seam.calls.mark, `${label} must not mark killed`).toEqual([]);
+    }
+  });
+
+  test("seam positive control: non-normalized record name is canonicalized for land/mark/output", async () => {
+    const fx = makeRealRun("855-seam-control");
+    const seam = killSeam({ getMember: () => ({ name: " @Alice ", state: "waiting" }) });
+    const cap = captureIO({ core: seam.core, projectDir: fx.project });
+    const code = await main(["kill", "run-1", "@ALICE"], cap.io);
+    expect(code, `err=${JSON.stringify(cap.err)}`).toBe(4);
+    expect(seam.calls.land).toEqual(["alice"]);
+    expect(seam.calls.mark).toEqual(["alice"]);
+    expect(cap.out[0]).toStartWith("flagged alice killed");
+  });
+});
+
+
+describe("#857 narrator/narrator-N board authors refused", () => {
+  test("CLI post and core appendBoardMessage refuse narrator authors; ordinary authors still post", async () => {
+    const fx = makeRealRun("857-narrator");
+    addMember(fx.handle.runDir, { name: "narrator", role: "narrator" }, { xdgDataHome: fx.xdg });
+    addMember(fx.handle.runDir, { name: "narrator-1", role: "narrator" }, { xdgDataHome: fx.xdg });
+    addMember(fx.handle.runDir, { name: "alice", role: "worker" }, { xdgDataHome: fx.xdg });
+    const boardPath = join(fx.handle.runDir, "board.jsonl");
+    const before = readFileSync(boardPath, "utf8");
+
+    for (const author of ["narrator", "narrator-1"]) {
+      const cap = captureIO({ env: fx.env, projectDir: fx.project });
+      const code = await main(
+        ["post", fx.handle.runId, author, "probe from narrator", "--project", fx.project],
+        cap.io,
+      );
+      expect(code, `post ${author} must exit 1`).toBe(1);
+      expect(cap.out).toEqual([]);
+      expect(cap.err[0]).toStartWith("ERROR:");
+      expect(cap.err.join("\n")).toContain(author);
+      expect(cap.err.join("\n").toLowerCase()).toContain("files-only");
+      expect(readFileSync(boardPath, "utf8"), `post ${author} must not mutate board`).toBe(before);
+
+      const error = errorOf(() =>
+        appendBoardMessage(
+          fx.handle.runDir,
+          { from: author, text: "direct" },
+          { xdgDataHome: fx.xdg },
+        ),
+      );
+      expect(error, `core append ${author} must throw`).toBeInstanceOf(Error);
+      expect(String(error)).toContain(author);
+      expect(String(error).toLowerCase()).toContain("files-only");
+      expect(readFileSync(boardPath, "utf8"), `core append ${author} must not mutate board`).toBe(before);
+    }
+
+    // Positive controls: coordinator and a registered worker still post.
+    const coordinator = captureIO({ env: fx.env, projectDir: fx.project });
+    expect(
+      await main(
+        ["post", fx.handle.runId, "coordinator", "hello", "--project", fx.project],
+        coordinator.io,
+      ),
+    ).toBe(0);
+    expect(coordinator.out).toEqual(["#1 coordinator: hello"]);
+
+    const alice = captureIO({ env: fx.env, projectDir: fx.project });
+    expect(
+      await main(["post", fx.handle.runId, "alice", "hi", "--project", fx.project], alice.io),
+    ).toBe(0);
+    expect(alice.out).toEqual(["#2 alice: hi"]);
+    expect(readBoard(fx.handle.runDir, 0, { xdgDataHome: fx.xdg }).map((m) => m.from)).toEqual([
+      "coordinator",
+      "alice",
+    ]);
+  });
+});
+
+
+describe("#858 CLI land refuses coordinator and echoes canonical member name", () => {
+  test("land coordinator aliases exit 1 ERROR with no members.json mutation", async () => {
+    const fx = makeRealRun("858-coord");
+    const membersPath = join(fx.handle.runDir, "members.json");
+    const before = readFileSync(membersPath, "utf8");
+    const workspaceBefore = JSON.stringify(
+      getMember(fx.handle.runDir, "coordinator", { xdgDataHome: fx.xdg }).workspace,
+    );
+
+    for (const alias of ["coordinator", "Coordinator", "@Coordinator", "@@coordinator"]) {
+      const cap = captureIO({ env: fx.env, projectDir: fx.project });
+      const code = await main(["land", fx.handle.runId, alias, "--project", fx.project], cap.io);
+      expect(code, `land ${alias} must exit 1: err=${JSON.stringify(cap.err)}`).toBe(1);
+      expect(cap.out).toEqual([]);
+      expect(cap.err[0]).toStartWith("ERROR:");
+      expect(cap.err.join("\n").toLowerCase()).toContain("coordinator");
+      expect(readFileSync(membersPath, "utf8"), `land ${alias} must not mutate members.json`).toBe(
+        before,
+      );
+      expect(
+        JSON.stringify(getMember(fx.handle.runDir, "coordinator", { xdgDataHome: fx.xdg }).workspace),
+      ).toBe(workspaceBefore);
+    }
+  });
+
+  test("land aliases echo canonical name; regular member still lands; unknown still exit 1", async () => {
+    const fx = makeRealRun("858-canonical");
+    addMember(fx.handle.runDir, { name: "alice", role: "worker" }, { xdgDataHome: fx.xdg });
+    const cap = captureIO({ env: fx.env, projectDir: fx.project });
+    const code = await main(["land", fx.handle.runId, " @Alice ", "--project", fx.project], cap.io);
+    expect(code, `err=${JSON.stringify(cap.err)}`).toBe(0);
+    expect(cap.err).toEqual([]);
+    expect(cap.out).toEqual(["marked alice landed (commitsAhead=0)"]);
+    expect(getMember(fx.handle.runDir, "alice", { xdgDataHome: fx.xdg }).workspace.landed).toBe(true);
+
+    const ghost = captureIO({ env: fx.env, projectDir: fx.project });
+    const ghostCode = await main(["land", fx.handle.runId, "ghost", "--project", fx.project], ghost.io);
+    expect(ghostCode).toBe(1);
+    expect(ghost.out).toEqual([]);
+    expect(ghost.err[0]).toStartWith("ERROR:");
+    expect(ghost.err.join("\n")).toContain("ghost");
+  });
+
+  test("seam: null or non-normalized coordinator getMember records fail closed without markWorkspaceLanded", async () => {
+    const marked: string[] = [];
+    const makeCore = (record: unknown): CoreSeam => ({
+      createRun: () => ({}),
+      listRuns: () => [],
+      readBoard: () => [],
+      resolveRunDir: () => "/fake/run",
+      loadRun: () => ({}),
+      getMember: () => record,
+      markWorkspaceLanded: (_runDir, name) => {
+        marked.push(name);
+        return { mode: "inherit", landed: true };
+      },
+    });
+    for (const record of [null, { name: "COORDINATOR", state: "waiting" }]) {
+      const cap = captureIO({ core: makeCore(record), projectDir: "." });
+      const code = await main(["land", "run-1", "@COORDINATOR"], cap.io);
+      expect(code).toBe(1);
+      expect(cap.out).toEqual([]);
+      expect(cap.err[0]).toStartWith("ERROR:");
+    }
+    expect(marked).toEqual([]);
+  });
+});
+
+
+describe("#859 CLI kill dirty commitsAhead=0 hint", () => {
+  test("dirty workspace hint recommends commit/discard or --force, never land", async () => {
+    const root = makeTemp("859-dirty");
+    const xdg = join(root, "xdg");
+    const project = join(root, "proj");
+    mkdirSync(xdg, { recursive: true });
+    mkdirSync(project, { recursive: true });
+    git(project, ["init", "-q"]);
+    writeFileSync(join(project, "a.txt"), "base\n");
+    git(project, ["add", "a.txt"]);
+    git(project, ["-c", "user.name=x", "-c", "user.email=x@y", "commit", "-qm", "init"]);
+    const handle = createRun(project, { goal: "859", xdgDataHome: xdg });
+    addMember(handle.runDir, { name: "alice", role: "worker", workspace: { mode: "inherit" } }, { xdgDataHome: xdg });
+    writeFileSync(join(project, "dirty.txt"), "uncommitted\n");
+    const env: Record<string, string | undefined> = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+
+    const run1 = async (argv: string[]) => {
+      const cap = captureIO({ env, projectDir: project });
+      const code = await main([...argv, "--project", project], cap.io);
+      return { code, out: cap.out, err: cap.err };
+    };
+
+    const kill1 = await run1(["kill", handle.runId, "alice"]);
+    expect(kill1.code).toBe(1);
+    expect(kill1.out).toEqual([]);
+    const kill1Err = kill1.err[0] ?? "";
+    expect(kill1Err).toContain("ERROR:");
+    expect(kill1Err).toContain("commitsAhead=0");
+    expect(kill1Err.toLowerCase()).toMatch(/uncommitted|dirty/);
+    expect(kill1Err.toLowerCase()).not.toContain("land its workspace first");
+    expect(kill1Err.toLowerCase()).toMatch(/commit|clean|discard/);
+    expect(kill1Err).toContain("--force");
+
+    // land still exits 0 but cannot clear the veto; the hint no longer loops.
+    const land = await run1(["land", handle.runId, "alice"]);
+    expect(land.code).toBe(0);
+    const kill2 = await run1(["kill", handle.runId, "alice"]);
+    expect(kill2.code).toBe(1);
+    expect((kill2.err[0] ?? "").toLowerCase()).not.toContain("land its workspace first");
+    expect(getMember(handle.runDir, "alice", { xdgDataHome: xdg }).state).toBe("waiting");
+
+    // Positive control: following the hint (clean the tree) clears the veto.
+    rmSync(join(project, "dirty.txt"), { force: true });
+    const kill3 = await run1(["kill", handle.runId, "alice"]);
+    expect(kill3.code, `err=${JSON.stringify(kill3.err)}`).toBe(4);
+    expect(kill3.out[0]).toContain("flagged alice killed");
+  });
+
+  test("positive control: commitsAhead>0 refusal still recommends landing the workspace first", async () => {
+    const seam: CoreSeam = {
+      createRun: () => ({}),
+      listRuns: () => [],
+      readBoard: () => [],
+      resolveRunDir: () => "/fake/run",
+      loadRun: () => ({}),
+      getMember: () => ({ name: "alice", state: "waiting" }),
+      landMemberWorkspace: () => ({ landed: false, commitsAhead: 2 }),
+      markMemberKilled: () => ({ name: "alice", state: "killed" }),
+    };
+    const cap = captureIO({ core: seam, projectDir: "." });
+    const code = await main(["kill", "run-1", "alice"], cap.io);
+    expect(code).toBe(1);
+    expect(cap.err[0]).toContain("commitsAhead=2");
+    expect(cap.err[0]).toContain("land its workspace first");
+    expect(cap.err[0]).toContain("--force");
+  });
+});
+
+
+describe("#1015 kill dirty+commitsAhead>0 hint", () => {
+  test("dirty workspace with ahead commits never recommends land and clears only after dirty is removed", async () => {
+    const root = makeTemp("1015-dirty-ahead");
+    const xdg = join(root, "xdg");
+    const project = join(root, "proj");
+    mkdirSync(xdg, { recursive: true });
+    mkdirSync(project, { recursive: true });
+    git(project, ["init", "-q"]);
+    writeFileSync(join(project, "a.txt"), "base\n");
+    git(project, ["add", "a.txt"]);
+    git(project, ["-c", "user.name=x", "-c", "user.email=x@y", "commit", "-qm", "init"]);
+    const opts = { xdgDataHome: xdg };
+    const handle = createRun(project, { goal: "g", ...opts });
+    addMember(handle.runDir, { name: "alice", role: "worker", workspace: { mode: "share" } }, opts);
+    const ws = createMemberWorkspace(handle.runDir, project, "alice", "share", opts);
+    const wsPath = ws.path ?? "";
+    expect(wsPath).not.toBe("");
+    writeFileSync(join(wsPath, "committed.txt"), "c\n");
+    git(wsPath, ["add", "committed.txt"]);
+    git(wsPath, ["-c", "user.name=x", "-c", "user.email=x@y", "commit", "-qm", "one"]);
+    writeFileSync(join(wsPath, "dirty.txt"), "u\n");
+    const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+    const run = async (argv: string[]) => {
+      const cap = captureIO({ env, projectDir: project });
+      const code = await main([...argv, "--project", project], cap.io);
+      return { code, out: cap.out, err: cap.err };
+    };
+
+    const kill1 = await run(["kill", handle.runId, "alice"]);
+    expect(kill1.code).toBe(1);
+    expect(kill1.out).toEqual([]);
+    const kill1Err = kill1.err[0] ?? "";
+    expect(kill1Err).toContain("commitsAhead=1");
+    expect(kill1Err.toLowerCase()).toMatch(/dirty|uncommitted/);
+    expect(kill1Err.toLowerCase()).not.toContain("land its workspace first");
+    expect(kill1Err).toContain("--force");
+
+    const land = await run(["land", handle.runId, "alice"]);
+    expect(land.code).toBe(0);
+    expect(land.out[0]).toContain("marked alice landed");
+
+    const kill2 = await run(["kill", handle.runId, "alice"]);
+    expect(kill2.code).toBe(1);
+    const kill2Err = kill2.err[0] ?? "";
+    expect(kill2Err).toContain("commitsAhead=1");
+    expect(kill2Err.toLowerCase()).toMatch(/dirty|uncommitted/);
+    expect(kill2Err.toLowerCase()).not.toContain("land its workspace first");
+    expect(getMember(handle.runDir, "alice", opts).state).toBe("waiting");
+
+    // Positive control: cleaning the dirty tree clears the veto (landed:true from land).
+    rmSync(join(wsPath, "dirty.txt"), { force: true });
+    const kill3 = await run(["kill", handle.runId, "alice"]);
+    expect(kill3.code, `err=${JSON.stringify(kill3.err)}`).toBe(4);
+    expect(kill3.out[0]).toContain("flagged alice killed");
+  });
+});
+
+
+describe("#1203 CLI add --brief posts on member home channel main", () => {
+  test("brief lands on main even when coordinator is subscribed to a custom channel", async () => {
+    const root = makeTemp("1203-brief");
+    const proj = join(root, "proj");
+    const xdg = join(root, "xdg");
+    for (const dir of [proj, xdg]) mkdirSync(dir, { recursive: true });
+    const opts = { xdgDataHome: xdg };
+    const run = createRun(proj, { goal: "channel parity", xdgDataHome: xdg });
+    createChannel(run.runDir, { name: "ops" }, opts);
+    subscribeMember(run.runDir, "coordinator", "ops", opts);
+    expect(getMember(run.runDir, "coordinator", opts).channels).toEqual(["ops"]);
+
+    const env = { HOME: root, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: join(root, "cfg") };
+    const cap = captureIO({ env, projectDir: proj });
+    expect(
+      await main(["add", run.runId, "alice", "--brief", "cli brief", "--project", proj], cap.io),
+    ).toBe(4);
+    const board = readBoard(run.runDir, 0, opts);
+    expect(board.map((message) => ({ channel: message.channel, text: message.text }))).toEqual([
+      { channel: "main", text: "@alice cli brief" },
+    ]);
+    expect(readBoardForChannel(run.runDir, "main", 0, opts).map((m) => m.text)).toEqual([
+      "@alice cli brief",
+    ]);
+    expect(getMember(run.runDir, "alice", opts).channels).toEqual([]);
+  });
+});
+
+
+function realHandle(goal: string) {
+  const xdg = mkdtempSync(join(tmpdir(), "tw-p2-cli-board-add-"));
+  const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+  const handle = createRun(xdg, { goal, xdgDataHome: xdg });
+  return { xdg, env, handle };
+}
+
+describe("P2 #585: CLI post/wake/add brief author receipt parity", () => {
+  test("post as coordinator updates its receipt and monitor reports no stall", async () => {
+    const { xdg, env, handle } = realHandle("p2-585-post");
+    try {
+      addMember(handle.runDir, { name: "alpha", role: "worker" }, { xdgDataHome: xdg });
+      const before = getMember(handle.runDir, "coordinator", { xdgDataHome: xdg });
+      expect(before.state).toBe("waiting");
+      expect(before.lastPostSeq).toBeNull();
+
+      const post = captureIO({ env, projectDir: xdg });
+      expect(await main(["post", handle.runId, "coordinator", "@alpha status update"], post.io)).toBe(0);
+      expect(post.out).toEqual(["#1 coordinator: @alpha status update"]);
+
+      const after = getMember(handle.runDir, "coordinator", { xdgDataHome: xdg });
+      expect(after.lastPostSeq).toBe(1);
+      expect(after.state).toBe("working");
+
+      const monitor = captureIO({ env, projectDir: xdg });
+      expect(await main(["monitor", handle.runId], monitor.io)).toBe(0);
+      expect(monitor.out).toEqual(["stall: none"]);
+    } finally {
+      rmSync(xdg, { recursive: true, force: true });
+    }
+  });
+
+  test("post as a registered worker updates that author's receipt, not coordinator's", async () => {
+    const { xdg, env, handle } = realHandle("p2-585-post-worker");
+    try {
+      addMember(handle.runDir, { name: "alpha", role: "worker" }, { xdgDataHome: xdg });
+      const post = captureIO({ env, projectDir: xdg });
+      expect(await main(["post", handle.runId, "alpha", "@coordinator ready"], post.io)).toBe(0);
+      expect(post.out).toEqual(["#1 alpha: @coordinator ready"]);
+
+      const alpha = getMember(handle.runDir, "alpha", { xdgDataHome: xdg });
+      expect(alpha.lastPostSeq).toBe(1);
+      expect(alpha.state).toBe("working");
+      const coordinator = getMember(handle.runDir, "coordinator", { xdgDataHome: xdg });
+      expect(coordinator.lastPostSeq).toBeNull();
+      expect(coordinator.state).toBe("waiting");
+    } finally {
+      rmSync(xdg, { recursive: true, force: true });
+    }
+  });
+
+  test("post as an unregistered system author is not given a receipt and does not fail", async () => {
+    const { xdg, env, handle } = realHandle("p2-585-post-system");
+    try {
+      const post = captureIO({ env, projectDir: xdg });
+      expect(await main(["post", handle.runId, "monitor", "ping @coordinator"], post.io)).toBe(0);
+      expect(post.out).toEqual(["#1 monitor: ping @coordinator"]);
+      expect(listMembers(handle.runDir, { xdgDataHome: xdg }).map((m) => m.name)).toEqual([
+        "coordinator",
+      ]);
+    } finally {
+      rmSync(xdg, { recursive: true, force: true });
+    }
+  });
+
+  test("wake as coordinator updates its receipt and monitor reports no stall", async () => {
+    const { xdg, env, handle } = realHandle("p2-585-wake");
+    try {
+      addMember(handle.runDir, { name: "alpha", role: "worker" }, { xdgDataHome: xdg });
+      const wake = captureIO({ env, projectDir: xdg });
+      expect(
+        await main(["wake", handle.runId, "alpha", "--text", "@alpha wake up"], wake.io),
+      ).toBe(0);
+      expect(wake.out).toEqual(["#1 coordinator: @alpha wake up"]);
+
+      const coordinator = getMember(handle.runDir, "coordinator", { xdgDataHome: xdg });
+      expect(coordinator.lastPostSeq).toBe(1);
+      expect(coordinator.state).toBe("working");
+
+      const monitor = captureIO({ env, projectDir: xdg });
+      expect(await main(["monitor", handle.runId], monitor.io)).toBe(0);
+      expect(monitor.out).toEqual(["stall: none"]);
+    } finally {
+      rmSync(xdg, { recursive: true, force: true });
+    }
+  });
+
+  test("add --brief as coordinator updates its receipt and monitor reports no stall", async () => {
+    const { xdg, env, handle } = realHandle("p2-585-add");
+    try {
+      const add = captureIO({ env, projectDir: xdg });
+      expect(await main(["add", handle.runId, "beta", "--brief", "do the thing"], add.io)).toBe(4);
+      expect(add.out[0]).toContain("added-unbound beta");
+
+      const coordinator = getMember(handle.runDir, "coordinator", { xdgDataHome: xdg });
+      expect(coordinator.lastPostSeq).toBe(1);
+      expect(coordinator.state).toBe("working");
+
+      const monitor = captureIO({ env, projectDir: xdg });
+      expect(await main(["monitor", handle.runId], monitor.io)).toBe(0);
+      expect(monitor.out).toEqual(["stall: none"]);
+    } finally {
+      rmSync(xdg, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("P2 #538: CLI add --brief fails atomically before consuming the member name", () => {
+  test("oversized brief leaves no member/board post and retry succeeds", async () => {
+    const { xdg, env, handle } = realHandle("p2-538-oversized");
+    try {
+      // "@delta " adds 7 bytes, so MAX_BOARD_TEXT_BYTES bytes of brief overflows the cap.
+      const oversized = "x".repeat(MAX_BOARD_TEXT_BYTES);
+      const failed = captureIO({ env, projectDir: xdg });
+      expect(await main(["add", handle.runId, "delta", "--brief", oversized], failed.io)).toBe(1);
+      expect(failed.err.join("\n")).toContain(
+        `message text must be at most ${MAX_BOARD_TEXT_BYTES} bytes`,
+      );
+      expect(listMembers(handle.runDir, { xdgDataHome: xdg }).map((m) => m.name)).toEqual([
+        "coordinator",
+      ]);
+      expect(readBoard(handle.runDir, 0, { xdgDataHome: xdg })).toEqual([]);
+
+      const retry = captureIO({ env, projectDir: xdg });
+      expect(await main(["add", handle.runId, "delta", "--brief", "valid brief"], retry.io)).toBe(4);
+      expect(retry.out[0]).toContain("added-unbound delta");
+      const member = getMember(handle.runDir, "delta", { xdgDataHome: xdg });
+      expect(member.state).toBe("waiting");
+      expect(
+        readBoard(handle.runDir, 0, { xdgDataHome: xdg }).map((m) => `${m.from}: ${m.text}`),
+      ).toEqual(["coordinator: @delta valid brief"]);
+    } finally {
+      rmSync(xdg, { recursive: true, force: true });
+    }
+  });
+
+  test("missing board leaves no member and retry succeeds once board is restored", async () => {
+    const { xdg, env, handle } = realHandle("p2-538-missing-board");
+    try {
+      const boardPath = join(handle.runDir, "board.jsonl");
+      rmSync(boardPath);
+      const failed = captureIO({ env, projectDir: xdg });
+      expect(await main(["add", handle.runId, "gamma", "--brief", "do the thing"], failed.io)).toBe(1);
+      expect(failed.err.join("\n")).toContain("board missing");
+      expect(listMembers(handle.runDir, { xdgDataHome: xdg }).map((m) => m.name)).toEqual([
+        "coordinator",
+      ]);
+      // CodeQL js/file-system-race: no existsSync pre-check. The wx open
+      // below IS the absence proof (EEXIST if still present after rmSync)
+      // and the recreation in one step.
+      const boardFd = openSync(boardPath, "wx");
+      try {
+        writeSync(boardFd, "");
+      } finally {
+        closeSync(boardFd);
+      }
+      const retry = captureIO({ env, projectDir: xdg });
+      expect(await main(["add", handle.runId, "gamma", "--brief", "do the thing"], retry.io)).toBe(4);
+      expect(retry.out[0]).toContain("added-unbound gamma");
+      const member = getMember(handle.runDir, "gamma", { xdgDataHome: xdg });
+      expect(member.state).toBe("waiting");
+      expect(
+        readBoard(handle.runDir, 0, { xdgDataHome: xdg }).map((m) => `${m.from}: ${m.text}`),
+      ).toEqual(["coordinator: @gamma do the thing"]);
+    } finally {
+      rmSync(xdg, { recursive: true, force: true });
+    }
+  });
+});
+
