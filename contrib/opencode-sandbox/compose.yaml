@@ -1,0 +1,54 @@
+name: opencode-sandbox
+
+x-sandbox-common: &sandbox-common
+  build:
+    context: .
+    dockerfile: Dockerfile
+    args:
+      OPENCODE_VERSION: ${OPENCODE_VERSION:-2.6.7}
+      OPENCODE_TARBALL_SHA256: ${OPENCODE_TARBALL_SHA256:-528ca8f31e1260ac12e3a1898227637fec5254fd0286f0b56dbe740b8ba87217}
+      BUN_VERSION: ${BUN_VERSION:-1.4.4}
+      BUN_ZIP_SHA256: ${BUN_ZIP_SHA256:-bf8ccbfb2b0b80159e0f9a6d15c55317add8077534dbc6130a3edb52fccb395c}
+  image: opencode-sandbox:${OPENCODE_VERSION:-2.6.7}
+  platform: linux/amd64
+  user: "${OPENCODE_SANDBOX_UID:-1000}:${OPENCODE_SANDBOX_GID:-1000}"
+  working_dir: /workspace
+  volumes:
+    - "${OPENCODE_SANDBOX_REPO_DIR:-../..}:/repo:ro,z"
+    - "${OPENCODE_SANDBOX_AUDIT_TRACES:-../../.audit-traces}:/audit/.audit-traces:z"
+    - "${OPENCODE_SANDBOX_WORKSPACE_DIR:-./workspace}:/workspace:z"
+    - "${OPENCODE_SANDBOX_HOME_DIR:-./run/home}:/sandbox/home:z"
+
+services:
+  sandbox:
+    <<: *sandbox-common
+    network_mode: none
+    environment:
+      HOME: /sandbox/home
+      OPENCODE_SANDBOX_HOME: /sandbox/home
+      OPENCODE_SANDBOX_WORKSPACE: /workspace
+      OPENCODE_SANDBOX_BACKEND: mock
+      OPENCODE_SANDBOX_INTERACTIVE: ${OPENCODE_SANDBOX_INTERACTIVE:-0}
+      OPENCODE_SANDBOX_MODEL: ${OPENCODE_SANDBOX_MODEL:-mock-swarm}
+      OPENCODE_SANDBOX_TEAM_ID: ${OPENCODE_SANDBOX_TEAM_ID:-sandbox}
+      OPENCODE_SANDBOX_TIER: ${OPENCODE_SANDBOX_TIER:-0,1}
+      OPENCODE_SANDBOX_TIMEOUT: ${OPENCODE_SANDBOX_TIMEOUT:-90}
+      OPENCODE_SANDBOX_MOCK_PORT: ${OPENCODE_SANDBOX_MOCK_PORT:-8787}
+
+  sandbox-magpie:
+    <<: *sandbox-common
+    profiles: ["magpie"]
+    network_mode: host
+    environment:
+      HOME: /sandbox/home
+      OPENCODE_SANDBOX_HOME: /sandbox/home
+      OPENCODE_SANDBOX_WORKSPACE: /workspace
+      OPENCODE_SANDBOX_BACKEND: magpie
+      OPENCODE_SANDBOX_INTERACTIVE: ${OPENCODE_SANDBOX_INTERACTIVE:-0}
+      OPENCODE_SANDBOX_MODEL: ${OPENCODE_SANDBOX_MODEL:-mock-swarm}
+      OPENCODE_SANDBOX_TEAM_ID: ${OPENCODE_SANDBOX_TEAM_ID:-sandbox-magpie}
+      OPENCODE_SANDBOX_TIER: ${OPENCODE_SANDBOX_TIER:-2}
+      OPENCODE_SANDBOX_TIMEOUT: ${OPENCODE_SANDBOX_TIMEOUT:-120}
+      OPENCODE_SANDBOX_MOCK_PORT: ${OPENCODE_SANDBOX_MOCK_PORT:-8787}
+      OPENCODE_SANDBOX_MAGPIE_URL: ${OPENCODE_SANDBOX_MAGPIE_URL:-http://127.0.0.1:3425}
+      OPENCODE_SANDBOX_MAGPIE_MODEL: ${OPENCODE_SANDBOX_MAGPIE_MODEL:-group/opencode-teamwork}

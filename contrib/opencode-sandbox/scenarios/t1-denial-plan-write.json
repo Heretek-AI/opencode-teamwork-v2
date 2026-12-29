@@ -1,0 +1,77 @@
+{
+  "id": "t1-denial-plan-write",
+  "tier": 1,
+  "capability": "denials",
+  "description": "Tool-body coordinator-only gate refuses plan_write from the default build agent.",
+  "agent": "build",
+  "prompt": "Attempt teamwork_plan_write as the build agent; the coordinator-only tool-body gate must refuse it.",
+  "timeout_seconds": 90,
+  "models": [
+    "mock-swarm"
+  ],
+  "responses": [
+    {
+      "tool_calls": [
+        {
+          "name": "teamwork_plan_write",
+          "arguments": {
+            "runId": "run-denied",
+            "plan": {
+              "goal": {
+                "title": "ship the sandbox smoke run",
+                "line": "one line goal"
+              },
+              "tasks": {
+                "coordinator": "drive the sandbox smoke"
+              },
+              "threads": [
+                {
+                  "id": "main",
+                  "title": "main thread",
+                  "goal": "main goal",
+                  "tasks": [
+                    "t1"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "text": "Plan denial checked."
+    }
+  ],
+  "fallback": {
+    "text": "Scenario fallback response."
+  },
+  "assertions": {
+    "exit_code": 0,
+    "required_tools": [
+      "teamwork_plan_write"
+    ],
+    "ordered_tools": [
+      "teamwork_plan_write"
+    ],
+    "forbidden_tools": [],
+    "expect_files": [],
+    "expect_xdg_files": [],
+    "expect_xdg_absent_files": [
+      "plan.json"
+    ],
+    "expect_board_contains": [],
+    "expect_tool_output_contains": [
+      "plan_write denied"
+    ],
+    "expect_stderr_absent": [
+      "failed to load plugin",
+      "[teamwork] WARN: tool registration degraded"
+    ],
+    "expect_tool_outputs": {
+      "teamwork_plan_write": [
+        "plan_write denied"
+      ]
+    }
+  }
+}

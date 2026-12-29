@@ -1,0 +1,305 @@
+{
+  "id": "t1-core-tools",
+  "tier": 1,
+  "capability": "core-tools",
+  "description": "Coordinator drives the core run/board/view/plan tools, monitor ticket, title/channel, model list and a workflow.",
+  "agent": "coordinator",
+  "prompt": "Exercise the teamwork core tools in order and report completion.",
+  "timeout_seconds": 120,
+  "models": [
+    "mock-swarm"
+  ],
+  "responses": [
+    {
+      "tool_calls": [
+        {
+          "name": "teamwork_ping",
+          "arguments": {
+            "message": "sandbox-ping"
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "name": "teamwork_run_create",
+          "arguments": {
+            "goal": "core tools sandbox smoke"
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "name": "teamwork_run_list",
+          "arguments": {}
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "name": "teamwork_board_post",
+          "arguments": {
+            "runId": "{{runId}}",
+            "from": "coordinator",
+            "text": "@all hello sandbox smoke"
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "name": "teamwork_board_read",
+          "arguments": {
+            "runId": "{{runId}}"
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "name": "teamwork_board_wait",
+          "arguments": {
+            "runId": "{{runId}}",
+            "member": "coordinator",
+            "sinceSeq": 0,
+            "timeoutMs": 0
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "name": "teamwork_view_write",
+          "arguments": {
+            "runId": "{{runId}}",
+            "view": {
+              "version": 1,
+              "as_of_seq": 1,
+              "updated_at": "2026-12-21T00:00:00.000Z",
+              "headline": "sandbox smoke",
+              "phase": {
+                "label": "build",
+                "index": 1,
+                "total": 1
+              },
+              "attention": [],
+              "workstreams": [],
+              "milestones": [],
+              "risks": [],
+              "goal": "sandbox smoke",
+              "running_summary": "in progress",
+              "threads": [
+                {
+                  "id": "main",
+                  "state": "active"
+                }
+              ],
+              "reel": {
+                "frames": [
+                  "first",
+                  "second"
+                ]
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "name": "teamwork_plan_write",
+          "arguments": {
+            "runId": "{{runId}}",
+            "plan": {
+              "goal": {
+                "title": "ship the sandbox smoke run",
+                "line": "one line goal"
+              },
+              "tasks": {
+                "coordinator": "drive the sandbox smoke"
+              },
+              "threads": [
+                {
+                  "id": "main",
+                  "title": "main thread",
+                  "goal": "main goal",
+                  "tasks": [
+                    "t1"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "name": "teamwork_swarm_models",
+          "arguments": {}
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "name": "teamwork_monitor_wait",
+          "arguments": {
+            "runId": "{{runId}}",
+            "timeoutMs": 0
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "name": "teamwork_swarm_title",
+          "arguments": {
+            "runId": "{{runId}}",
+            "title": "Core Tools Sandbox Smoke"
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "name": "teamwork_swarm_channel",
+          "arguments": {
+            "runId": "{{runId}}",
+            "op": "create",
+            "name": "ops",
+            "topic": "sandbox ops"
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "name": "teamwork_swarm_channel",
+          "arguments": {
+            "runId": "{{runId}}",
+            "op": "list"
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "name": "teamwork_workflow_run",
+          "arguments": {
+            "description": "workflow log smoke",
+            "script": "{\"steps\": [{\"log\": [\"workflow hello\"]}, {\"return\": \"ok\"}]}"
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "name": "teamwork_workflow_status",
+          "arguments": {
+            "workflowId": "{{workflowId}}"
+          }
+        }
+      ]
+    },
+    {
+      "text": "Core tools exercise complete."
+    }
+  ],
+  "fallback": {
+    "text": "Scenario fallback response."
+  },
+  "assertions": {
+    "exit_code": 0,
+    "required_tools": [
+      "teamwork_ping",
+      "teamwork_run_create",
+      "teamwork_run_list",
+      "teamwork_board_post",
+      "teamwork_board_read",
+      "teamwork_board_wait",
+      "teamwork_view_write",
+      "teamwork_plan_write",
+      "teamwork_swarm_models",
+      "teamwork_monitor_wait",
+      "teamwork_swarm_title",
+      "teamwork_swarm_channel",
+      "teamwork_workflow_run",
+      "teamwork_workflow_status"
+    ],
+    "ordered_tools": [
+      "teamwork_ping",
+      "teamwork_run_create",
+      "teamwork_run_list",
+      "teamwork_board_post",
+      "teamwork_board_read",
+      "teamwork_board_wait",
+      "teamwork_view_write",
+      "teamwork_plan_write",
+      "teamwork_swarm_models",
+      "teamwork_monitor_wait",
+      "teamwork_swarm_title",
+      "teamwork_swarm_channel",
+      "teamwork_workflow_run",
+      "teamwork_workflow_status"
+    ],
+    "forbidden_tools": [],
+    "expect_files": [],
+    "expect_xdg_files": [
+      "run.json",
+      "board.jsonl",
+      "view.json",
+      "plan.json"
+    ],
+    "expect_board_contains": [
+      "@all hello sandbox smoke"
+    ],
+    "expect_stderr_absent": [
+      "failed to load plugin",
+      "[teamwork] WARN: tool registration degraded"
+    ],
+    "expect_successful_tools": [
+      "teamwork_ping",
+      "teamwork_run_create",
+      "teamwork_run_list",
+      "teamwork_board_post",
+      "teamwork_board_read",
+      "teamwork_board_wait",
+      "teamwork_view_write",
+      "teamwork_plan_write",
+      "teamwork_swarm_models",
+      "teamwork_monitor_wait",
+      "teamwork_swarm_title",
+      "teamwork_swarm_channel",
+      "teamwork_workflow_run",
+      "teamwork_workflow_status"
+    ],
+    "expect_tool_outputs": {
+      "teamwork_workflow_run": [
+        "\"status\":\"completed\"",
+        "\"result\":\"ok\""
+      ],
+      "teamwork_workflow_status": [
+        "\"status\":\"completed\"",
+        "\"result\":\"ok\""
+      ],
+      "teamwork_swarm_models": [
+        "quota_remaining=unknown"
+      ]
+    }
+  }
+}

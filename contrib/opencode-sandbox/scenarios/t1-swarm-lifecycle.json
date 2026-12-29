@@ -1,0 +1,154 @@
+{
+  "id": "t1-swarm-lifecycle",
+  "tier": 1,
+  "capability": "swarm-lifecycle",
+  "description": "Coordinator creates a run, spawns worker alpha, receives its [done] post, kills alpha cleanly.",
+  "agent": "coordinator",
+  "prompt": "Create a teamwork run and delegate a smoke task to worker alpha.",
+  "timeout_seconds": 120,
+  "models": [
+    "mock-swarm"
+  ],
+  "routes": [
+    {
+      "id": "coordinator",
+      "match": {
+        "systemContains": "You are the swarm **coordinator**"
+      },
+      "responses": [
+        {
+          "tool_calls": [
+            {
+              "name": "teamwork_run_create",
+              "arguments": {
+                "goal": "swarm lifecycle smoke"
+              }
+            }
+          ]
+        },
+        {
+          "tool_calls": [
+            {
+              "name": "teamwork_swarm_add",
+              "arguments": {
+                "runId": "{{runId}}",
+                "name": "alpha",
+                "brief": "Post [done] brief=#1 when the smoke task is complete."
+              }
+            }
+          ]
+        },
+        {
+          "tool_calls": [
+            {
+              "name": "teamwork_board_wait",
+              "arguments": {
+                "runId": "{{runId}}",
+                "member": "coordinator",
+                "sinceSeq": 0,
+                "timeoutMs": 15000
+              }
+            }
+          ]
+        },
+        {
+          "tool_calls": [
+            {
+              "name": "teamwork_swarm_status",
+              "arguments": {
+                "runId": "{{runId}}"
+              }
+            }
+          ]
+        },
+        {
+          "tool_calls": [
+            {
+              "name": "teamwork_swarm_kill",
+              "arguments": {
+                "runId": "{{runId}}",
+                "name": "alpha"
+              }
+            }
+          ]
+        },
+        {
+          "text": "Swarm lifecycle verified."
+        }
+      ]
+    },
+    {
+      "id": "worker",
+      "match": {
+        "systemContains": "You are a swarm **worker**"
+      },
+      "responses": [
+        {
+          "tool_calls": [
+            {
+              "name": "teamwork_board_post",
+              "arguments": {
+                "runId": "{{runId}}",
+                "from": "{{memberName}}",
+                "kind": "done",
+                "text": "[done] brief=#1 smoke complete"
+              }
+            }
+          ]
+        },
+        {
+          "text": "Worker finished."
+        }
+      ]
+    }
+  ],
+  "fallback": {
+    "text": "Scenario fallback response."
+  },
+  "assertions": {
+    "exit_code": 0,
+    "required_tools": [
+      "teamwork_run_create",
+      "teamwork_swarm_add",
+      "teamwork_board_wait",
+      "teamwork_swarm_status",
+      "teamwork_swarm_kill"
+    ],
+    "ordered_tools": [
+      "teamwork_run_create",
+      "teamwork_swarm_add",
+      "teamwork_swarm_kill"
+    ],
+    "forbidden_tools": [],
+    "expect_files": [],
+    "expect_xdg_files": [
+      "run.json",
+      "board.jsonl",
+      "members.json"
+    ],
+    "expect_board_contains": [
+      "[done] brief=#1 smoke complete",
+      "[killed] alpha"
+    ],
+    "expect_stderr_absent": [
+      "failed to load plugin",
+      "[teamwork] WARN: tool registration degraded"
+    ],
+    "expect_successful_tools": [
+      "teamwork_run_create",
+      "teamwork_swarm_add",
+      "teamwork_board_wait",
+      "teamwork_swarm_status",
+      "teamwork_swarm_kill"
+    ],
+    "expect_tool_outputs": {
+      "teamwork_board_wait": [
+        "\"outcome\":\"wake\""
+      ],
+      "teamwork_swarm_kill": [
+        "\"outcome\":\"killed\"",
+        "\"workspaceRemoved\":true"
+      ]
+    }
+  }
+}

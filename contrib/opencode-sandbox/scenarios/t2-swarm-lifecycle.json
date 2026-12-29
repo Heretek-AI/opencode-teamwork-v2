@@ -1,0 +1,56 @@
+{
+  "id": "t2-swarm-lifecycle",
+  "tier": 2,
+  "capability": "swarm-lifecycle",
+  "description": "Live model autonomously creates a run, spawns worker alpha, waits for its structured done post, verifies the board, and kills alpha.",
+  "agent": "coordinator",
+  "prompt": "Create a teamwork run with goal \"live swarm check\". Spawn a worker named alpha with brief \"Post a structured done report for the live swarm check.\". Wait for alpha's board completion, verify it on the board, and kill alpha cleanly. Reply with a short summary.",
+  "timeout_seconds": 300,
+  "models": [
+    "mock-swarm"
+  ],
+  "fallback": {
+    "text": "Scenario fallback response."
+  },
+  "assertions": {
+    "exit_code": 0,
+    "required_tools": [
+      "teamwork_run_create",
+      "teamwork_swarm_add",
+      "teamwork_board_wait",
+      "teamwork_swarm_kill"
+    ],
+    "ordered_tools": [
+      "teamwork_run_create",
+      "teamwork_swarm_add",
+      "teamwork_board_wait",
+      "teamwork_swarm_kill"
+    ],
+    "forbidden_tools": [],
+    "expect_files": [],
+    "expect_xdg_files": [
+      "run.json",
+      "board.jsonl",
+      "members.json"
+    ],
+    "expect_board_contains": [
+      "[done]",
+      "[killed] alpha"
+    ],
+    "expect_stderr_absent": [
+      "failed to load plugin",
+      "[teamwork] WARN: tool registration degraded"
+    ],
+    "expect_successful_tools": [
+      "teamwork_run_create",
+      "teamwork_swarm_add",
+      "teamwork_board_wait",
+      "teamwork_swarm_kill"
+    ],
+    "expect_tool_outputs": {
+      "teamwork_swarm_kill": [
+        "\"outcome\":\"killed\""
+      ]
+    }
+  }
+}

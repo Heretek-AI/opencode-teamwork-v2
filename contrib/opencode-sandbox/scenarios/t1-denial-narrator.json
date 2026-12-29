@@ -1,0 +1,60 @@
+{
+  "id": "t1-denial-narrator",
+  "tier": 1,
+  "capability": "denials",
+  "description": "Tool-body gate refuses a board_post authored as the narrator standing role.",
+  "agent": "coordinator",
+  "prompt": "Attempt a teamwork_board_post authored as narrator; the tool-body standing-role gate must refuse it.",
+  "timeout_seconds": 90,
+  "models": [
+    "mock-swarm"
+  ],
+  "responses": [
+    {
+      "tool_calls": [
+        {
+          "name": "teamwork_board_post",
+          "arguments": {
+            "runId": "run-denied",
+            "from": "narrator",
+            "text": "narrator must not write the board"
+          }
+        }
+      ]
+    },
+    {
+      "text": "Narrator denial checked."
+    }
+  ],
+  "fallback": {
+    "text": "Scenario fallback response."
+  },
+  "assertions": {
+    "exit_code": 0,
+    "required_tools": [
+      "teamwork_board_post"
+    ],
+    "ordered_tools": [
+      "teamwork_board_post"
+    ],
+    "forbidden_tools": [],
+    "expect_files": [],
+    "expect_xdg_files": [],
+    "expect_xdg_absent_files": [
+      "board.jsonl"
+    ],
+    "expect_board_contains": [],
+    "expect_tool_output_contains": [
+      "board_post denied"
+    ],
+    "expect_stderr_absent": [
+      "failed to load plugin",
+      "[teamwork] WARN: tool registration degraded"
+    ],
+    "expect_tool_outputs": {
+      "teamwork_board_post": [
+        "board_post denied"
+      ]
+    }
+  }
+}

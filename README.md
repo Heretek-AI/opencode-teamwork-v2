@@ -60,6 +60,7 @@ Verified against **OpenCode v2.6.7** (host runtime contract in
 | `agents/` | `coordinator` (primary), `worker`, `narrator`, `monitor`, `verifier` |
 | `tests/unit/` | Unit tests (core/plugin/cli, bun:test) |
 | `tests/e2e/` | E2E: real-runtime tests (`runtime.test.ts` — bundled plugin in a throwaway project, driven by the installed `opencode` binary, no mocked loader) plus a direct-import scaffold smoke (`e2e.test.ts`, not host coverage) |
+| `contrib/opencode-sandbox/` | Repeatable Docker test & capability-mapping suite: pinned OpenCode v2.6.7 + Bun 1.4.4, offline route-aware OpenAI mock (Tiers 0/1), host Magpie alias proxy (Tier 2), per-scenario trace bundles and `report.json`/`report.md` scorecards |
 | `.github/workflows/host-drift.yml` | Weekly (Mon 05:17 UTC) + dispatch host-drift probe (no-model checks vs pinned OpenCode v2.6.7 CLI; infra vs drift reporting) |
 
 ### Tools (`teamwork_*`)
@@ -165,22 +166,34 @@ install into this repo instead):
 
 ```sh
 TARGET=/path/to/your-project
-mkdir -p "$TARGET/.opencode/plugins" "$TARGET/.opencode/agents"
+mkdir -p "$TARGET/.opencode/plugins"
 bun install   # in this checkout: devDeps; `prepare` runs scripts/build.mjs
 bun run build # refresh dist/ if src/ changed since install
 cp dist/plugin/index.js "$TARGET/.opencode/plugins/teamwork.js"
-cp agents/coordinator.md agents/worker.md agents/narrator.md agents/monitor.md agents/verifier.md "$TARGET/.opencode/agents/"
 bun link      # put the `opencode-teamwork` bin on PATH (~/.bun/bin -> dist/cli/index.js)
 ```
 
 `scripts/build.mjs` emits `dist/plugin/index.js` and `dist/cli/index.js`
 as bundled single-file entries, so the plugin file copied above loads
-alone in `.opencode/plugins/`. Verify the bin resolves before use:
-`which opencode-teamwork` and `opencode-teamwork doctor` (doctor always
-exits 0; problems are `WARN:` lines). This step is required: the
+alone in `.opencode/plugins/`. The plugin registers the five shipped
+agents (`coordinator`, `worker`, `narrator`, `monitor`, `verifier`)
+through OpenCode's `agent.transform` API at load using the embedded
+copies of `agents/*.md` (kept in sync by
+`bun scripts/sync-agent-prompts.ts --check`), so installing the plugin
+alone — including adding `"@heretek-ai/opencode-teamwork-v2"` to
+`opencode.json` `plugins` — makes the agents available without a
+separate copy step. Copying `agents/coordinator.md`,
+`agents/worker.md`, `agents/narrator.md`, `agents/monitor.md`, and
+`agents/verifier.md` into `$TARGET/.opencode/agents/` remains supported
+as an explicit override (host/global/project agent definitions take
+precedence; copy them by name, never `*.md` glob — `agents/README.md`
+is not an agent definition). Verify the catalog with
+`opencode debug agents --standalone`. Verify the bin resolves before
+use: `which opencode-teamwork` and `opencode-teamwork doctor` (doctor
+always exits 0; problems are `WARN:` lines). This step is required: the
 coordinator agent invokes the bin bare (`opencode-teamwork
 status|monitor|kill|land|post|wake|add|tiers`), and copying the
-plugin/agents alone does not install it.
+plugin alone does not install it.
 
 Then, in the target project, ask the coordinator agent to create a run
 and brief workers.
@@ -201,6 +214,7 @@ failures are reported distinctly from drift.
 
 ### Docs
 
+- `contrib/opencode-sandbox/README.md` — repeatable Docker test & capability-mapping suite (offline mock Tier 0/1 + live Magpie Tier 2 scorecards, interactive TTY dump)
 - `docs/GROUND_TRUTH.md` — clean-room behavioral spec (REA vs current `agy` 1.6.4 pin + live CLI + `~/.gemini` builtin assets + v2.6.6 spikes)
 - `docs/NOTES.md` — empirical log, milestone evidence, audit dispositions (#112 probe included)
 

@@ -1,0 +1,57 @@
+{
+  "id": "t2-core-tools",
+  "tier": 2,
+  "capability": "core-tools",
+  "description": "Live model drives the core teamwork tools against a real model.",
+  "agent": "coordinator",
+  "prompt": "Call these teamwork tools in order and continue even if a tool returns an error: 1. teamwork_ping with message \"live-ping\". 2. teamwork_run_create with goal \"live capability check\"; keep the runId from the JSON result. 3. teamwork_board_post with that runId, from \"coordinator\", text \"@all live hello\". 4. teamwork_board_read with that runId. Then reply with a one-line summary.",
+  "timeout_seconds": 180,
+  "models": [
+    "mock-swarm"
+  ],
+  "fallback": {
+    "text": "Scenario fallback response."
+  },
+  "assertions": {
+    "exit_code": 0,
+    "required_tools": [
+      "teamwork_ping",
+      "teamwork_run_create",
+      "teamwork_board_post",
+      "teamwork_board_read"
+    ],
+    "ordered_tools": [
+      "teamwork_ping",
+      "teamwork_run_create",
+      "teamwork_board_post",
+      "teamwork_board_read"
+    ],
+    "forbidden_tools": [],
+    "expect_files": [],
+    "expect_xdg_files": [
+      "run.json",
+      "board.jsonl"
+    ],
+    "expect_board_contains": [
+      "@all live hello"
+    ],
+    "expect_stderr_absent": [
+      "failed to load plugin",
+      "[teamwork] WARN: tool registration degraded"
+    ],
+    "expect_successful_tools": [
+      "teamwork_ping",
+      "teamwork_run_create",
+      "teamwork_board_post",
+      "teamwork_board_read"
+    ],
+    "expect_tool_outputs": {
+      "teamwork_board_post": [
+        "@all live hello"
+      ],
+      "teamwork_board_read": [
+        "@all live hello"
+      ]
+    }
+  }
+}

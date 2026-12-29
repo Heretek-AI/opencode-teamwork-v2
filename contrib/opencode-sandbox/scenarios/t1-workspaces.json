@@ -1,0 +1,160 @@
+{
+  "id": "t1-workspaces",
+  "tier": 1,
+  "capability": "workspaces",
+  "description": "Coordinator spawns a share-workspace worker, waits for [done], and kills/removes its workspace.",
+  "agent": "coordinator",
+  "prompt": "Create a run, spawn builder with a share workspace, wait for completion, and clean up.",
+  "timeout_seconds": 120,
+  "models": [
+    "mock-swarm"
+  ],
+  "routes": [
+    {
+      "id": "coordinator",
+      "match": {
+        "systemContains": "You are the swarm **coordinator**"
+      },
+      "responses": [
+        {
+          "tool_calls": [
+            {
+              "name": "teamwork_run_create",
+              "arguments": {
+                "goal": "workspace share smoke"
+              }
+            }
+          ]
+        },
+        {
+          "tool_calls": [
+            {
+              "name": "teamwork_swarm_add",
+              "arguments": {
+                "runId": "{{runId}}",
+                "name": "builder",
+                "brief": "Post [done] brief=#1 for the workspace task.",
+                "workspace": "share"
+              }
+            }
+          ]
+        },
+        {
+          "tool_calls": [
+            {
+              "name": "teamwork_board_wait",
+              "arguments": {
+                "runId": "{{runId}}",
+                "member": "coordinator",
+                "sinceSeq": 0,
+                "timeoutMs": 15000
+              }
+            }
+          ]
+        },
+        {
+          "tool_calls": [
+            {
+              "name": "teamwork_swarm_status",
+              "arguments": {
+                "runId": "{{runId}}"
+              }
+            }
+          ]
+        },
+        {
+          "tool_calls": [
+            {
+              "name": "teamwork_swarm_kill",
+              "arguments": {
+                "runId": "{{runId}}",
+                "name": "builder"
+              }
+            }
+          ]
+        },
+        {
+          "text": "Workspace lifecycle verified."
+        }
+      ]
+    },
+    {
+      "id": "worker",
+      "match": {
+        "systemContains": "You are a swarm **worker**"
+      },
+      "responses": [
+        {
+          "tool_calls": [
+            {
+              "name": "teamwork_board_post",
+              "arguments": {
+                "runId": "{{runId}}",
+                "from": "{{memberName}}",
+                "kind": "done",
+                "text": "[done] brief=#1 workspace task complete"
+              }
+            }
+          ]
+        },
+        {
+          "text": "Worker finished."
+        }
+      ]
+    }
+  ],
+  "fallback": {
+    "text": "Scenario fallback response."
+  },
+  "assertions": {
+    "exit_code": 0,
+    "required_tools": [
+      "teamwork_run_create",
+      "teamwork_swarm_add",
+      "teamwork_board_wait",
+      "teamwork_swarm_kill"
+    ],
+    "ordered_tools": [
+      "teamwork_run_create",
+      "teamwork_swarm_add",
+      "teamwork_swarm_kill"
+    ],
+    "forbidden_tools": [],
+    "expect_files": [],
+    "expect_xdg_files": [
+      "run.json",
+      "board.jsonl",
+      "members.json"
+    ],
+    "expect_board_contains": [
+      "[done] brief=#1 workspace task complete",
+      "[killed] builder"
+    ],
+    "expect_stderr_absent": [
+      "failed to load plugin",
+      "[teamwork] WARN: tool registration degraded"
+    ],
+    "expect_successful_tools": [
+      "teamwork_run_create",
+      "teamwork_swarm_add",
+      "teamwork_board_wait",
+      "teamwork_swarm_status",
+      "teamwork_swarm_kill"
+    ],
+    "expect_tool_outputs": {
+      "teamwork_swarm_add": [
+        "\"workspaceMode\":\"share\""
+      ],
+      "teamwork_board_wait": [
+        "\"outcome\":\"wake\""
+      ],
+      "teamwork_swarm_kill": [
+        "\"outcome\":\"killed\"",
+        "\"workspaceRemoved\":true"
+      ]
+    },
+    "expect_tool_paths_absent": {
+      "teamwork_swarm_add": "members.0.workspace"
+    }
+  }
+}

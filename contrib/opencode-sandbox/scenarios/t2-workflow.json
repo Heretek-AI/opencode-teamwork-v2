@@ -1,0 +1,44 @@
+{
+  "id": "t2-workflow",
+  "tier": 2,
+  "capability": "workflows",
+  "description": "Live model runs a small declarative workflow and checks its status.",
+  "agent": "coordinator",
+  "prompt": "Use teamwork_workflow_run with description \"live workflow check\" and script {\"steps\":[{\"log\":[\"live workflow\"]},{\"return\":\"live-ok\"}]}, then use teamwork_workflow_status with the returned workflowId. Reply with the final status.",
+  "timeout_seconds": 180,
+  "models": [
+    "mock-swarm"
+  ],
+  "fallback": {
+    "text": "Scenario fallback response."
+  },
+  "assertions": {
+    "exit_code": 0,
+    "required_tools": [
+      "teamwork_workflow_run",
+      "teamwork_workflow_status"
+    ],
+    "ordered_tools": [
+      "teamwork_workflow_run",
+      "teamwork_workflow_status"
+    ],
+    "forbidden_tools": [],
+    "expect_files": [],
+    "expect_xdg_files": [],
+    "expect_board_contains": [],
+    "expect_stderr_absent": [
+      "failed to load plugin",
+      "[teamwork] WARN: tool registration degraded"
+    ],
+    "expect_successful_tools": [
+      "teamwork_workflow_run",
+      "teamwork_workflow_status"
+    ],
+    "expect_tool_outputs": {
+      "teamwork_workflow_status": [
+        "\"status\":\"completed\"",
+        "\"result\":\"live-ok\""
+      ]
+    }
+  }
+}
