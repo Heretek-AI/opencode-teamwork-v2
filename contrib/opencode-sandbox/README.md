@@ -217,8 +217,10 @@ Stage semantics in the scorecard:
   the runtime-test bridge classifies nonzero Bun execution exits as `FAIL`
   rather than a capability miss).
 - `SKIPPED`: selected tier incompatible with the backend. `--scenario` filters
-  are validated up front: unknown ids or ids outside the selected `--tier`
-  values are configuration errors (exit 2).
+  (built-in Tier 0 ids such as `t0-plugin-load` or catalog scenario ids) are
+  validated up front and restrict both Tier 0 checks and catalog scenarios:
+  unknown ids or ids outside the selected `--tier` values are configuration
+  errors (exit 2).
 
 ## Magpie profile and key isolation
 
@@ -228,8 +230,10 @@ Stage semantics in the scorecard:
 `openai_alias_proxy.py` rewrites the JSON request body `model` from
 `mock-swarm` to the upstream group/model (`--model` / default
 `group/opencode-teamwork`), strips client credential headers, swaps in the
-Magpie bearer key, streams SSE back, and records each request as redacted
-JSONL (`proxy-requests.jsonl`).
+Magpie bearer key, streams SSE back, and records each request's pending and
+completion entries as redacted JSONL (`proxy-requests.jsonl`); the pending
+entry is written before waiting on upstream so timeout bundles still expose the
+in-flight request.
 
 Key isolation contract:
 

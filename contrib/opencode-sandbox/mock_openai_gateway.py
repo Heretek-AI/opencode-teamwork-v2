@@ -36,6 +36,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from redaction import redact_log_line, redact_path_query
+from request_log import existing_max_seq
 from sandbox_paths import resolve_within
 
 SCENARIO_ROOT_ENV = "OPENCODE_SANDBOX_SCENARIO_ROOT"
@@ -921,7 +922,7 @@ class MockServer(ThreadingHTTPServer):
         self.log_path = log_path
         self.scenario_root = scenario_root
         self.append_lock = threading.Lock()
-        self.log_seq = 0
+        self.log_seq = existing_max_seq(log_path)
 
 
 def main(argv: list[str] | None = None) -> int:

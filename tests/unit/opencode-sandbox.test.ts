@@ -515,14 +515,26 @@ with tempfile.TemporaryDirectory() as td:
     expect(data.seen[0]?.body?.model).toBe("group/upstream");
     expect(data.seen[0]?.headers.authorization).toBe("Bearer UPSTREAM_KEY_SECRET");
     expect(data.seen[0]?.headers["x-api-key"]).toBeUndefined();
-    expect(data.entries[0]).toMatchObject({
+    const pending = data.entries.filter((entry) => entry["phase"] === "pending");
+    const completed = data.entries.filter((entry) => entry["phase"] === "completed");
+    expect(pending).toHaveLength(2);
+    expect(completed).toHaveLength(2);
+    expect(pending[0]).toMatchObject({
       seq: 1,
+      phase: "pending",
+      original_model: "mock-swarm",
+      mapped_model: "group/upstream",
+    });
+    expect(pending[0]?.["upstream_status"]).toBeUndefined();
+    expect(completed[0]).toMatchObject({
+      seq: 1,
+      phase: "completed",
       original_model: "mock-swarm",
       mapped_model: "group/upstream",
       upstream_status: 200,
     });
-    expect(data.entries[0]?.["body"]).toMatchObject({ model: "mock-swarm" });
-    expect(data.entries[0]?.["headers"]).toMatchObject({ Authorization: "[REDACTED]", "X-Api-Key": "[REDACTED]" });
+    expect(pending[0]?.["body"]).toMatchObject({ model: "mock-swarm" });
+    expect(pending[0]?.["headers"]).toMatchObject({ Authorization: "[REDACTED]", "X-Api-Key": "[REDACTED]" });
     for (const secret of [
       "UPSTREAM_KEY_SECRET",
       "CLIENT_SECRET",
@@ -661,15 +673,137 @@ with tempfile.TemporaryDirectory() as td:
     const data = JSON.parse(res.stdout) as {
       status: number;
       body: string;
-      entries: Array<{ seq: number; error?: string; mapped_model?: string; upstream_status?: number }>;
+      entries: Array<{ seq: number; phase?: string; error?: string; mapped_model?: string; upstream_status?: number }>;
     };
     expect(data.status).toBe(502);
     expect(JSON.parse(data.body).error.message).toContain("alias proxy upstream error");
-    expect(data.entries).toHaveLength(1);
-    expect(data.entries[0]).toMatchObject({ seq: 1, mapped_model: "group/upstream" });
-    expect(data.entries[0]?.error).toBeTruthy();
-    expect(data.entries[0]?.upstream_status).toBeUndefined();
+    expect(data.entries).toHaveLength(2);
+    expect(data.entries[0]).toMatchObject({ seq: 1, phase: "pending", mapped_model: "group/upstream" });
+    expect(data.entries[1]).toMatchObject({ seq: 1, phase: "completed", mapped_model: "group/upstream" });
+    expect(data.entries[1]?.error).toBeTruthy();
+    expect(data.entries[1]?.upstream_status).toBeUndefined();
   });
+
+  test("proxy persists pending requests before upstream completion and both backends resume log sequences", () => {
+    const py = `
+import http.client, http.server, json, os, sys, tempfile, threading, time
+sys.path.insert(0, os.environ["SANDBOX_DIR"])
+import mock_openai_gateway as m
+import openai_alias_proxy as proxy
+
+with tempfile.TemporaryDirectory() as td:
+    mock_log = os.path.join(td, "mock.jsonl")
+    with open(mock_log, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps({"seq": 5, "kind": "old"}) + "\\n")
+    state = m.ScenarioState({"id": "resume", "models": ["mock-swarm"], "responses": [{"text": "ok"}], "fallback": {"text": "fb"}})
+    srv = m.MockServer(("127.0.0.1", 0), m.MockHandler, state, mock_log)
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+    try:
+        c = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=5)
+        raw = json.dumps({"model": "mock-swarm", "messages": []}).encode()
+        c.request("POST", "/v1/chat/completions", body=raw, headers={"Content-Type": "application/json"})
+        r = c.getresponse(); r.read(); c.close()
+        h = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=5)
+        h.request("GET", "/healthz")
+        mock_health = json.loads(h.getresponse().read().decode()); h.close()
+    finally:
+        srv.shutdown(); srv.server_close()
+    mock_entries = [json.loads(line) for line in open(mock_log, encoding="utf-8") if line.strip()]
+
+    started = threading.Event()
+    release = threading.Event()
+    class Upstream(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        def log_message(self, *args): pass
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            started.set()
+            release.wait(timeout=5)
+            payload = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+    upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+    threading.Thread(target=upstream.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+    proxy_log = os.path.join(td, "proxy.jsonl")
+    with open(proxy_log, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps({"seq": 7, "phase": "completed", "kind": "old"}) + "\\n")
+    pstate = proxy.ProxyState(f"http://127.0.0.1:{upstream.server_address[1]}", {"mock-swarm": "group/upstream"}, "k", proxy_log)
+    pserver = proxy.ProxyServer(("127.0.0.1", 0), proxy.ProxyHandler, pstate)
+    threading.Thread(target=pserver.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+    client_result = {}
+    def client_call():
+        conn = http.client.HTTPConnection("127.0.0.1", pserver.server_address[1], timeout=10)
+        raw = json.dumps({"model": "mock-swarm", "messages": []}).encode()
+        conn.request("POST", "/v1/chat/completions", body=raw, headers={"Content-Type": "application/json"})
+        response = conn.getresponse()
+        client_result["status"] = response.status
+        client_result["body"] = response.read().decode("utf-8")
+        conn.close()
+    client = threading.Thread(target=client_call, daemon=True)
+    pending_entry = None
+    try:
+        client.start()
+        assert started.wait(timeout=5), "upstream request did not start"
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            lines = [line for line in open(proxy_log, encoding="utf-8") if line.strip()]
+            current = [json.loads(line) for line in lines]
+            found = [e for e in current if e.get("seq") == 8 and e.get("phase") == "pending"]
+            if found:
+                pending_entry = found[0]
+                break
+            time.sleep(0.02)
+        release.set()
+        client.join(timeout=10)
+        health_conn = http.client.HTTPConnection("127.0.0.1", pserver.server_address[1], timeout=5)
+        health_conn.request("GET", "/healthz")
+        proxy_health = json.loads(health_conn.getresponse().read().decode())
+        health_conn.close()
+    finally:
+        release.set()
+        pserver.shutdown(); upstream.shutdown()
+        pserver.server_close(); upstream.server_close()
+    proxy_entries = [json.loads(line) for line in open(proxy_log, encoding="utf-8") if line.strip()]
+    completed = [e for e in proxy_entries if e.get("seq") == 8 and e.get("phase") == "completed"]
+    print(json.dumps({
+        "mock_seqs": [e.get("seq") for e in mock_entries],
+        "mock_health_log_seq": mock_health.get("log_seq"),
+        "proxy_seq": pstate.seq,
+        "proxy_health": proxy_health,
+        "pending_visible": pending_entry is not None,
+        "pending": pending_entry,
+        "completed": completed[0] if completed else None,
+        "proxy_entry_count": len(proxy_entries),
+        "client": client_result,
+    }))
+`;
+    const res = runPython(py, {}, 45_000);
+    expect(res.status, res.stderr).toBe(0);
+    const data = JSON.parse(res.stdout) as {
+      mock_seqs: number[];
+      mock_health_log_seq: number;
+      proxy_seq: number;
+      proxy_health: { proxy_requests: number };
+      pending_visible: boolean;
+      pending: Record<string, unknown> | null;
+      completed: Record<string, unknown> | null;
+      proxy_entry_count: number;
+      client: { status?: number; body?: string };
+    };
+    expect(data.mock_seqs).toEqual([5, 6]);
+    expect(data.mock_health_log_seq).toBe(6);
+    expect(data.proxy_seq).toBe(8);
+    expect(data.proxy_health.proxy_requests).toBe(8);
+    expect(data.pending_visible).toBe(true);
+    expect(data.pending).toMatchObject({ seq: 8, phase: "pending", mapped_model: "group/upstream" });
+    expect(data.completed).toMatchObject({ seq: 8, phase: "completed", mapped_model: "group/upstream", upstream_status: 200 });
+    expect(typeof data.completed?.["duration_ms"]).toBe("number");
+    expect(data.proxy_entry_count).toBe(3);
+    expect(data.client.status).toBe(200);
+  }, 45_000);
 });
 
 describe("bundle.py, scorecard.py and suite_runner.py helpers", () => {
@@ -942,6 +1076,7 @@ describe("Dockerfile, compose, entrypoint and launcher contract", () => {
       "openai_alias_proxy.py",
       "redaction.py",
       "sandbox_paths.py",
+      "request_log.py",
       "suite_runner.py",
       "bundle.py",
       "scorecard.py",
@@ -1522,16 +1657,17 @@ with tempfile.TemporaryDirectory() as td:
     child = os.path.join(td, "child.py")
     with open(child, "w", encoding="utf-8") as handle:
         handle.write("import pathlib, sys, time\\ntime.sleep(0.4)\\npathlib.Path(sys.argv[1]).write_text('late')\\n")
-    code = "import subprocess, sys, time\\nsubprocess.Popen([sys.executable, sys.argv[1], sys.argv[2]])\\ntime.sleep(5)\\n"
+    code = "import subprocess, sys, time\\nsubprocess.Popen([sys.executable, sys.argv[1], sys.argv[2]])\\nprint('once', flush=True)\\ntime.sleep(5)\\n"
     result = sr.run_command([sys.executable, "-c", code, child, marker], cwd=td, env=dict(os.environ), timeout=0.2)
     time.sleep(0.8)
-    print(json.dumps({"timed_out": result["timed_out"], "late_exists": os.path.exists(marker)}))
+    print(json.dumps({"timed_out": result["timed_out"], "late_exists": os.path.exists(marker), "stdout": result["stdout"]}))
 `;
     const res = runPython(py, {}, 20_000);
     expect(res.status, res.stderr).toBe(0);
-    const data = JSON.parse(res.stdout) as { timed_out: boolean; late_exists: boolean };
+    const data = JSON.parse(res.stdout) as { timed_out: boolean; late_exists: boolean; stdout: string };
     expect(data.timed_out).toBe(true);
     expect(data.late_exists).toBe(false);
+    expect(data.stdout).toBe("once\n");
   }, 20_000);
 
   test("CLI scenario records a FAIL result when runId is missing instead of raising", () => {
@@ -1693,7 +1829,9 @@ with tempfile.TemporaryDirectory() as td:
     finally:
         server.shutdown(); server.server_close()
     raw_log = open(log, encoding="utf-8").read()
-    print(json.dumps({"status": status, "body": body, "log_has_secret": "ERR_QUERY_SECRET" in raw_log, "body_has_secret": "ERR_QUERY_SECRET" in body, "entry": json.loads(raw_log.splitlines()[0]) if raw_log.strip() else None}))
+    entries = [json.loads(line) for line in raw_log.splitlines() if line.strip()]
+    completed = [entry for entry in entries if entry.get("phase") == "completed"]
+    print(json.dumps({"status": status, "body": body, "log_has_secret": "ERR_QUERY_SECRET" in raw_log, "body_has_secret": "ERR_QUERY_SECRET" in body, "entry": completed[0] if completed else None}))
 `;
     const res = runPython(py);
     expect(res.status, res.stderr).toBe(0);
@@ -1709,6 +1847,96 @@ with tempfile.TemporaryDirectory() as td:
     if (data.status === 502) {
       expect(data.entry?.["error"]).toBeTruthy();
     }
+  });
+
+  test("ordered_tools matches repeated tool occurrences in order", () => {
+    const py = `
+import json, os, sys
+sys.path.insert(0, os.environ["SANDBOX_DIR"])
+import suite_runner as sr
+
+parsed = {
+    "tools_called": ["a", "b", "a"],
+    "tool_events": [{"tool": "a"}, {"tool": "b"}, {"tool": "a"}],
+}
+ok = []
+sr.check_ordered_tools({"ordered_tools": ["a", "b", "a"]}, parsed, ok)
+repeated = []
+sr.check_ordered_tools({"ordered_tools": ["a", "a"]}, parsed, repeated)
+bad = []
+sr.check_ordered_tools({"ordered_tools": ["a", "a", "b"]}, parsed, bad)
+print(json.dumps({"ok": ok, "repeated": repeated, "bad": bad}))
+`;
+    const res = runPython(py);
+    expect(res.status, res.stderr).toBe(0);
+    const data = JSON.parse(res.stdout) as { ok: string[]; repeated: string[]; bad: string[] };
+    expect(data.ok).toEqual([]);
+    expect(data.repeated).toEqual([]);
+    expect(data.bad.join("\n")).toContain("ordered tool missing: b");
+  });
+
+  test("scenario filters validate before running and apply to built-in Tier 0 checks", () => {
+    const py = `
+import contextlib, io, json, os, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, os.environ["SANDBOX_DIR"])
+import suite_runner as sr
+
+with tempfile.TemporaryDirectory() as td:
+    root = Path(td)
+    ws = root / "ws"; tmpl = root / "tmpl"; repo = root / "repo"; scenarios = root / "scenarios"; traces = root / "traces"
+    for path in (ws, tmpl, repo, scenarios):
+        path.mkdir()
+    calls = []
+    def fake_tier0(**kwargs):
+        calls.append(kwargs["scenario_id"])
+        return {
+            "id": kwargs["scenario_id"], "tier": 0, "capability": kwargs["capability"],
+            "status": "PASS", "duration_ms": 1, "turns": 0, "prompt_tokens": 0,
+            "completion_tokens": 0, "tools_called": [], "assertion_failures": [],
+            "bundle_relpath": f"scenarios/{kwargs['scenario_id']}",
+        }
+    sr.run_tier0_builtin = fake_tier0
+    sr.compute_provenance = lambda options, workspace: {
+        "opencode_version": "v2.6.7", "opencode_sha256": "a" * 64,
+        "bun_version": "1.4.4", "plugin_sha256": "b" * 64, "backend": "mock",
+        "model": "mock-swarm", "upstream_model": None, "git_sha": "c" * 40,
+        "timestamp_utc": "2026-12-29T00:00:00Z",
+    }
+    base = [
+        "--workspace", str(ws), "--template-dir", str(tmpl), "--repo", str(repo),
+        "--scenarios-dir", str(scenarios), "--audit-traces", str(traces),
+        "--team-id", "probe", "--backend", "mock", "--model", "mock-swarm",
+        "--port", "8787", "--timeout", "5",
+    ]
+    with contextlib.redirect_stdout(io.StringIO()):
+        rc_unknown = sr.main(["--tier", "0", "--scenario", "nope", "--run-id", "run-bad"] + base)
+    calls_after_unknown = list(calls)
+    with contextlib.redirect_stdout(io.StringIO()):
+        rc_valid = sr.main(["--tier", "0", "--scenario", "t0-plugin-load", "--run-id", "run-good"] + base)
+    report = json.loads((traces / "probe" / "run-good" / "report.json").read_text(encoding="utf-8"))
+    print(json.dumps({
+        "rc_unknown": rc_unknown,
+        "calls_after_unknown": calls_after_unknown,
+        "rc_valid": rc_valid,
+        "calls_after_valid": calls,
+        "report_ids": [scenario["id"] for scenario in report["scenarios"]],
+    }))
+`;
+    const res = runPython(py);
+    expect(res.status, res.stderr).toBe(0);
+    const data = JSON.parse(res.stdout) as {
+      rc_unknown: number;
+      calls_after_unknown: string[];
+      rc_valid: number;
+      calls_after_valid: string[];
+      report_ids: string[];
+    };
+    expect(data.rc_unknown).toBe(2);
+    expect(data.calls_after_unknown).toEqual([]);
+    expect(data.rc_valid).toBe(0);
+    expect(data.calls_after_valid).toEqual(["t0-plugin-load"]);
+    expect(data.report_ids).toEqual(["t0-plugin-load"]);
   });
 
   test("static contract pins writable runtime dirs, amd64 platform, Sonar vendored exclusions and scenario-specific assertions", () => {

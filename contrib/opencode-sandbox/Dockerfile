@@ -49,7 +49,7 @@ RUN mkdir -p /tmp/opencode-extract /tmp/bun-extract \
     && rm -rf /tmp/opencode.tar.gz /tmp/bun.zip /tmp/opencode-extract /tmp/bun-extract
 
 COPY mock_openai_gateway.py openai_alias_proxy.py redaction.py sandbox_paths.py \
-    suite_runner.py bundle.py scorecard.py entrypoint.sh /opt/opencode-sandbox/
+    request_log.py suite_runner.py bundle.py scorecard.py entrypoint.sh /opt/opencode-sandbox/
 COPY scenarios /opt/opencode-sandbox/scenarios
 
 RUN (id -u ubuntu >/dev/null 2>&1 && userdel -r ubuntu || true) \

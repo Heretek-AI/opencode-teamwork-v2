@@ -37,7 +37,7 @@ function makeAgentContext(options: { existing?: string[]; throwOnUpdate?: boolea
     },
     permission: { hook: () => undefined },
     agent: {
-      transform: (fn: (editor: unknown) => void) => {
+      transform: (fn: (editor: unknown) => void): unknown => {
         if (options.rejectTransform === true) return Promise.reject(new Error("transform rejected"));
         const existing = new Set(options.existing ?? []);
         const editor = {
@@ -196,6 +196,31 @@ describe("plugin registers the five shipped agents through agent.transform", () 
     const notes = cleanup?.() ?? [];
     expect(notes.some((line) => line.includes("agent registration degraded"))).toBe(true);
     expect(notes.some((line) => line.includes("tool registration degraded"))).toBe(false);
+  });
+
+  test("deferred agent.transform callback flushes degraded warnings on early returns", async () => {
+    for (const invalidEditor of [null, {}]) {
+      const setup = makeAgentContext();
+      let deferred: ((editor: unknown) => void) | undefined;
+      setup.ctx.agent.transform = (fn: (editor: unknown) => void) => {
+        deferred = fn;
+        return Promise.resolve({ dispose: () => undefined });
+      };
+      const warnings: string[] = [];
+      const originalWarn = console.warn;
+      console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(" "));
+      let cleanup: ReturnType<typeof plugin.setup>;
+      try {
+        cleanup = plugin.setup(setup.ctx);
+        await new Promise((resolveWait) => setTimeout(resolveWait, 0));
+        expect(warnings.some((line) => line.includes("agent registration degraded"))).toBe(false);
+        deferred?.(invalidEditor);
+        expect(warnings.some((line) => line.includes("agent registration degraded"))).toBe(true);
+      } finally {
+        console.warn = originalWarn;
+      }
+      expect(cleanup?.().some((line) => line.includes("agent registration degraded"))).toBe(true);
+    }
   });
 
   test("a rejected agent.transform promise surfaces a degraded warning without rejecting", async () => {

@@ -19072,6 +19072,9 @@ function applyEmbeddedAgentDefinition(
   agent["mode"] = definition.mode;
   agent["system"] = definition.system;
   if (definition.permissions.length > 0) {
+    // OpenCode v2.6.7 evaluates permission rules last-match (verified live:
+    // plugin-only agents match Markdown-loaded agents, so appended deny/ask
+    // rules override inherited defaults such as "*/* allow").
     const existing = Array.isArray(agent["permissions"]) ? (agent["permissions"] as unknown[]) : [];
     agent["permissions"] = [...existing, ...definition.permissions.map((rule) => ({ ...rule }))];
   }
@@ -19148,8 +19151,9 @@ function registerEmbeddedAgents(
         }
       } catch (error) {
         reportDegraded(errorMessage(error));
+      } finally {
+        if (!cleanupCalled()) reportFailureOnce();
       }
-      reportFailureOnce();
     });
     if (isThenableValue(transformResult)) {
       Promise.resolve(transformResult).then(

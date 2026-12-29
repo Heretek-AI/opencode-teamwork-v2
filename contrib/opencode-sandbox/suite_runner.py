@@ -46,6 +46,11 @@ SCENARIO_LABEL = "scenario id"
 OPENCODE_DIR = ".opencode"
 PLUGIN_FILENAME = "teamwork.js"
 OPENCODE_CONFIG = "opencode.json"
+TIER0_DEFINITIONS = (
+    ("t0-plugin-load", "plugin-load"),
+    ("t0-plugin-only-agents", "agent-registration"),
+    ("t0-cli-doctor", "cli-doctor"),
+)
 REQUIRED_AGENTS = {
     "coordinator": "primary",
     "worker": "subagent",
@@ -208,9 +213,9 @@ def run_command(
         stdout_part = decode_output(error.stdout)
         stderr_part = decode_output(error.stderr)
         try:
-            stdout_rest, stderr_rest = process.communicate(timeout=1)
-            stdout_part += decode_output(stdout_rest)
-            stderr_part += decode_output(stderr_rest)
+            stdout_full, stderr_full = process.communicate(timeout=1)
+            stdout_part = decode_output(stdout_full)
+            stderr_part = decode_output(stderr_full)
         except (subprocess.TimeoutExpired, ValueError, OSError):
             pass
         return command_result(
@@ -417,11 +422,15 @@ def check_ordered_tools(
     ordered = string_assertion_list(assertions, "ordered_tools", failures)
     sequence = tool_sequence(parsed)
     indices: list[tuple[str, int]] = []
+    cursor = 0
     for tool in ordered:
-        if tool not in sequence:
+        try:
+            position = sequence.index(tool, cursor)
+        except ValueError:
             failures.append(f"ordered tool missing: {tool}")
             continue
-        indices.append((tool, sequence.index(tool)))
+        indices.append((tool, position))
+        cursor = position + 1
     for previous, current in zip(indices, indices[1:]):
         if current[1] <= previous[1]:
             failures.append(
@@ -1629,6 +1638,13 @@ def read_scenario_catalog(scenarios_dir: Path) -> list[dict[str, Any]]:
     return catalog
 
 
+def tier0_catalog() -> list[dict[str, Any]]:
+    return [
+        {"id": scenario_id, "tier": 0, "capability": capability}
+        for scenario_id, capability in TIER0_DEFINITIONS
+    ]
+
+
 def validate_scenario_filters(
     catalog: list[dict[str, Any]], filter_ids: list[str], tiers: list[int]
 ) -> None:
@@ -1645,10 +1661,9 @@ def validate_scenario_filters(
             )
 
 
-def select_scenarios(
+def filter_scenarios(
     catalog: list[dict[str, Any]], tiers: list[int], filter_ids: list[str]
 ) -> list[dict[str, Any]]:
-    validate_scenario_filters(catalog, filter_ids, tiers)
     selected = [
         scenario
         for scenario in catalog
@@ -1659,6 +1674,13 @@ def select_scenarios(
         key=lambda scenario: (int(scenario.get("tier", 0)), str(scenario.get("id", "")))
     )
     return selected
+
+
+def select_scenarios(
+    catalog: list[dict[str, Any]], tiers: list[int], filter_ids: list[str]
+) -> list[dict[str, Any]]:
+    validate_scenario_filters(catalog, filter_ids, tiers)
+    return filter_scenarios(catalog, tiers, filter_ids)
 
 
 def load_scenarios(
@@ -1771,15 +1793,14 @@ def run_tier0_group(
     run_dir: Path,
     workspace: Path,
     home_dir: Path,
+    filter_ids: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
+    wanted = set(filter_ids or [])
     reset_workspace(workspace, Path(options.template_dir))
-    builtins = (
-        ("t0-plugin-load", "plugin-load"),
-        ("t0-plugin-only-agents", "agent-registration"),
-        ("t0-cli-doctor", "cli-doctor"),
-    )
-    for scenario_id, capability in builtins:
+    for scenario_id, capability in TIER0_DEFINITIONS:
+        if wanted and scenario_id not in wanted:
+            continue
         records.append(
             run_tier0_builtin(
                 options=options,
@@ -1839,6 +1860,10 @@ def main(argv: list[str] | None = None) -> int:
         if not template_dir.is_dir():
             raise RuntimeError(f"workspace template missing: {template_dir}")
         workspace.mkdir(parents=True, exist_ok=True)
+        catalog = read_scenario_catalog(Path(options.scenarios_dir))
+        validate_scenario_filters(
+            tier0_catalog() + catalog, options.scenario, tiers
+        )
         home_dir = Path(os.environ.get("HOME", "/sandbox/home"))
         _, run_dir = bundle.create_run_directory(
             options.audit_traces, options.team_id, options.run_id
@@ -1846,8 +1871,12 @@ def main(argv: list[str] | None = None) -> int:
         provenance = compute_provenance(options, workspace)
         records: list[dict[str, Any]] = []
         if 0 in tiers:
-            records.extend(run_tier0_group(options, run_dir, workspace, home_dir))
-        scenarios = load_scenarios(Path(options.scenarios_dir), tiers, options.scenario)
+            records.extend(
+                run_tier0_group(
+                    options, run_dir, workspace, home_dir, options.scenario
+                )
+            )
+        scenarios = filter_scenarios(catalog, tiers, options.scenario)
         for scenario in scenarios:
             records.append(
                 run_scenario_entry(

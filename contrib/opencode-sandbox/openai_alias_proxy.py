@@ -4,8 +4,8 @@
 OpenCode posts JSON bodies with a top-level `model` field to
 `/v1/chat/completions`. This proxy maps the sandbox model id to a host Magpie
 group/model, injects the Magpie bearer key read from stdin (never argv or
-environment), relays JSON/SSE responses, and records each completed request as
-redacted JSONL for the scenario bundle.
+environment), relays JSON/SSE responses, and records each request's pending and
+completed entries as redacted JSONL for the scenario bundle.
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from redaction import redact_log_line, redact_path_query
+from request_log import existing_max_seq
 from sandbox_paths import resolve_within
 
 LOG_ROOT_ENV = "OPENCODE_SANDBOX_LOG_ROOT"
@@ -92,7 +93,7 @@ class ProxyState:
         self.upstream_key = upstream_key
         self.log_path = log_path
         self.lock = threading.Lock()
-        self.seq = 0
+        self.seq = existing_max_seq(log_path)
 
     def next_seq(self) -> int:
         with self.lock:
@@ -273,9 +274,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
             body
         )
         seq = self.state.next_seq()
+        started = time.monotonic()
         entry: dict[str, Any] = {
             "ts": time.time(),
             "seq": seq,
+            "phase": "pending",
             "method": method,
             "path": redact_path_query(self.path),
             "upstream_path": redact_path_query(upstream_path),
@@ -284,6 +287,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
             "headers": self._logged_headers(),
             "body": logged_body,
         }
+        # Persist the pending request before waiting on upstream so timeout
+        # snapshots include the in-flight request, then append its completion.
+        self.state.append_log(entry)
         connection: http.client.HTTPConnection | None = None
         headers_sent = False
         try:
@@ -332,6 +338,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 connection.close()
             if not headers_sent:
                 self.close_connection = True
+            entry["phase"] = "completed"
+            entry["duration_ms"] = int((time.monotonic() - started) * 1000)
             self.state.append_log(entry)
 
     def do_GET(self) -> None:
