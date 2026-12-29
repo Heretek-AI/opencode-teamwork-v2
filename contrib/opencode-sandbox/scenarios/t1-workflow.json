@@ -1,0 +1,63 @@
+{
+  "id": "t1-workflow",
+  "tier": 1,
+  "capability": "workflows",
+  "description": "Coordinator runs a declarative log/return workflow and checks its status.",
+  "agent": "coordinator",
+  "prompt": "Run the declarative workflow and check its status.",
+  "timeout_seconds": 90,
+  "models": [
+    "mock-swarm"
+  ],
+  "responses": [
+    {
+      "tool_calls": [
+        {
+          "name": "teamwork_workflow_run",
+          "arguments": {
+            "description": "log and return workflow",
+            "script": "{\"steps\": [{\"log\": [\"workflow started\"]}, {\"return\": \"workflow-ok\"}]}"
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "name": "teamwork_workflow_status",
+          "arguments": {
+            "workflowId": "{{workflowId}}"
+          }
+        }
+      ]
+    },
+    {
+      "text": "Workflow status checked."
+    }
+  ],
+  "fallback": {
+    "text": "Scenario fallback response."
+  },
+  "assertions": {
+    "exit_code": 0,
+    "required_tools": [
+      "teamwork_workflow_run",
+      "teamwork_workflow_status"
+    ],
+    "ordered_tools": [
+      "teamwork_workflow_run",
+      "teamwork_workflow_status"
+    ],
+    "forbidden_tools": [],
+    "expect_files": [],
+    "expect_xdg_files": [],
+    "expect_board_contains": [],
+    "expect_tool_output_contains": [
+      "workflow-ok"
+    ],
+    "expect_stderr_absent": [
+      "failed to load plugin",
+      "[teamwork] WARN: tool registration degraded"
+    ]
+  }
+}

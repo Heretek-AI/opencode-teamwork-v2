@@ -1,0 +1,30 @@
+{
+  "id": "t1-cli-doctor",
+  "tier": 1,
+  "capability": "cli",
+  "description": "Staged opencode-teamwork doctor reports a clean staged workspace.",
+  "command": [
+    "opencode-teamwork",
+    "doctor"
+  ],
+  "timeout_seconds": 60,
+  "models": [
+    "mock-swarm"
+  ],
+  "assertions": {
+    "exit_code": 0,
+    "required_tools": [],
+    "ordered_tools": [],
+    "forbidden_tools": [],
+    "expect_files": [],
+    "expect_xdg_files": [],
+    "expect_board_contains": [],
+    "expect_stdout_contains": [
+      "opencode:"
+    ],
+    "expect_stderr_absent": [
+      "failed to load plugin",
+      "[teamwork] WARN: tool registration degraded"
+    ]
+  }
+}

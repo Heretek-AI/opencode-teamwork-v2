@@ -42,6 +42,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -327,6 +328,42 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
       expect(logged.exitCode).toBe(0);
       expect(logged.stderr).toContain("[teamwork] registered 19 tools");
       expect(logged.stderr).not.toContain("[teamwork] WARN: tool registration degraded");
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "plugin alone registers the five shipped agents via agent.transform (no agent files)",
+    async () => {
+      const project = makeProject(bundlePath);
+      rmSync(join(project.dir, ".opencode/agents"), { recursive: true, force: true });
+      expect(existsSync(join(project.dir, ".opencode/agents"))).toBe(false);
+      const result = await runProcess(
+        "opencode",
+        ["debug", "agents", "--standalone", "--log-level", "debug", "--print-logs"],
+        { cwd: project.dir, env: { ...process.env } },
+      );
+      saveEvidence("debug-agents-plugin-only.json", result.stdout);
+      saveEvidence("debug-agents-plugin-only.stderr.txt", result.stderr);
+      expect(result.exitCode, result.stderr).toBe(0);
+      const agents = JSON.parse(result.stdout) as Array<Record<string, unknown>>;
+      const byId = new Map(agents.map((agent) => [String(agent["id"]), agent]));
+      const expectedModes: Record<string, string> = {
+        coordinator: "primary",
+        narrator: "subagent",
+        monitor: "subagent",
+        verifier: "subagent",
+        worker: "subagent",
+      };
+      for (const [id, mode] of Object.entries(expectedModes)) {
+        expect(byId.has(id), `plugin-only catalog missing ${id}`).toBe(true);
+        expect(byId.get(id)?.["mode"], `plugin-only agent ${id} mode`).toBe(mode);
+        const system = String(byId.get(id)?.["system"] ?? "");
+        expect(system.length).toBeGreaterThan(100);
+      }
+      expect(result.stderr).toContain("[teamwork] registered 19 tools");
+      expect(result.stderr).not.toContain("[teamwork] WARN: agent registration degraded");
+      expect(result.stderr).not.toContain("[teamwork] WARN: tool registration degraded");
     },
     TEST_TIMEOUT_MS,
   );

@@ -1,0 +1,56 @@
+{
+  "id": "t1-cli-lifecycle",
+  "tier": 1,
+  "capability": "cli",
+  "description": "Staged opencode-teamwork CLI creates a run, lists status, posts to the board, and reads it back.",
+  "commands": [
+    [
+      "opencode-teamwork",
+      "run",
+      "create",
+      "cli lifecycle smoke"
+    ],
+    [
+      "opencode-teamwork",
+      "status"
+    ],
+    [
+      "opencode-teamwork",
+      "post",
+      "{runId}",
+      "coordinator",
+      "@all cli hello"
+    ],
+    [
+      "opencode-teamwork",
+      "board",
+      "{runId}"
+    ]
+  ],
+  "timeout_seconds": 60,
+  "models": [
+    "mock-swarm"
+  ],
+  "assertions": {
+    "exit_code": 0,
+    "required_tools": [],
+    "ordered_tools": [],
+    "forbidden_tools": [],
+    "expect_files": [],
+    "expect_xdg_files": [
+      "run.json",
+      "board.jsonl",
+      "members.json"
+    ],
+    "expect_board_contains": [
+      "@all cli hello"
+    ],
+    "expect_stdout_contains": [
+      "@all cli hello"
+    ],
+    "expect_stderr_absent": [
+      "failed to load plugin",
+      "[teamwork] WARN: tool registration degraded"
+    ]
+  }
+}

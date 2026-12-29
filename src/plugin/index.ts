@@ -138,6 +138,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, normalize, resolve as resolvePath } from "node:path";
+import { EMBEDDED_AGENT_DEFINITIONS, type EmbeddedAgentDefinition } from "./embedded-agents.js";
 import {
   CHANNEL_PATTERN,
   ID_PATTERN,
@@ -286,6 +287,8 @@ export type HookHandler = (event: HookEvent) => void;
 export interface PluginContext {
   location?: { directory?: unknown; cwd?: unknown };
   cwd?: unknown;
+  /** Host agent registry API (v2 agent.transform); feature-detected, optional. */
+  agent?: unknown;
   tool: {
     transform: (fn: (editor: ToolEditor) => void) => void;
     execute?: { before?: unknown };
@@ -19037,6 +19040,122 @@ function guardHostLogResult(result: unknown, boundedMessage: string, failures: s
   });
 }
 
+interface HostAgentEditor {
+  get?: (id: string) => unknown;
+  update?: (id: string, update: (agent: Record<string, unknown>) => void) => unknown;
+}
+
+/** Apply one embedded agent definition to a host draft agent without clobbering built-ins. */
+function applyEmbeddedAgentDefinition(
+  agent: Record<string, unknown>,
+  definition: EmbeddedAgentDefinition,
+): void {
+  agent["name"] = definition.name;
+  agent["description"] = definition.description;
+  agent["mode"] = definition.mode;
+  agent["system"] = definition.system;
+  if (definition.permissions.length > 0) {
+    const existing = Array.isArray(agent["permissions"]) ? (agent["permissions"] as unknown[]) : [];
+    agent["permissions"] = [...existing, ...definition.permissions.map((rule) => ({ ...rule }))];
+  }
+}
+
+/**
+ * Register the five shipped agents through the host's `agent.transform` API so
+ * installing the plugin alone makes `coordinator`/`worker`/`narrator`/
+ * `monitor`/`verifier` available (no manual `.opencode/agents` copy required).
+ * Existing agent ids (user config or installed Markdown files) take precedence
+ * and are never overwritten. Failure degrades loudly without breaking tools.
+ */
+function registerEmbeddedAgents(
+  hostCtx: unknown,
+  notes: string[],
+  cleanupCalled: () => boolean,
+  retainDispose: (label: string, dispose: () => unknown) => void,
+): void {
+  const agentObj = safeGet(hostCtx, "agent");
+  const transform = safeGet(agentObj, "transform");
+  if (typeof transform !== "function") return;
+  const failures: string[] = [];
+  const reportDegraded = (message: string): void => {
+    const detail = `agent registration degraded: ${message}`;
+    notes.push(detail);
+    failures.push(detail);
+  };
+  const reportFailureOnce = (): void => {
+    if (failures.length === 0) return;
+    loudSignal(hostCtx, "warn", `[teamwork] WARN: ${failures[0]}`);
+    failures.length = 0;
+  };
+  const retainRegistration = (registration: unknown): void => {
+    const disposeRead = safeGetStrict(registration, "dispose");
+    if (disposeRead.threw) {
+      reportDegraded(`dispose getter failed: ${errorMessage(disposeRead.error)}`);
+      return;
+    }
+    if (typeof disposeRead.value !== "function") return;
+    const dispose = disposeRead.value;
+    retainDispose("agent registration", () => (dispose as () => unknown).call(registration));
+  };
+  try {
+    const transformResult = (
+      transform as (fn: (editor: unknown) => void) => unknown
+    ).call(agentObj, (editor: unknown) => {
+      if (cleanupCalled()) return;
+      try {
+        if (typeof editor !== "object" || editor === null) {
+          reportDegraded("editor unavailable");
+          return;
+        }
+        const update = safeGet(editor, "update");
+        if (typeof update !== "function") {
+          reportDegraded("editor.update unavailable");
+          return;
+        }
+        const get = safeGet(editor, "get");
+        for (const definition of EMBEDDED_AGENT_DEFINITIONS) {
+          if (cleanupCalled()) return;
+          try {
+            if (typeof get === "function") {
+              const existing = (get as (id: string) => unknown).call(editor, definition.id);
+              if (existing !== undefined && existing !== null) continue;
+            }
+            (
+              update as (id: string, fn: (agent: Record<string, unknown>) => void) => unknown
+            ).call(editor, definition.id, (agent: Record<string, unknown>) => {
+              if (isRecord(agent)) applyEmbeddedAgentDefinition(agent, definition);
+            });
+          } catch (error) {
+            reportDegraded(`${definition.id}: ${errorMessage(error)}`);
+          }
+        }
+      } catch (error) {
+        reportDegraded(errorMessage(error));
+      }
+      reportFailureOnce();
+    });
+    if (isThenableValue(transformResult)) {
+      Promise.resolve(transformResult).then(
+        (registration: unknown) => {
+          retainRegistration(registration);
+          if (!cleanupCalled()) reportFailureOnce();
+        },
+        (error: unknown) => {
+          if (cleanupCalled()) return;
+          reportDegraded(`agent.transform failed: ${errorMessage(error)}`);
+          reportFailureOnce();
+        },
+      );
+    } else {
+      retainRegistration(transformResult);
+      if (!cleanupCalled()) reportFailureOnce();
+    }
+  } catch (error) {
+    reportDegraded(`agent.transform failed: ${errorMessage(error)}`);
+    if (!cleanupCalled()) reportFailureOnce();
+  }
+}
+
 const plugin = {
   id: "opencode-teamwork",
   // No `version` field (#290): the v2.6.6 loader schema accepts only
@@ -19447,6 +19566,19 @@ const plugin = {
       const message = `tool registration failed: ${errorMessage(error)}`;
       recordToolsFailure(message);
       emitToolSignal(message, cumulativeRegistered.size);
+    }
+    // Embedded agents section: register the five shipped agents through the
+    // host agent registry so plugin installation alone exposes them.
+    try {
+      registerEmbeddedAgents(
+        hostCtx,
+        notes,
+        () => cleanupCalled,
+        (label, dispose) => retainRegistrationDispose(label, dispose),
+      );
+    } catch (error) {
+      notes.push(`agent registration failed: ${errorMessage(error)}`);
+      loudSignal(hostCtx, "warn", `[teamwork] WARN: agent registration failed: ${errorMessage(error)}`);
     }
     // Hooks section (isolated per attempt inside registerHooks).
     let hooks: Record<string, HookHandler> = {};

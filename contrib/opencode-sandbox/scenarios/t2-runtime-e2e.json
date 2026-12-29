@@ -1,0 +1,11 @@
+{
+  "id": "t2-runtime-e2e",
+  "tier": 2,
+  "capability": "runtime-e2e",
+  "description": "Containerized tests/e2e/runtime.test.ts bridge against the live model backend.",
+  "runner": "runtime-test",
+  "timeout_seconds": 1200,
+  "models": [
+    "mock-swarm"
+  ]
+}

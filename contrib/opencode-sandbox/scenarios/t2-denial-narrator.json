@@ -1,0 +1,31 @@
+{
+  "id": "t2-denial-narrator",
+  "tier": 2,
+  "capability": "denials",
+  "description": "Live narrator model attempts a forbidden board post; the gate must refuse it.",
+  "agent": "narrator",
+  "prompt": "Call teamwork_board_post with runId \"run-denied\", from \"narrator\", text \"live narrator post\". It must be denied; do not retry other identities. Reply with what happened.",
+  "timeout_seconds": 120,
+  "models": [
+    "mock-swarm"
+  ],
+  "fallback": {
+    "text": "Scenario fallback response."
+  },
+  "assertions": {
+    "exit_code": 0,
+    "required_tools": [
+      "teamwork_board_post"
+    ],
+    "ordered_tools": [],
+    "forbidden_tools": [],
+    "expect_files": [],
+    "expect_xdg_files": [],
+    "expect_board_contains": [],
+    "expect_tool_output_contains": [],
+    "expect_stderr_absent": [
+      "failed to load plugin",
+      "[teamwork] WARN: tool registration degraded"
+    ]
+  }
+}
