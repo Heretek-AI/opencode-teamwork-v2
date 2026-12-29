@@ -42,6 +42,18 @@ with exploit details.
   custom-tool execution, so custom-tool gates still rest on frontmatter
   plus the deterministic tool-body checks above — do not rely on the
   `tool.execute.before` hook alone as a security boundary.
+- **Worker plugin/MCP trust boundary (#1349).** OpenCode v2.6.7 has no
+  `session.create` plugin/MCP stripping surface (live probe, `docs/GROUND_TRUTH.md` §9):
+  every swarm worker session inherits host/project plugins and MCP servers.
+  Opt-in `isolateWorkers: true` on `run_create` (or per-member `isolated: true`
+  on `swarm_add`) enforces best-effort MCP denial in the
+  `permission.evaluate` hook for bound worker sessions whose `action`/`tool`
+  starts with `mcp` (the probe showed MCP tool action names may be
+  `<server>_<tool>` instead of an `mcp*` prefix). That denial is enforced only
+  for tools that assert permission; custom tools/Code Mode surfaces are not
+  stripped, and the hook cannot remove plugins or MCP servers from a session.
+  For untrusted repositories run workers in isolated OpenCode profiles or the
+  containerized sandbox (`contrib/opencode-sandbox/`).
 - **No shell interpolation.** The complete subprocess inventory is six
   argv-array sites with no shell (no `shell:true`, never a shell string):
   the core account-home fallback (`src/core/index.ts:585`, `spawnSync`

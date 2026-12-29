@@ -122,8 +122,17 @@ after landing. The CLI records landing with `opencode-teamwork land`
 for clean or dirty trees after a cherry-pick/unmerged commit (merged
 branches auto-land on refresh); dirty share/branch edits still veto a non-force
 kill (inherit members are surveyed at the CLI land/kill surface; a
-plugin inherit kill deletes nothing). Worker sessions are not plugin/MCP-free: `swarm_add` does not
-strip plugins/MCP, and the surfaces follow host/project config.
+plugin inherit kill deletes nothing). Worker sessions are not plugin/MCP-free:
+`swarm_add` does not strip plugins/MCP (OpenCode v2.6.7 has no
+`session.create` plugin/MCP stripping surface — live probe, `docs/GROUND_TRUTH.md`
+§9), so workers inherit host/project plugins and MCP servers. Opt-in
+`isolateWorkers: true` on `run_create` (or per-member `isolated: true` on
+`swarm_add`) enforces best-effort MCP denial in the `permission.evaluate` hook
+for bound worker sessions whose `action`/`tool` starts with `mcp`; enforcement
+is limited to tools that assert permission (and the probe showed MCP tool
+action names may be `<server>_<tool>` rather than an `mcp*` prefix). For
+untrusted repositories run workers in isolated OpenCode profiles or the
+containerized sandbox (`contrib/opencode-sandbox/`).
 
 ### Honest limits (degraded / blocked)
 

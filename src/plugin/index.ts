@@ -8326,6 +8326,7 @@ interface SwarmAddFields {
   quotaRemaining: number | undefined;
   autoResume: boolean | undefined;
   maxAutoResumes: number | undefined;
+  isolated: boolean | undefined;
   memberPlans: Array<{ name: string; brief: string }>;
 }
 
@@ -8348,6 +8349,7 @@ interface SwarmAddState {
   quotaRemaining: number | undefined;
   autoResume: boolean | undefined;
   maxAutoResumes: number | undefined;
+  isolated: boolean | undefined;
   callerSpawnDepth: number;
 }
 
@@ -8421,6 +8423,7 @@ async function parseSwarmAddFields(
   const channels = optionalChannels(record);
   const quotaRemaining = parseSwarmAddQuotaRemaining(record);
   const autoResume = optionalBooleanField(record, "autoResume");
+  const isolated = optionalBooleanField(record, "isolated");
   let maxAutoResumes: number | undefined;
   if (Object.hasOwn(record, "maxAutoResumes") && record["maxAutoResumes"] !== undefined) {
     const rawMax = record["maxAutoResumes"];
@@ -8454,6 +8457,7 @@ async function parseSwarmAddFields(
     quotaRemaining,
     autoResume,
     maxAutoResumes,
+    isolated,
     memberPlans,
   };
 }
@@ -8793,6 +8797,7 @@ function addSwarmMemberRecord(
       ...(state.quotaRemaining !== undefined ? { quotaRemaining: state.quotaRemaining } : {}),
       ...(state.autoResume !== undefined ? { autoResume: state.autoResume } : {}),
       ...(state.maxAutoResumes !== undefined ? { maxAutoResumes: state.maxAutoResumes } : {}),
+      ...(state.isolated !== undefined ? { isolated: state.isolated } : {}),
     });
   } catch (error) {
     throw new InputError(`swarm_add addMember step failed for member ${memberName}: ${detailText(error)}`);
@@ -8857,11 +8862,15 @@ function prepareUnboundSwarmMember(
   // Resume declaring an allowance: set it on the unbound record
   // before bind (#383), mirroring the model re-declare.
   updateUnboundMemberQuota(state, existing, memberName);
-  if (existing !== null && (state.autoResume !== undefined || state.maxAutoResumes !== undefined)) {
+  if (
+    existing !== null &&
+    (state.autoResume !== undefined || state.maxAutoResumes !== undefined || state.isolated !== undefined)
+  ) {
     try {
       updateMember(state.runDir, memberName, {
         ...(state.autoResume !== undefined ? { autoResume: state.autoResume } : {}),
         ...(state.maxAutoResumes !== undefined ? { maxAutoResumes: state.maxAutoResumes } : {}),
+        ...(state.isolated !== undefined ? { isolated: state.isolated } : {}),
       });
     } catch (error) {
       throw new InputError(
@@ -9125,7 +9134,7 @@ async function swarmAddTool(
 ): Promise<ToolResult> {
   const record = requireInputObject(input);
   rejectUnsupportedModeSandboxFields(record);
-  assertAllowedKeys(record, ["runId", "name", "brief", "role", "model", "effort", "workspace", "channels", "quotaRemaining", "autoResume", "maxAutoResumes", "tasks", "n", "fork", "useCredits", "creditsAvailable"]);
+  assertAllowedKeys(record, ["runId", "name", "brief", "role", "model", "effort", "workspace", "channels", "quotaRemaining", "autoResume", "maxAutoResumes", "isolated", "tasks", "n", "fork", "useCredits", "creditsAvailable"]);
   const runId = requireRunId(record);
   const runDir = runDirFor(ctx, runId);
   // #322 spawn gate (before fork/effort host reads and any creation):
@@ -9200,6 +9209,7 @@ async function swarmAddTool(
     quotaRemaining: fields.quotaRemaining,
     autoResume: fields.autoResume,
     maxAutoResumes: fields.maxAutoResumes,
+    isolated: fields.isolated,
     callerSpawnDepth,
   };
   const membersOut: Array<Record<string, unknown>> = [];
@@ -11535,6 +11545,10 @@ function registerTools(
           maxLength: MAX_GOAL_BYTES,
           description: `Optional run goal recorded in run.json (runtime at most ${MAX_GOAL_BYTES} persisted JSON string bytes; schema counts characters, runtime counts persisted JSON string bytes).`,
         },
+        isolateWorkers: {
+          type: "boolean",
+          description: "Opt-in best-effort worker MCP isolation for every worker in this run (default false; #1349).",
+        },
       },
       additionalProperties: false,
     },
@@ -11543,11 +11557,15 @@ function registerTools(
       guard(async () => {
         const record = requireInputObject(input);
         rejectUnsupportedModeSandboxFields(record);
-        assertAllowedKeys(record, ["goal"]);
+        assertAllowedKeys(record, ["goal", "isolateWorkers"]);
         assertNotDeniedByFrontmatter("run_create", callCtx, SWARM_SUBAGENT_ROLES);
         assertNotBoundMemberSession(setupState, "run_create", callCtx, resolveCwd(ctx));
         const goal = optionalString(record, "goal");
-        const handle = createRun(resolveCwd(ctx), goal === undefined ? {} : { goal });
+        const isolateWorkers = optionalBooleanField(record, "isolateWorkers");
+        const handle = createRun(resolveCwd(ctx), {
+          ...(goal === undefined ? {} : { goal }),
+          ...(isolateWorkers === undefined ? {} : { isolateWorkers }),
+        });
         setupState.controlEnsureRun?.(handle.runDir);
         return jsonResult({ runId: handle.runId, path: handle.runDir });
       }),
@@ -11878,6 +11896,7 @@ function registerTools(
         quotaRemaining: { type: "number", minimum: 0, description: "Caller-supplied allowance number (#337 degraded gate + #383 declared total): as a gate input it is the caller-REPORTED remaining allowance (0 refuses unless useCredits/creditsAvailable); the same value is stored on the member as its operator-declared TOTAL token allowance (monitor_wait posts `@member [quota]` when cumulative spend reaches it; not host quota — no host surface exists, and no number is fabricated). Omit when unknown." },
         autoResume: { type: "boolean", description: "Opt-in auto-resume of a stopped bound member when directly mentioned via @<name> on the board (default false; #1348)." },
         maxAutoResumes: { type: "integer", minimum: 1, maximum: 20, description: "Maximum auto-resume prompts for this member (integer 1..20, default 3; #1348)." },
+        isolated: { type: "boolean", description: "Opt-in per-member worker MCP isolation (default false; best-effort permission.evaluate denial on v2.6.7; #1349)." },
         useCredits: { type: "boolean", description: "Permit proceeding on credits when quotaRemaining is exhausted (#337)." },
         creditsAvailable: { type: "boolean", description: "Alias permit: credits are available when quotaRemaining is exhausted (#337)." },
         workspace: workspaceModeSchema(),
@@ -18190,6 +18209,48 @@ function evaluatePermissionSpawnDenial(input: PermissionSpawnDenialContext): voi
   }
 }
 
+function isMcpPermissionName(value: string): boolean {
+  return value.trim().toLowerCase().startsWith("mcp");
+}
+
+function isIsolatedBoundWorkerSession(hostCtx: unknown, sessionID: string): boolean {
+  try {
+    const projectDir = resolveCwd(hostCtx);
+    const listing = listRunsDetailed(projectDir);
+    for (const run of listing.runs) {
+      const member = memberBySession(run.runDir, sessionID);
+      if (member === null) continue;
+      if (member.role.trim().toLowerCase() !== "worker") return false;
+      if (member.isolated === true) return true;
+      return loadRun(run.runDir).isolateWorkers === true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+function evaluatePermissionIsolationDenial(
+  event: HookEvent,
+  source: Record<string, unknown>,
+  action: string,
+  tool: string,
+  notes: string[],
+  hostCtx: unknown,
+): void {
+  if (!isMcpPermissionName(action) && !isMcpPermissionName(tool)) return;
+  const sessionID = eventSessionID(source);
+  if (sessionID === null) return;
+  if (!isIsolatedBoundWorkerSession(hostCtx, sessionID)) return;
+  markDenied(
+    event,
+    notes,
+    "worker session is isolated: MCP tool calls denied (#1349)",
+    hostCtx,
+    "permission.evaluate",
+  );
+}
+
 function evaluatePermissionHookDecision(
   event: HookEvent,
   source: Record<string, unknown>,
@@ -18201,6 +18262,7 @@ function evaluatePermissionHookDecision(
   const display = boundedEcho(agent === "" ? (agentNameCandidates(source)[0] ?? "<unknown>") : agent);
   const action = asString(safeGet(source, "action"));
   const tool = toolNameOf(source);
+  evaluatePermissionIsolationDenial(event, source, action, tool, notes, hostCtx);
   evaluatePermissionShellDenials(event, source, action, tool, display, notes, hostCtx);
   evaluatePermissionSpawnDenial({
     event,

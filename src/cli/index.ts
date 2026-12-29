@@ -305,6 +305,10 @@ export interface DoctorInfo {
   legacyTeamworkConfigPath?: string;
   /** Unsupported `mode`/`sandbox` config keys found in opencode.json (#1346). */
   unsupportedConfigKeys?: readonly string[];
+  /** External MCP servers declared in OpenCode config (#1349). */
+  externalMcpDeclared?: boolean;
+  /** Extra plugins declared in OpenCode config (#1349). */
+  extraPluginsDeclared?: boolean;
 }
 
 /**
@@ -740,6 +744,13 @@ function doctorUnsupportedConfigWarnLines(info: DoctorInfo): string[] {
   );
 }
 
+function doctorTrustBoundaryLines(info: DoctorInfo): string[] {
+  if (info.externalMcpDeclared !== true && info.extraPluginsDeclared !== true) return [];
+  return [
+    "INFO: trust boundary — OpenCode config declares external MCP servers or extra plugins; swarm workers inherit host/project plugins and MCP servers unless isolateWorkers: true is enabled (v2.6.7 boundary: best-effort MCP denial via permission.evaluate only; session.create does not strip plugins/MCP).",
+  ];
+}
+
 function doctorInstallWarnLines(info: DoctorInfo): string[] {
   const lines: string[] = [];
   if (info.cliPath === null) {
@@ -787,6 +798,7 @@ export function doctorLines(info: DoctorInfo): string[] {
     ...doctorPluginWarnLines(info),
     ...doctorInstallWarnLines(info),
     ...doctorUnsupportedConfigWarnLines(info),
+    ...doctorTrustBoundaryLines(info),
   ];
   return lines.map((line) => escapeControlChars(line));
 }
@@ -1591,6 +1603,59 @@ interface ConfigRead {
   present: ExperimentalPresent;
   /** Unsupported top-level/teamwork `mode`/`sandbox` keys (#1346). */
   unsupportedKeys: string[];
+  /** External MCP servers declared in this config (#1349). */
+  externalMcpDeclared: boolean;
+  /** Extra (non-teamwork) plugins declared in this config (#1349). */
+  extraPluginsDeclared: boolean;
+}
+
+function nonEmptySurface(value: unknown): boolean {
+  if (Array.isArray(value)) return value.length > 0;
+  if (typeof value === "object" && value !== null) return Object.keys(value as Record<string, unknown>).length > 0;
+  return false;
+}
+
+function isTeamworkPluginEntry(entry: unknown): boolean {
+  if (typeof entry === "string") return entry.includes("opencode-teamwork-v2");
+  if (typeof entry === "object" && entry !== null && !Array.isArray(entry)) {
+    const rec = entry as Record<string, unknown>;
+    for (const key of ["name", "package", "id", "spec"]) {
+      const value = rec[key];
+      if (typeof value === "string" && value.includes("opencode-teamwork-v2")) return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+function collectConfigSurface(raw: unknown): { externalMcpDeclared: boolean; extraPluginsDeclared: boolean } {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return { externalMcpDeclared: false, extraPluginsDeclared: false };
+  }
+  const rec = raw as Record<string, unknown>;
+  let externalMcpDeclared = false;
+  const mcp = Object.hasOwn(rec, "mcp") ? rec["mcp"] : undefined;
+  if (typeof mcp === "object" && mcp !== null && !Array.isArray(mcp)) {
+    const mcpRec = mcp as Record<string, unknown>;
+    externalMcpDeclared = nonEmptySurface(Object.hasOwn(mcpRec, "servers") ? mcpRec["servers"] : undefined);
+  }
+  if (!externalMcpDeclared && Object.hasOwn(rec, "mcpServers")) {
+    externalMcpDeclared = nonEmptySurface(rec["mcpServers"]);
+  }
+  let extraPluginsDeclared = false;
+  for (const key of ["plugins", "plugin"]) {
+    if (!Object.hasOwn(rec, key)) continue;
+    const value = rec[key];
+    if (Array.isArray(value)) {
+      extraPluginsDeclared = value.some((entry) => !isTeamworkPluginEntry(entry));
+    } else if (typeof value === "object" && value !== null) {
+      extraPluginsDeclared = Object.keys(value as Record<string, unknown>).some(
+        (name) => !name.includes("opencode-teamwork-v2"),
+      );
+    }
+    if (extraPluginsDeclared) break;
+  }
+  return { externalMcpDeclared, extraPluginsDeclared };
 }
 
 function collectUnsupportedModeKeys(raw: unknown): string[] {
@@ -1632,11 +1697,27 @@ function unknownExperimental(): ExperimentalConfig {
 }
 
 function absentConfigRead(): ConfigRead {
-  return { found: false, error: null, experimental: unknownExperimental(), present: {}, unsupportedKeys: [] };
+  return {
+    found: false,
+    error: null,
+    experimental: unknownExperimental(),
+    present: {},
+    unsupportedKeys: [],
+    externalMcpDeclared: false,
+    extraPluginsDeclared: false,
+  };
 }
 
 function configErrorRead(message: string): ConfigRead {
-  return { found: true, error: message, experimental: unknownExperimental(), present: {}, unsupportedKeys: [] };
+  return {
+    found: true,
+    error: message,
+    experimental: unknownExperimental(),
+    present: {},
+    unsupportedKeys: [],
+    externalMcpDeclared: false,
+    extraPluginsDeclared: false,
+  };
 }
 
 function configExceptionRead(error: unknown): ConfigRead {
@@ -1660,6 +1741,7 @@ function classifyParsedConfig(parsed: unknown): ConfigRead {
     },
     present,
     unsupportedKeys: collectUnsupportedModeKeys(parsed),
+    ...collectConfigSurface(parsed),
   };
 }
 
@@ -2137,7 +2219,15 @@ export function collectDoctorInfo(io: CliIO = {}): DoctorInfo {
 
   const globalConfig: ConfigRead =
     configPathError !== null
-      ? { found: false, error: configPathError, experimental: unknownExperimental(), present: {}, unsupportedKeys: [] }
+      ? {
+          found: false,
+          error: configPathError,
+          experimental: unknownExperimental(),
+          present: {},
+          unsupportedKeys: [],
+          externalMcpDeclared: false,
+          extraPluginsDeclared: false,
+        }
       : readConfigFile(configPath);
   const projectConfigPath =
     io.projectConfigPath ?? (projectDir !== undefined ? join(projectDir, "opencode.json") : undefined);
@@ -2164,6 +2254,8 @@ export function collectDoctorInfo(io: CliIO = {}): DoctorInfo {
   for (const key of [...globalConfig.unsupportedKeys, ...projectConfig.unsupportedKeys]) {
     if (!unsupportedConfigKeys.includes(key)) unsupportedConfigKeys.push(key);
   }
+  const externalMcpDeclared = globalConfig.externalMcpDeclared || projectConfig.externalMcpDeclared;
+  const extraPluginsDeclared = globalConfig.extraPluginsDeclared || projectConfig.extraPluginsDeclared;
 
   const pluginLocations = doctorPluginLocations(io, projectDir, configPath, configPathError);
   const scan = scanPluginLocations(pluginLocations);
@@ -2202,6 +2294,8 @@ export function collectDoctorInfo(io: CliIO = {}): DoctorInfo {
     ...(agentsCatalog !== undefined ? { agentsCatalog } : {}),
     ...(legacyTeamworkConfigPath !== undefined ? { legacyTeamworkConfigPath } : {}),
     ...(unsupportedConfigKeys.length > 0 ? { unsupportedConfigKeys } : {}),
+    ...(externalMcpDeclared ? { externalMcpDeclared } : {}),
+    ...(extraPluginsDeclared ? { extraPluginsDeclared } : {}),
   };
 }
 

@@ -9,6 +9,7 @@ import {
   bindMemberSession,
   createRun,
   getMember,
+  loadRun,
   markMemberKilled,
   updateMember,
 } from "../../src/core/index.ts";
@@ -237,18 +238,24 @@ function setupAutoResumeFixture(
     session?: Record<string, unknown>;
     model?: Record<string, unknown>;
     provider?: unknown;
+    runOptions?: { isolateWorkers?: boolean };
   } = {},
 ): {
   runId: string;
   runDir: string;
   tools: ToolDefinition[];
   prompts: Array<Record<string, unknown>>;
+  permissionHandlers: Array<(event: Record<string, unknown>) => void>;
   cleanup: () => string[];
 } {
   const projectDir = makeTemp(`auto-${label}`);
-  const run = createRun(projectDir, { goal: `auto resume ${label}` });
+  const run = createRun(projectDir, {
+    goal: `auto resume ${label}`,
+    ...(options.runOptions ?? {}),
+  });
   const tools: ToolDefinition[] = [];
   const prompts: Array<Record<string, unknown>> = [];
+  const permissionHandlers: Array<(event: Record<string, unknown>) => void> = [];
   let seq = 0;
   const baseSession: Record<string, unknown> = {
     create: async () => {
@@ -287,13 +294,18 @@ function setupAutoResumeFixture(
       },
       hook: () => ({ dispose: () => undefined }),
     },
-    permission: { hook: () => ({ dispose: () => undefined }) },
+    permission: {
+      hook: (name: string, handler: (event: Record<string, unknown>) => void) => {
+        if (name === "evaluate") permissionHandlers.push(handler);
+        return { dispose: () => undefined };
+      },
+    },
     session: { ...baseSession, ...(options.session ?? {}) },
     model: { ...baseModel, ...(options.model ?? {}) },
     ...(options.provider !== undefined ? { provider: options.provider } : {}),
   };
   const cleanup = plugin.setup(ctx);
-  return { runId: run.runId, runDir: run.runDir, tools, prompts, cleanup };
+  return { runId: run.runId, runDir: run.runDir, tools, prompts, permissionHandlers, cleanup };
 }
 
 function bindStoppedMember(
@@ -665,5 +677,140 @@ describe("#1345/#1347 feature-detected native fork and host quota", () => {
     } finally {
       fx.cleanup();
     }
+  });
+});
+
+
+describe("#1349 worker MCP/plugin isolation", () => {
+  test("run_create accepts isolateWorkers and persists it on run.json; swarm_add accepts isolated", async () => {
+    const fx = setupAutoResumeFixture("iso-create");
+    try {
+      const createTool = toolByName(fx.tools, "run_create");
+      expect(createTool.input.properties["isolateWorkers"]?.type).toBe("boolean");
+      const created = await createTool.execute(
+        { goal: "isolated run", isolateWorkers: true },
+        { agent: "coordinator", sessionID: "ses_iso_create" },
+      );
+      const parsed = JSON.parse(resultText(created)) as { runId?: unknown; path?: unknown };
+      expect(typeof parsed.path).toBe("string");
+      expect(loadRun(parsed.path as string).isolateWorkers).toBe(true);
+
+      const swarmAdd = toolByName(fx.tools, "swarm_add");
+      expect(swarmAdd.input.properties["isolated"]?.type).toBe("boolean");
+      const added = await swarmAdd.execute(
+        { runId: fx.runId, name: "beta", brief: "work", isolated: true },
+        { agent: "coordinator" },
+      );
+      expect(resultText(added).startsWith("ERROR:")).toBe(false);
+      expect(getMember(fx.runDir, "beta").isolated).toBe(true);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("default isolated false allows worker MCP permission events", () => {
+    const fx = setupAutoResumeFixture("iso-default");
+    try {
+      addMember(fx.runDir, { name: "alpha", role: "worker" });
+      bindMemberSession(fx.runDir, "alpha", "ses_worker_default", "worker", { role: "worker" });
+      const handler = fx.permissionHandlers[0];
+      if (handler === undefined) throw new Error("missing permission.evaluate handler");
+      const event: Record<string, unknown> = {
+        sessionID: "ses_worker_default",
+        agent: "worker",
+        action: "mcp_tool_call",
+        resources: ["*"],
+        effect: "allow",
+      };
+      handler(event);
+      expect(event["effect"]).toBe("allow");
+      expect(event["denied"]).not.toBe(true);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("isolated worker denies mcp* in permission.evaluate while preserving read/write/shell", () => {
+    const fx = setupAutoResumeFixture("iso-member");
+    try {
+      addMember(fx.runDir, { name: "alpha", role: "worker", isolated: true });
+      bindMemberSession(fx.runDir, "alpha", "ses_worker_iso", "worker", { role: "worker" });
+      const handler = fx.permissionHandlers[0];
+      if (handler === undefined) throw new Error("missing permission.evaluate handler");
+      for (const action of ["mcp", "mcp_tool", "mcp:call", "mcp/server", "MCP_UPPER"]) {
+        const event: Record<string, unknown> = {
+          sessionID: "ses_worker_iso",
+          agent: "worker",
+          action,
+          resources: ["*"],
+          effect: "allow",
+        };
+        handler(event);
+        expect(event["effect"], `action ${action}`).toBe("deny");
+        expect(event["denied"], `action ${action}`).toBe(true);
+      }
+      for (const action of ["read", "write", "shell"]) {
+        const event: Record<string, unknown> = {
+          sessionID: "ses_worker_iso",
+          agent: "worker",
+          action,
+          resources: action === "shell" ? ["echo ok"] : ["*.ts"],
+          effect: "allow",
+        };
+        handler(event);
+        expect(event["effect"], `action ${action}`).toBe("allow");
+        expect(event["denied"], `action ${action}`).not.toBe(true);
+      }
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("run-level isolateWorkers true denies MCP permission events for its worker", () => {
+    const fx = setupAutoResumeFixture("iso-run-level", { runOptions: { isolateWorkers: true } });
+    try {
+      addMember(fx.runDir, { name: "alpha", role: "worker" });
+      bindMemberSession(fx.runDir, "alpha", "ses_worker_run_iso", "worker", { role: "worker" });
+      const handler = fx.permissionHandlers[0];
+      if (handler === undefined) throw new Error("missing permission.evaluate handler");
+      const mcpEvent: Record<string, unknown> = {
+        sessionID: "ses_worker_run_iso",
+        agent: "worker",
+        action: "mcp_lookup",
+        resources: ["*"],
+        effect: "allow",
+      };
+      handler(mcpEvent);
+      expect(mcpEvent["effect"]).toBe("deny");
+      const readEvent: Record<string, unknown> = {
+        sessionID: "ses_worker_run_iso",
+        agent: "worker",
+        action: "read",
+        resources: ["*.ts"],
+        effect: "allow",
+      };
+      handler(readEvent);
+      expect(readEvent["effect"]).toBe("allow");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("doctor emits a trust-boundary line when config declares external MCP servers or extra plugins", async () => {
+    const fixture = doctorFixture("trust-boundary", "/nonexistent-bin");
+    writeFileSync(
+      fixture.configPath,
+      JSON.stringify({
+        experimental: { todo: true, subagent_depth: 2 },
+        mcp: { servers: { ext: { type: "local", command: ["true"] } } },
+        plugins: ["some-extra-plugin"],
+      }),
+    );
+    const cap = captureIO(doctorIO(fixture));
+    expect(await main(["doctor"], cap.io)).toBe(0);
+    const line = cap.out.find((entry) => entry.startsWith("INFO: trust boundary"));
+    expect(line).toBeDefined();
+    expect(line).toContain("inherit host/project plugins and MCP servers unless isolateWorkers: true");
+    expect(line).toContain("permission.evaluate");
   });
 });

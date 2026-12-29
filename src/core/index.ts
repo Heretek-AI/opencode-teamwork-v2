@@ -2441,6 +2441,8 @@ export interface RunRecord {
    * surface owns calling it). Absent = no tiers declared.
    */
   workflowTiers?: Record<string, MemberModelRef>;
+  /** Opt-in best-effort worker MCP isolation for this run (#1349, default false). */
+  isolateWorkers?: boolean;
 }
 
 /** The pinned-head fields {@link pinRunHead} surveys and persists (#186). */
@@ -2459,6 +2461,8 @@ export interface CreateRunOptions extends StoreOptions {
   runId?: string;
   goal?: string;
   now?: Date | string;
+  /** Opt-in worker MCP isolation persisted on run.json (#1349). */
+  isolateWorkers?: boolean;
   /**
    * Generated-id source when `runId` is absent (test seam, same pattern as
    * `now`): supplies each candidate id, including collision retries.
@@ -2509,6 +2513,12 @@ function parseRunRecordDirty(dirty: unknown, runDir: string): boolean | undefine
   if (dirty === undefined) return undefined;
   if (typeof dirty !== "boolean") fail("invalid_json", `run.json dirty is invalid in ${runDir}`);
   return dirty;
+}
+
+function parseRunRecordIsolateWorkers(raw: unknown, runDir: string): boolean | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "boolean") fail("invalid_json", `run.json isolateWorkers is invalid in ${runDir}`);
+  return raw;
 }
 
 function parseWorkflowTierRef(tier: string, ref: unknown, runDir: string): MemberModelRef {
@@ -2601,6 +2611,8 @@ function parseRunRecord(raw: unknown, runDir: string): RunRecord {
   // `tiers --list`. Failures stay invalid_json like every other field.
   const workflowTiers = parseRunRecordWorkflowTiers(ownField(record, "workflowTiers"), runDir);
   if (workflowTiers !== undefined) out.workflowTiers = workflowTiers;
+  const isolateWorkers = parseRunRecordIsolateWorkers(ownField(record, "isolateWorkers"), runDir);
+  if (isolateWorkers !== undefined) out.isolateWorkers = isolateWorkers;
   return out;
 }
 
@@ -2634,6 +2646,10 @@ function validateGoalOption(options?: CreateRunOptions): void {
       fail("invalid_input", `goal must be at most ${MAX_GOAL_BYTES} bytes (persisted JSON string bytes, got ${goalBytes})`);
     }
   }
+  const isolateWorkers = ownCreateRunField(options, "isolateWorkers");
+  if (isolateWorkers !== undefined && typeof isolateWorkers !== "boolean") {
+    fail("invalid_input", "isolateWorkers must be a boolean when provided");
+  }
 }
 
 function resolveCreatedAt(options?: CreateRunOptions): string {
@@ -2659,6 +2675,8 @@ function makeRunRecord(
 ): RunRecord {
   const record: RunRecord = { runId, projectDir: canonicalProject, createdAt };
   const goal = ownCreateRunField(options, "goal"); if (goal !== undefined) record.goal = goal as string;
+  const isolateWorkers = ownCreateRunField(options, "isolateWorkers");
+  if (isolateWorkers !== undefined) record.isolateWorkers = isolateWorkers as boolean;
   return record;
 }
 
@@ -6345,6 +6363,8 @@ export interface MemberRecord {
   maxAutoResumes?: number;
   /** Epoch ms of the last auto-resume prompt for the 5000ms cooldown (#1348). */
   lastAutoResumeAt?: number;
+  /** Opt-in per-member worker MCP isolation (#1349, default false). */
+  isolated?: boolean;
   createdAt: string;
   updatedAt: string;
   killedAt?: string;
@@ -6390,6 +6410,7 @@ export interface AddMemberInput {
   autoResumeCount?: number;
   maxAutoResumes?: number;
   lastAutoResumeAt?: number;
+  isolated?: boolean;
 }
 
 export type UpdateMemberPatch = Partial<
@@ -6408,6 +6429,7 @@ export type UpdateMemberPatch = Partial<
     | "autoResumeCount"
     | "maxAutoResumes"
     | "lastAutoResumeAt"
+    | "isolated"
   >
 >;
 
@@ -6466,6 +6488,7 @@ const UPDATE_MEMBER_FIELDS: ReadonlySet<string> = new Set([
   "autoResumeCount",
   "maxAutoResumes",
   "lastAutoResumeAt",
+  "isolated",
 ]);
 
 function failInvalidMember(message: string): never {
@@ -6837,6 +6860,11 @@ function parseStoredMember(raw: unknown, index: number, path: string): MemberRec
   if (ownField(raw, "lastAutoResumeAt") !== undefined) {
     member.lastAutoResumeAt = requireNonNegativeInt(ownField(raw, "lastAutoResumeAt"), `${what}.lastAutoResumeAt`);
   }
+  if (ownField(raw, "isolated") !== undefined) {
+    const isolated = ownField(raw, "isolated");
+    if (typeof isolated !== "boolean") return failInvalidMember(`${what}.isolated must be a boolean`);
+    member.isolated = isolated;
+  }
   if (ownField(raw, "killedAt") !== undefined) {
     member.killedAt = requireRegistryString(ownField(raw, "killedAt"), `${what}.killedAt`);
   }
@@ -7161,6 +7189,7 @@ interface ValidatedAddMemberInput {
   autoResumeCount?: number;
   maxAutoResumes?: number;
   lastAutoResumeAt?: number;
+  isolated?: boolean;
 }
 
 function validateAddMemberInput(input: AddMemberInput): ValidatedAddMemberInput {
@@ -7219,6 +7248,10 @@ function validateAddMemberInput(input: AddMemberInput): ValidatedAddMemberInput 
   }
   if (ownField(input, "lastAutoResumeAt") !== undefined) {
     validated.lastAutoResumeAt = requireNonNegativeInt(ownField(input, "lastAutoResumeAt"), "lastAutoResumeAt");
+  }
+  if (ownField(input, "isolated") !== undefined) {
+    if (typeof ownField(input, "isolated") !== "boolean") return failInvalidMember("isolated must be a boolean");
+    validated.isolated = ownField(input, "isolated") as boolean;
   }
   return Object.assign(Object.create(null) as object, validated) as ValidatedAddMemberInput;
 }
@@ -7284,6 +7317,7 @@ export function addMember(
     if (validated.autoResumeCount !== undefined) record.autoResumeCount = validated.autoResumeCount;
     if (validated.maxAutoResumes !== undefined) record.maxAutoResumes = validated.maxAutoResumes;
     if (validated.lastAutoResumeAt !== undefined) record.lastAutoResumeAt = validated.lastAutoResumeAt;
+    if (validated.isolated !== undefined) record.isolated = validated.isolated;
     registry.members.push(record);
     return { value: cloneMember(record), changed: true };
   }, options);
@@ -7455,6 +7489,7 @@ interface ValidatedMemberPatch {
   autoResumeCount?: number;
   maxAutoResumes?: number;
   lastAutoResumeAt?: number;
+  isolated?: boolean;
 }
 
 function validateMemberPatchKeys(patch: UpdateMemberPatch): void {
@@ -7514,6 +7549,10 @@ function assignAutoResumePatchFields(patch: UpdateMemberPatch, out: ValidatedMem
   if (ownField(patch, "lastAutoResumeAt") !== undefined) {
     out.lastAutoResumeAt = requireNonNegativeInt(patch.lastAutoResumeAt, "lastAutoResumeAt");
   }
+  if (ownField(patch, "isolated") !== undefined) {
+    if (typeof patch.isolated !== "boolean") failInvalidMember("isolated must be a boolean");
+    out.isolated = patch.isolated;
+  }
 }
 
 function validateMemberPatch(patch: UpdateMemberPatch): ValidatedMemberPatch {
@@ -7550,7 +7589,8 @@ function memberPatchHasChanges(validated: ValidatedMemberPatch): boolean {
     validated.autoResume !== undefined ||
     validated.autoResumeCount !== undefined ||
     validated.maxAutoResumes !== undefined ||
-    validated.lastAutoResumeAt !== undefined
+    validated.lastAutoResumeAt !== undefined ||
+    validated.isolated !== undefined
   );
 }
 
@@ -7566,6 +7606,7 @@ function applyValidatedMemberFields(member: MemberRecord, validated: ValidatedMe
   if (validated.autoResumeCount !== undefined) member.autoResumeCount = validated.autoResumeCount;
   if (validated.maxAutoResumes !== undefined) member.maxAutoResumes = validated.maxAutoResumes;
   if (validated.lastAutoResumeAt !== undefined) member.lastAutoResumeAt = validated.lastAutoResumeAt;
+  if (validated.isolated !== undefined) member.isolated = validated.isolated;
   return member.state;
 }
 
