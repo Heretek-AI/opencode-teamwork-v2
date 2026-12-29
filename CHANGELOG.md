@@ -2,7 +2,10 @@
 
 All notable changes documented here (Keep a Changelog, Semver).
 
-## [Unreleased]
+## [1.4.0] - 2026-12-28 — Control queue + worker isolation release
+
+Adds the #1343–#1349 feature set and includes the `contrib/opencode-sandbox/`
+suite and embedded plugin agent registration merged after `v1.3.2`.
 
 - **Install & CLI ergonomics (#1343):** `doctor` now warns when the
   `opencode-teamwork` CLI is missing from `PATH`, when the live OpenCode agent
