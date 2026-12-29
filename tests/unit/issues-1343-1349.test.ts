@@ -231,7 +231,14 @@ describe("#1343 teamwork_ping cliPath diagnostic", () => {
 });
 
 
-function setupAutoResumeFixture(label: string): {
+function setupAutoResumeFixture(
+  label: string,
+  options: {
+    session?: Record<string, unknown>;
+    model?: Record<string, unknown>;
+    provider?: unknown;
+  } = {},
+): {
   runId: string;
   runDir: string;
   tools: ToolDefinition[];
@@ -243,6 +250,30 @@ function setupAutoResumeFixture(label: string): {
   const tools: ToolDefinition[] = [];
   const prompts: Array<Record<string, unknown>> = [];
   let seq = 0;
+  const baseSession: Record<string, unknown> = {
+    create: async () => {
+      seq += 1;
+      return { id: `ses_auto_${seq}` };
+    },
+    prompt: async (arg?: unknown) => {
+      prompts.push((arg ?? {}) as Record<string, unknown>);
+      return { id: "msg_auto" };
+    },
+    get: async (arg?: unknown) => ({
+      id: String((arg as Record<string, unknown> | undefined)?.["sessionID"] ?? ""),
+      model: { id: "m", providerID: "p" },
+      time: { idle: 1 },
+    }),
+    wait: async () => ({}),
+    interrupt: async () => ({ interrupted: true }),
+    remove: async () => ({}),
+    context: async () => [],
+    switchModel: async () => ({}),
+  };
+  const baseModel: Record<string, unknown> = {
+    list: async () => ({ data: [{ id: "m", providerID: "p", variants: [] }] }),
+    default: async () => ({ data: { id: "m", providerID: "p" } }),
+  };
   const ctx: PluginContext = {
     location: { directory: projectDir },
     tool: {
@@ -257,30 +288,9 @@ function setupAutoResumeFixture(label: string): {
       hook: () => ({ dispose: () => undefined }),
     },
     permission: { hook: () => ({ dispose: () => undefined }) },
-    session: {
-      create: async () => {
-        seq += 1;
-        return { id: `ses_auto_${seq}` };
-      },
-      prompt: async (arg?: unknown) => {
-        prompts.push((arg ?? {}) as Record<string, unknown>);
-        return { id: "msg_auto" };
-      },
-      get: async (arg?: unknown) => ({
-        id: String((arg as Record<string, unknown> | undefined)?.["sessionID"] ?? ""),
-        model: { id: "m", providerID: "p" },
-        time: { idle: 1 },
-      }),
-      wait: async () => ({}),
-      interrupt: async () => ({ interrupted: true }),
-      remove: async () => ({}),
-      context: async () => [],
-      switchModel: async () => ({}),
-    },
-    model: {
-      list: async () => ({ data: [{ id: "m", providerID: "p", variants: [] }] }),
-      default: async () => ({ data: { id: "m", providerID: "p" } }),
-    },
+    session: { ...baseSession, ...(options.session ?? {}) },
+    model: { ...baseModel, ...(options.model ?? {}) },
+    ...(options.provider !== undefined ? { provider: options.provider } : {}),
   };
   const cleanup = plugin.setup(ctx);
   return { runId: run.runId, runDir: run.runDir, tools, prompts, cleanup };
@@ -519,6 +529,139 @@ describe("#1346 explicit mode/sandbox diagnostics", () => {
       expect(addErr).toStartWith("ERROR:");
       expect(addErr).toContain('"mode"/"sandbox" has no OpenCode host API');
       expect(addErr).toContain('workspace:"share"|"branch"');
+    } finally {
+      fx.cleanup();
+    }
+  });
+});
+
+
+describe("#1345/#1347 feature-detected native fork and host quota", () => {
+  test("swarm_add uses native session.fork when present and reports forkMode native", async () => {
+    const forkCalls: Array<Record<string, unknown>> = [];
+    const fx = setupAutoResumeFixture("fork-native", {
+      session: {
+        fork: async (arg?: unknown) => {
+          forkCalls.push((arg ?? {}) as Record<string, unknown>);
+          return { id: "ses_forked_1" };
+        },
+        context: async () => {
+          throw new Error("context should not be called when native fork succeeds");
+        },
+      },
+    });
+    try {
+      addMember(fx.runDir, { name: "alpha", role: "worker" });
+      bindMemberSession(fx.runDir, "alpha", "ses_source", "worker", { role: "worker" });
+      const result = await toolByName(fx.tools, "swarm_add").execute(
+        { runId: fx.runId, name: "beta", brief: "work beta", fork: { fromMember: "alpha" } },
+        { agent: "coordinator" },
+      );
+      const text = resultText(result);
+      expect(text.startsWith("ERROR:")).toBe(false);
+      const parsed = JSON.parse(text) as {
+        forkMode?: unknown;
+        members?: Array<Record<string, unknown>>;
+      };
+      expect(parsed.forkMode).toBe("native");
+      expect(parsed.members?.[0]?.["forkMode"]).toBe("native");
+      expect(parsed.members?.[0]?.["sessionID"]).toBe("ses_forked_1");
+      expect(forkCalls).toHaveLength(1);
+      expect(forkCalls[0]?.["sessionID"]).toBe("ses_source");
+      expect(getMember(fx.runDir, "beta").sessionID).toBe("ses_forked_1");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("swarm_add falls back to context-injection when ctx.session.fork is absent (v2.6.7)", async () => {
+    const fx = setupAutoResumeFixture("fork-fallback", {
+      session: {
+        context: async () => [{ role: "user", content: "hello source context" }],
+      },
+    });
+    try {
+      addMember(fx.runDir, { name: "alpha", role: "worker" });
+      bindMemberSession(fx.runDir, "alpha", "ses_source2", "worker", { role: "worker" });
+      const result = await toolByName(fx.tools, "swarm_add").execute(
+        { runId: fx.runId, name: "beta", brief: "work beta", fork: { fromMember: "alpha" } },
+        { agent: "coordinator" },
+      );
+      const text = resultText(result);
+      expect(text.startsWith("ERROR:")).toBe(false);
+      const parsed = JSON.parse(text) as {
+        forkMode?: unknown;
+        members?: Array<Record<string, unknown>>;
+      };
+      expect(parsed.forkMode).toBe("context-injection");
+      expect(parsed.members?.[0]?.["forkMode"]).toBe("context-injection");
+      expect(fx.prompts).toHaveLength(1);
+      expect(String(fx.prompts[0]?.["text"] ?? "")).toContain("hello source context");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("swarm_models renders real host quota fields from model and provider records", async () => {
+    const fx = setupAutoResumeFixture("quota", {
+      model: {
+        list: async () => ({
+          data: [
+            {
+              id: "m1",
+              providerID: "p1",
+              variants: [],
+              quota_remaining: 7,
+              quota_resets: "2026-12-29T00:00:00Z",
+            },
+            { id: "m2", providerID: "p1", variants: ["low"] },
+          ],
+        }),
+        default: async () => ({ data: { id: "m1", providerID: "p1" } }),
+      },
+      provider: {
+        list: async () => ({
+          data: [
+            {
+              id: "p1",
+              quota: { remaining: 42, resetsAt: "2026-12-30T00:00:00Z" },
+            },
+          ],
+        }),
+      },
+    });
+    try {
+      const text = resultText(
+        await toolByName(fx.tools, "swarm_models").execute(
+          {},
+          { agent: "coordinator", sessionID: "ses_quota_host" },
+        ),
+      );
+      expect(text.startsWith("ERROR:")).toBe(false);
+      expect(text).toContain(
+        "p1/m1 variants=- quota_remaining=7 quota_resets=2026-12-29T00:00:00Z",
+      );
+      expect(text).toContain(
+        "p1/m2 variants=low quota_remaining=42 quota_resets=2026-12-30T00:00:00Z",
+      );
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("swarm_models keeps the exact honest degraded fallback on v2.6.7 hosts", async () => {
+    const fx = setupAutoResumeFixture("quota-degraded");
+    try {
+      const text = resultText(
+        await toolByName(fx.tools, "swarm_models").execute(
+          {},
+          { agent: "coordinator", sessionID: "ses_quota_degraded" },
+        ),
+      );
+      expect(text).toContain(
+        "p/m variants=- quota_remaining=unknown(degraded:no-host-quota-surface) quota_resets=unknown(degraded:no-host-quota-surface)",
+      );
+      expect(text).not.toMatch(/quota_remaining=\d/);
     } finally {
       fx.cleanup();
     }

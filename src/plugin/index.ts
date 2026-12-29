@@ -313,6 +313,8 @@ export interface PluginContext {
   session?: unknown;
   /** Host model API (§Q6); read only through the guarded accessor below. */
   model?: unknown;
+  /** Host provider API (v2.6.7; quota feature-detection #1347); optional. */
+  provider?: unknown;
 }
 
 /**
@@ -2520,18 +2522,13 @@ async function fetchForkPrefix(sourceSessionID: string | null, ctx: unknown): Pr
 
 /**
  * Resolve `swarm_add` fork input (#428 object form, #632 roster-string form)
- * to its prompt prefix BEFORE any member/workspace/session creation.
+ * to its source session id BEFORE any member/workspace/session creation.
  */
-async function resolveForkRosterPrefix(
-  rosterName: string,
-  runDir: string,
-  callCtx: unknown,
-  ctx: unknown,
-): Promise<string> {
+function resolveForkRosterSource(rosterName: string, runDir: string, callCtx: unknown): string {
   if (rosterName === "") {
     throw new InputError("swarm_add fork roster name is empty: pass coordinator or an existing bound member name");
   }
-  if (rosterName === "coordinator") return await fetchForkPrefix(callSessionID(callCtx), ctx);
+  if (rosterName === "coordinator") return callSessionID(callCtx) ?? "";
   let sourceMember: MemberRecord | null = null;
   try {
     sourceMember = getMember(runDir, rosterName);
@@ -2545,7 +2542,7 @@ async function resolveForkRosterPrefix(
       `swarm_add fork source member unresolvable (member is unbound): ${boundedEcho(rosterName)}`,
     );
   }
-  return await fetchForkPrefix(sourceMember.sessionID, ctx);
+  return sourceMember.sessionID;
 }
 
 function validateForkObjectFields(
@@ -2615,14 +2612,13 @@ function resolveMemberForkSession(fromMember: string, runDir: string): string {
   return sourceSessionID;
 }
 
-async function resolveForkPrefix(
+async function resolveForkSource(
   forkRaw: unknown,
   runDir: string,
   callCtx: unknown,
-  ctx: unknown,
 ): Promise<string> {
   if (typeof forkRaw === "string") {
-    return await resolveForkRosterPrefix(forkRaw.trim(), runDir, callCtx, ctx);
+    return resolveForkRosterSource(forkRaw.trim(), runDir, callCtx);
   }
   if (!isRecord(forkRaw)) {
     throw new InputError(
@@ -2630,15 +2626,48 @@ async function resolveForkPrefix(
     );
   }
   const { fromMember, forkSessionID } = validateForkObjectFields(forkRaw);
-  let sourceSessionID: string | null = null;
   if (forkSessionID !== undefined && forkSessionID.trim() !== "") {
-    sourceSessionID = resolveExplicitForkSession(forkSessionID, runDir, callCtx);
-  } else if (fromMember !== undefined && fromMember.trim() !== "") {
-    sourceSessionID = resolveMemberForkSession(fromMember, runDir);
-  } else {
-    sourceSessionID = callSessionID(callCtx);
+    return resolveExplicitForkSession(forkSessionID, runDir, callCtx);
   }
-  return await fetchForkPrefix(sourceSessionID, ctx);
+  if (fromMember !== undefined && fromMember.trim() !== "") {
+    return resolveMemberForkSession(fromMember, runDir);
+  }
+  return callSessionID(callCtx) ?? "";
+}
+
+async function resolveForkPrefix(
+  forkRaw: unknown,
+  runDir: string,
+  callCtx: unknown,
+  ctx: unknown,
+): Promise<string> {
+  const source = await resolveForkSource(forkRaw, runDir, callCtx);
+  return await fetchForkPrefix(source === "" ? null : source, ctx);
+}
+
+/** #1345: feature-detect a native session.fork surface; null on absence/failure. */
+function hasNativeSessionFork(ctx: unknown): boolean {
+  const session = safeGet(ctx, "session");
+  return typeof safeGet(session, "fork") === "function";
+}
+
+async function tryNativeSessionFork(
+  ctx: unknown,
+  sourceSessionID: string,
+  createArgs: Record<string, unknown>,
+): Promise<string | null> {
+  const session = safeGet(ctx, "session");
+  const forkFn = safeGet(session, "fork");
+  if (typeof forkFn !== "function") return null;
+  try {
+    const result = await (forkFn as (arg?: unknown) => unknown).call(session, {
+      ...createArgs,
+      sessionID: sourceSessionID,
+    });
+    return createdSessionID(result);
+  } catch {
+    return null;
+  }
 }
 
 /** Time-set test for host `time.busy/idle` (timestamp number or boolean when present). */
@@ -7105,7 +7134,78 @@ function modelVariantRenderIDs(variantsRaw: unknown): string[] {
   return variantIDs;
 }
 
-function renderModelEntry(entry: unknown): string | null {
+interface HostQuota {
+  remaining?: string;
+  resets?: string;
+}
+
+function hostQuotaScalar(raw: unknown): string | undefined {
+  if (typeof raw === "number" && Number.isFinite(raw)) return String(raw);
+  if (typeof raw === "string" && raw.trim() !== "") return escapeControlChars(raw.trim());
+  return undefined;
+}
+
+function readHostQuotaRecord(raw: unknown): HostQuota {
+  if (!isRecord(raw)) return {};
+  const out: HostQuota = {};
+  const remainingRaw = safeGet(raw, "quotaRemaining") ?? safeGet(raw, "quota_remaining");
+  const resetsRaw = safeGet(raw, "quotaResets") ?? safeGet(raw, "quota_resets");
+  const remaining = hostQuotaScalar(remainingRaw);
+  const resets = hostQuotaScalar(resetsRaw);
+  if (remaining !== undefined) out.remaining = remaining;
+  if (resets !== undefined) out.resets = resets;
+  const nested = safeGet(raw, "quota");
+  if (isRecord(nested)) {
+    if (out.remaining === undefined) {
+      const nestedRemaining = hostQuotaScalar(
+        safeGet(nested, "remaining") ?? safeGet(nested, "quotaRemaining") ?? safeGet(nested, "quota_remaining"),
+      );
+      if (nestedRemaining !== undefined) out.remaining = nestedRemaining;
+    }
+    if (out.resets === undefined) {
+      const nestedResets = hostQuotaScalar(
+        safeGet(nested, "resetsAt") ??
+          safeGet(nested, "resets") ??
+          safeGet(nested, "quotaResets") ??
+          safeGet(nested, "quota_resets"),
+      );
+      if (nestedResets !== undefined) out.resets = nestedResets;
+    }
+  }
+  return out;
+}
+
+/** #1347: feature-detect host quota fields on model/provider records; null when absent. */
+function extractHostQuota(modelRecord: unknown, providerRecord: unknown): HostQuota | null {
+  const modelQuota = readHostQuotaRecord(modelRecord);
+  const providerQuota = readHostQuotaRecord(providerRecord);
+  const remaining = modelQuota.remaining ?? providerQuota.remaining;
+  const resets = modelQuota.resets ?? providerQuota.resets;
+  if (remaining === undefined && resets === undefined) return null;
+  const out: HostQuota = {};
+  if (remaining !== undefined) out.remaining = remaining;
+  if (resets !== undefined) out.resets = resets;
+  return out;
+}
+
+function quotaRenderSuffix(quota: HostQuota | null): string {
+  if (quota === null) {
+    return "quota_remaining=unknown(degraded:no-host-quota-surface) quota_resets=unknown(degraded:no-host-quota-surface)";
+  }
+  return `quota_remaining=${quota.remaining ?? "unknown"} quota_resets=${quota.resets ?? "unknown"}`;
+}
+
+function providerRecordForModel(entry: unknown, providerEntries: readonly unknown[]): unknown {
+  if (!isRecord(entry)) return undefined;
+  const providerID = safeGet(entry, "providerID");
+  if (typeof providerID !== "string" || providerID.trim() === "") return undefined;
+  return providerEntries.find((provider) => {
+    if (!isRecord(provider)) return false;
+    return safeGet(provider, "id") === providerID || safeGet(provider, "providerID") === providerID;
+  });
+}
+
+function renderModelEntry(entry: unknown, providerRecord?: unknown): string | null {
   if (!isRecord(entry)) return null;
   const providerID = safeGet(entry, "providerID");
   const id = safeGet(entry, "id") ?? safeGet(entry, "modelID");
@@ -7121,7 +7221,8 @@ function renderModelEntry(entry: unknown): string | null {
     variantIDs.length > 0
       ? variantIDs.map((variantID) => escapeControlChars(variantID)).join(",")
       : "-";
-  return `${providerText}/${modelText} variants=${variantsText} quota_remaining=unknown(degraded:no-host-quota-surface) quota_resets=unknown(degraded:no-host-quota-surface)`;
+  const quotaSuffix = quotaRenderSuffix(extractHostQuota(entry, providerRecord));
+  return `${providerText}/${modelText} variants=${variantsText} ${quotaSuffix}`;
 }
 
 /** Best-effort tool name from a `tool.execute.before` event (§9 keys); never throws (#150/#163). */
@@ -8237,6 +8338,9 @@ interface SwarmAddState {
   projectDir: string;
   activeWorkflow: WorkflowRecord | undefined;
   forkPrefix: string;
+  forkRequested: boolean;
+  forkSourceSessionID: string | null;
+  nativeForkCandidate: boolean;
   createFn: HostFn;
   promptFn: HostFn;
   roleOpt: string | undefined;
@@ -8624,6 +8728,9 @@ async function resumeBoundSwarmMember(
     createdSeq: briefPost.seq,
     resumed: true,
     ...(updatedExisting.model !== null ? { model: updatedExisting.model } : {}),
+    ...(state.forkRequested
+      ? { forkMode: state.nativeForkCandidate ? "native" : "context-injection" }
+      : {}),
   };
 }
 
@@ -8790,16 +8897,26 @@ async function createSwarmHostSession(
   roleAgent: string,
   wsPath: string,
   memberName: string,
-): Promise<string> {
+): Promise<{ sessionID: string; forkMode?: "native" | "context-injection" }> {
+  const createArgs: Record<string, unknown> = {
+    agent: roleAgent,
+    location: { directory: wsPath },
+    ...(plan.effectiveModelRef !== undefined ? { model: plan.effectiveModelRef } : {}),
+  };
+  if (state.forkRequested && state.nativeForkCandidate && state.forkSourceSessionID !== null) {
+    const forkedID = await tryNativeSessionFork(state.ctx, state.forkSourceSessionID, createArgs);
+    if (forkedID !== null) return { sessionID: forkedID, forkMode: "native" };
+    if (state.forkPrefix === "") {
+      state.forkPrefix = await fetchForkPrefix(state.forkSourceSessionID, state.ctx);
+    }
+  }
   try {
-    const created = await state.createFn({
-      agent: roleAgent,
-      location: { directory: wsPath },
-      ...(plan.effectiveModelRef !== undefined ? { model: plan.effectiveModelRef } : {}),
-    });
+    const created = await state.createFn(createArgs);
     const createdID = createdSessionID(created);
     if (createdID === null) throw new Error("session.create returned no session id");
-    return createdID;
+    return state.forkRequested
+      ? { sessionID: createdID, forkMode: "context-injection" }
+      : { sessionID: createdID };
   } catch (error) {
     throw new InputError(
       `swarm_add session.create step failed for member ${memberName} (unbound record remains; retry swarm_add to resume): ${detailText(error)}`,
@@ -8944,7 +9061,8 @@ async function addNewSwarmMember(
     const roleAgent = roleAgentForRole(effectiveRole);
     const workspace = createSwarmMemberWorkspace(state, plan, memberName);
     const wsPath = workspace.path ?? state.projectDir;
-    let sessionID = await createSwarmHostSession(state, plan, roleAgent, wsPath, memberName);
+    const createdSession = await createSwarmHostSession(state, plan, roleAgent, wsPath, memberName);
+    let sessionID = createdSession.sessionID;
     // #657: recheck after the create await, before depth/commit/bind
     // (mirror wfAgent :4014-4031): a session created after cancel /
     // budget deadline / settle is discarded unprompted and never
@@ -8983,6 +9101,7 @@ async function addNewSwarmMember(
       // #330: resolved model (agy returns it on add) — absent only
       // when no model was resolvable and the host default applies.
       ...(plan.effectiveModelRef !== undefined ? { model: plan.effectiveModelRef } : {}),
+      ...(createdSession.forkMode !== undefined ? { forkMode: createdSession.forkMode } : {}),
     };
   } catch (error) {
     if (workflowSlot !== null) {
@@ -9018,9 +9137,18 @@ async function swarmAddTool(
   // the source context tail is fetched first, so an unresolvable
   // source fails with zero side effects.
   let forkPrefix = "";
+  let forkRequested = false;
+  let forkSourceSessionID: string | null = null;
+  let nativeForkCandidate = false;
   const forkRaw = Object.hasOwn(record, "fork") ? record["fork"] : undefined;
   if (forkRaw !== undefined) {
-    forkPrefix = await resolveForkPrefix(forkRaw, runDir, callCtx, ctx);
+    forkRequested = true;
+    const source = await resolveForkSource(forkRaw, runDir, callCtx);
+    forkSourceSessionID = source === "" ? null : source;
+    nativeForkCandidate = hasNativeSessionFork(ctx) && forkSourceSessionID !== null;
+    if (!nativeForkCandidate) {
+      forkPrefix = await fetchForkPrefix(forkSourceSessionID, ctx);
+    }
   }
   // Preflight the session functions before any member is created:
   // absence fails clean, while a mid-sequence create *failure*
@@ -9062,6 +9190,9 @@ async function swarmAddTool(
     projectDir,
     activeWorkflow,
     forkPrefix,
+    forkRequested,
+    forkSourceSessionID,
+    nativeForkCandidate,
     createFn,
     promptFn,
     roleOpt: fields.roleOpt,
@@ -9083,6 +9214,15 @@ async function swarmAddTool(
       continue;
     }
     membersOut.push(await addNewSwarmMember(state, plan, existing, parentMember));
+  }
+  if (forkRequested) {
+    const modes = new Set(
+      membersOut
+        .map((member) => member["forkMode"])
+        .filter((mode): mode is string => typeof mode === "string"),
+    );
+    const forkMode = modes.size === 1 ? [...modes][0] : "context-injection";
+    return jsonResult({ members: membersOut, forkMode });
   }
   return jsonResult({ members: membersOut });
 }
@@ -9259,16 +9399,32 @@ async function readHostModelListEntries(ctx: unknown): Promise<unknown[]> {
   return entries;
 }
 
-function renderHostModelLines(entries: unknown[]): string[] {
+function renderHostModelLines(entries: unknown[], providerEntries: readonly unknown[] = []): string[] {
   const lines: string[] = [];
   for (const entry of entries) {
-    const line = renderModelEntry(entry);
+    const line = renderModelEntry(entry, providerRecordForModel(entry, providerEntries));
     if (line !== null) lines.push(line);
   }
   if (lines.length === 0) {
     throw new InputError("host model API unavailable: ctx.model.list returned no usable model records");
   }
   return lines;
+}
+
+async function readHostProviderListEntries(ctx: unknown): Promise<unknown[]> {
+  const listFn = hostFn(ctx, "provider", "list");
+  if (listFn === undefined) return [];
+  let rawList: unknown;
+  try {
+    rawList = await listFn(undefined);
+  } catch {
+    return [];
+  }
+  if (Array.isArray(rawList)) return rawList;
+  if (isRecord(rawList) && Array.isArray(safeGet(rawList, "data"))) {
+    return safeGet(rawList, "data") as unknown[];
+  }
+  return [];
 }
 
 async function renderHostDefaultModelText(ctx: unknown): Promise<string> {
@@ -9310,7 +9466,8 @@ async function swarmModelsTool(
   assertNotDeniedByFrontmatter("swarm_models", callCtx, SWARM_SUBAGENT_ROLES);
   assertNotBoundMemberSession(setupState, "swarm_models", callCtx, resolveCwd(ctx));
   const entries = await readHostModelListEntries(ctx);
-  const lines = renderHostModelLines(entries);
+  const providerEntries = await readHostProviderListEntries(ctx);
+  const lines = renderHostModelLines(entries, providerEntries);
   lines.push(`default: ${await renderHostDefaultModelText(ctx)}`);
   return textResult(lines.join("\n"));
 }
