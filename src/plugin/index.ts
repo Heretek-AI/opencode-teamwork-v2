@@ -258,12 +258,14 @@ import {
 import {
   EMBEDDED_AGENT_DEFINITIONS,
   type EmbeddedAgentDefinition,
-  type EmbeddedAgentEffect,
-  type EmbeddedAgentMode,
-  type EmbeddedAgentPermission,
 } from "./embedded-agents.js";
 export { EMBEDDED_AGENT_DEFINITIONS };
-export type { EmbeddedAgentDefinition, EmbeddedAgentEffect, EmbeddedAgentMode, EmbeddedAgentPermission };
+export type {
+  EmbeddedAgentDefinition,
+  EmbeddedAgentEffect,
+  EmbeddedAgentMode,
+  EmbeddedAgentPermission,
+} from "./embedded-agents.js";
 
 export interface PingInput {
   message?: string;
@@ -18120,8 +18122,7 @@ function verifierInlineInterpreterMutation(command: string, args: readonly strin
   if (!VERIFIER_INLINE_SCRIPT_INTERPRETERS.has(command)) return null;
   // Fail closed on inline script execution: `python3 -c`, `node -e`, `bun -e`,
   // `deno eval`, `ruby -e`, `php -r` can all mutate files without visible redirection.
-  for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index] ?? "";
+  for (const arg of args) {
     if (arg === "eval" || arg === "-c" || arg === "-e" || arg === "-r" || arg === "-p" || arg === "--eval" || arg === "--print" || arg.startsWith("--eval=") || arg.startsWith("--print=")) {
       return `inline interpreter script (${command})`;
     }
@@ -18132,8 +18133,7 @@ function verifierInlineInterpreterMutation(command: string, args: readonly strin
 function verifierCommandOperands(args: readonly string[]): string[] {
   const operands: string[] = [];
   let optionsDone = false;
-  for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index] ?? "";
+  for (const arg of args) {
     if (!optionsDone && arg === "--") {
       optionsDone = true;
       continue;
@@ -18149,43 +18149,79 @@ function verifierAllOperandsAllowed(args: readonly string[]): boolean {
   return operands.every((operand) => verifierAllowedShellTarget(operand));
 }
 
-function verifierMutationFilesystemCommand(command: string, args: string[]): string | null {
-  if (command === "touch") {
-    return verifierAllOperandsAllowed(args) ? null : "touch file";
+const VERIFIER_OPERAND_ONLY_MUTATORS: ReadonlySet<string> = new Set([
+  "touch",
+  "rm",
+  "rmdir",
+  "mkdir",
+  "mv",
+  "chmod",
+  "chown",
+  "chgrp",
+  "truncate",
+]);
+
+const VERIFIER_COPY_MUTATORS: ReadonlySet<string> = new Set(["cp", "install", "rsync"]);
+
+const VERIFIER_GIT_MUTATING_SUBCOMMANDS: ReadonlySet<string> = new Set([
+  "add",
+  "commit",
+  "checkout",
+  "switch",
+  "reset",
+  "clean",
+  "apply",
+  "am",
+  "merge",
+  "rebase",
+  "cherry-pick",
+  "stash",
+  "rm",
+  "mv",
+  "restore",
+  "init",
+  "clone",
+  "pull",
+  "fetch",
+]);
+
+function verifierCopyTargetDirectory(args: readonly string[]): string | null {
+  const direct = args.findIndex((arg) => arg === "-t" || arg === "--target-directory");
+  const inline = args.findIndex((arg) => arg.startsWith("--target-directory="));
+  if (direct === -1 && inline === -1) return null;
+  if (direct !== -1 && (inline === -1 || direct < inline)) return args[direct + 1] ?? null;
+  return (args[inline] ?? "").slice("--target-directory=".length);
+}
+
+function verifierCopyMutation(command: string, args: readonly string[]): string | null {
+  const targetDirectory = verifierCopyTargetDirectory(args);
+  if (targetDirectory !== null) {
+    return verifierAllowedShellTarget(targetDirectory) ? null : `${command} into a file`;
   }
-  if (command === "rm" || command === "rmdir" || command === "mkdir") {
+  const operands = verifierCommandOperands(args);
+  if (command === "rsync") {
+    // Last operand is the destination; options with attached values are skipped as options.
+    const destination = operands.at(-1) ?? null;
+    if (destination === null || verifierAllowedShellTarget(destination)) return null;
+    return "rsync into a file";
+  }
+  if (operands.length <= 1) {
+    return operands.length === 1 && verifierAllowedShellTarget(operands[0] ?? "") ? null : `${command} into a file`;
+  }
+  const destination = operands.at(-1) ?? "";
+  return verifierAllowedShellTarget(destination) ? null : `${command} into a file`;
+}
+
+function verifierGitMutation(args: readonly string[]): string | null {
+  const subcommand = args.find((arg) => !arg.startsWith("-")) ?? "";
+  return VERIFIER_GIT_MUTATING_SUBCOMMANDS.has(subcommand) ? `git ${subcommand} modifies state` : null;
+}
+
+function verifierMutationFilesystemCommand(command: string, args: readonly string[]): string | null {
+  if (VERIFIER_OPERAND_ONLY_MUTATORS.has(command)) {
     return verifierAllOperandsAllowed(args) ? null : `${command} file`;
   }
-  if (command === "mv" || command === "chmod" || command === "chown" || command === "chgrp" || command === "truncate") {
-    return verifierAllOperandsAllowed(args) ? null : `${command} file`;
-  }
-  if (command === "cp" || command === "install" || command === "rsync") {
-    let targetDirectory: string | null = null;
-    for (let index = 0; index < args.length; index += 1) {
-      const arg = args[index] ?? "";
-      if (arg === "-t" || arg === "--target-directory") {
-        targetDirectory = args[index + 1] ?? null;
-        break;
-      }
-      if (arg.startsWith("--target-directory=")) {
-        targetDirectory = arg.slice("--target-directory=".length);
-        break;
-      }
-    }
-    if (targetDirectory !== null) {
-      return verifierAllowedShellTarget(targetDirectory) ? null : `${command} into a file`;
-    }
-    const operands = verifierCommandOperands(args);
-    if (command === "rsync") {
-      // Last operand is the destination; options with attached values are skipped as options.
-      const destination = operands.at(-1) ?? null;
-      if (destination === null || verifierAllowedShellTarget(destination)) return null;
-      return "rsync into a file";
-    }
-    if (operands.length <= 1) return operands.length === 1 && verifierAllowedShellTarget(operands[0] ?? "") ? null : `${command} into a file`;
-    const destination = operands.at(-1) ?? "";
-    return verifierAllowedShellTarget(destination) ? null : `${command} into a file`;
-  }
+  if (VERIFIER_COPY_MUTATORS.has(command)) return verifierCopyMutation(command, args);
   if (command === "ln") {
     const operands = verifierCommandOperands(args);
     const destination = operands.at(-1) ?? "";
@@ -18198,13 +18234,7 @@ function verifierMutationFilesystemCommand(command: string, args: string[]): str
     return null;
   }
   if (command === "patch") return "patch modifies files";
-  if (command === "git") {
-    const subcommand = args.find((arg) => !arg.startsWith("-")) ?? "";
-    if (["add", "commit", "checkout", "switch", "reset", "clean", "apply", "am", "merge", "rebase", "cherry-pick", "stash", "rm", "mv", "restore", "init", "clone", "pull", "fetch"].includes(subcommand)) {
-      return `git ${subcommand} modifies state`;
-    }
-    return null;
-  }
+  if (command === "git") return verifierGitMutation(args);
   return null;
 }
 
@@ -21824,6 +21854,23 @@ function teamworkSessionActionHint(action: string, resourcePaths: readonly strin
  * ancestor with realpathSync.native, append the missing tail, and fail closed
  * (null -> deny) on any lstat/realpath error (including dangling symlinks).
  */
+function isMissingPathCode(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
+function resolveCanonicalTeamworkTail(current: string, missing: readonly string[]): string | null {
+  try {
+    const canonical = realpathSync.native(current);
+    const result = missing.length === 0 ? canonical : join(canonical, ...missing);
+    const rel = relative(canonical, result);
+    if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return null;
+    return result;
+  } catch {
+    return null;
+  }
+}
+
 function canonicalizeTeamworkPath(path: string): string | null {
   let current = resolvePath(path);
   const missing: string[] = [];
@@ -21831,25 +21878,14 @@ function canonicalizeTeamworkPath(path: string): string | null {
     try {
       lstatSync(current);
     } catch (error) {
-      const code = (error as NodeJS.ErrnoException | undefined)?.code;
-      if (code === "ENOENT" || code === "ENOTDIR") {
-        const parent = dirname(current);
-        if (parent === current) return null;
-        missing.unshift(basename(current));
-        current = parent;
-        continue;
-      }
-      return null;
+      if (!isMissingPathCode(error)) return null;
+      const parent = dirname(current);
+      if (parent === current) return null;
+      missing.unshift(basename(current));
+      current = parent;
+      continue;
     }
-    try {
-      const canonical = realpathSync.native(current);
-      const result = missing.length === 0 ? canonical : join(canonical, ...missing);
-      const rel = relative(canonical, result);
-      if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return null;
-      return result;
-    } catch {
-      return null;
-    }
+    return resolveCanonicalTeamworkTail(current, missing);
   }
 }
 

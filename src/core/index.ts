@@ -14511,12 +14511,21 @@ export interface ControlWaitOptions extends ControlAuthOptions {
   maxAgeMs?: number;
 }
 
+function canonicalControlKeyCompare(left: string, right: string): number {
+  const localized = left.localeCompare(right, "en");
+  if (localized !== 0) return localized;
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
 function canonicalControlJson(value: unknown): string {
   if (value === null || typeof value !== "object") return JSON.stringify(value);
   if (Array.isArray(value)) return `[${value.map((entry) => canonicalControlJson(entry)).join(",")}]`;
   if (isRecord(value)) {
-    const keys = Object.keys(value).sort();
-    return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalControlJson(value[key])}`).join(",")}}`;
+    const parts: string[] = [];
+    for (const key of Object.keys(value).sort(canonicalControlKeyCompare)) {
+      parts.push(`${JSON.stringify(key)}:${canonicalControlJson(value[key])}`);
+    }
+    return `{${parts.join(",")}}`;
   }
   return JSON.stringify(value);
 }
