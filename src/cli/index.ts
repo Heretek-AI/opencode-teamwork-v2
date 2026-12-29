@@ -65,7 +65,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   CHANNEL_PATTERN,
@@ -76,15 +76,21 @@ import {
   WORKFLOW_TIER_PATTERN,
   boundedEcho,
   channelsFromText,
+  enqueueControlRequest,
   isAllChannelMember, isReservedMemberName,
   isValidRunId,
   mentionsFromText,
   messagesFor,
   persistedJsonStringBytes,
+  readLiveControlHeartbeat,
   resolveTrustedExecutable,
   wakesMember,
   storeRootPath,
+  waitForControlResponse,
+  withdrawControlRequest,
   VERSION,
+  type ControlOp,
+  type ControlResponse,
 } from "../core/index.js";
 
 /** Package version for `--version` (core VERSION; kept in sync with package.json by test). */
@@ -125,7 +131,7 @@ function safeBoundedEcho(value: unknown): string {
 
 /** Single line on purpose: every usage line must start with "Usage:" (legacy test contract). */
 export const USAGE =
-  "Usage: opencode-teamwork <doctor|status [--project <dir>]|run create <goal...> [--project <dir>]|board <runId> [--since N] [--member name] [--channel <name>] [--project <dir>]|post <runId> <from> <text...> [--project <dir>]|wake <runId> <member> [--text <text>] [--project <dir>]|add <runId> <name> [--brief <text>] [--role <r>] [--workspace <mode>] [--model <provider/model[#variant]>] [--project <dir>]|monitor <runId> [--project <dir>]|kill <runId> <member> [--force] [--project <dir>]|land <runId> <member> [--project <dir>]|tiers <runId> [--list|<tier> <provider/model[#variant]>|--clear <tier>] [--project <dir>]>";
+  "Usage: opencode-teamwork <doctor|status [--project <dir>]|run create <goal...> [--project <dir>]|board <runId> [--since N] [--member name] [--channel <name>] [--project <dir>]|post <runId> <from> <text...> [--project <dir>] [--offline]|wake <runId> <member> [--text <text>] [--project <dir>] [--offline]|add <runId> <name> [--brief <text>] [--role <r>] [--workspace <mode>] [--model <provider/model[#variant]>] [--project <dir>] [--offline]|monitor <runId> [--project <dir>]|kill <runId> <member> [--force] [--project <dir>] [--offline]|land <runId> <member> [--project <dir>]|tiers <runId> [--list|<tier> <provider/model[#variant]>|--clear <tier>] [--project <dir>]|workflow <runId> (--script <js>|--script-path <file>) [--description <text>] [--timeout <ms>] [--project <dir>]>";
 
 /** Multi-line `--help` output (stdout, exit 0). First line stays the USAGE contract line. */
 export const HELP_LINES: readonly string[] = [
@@ -136,12 +142,13 @@ export const HELP_LINES: readonly string[] = [
   "  run create <goal...> [--project <dir>]  create a run and print its runId/path",
   "  board <runId> [--since N] [--member name] [--channel <name|*>] [--project <dir>]   print board messages as #seq from: text (home-channel filtered with --channel)",
   "  monitor <runId> [--project <dir>]       one-shot stall check: prints 'stall: none' (exit 0) or 'stall: <cause> waitingOn=<csv> cite=<#seqs> since=<seq>' plus summary (exit 3); flag errors exit 2, runtime errors exit 1",
-  "  post <runId> <from> <text...> [--project <dir>]   append a board message as <from> and print it (#350: the CLI doorbell — reaching a parked board_wait; a stopped/busy session still needs in-session teamwork_swarm_prompt)",
-  "  wake <runId> <member> [--text <text>] [--project <dir>]   post `@<member> wake` (or --text) as coordinator (#350: wakes only a member parked in board_wait)",
-  "  add <runId> <name> [--brief <text>] [--role <r>] [--workspace inherit|share|branch] [--model <provider/model[#variant]>] [--project <dir>]   register an UNBOUND member (+ optional @name brief post) (#350: bare CLI has no live plugin session, so NO host session is created; exit 4; bind it in-session via teamwork_swarm_add)",
-  "  kill <runId> <member> [--force] [--project <dir>]   cooperative-flag kill only: sets the killed flag a parked board_wait polls; the host interrupt requires a live plugin session (run void unless the member is parked in board_wait); exit 4 = flag set but NOT confirmed dead (#350; already-killed exits 0); land guard refuses unlanded work unless --force",
+  "  post <runId> <from> <text...> [--project <dir>] [--offline]   append a board message as <from> and print it (#350: the CLI doorbell — reaching a parked board_wait; a stopped/busy session still needs in-session teamwork_swarm_prompt; dispatches to a live plugin control queue unless --offline)",
+  "  wake <runId> <member> [--text <text>] [--project <dir>] [--offline]   post `@<member> wake` (or --text) as coordinator (#350: wakes only a member parked in board_wait; live plugin control queue unless --offline)",
+  "  add <runId> <name> [--brief <text>] [--role <r>] [--workspace inherit|share|branch] [--model <provider/model[#variant]>] [--project <dir>] [--offline]   register an UNBOUND member (+ optional @name brief post) (#350: bare CLI has no live plugin session, so NO host session is created; exit 4; bind it in-session via teamwork_swarm_add; live plugin control queue unless --offline)",
+  "  kill <runId> <member> [--force] [--project <dir>] [--offline]   cooperative-flag kill only: sets the killed flag a parked board_wait polls; the host interrupt requires a live plugin session (run void unless the member is parked in board_wait); exit 4 = flag set but NOT confirmed dead (#350; already-killed exits 0); land guard refuses unlanded work unless --force; live plugin control queue unless --offline",
   "  land <runId> <member> [--project <dir>]   mark a member workspace landed (after cherry-pick/unmerged commit; merged branches auto-land on refresh; dirty work still vetoes kill) and exit 0",
   "  tiers <runId> [--list|<tier> <provider/model[#variant]>|--clear <tier>] [--project <dir>]   list/set/clear workflow model tiers declared in run.json (default --list; tier name must match [a-z][a-z0-9_-]{0,31} (max 32 chars, lowercase-led); \"inherit\" is reserved and rejected exit 2; spec splits variant at the last '#' and provider at the first '/')",
+  "  workflow <runId> (--script <js>|--script-path <file>) [--description <text>] [--timeout <ms>] [--project <dir>]   dispatch a declarative workflow_run to the live plugin control queue (requires a live plugin heartbeat; no live heartbeat exits 1)",
   "  --help, -h                              show this help (exit 0)",
   "  --version                               print the package version (exit 0)",
   "Flags: --since takes a non-negative decimal integer (e.g. 0, 12); --member takes a non-blank name; --channel takes a channel name or * (board only); duplicate single-value flags are rejected; `--` stops --project extraction (takeProjectFlag) across commands, and on free-text commands (run create, post) ends option parsing so remaining tokens are literal free text (wake/add/board/monitor/kill/land/tiers parsers still apply to their remaining tokens).",
@@ -292,6 +299,18 @@ export interface DoctorInfo {
   storeWritable?: boolean;
   /** Why the store probe failed (unwritable, bad XDG, ...), if it did. */
   storeError?: string | null;
+  /** Resolved `opencode-teamwork` executable found on PATH, or null when absent (#1343). */
+  cliPath?: string | null;
+  /** Raw `opencode debug agents --standalone` stdout used for the shipped-agent check (#1343); null when the probe failed. */
+  agentsCatalog?: string | null;
+  /** Present legacy `~/.config/opencode/teamwork.json` path (#1343). */
+  legacyTeamworkConfigPath?: string;
+  /** Unsupported `mode`/`sandbox` config keys found in opencode.json (#1346). */
+  unsupportedConfigKeys?: readonly string[];
+  /** External MCP servers declared in OpenCode config (#1349). */
+  externalMcpDeclared?: boolean;
+  /** Extra plugins declared in OpenCode config (#1349). */
+  extraPluginsDeclared?: boolean;
 }
 
 /**
@@ -719,6 +738,49 @@ function doctorPluginWarnLines(info: DoctorInfo): string[] {
   return [];
 }
 
+function doctorUnsupportedConfigWarnLines(info: DoctorInfo): string[] {
+  if (info.unsupportedConfigKeys === undefined) return [];
+  return info.unsupportedConfigKeys.map(
+    (key) =>
+      `WARN: unsupported config key "${key}" — OpenCode v2.6.7 has no host mode/sandbox API; use agent frontmatter permissions, --auto, and workspace:"share"|"branch" isolation instead.`,
+  );
+}
+
+function doctorTrustBoundaryLines(info: DoctorInfo): string[] {
+  if (info.externalMcpDeclared !== true && info.extraPluginsDeclared !== true) return [];
+  return [
+    "INFO: trust boundary — OpenCode config declares external MCP servers or extra plugins; swarm workers inherit host/project plugins and MCP servers unless isolateWorkers: true is enabled (v2.6.7 boundary: best-effort MCP denial via permission.evaluate only; session.create does not strip plugins/MCP).",
+  ];
+}
+
+function doctorInstallWarnLines(info: DoctorInfo): string[] {
+  const lines: string[] = [];
+  if (info.cliPath === null) {
+    lines.push(
+      'WARN: opencode-teamwork CLI not found on PATH — run "bun add -g @heretek-ai/opencode-teamwork-v2" (or "bun link" in a checkout).',
+    );
+  }
+  if (info.agentsCatalog === null) {
+    lines.push(
+      "WARN: OpenCode agent catalog could not be verified (opencode debug agents probe unavailable or failed) — shipped teamwork agents were not checked.",
+    );
+  } else if (info.agentsCatalog !== undefined) {
+    const present = catalogAgentIds(info.agentsCatalog);
+    const missing = TEAMWORK_AGENT_IDS.filter((id) => !present.includes(id));
+    if (missing.length > 0) {
+      lines.push(
+        `WARN: missing teamwork agents in OpenCode catalog (${missing.join(", ")}) — upgrade to a release with agent.transform or copy agents/*.md into ~/.config/opencode/agents/.`,
+      );
+    }
+  }
+  if (info.legacyTeamworkConfigPath !== undefined) {
+    lines.push(
+      "WARN: stale legacy ~/.config/opencode/teamwork.json detected (unused by v1.3+; safe to archive or remove).",
+    );
+  }
+  return lines;
+}
+
 export function doctorLines(info: DoctorInfo): string[] {
   const lines = [
     info.opencodeProbe !== undefined ? probeDisplayLine(info.opencodeProbe) : `opencode: ${boundedEcho(info.opencode)}`,
@@ -739,6 +801,9 @@ export function doctorLines(info: DoctorInfo): string[] {
     ...doctorStoreWarnLines(info),
     ...doctorConfigWarnLines(info),
     ...doctorPluginWarnLines(info),
+    ...doctorInstallWarnLines(info),
+    ...doctorUnsupportedConfigWarnLines(info),
+    ...doctorTrustBoundaryLines(info),
   ];
   return lines.map((line) => escapeControlChars(line));
 }
@@ -1066,6 +1131,10 @@ export interface CliIO {
   pluginPath?: string;
   /** process.cwd() failure carried from resolveIO (deleted cwd, #145). */
   cwdError?: string;
+  /** Test seam for `opencode debug agents --standalone` output (#1343); undefined = probe when not using injected probeVersion. */
+  agentsCatalog?: string | null;
+  /** Test seam: override the control-queue wait timeout (ms; default 10000). */
+  controlWaitMs?: number;
   core?: Partial<CoreSeam>;
 }
 
@@ -1539,6 +1608,88 @@ interface ConfigRead {
   experimental: ExperimentalConfig;
   /** Explicitly supplied fields ({} on any error/not-found), for overlay merging. */
   present: ExperimentalPresent;
+  /** Unsupported top-level/teamwork `mode`/`sandbox` keys (#1346). */
+  unsupportedKeys: string[];
+  /** External MCP servers declared in this config (#1349). */
+  externalMcpDeclared: boolean;
+  /** Extra (non-teamwork) plugins declared in this config (#1349). */
+  extraPluginsDeclared: boolean;
+}
+
+function nonEmptySurface(value: unknown): boolean {
+  if (Array.isArray(value)) return value.length > 0;
+  if (typeof value === "object" && value !== null) return Object.keys(value as Record<string, unknown>).length > 0;
+  return false;
+}
+
+function isTeamworkPluginEntry(entry: unknown): boolean {
+  if (typeof entry === "string") return entry.includes("opencode-teamwork-v2");
+  if (typeof entry === "object" && entry !== null && !Array.isArray(entry)) {
+    const rec = entry as Record<string, unknown>;
+    for (const key of ["name", "package", "id", "spec"]) {
+      const value = rec[key];
+      if (typeof value === "string" && value.includes("opencode-teamwork-v2")) return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+function configObject(raw: unknown): Record<string, unknown> | null {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
+  return raw as Record<string, unknown>;
+}
+
+function hasExternalMcpDeclared(rec: Record<string, unknown>): boolean {
+  const mcp = configObject(Object.hasOwn(rec, "mcp") ? rec["mcp"] : undefined);
+  if (mcp !== null) {
+    if (nonEmptySurface(Object.hasOwn(mcp, "servers") ? mcp["servers"] : undefined)) return true;
+    for (const [key, value] of Object.entries(mcp)) {
+      if (key === "servers") continue;
+      if (configObject(value) !== null) return true;
+    }
+  }
+  return Object.hasOwn(rec, "mcpServers") && nonEmptySurface(rec["mcpServers"]);
+}
+
+function pluginListHasExtra(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some((entry) => !isTeamworkPluginEntry(entry));
+  if (configObject(value) === null) return false;
+  return Object.keys(value as Record<string, unknown>).some(
+    (name) => !name.includes("opencode-teamwork-v2"),
+  );
+}
+
+function hasExtraPluginsDeclared(rec: Record<string, unknown>): boolean {
+  for (const key of ["plugins", "plugin"]) {
+    if (Object.hasOwn(rec, key) && pluginListHasExtra(rec[key])) return true;
+  }
+  return false;
+}
+
+function collectConfigSurface(raw: unknown): { externalMcpDeclared: boolean; extraPluginsDeclared: boolean } {
+  const rec = configObject(raw);
+  if (rec === null) return { externalMcpDeclared: false, extraPluginsDeclared: false };
+  return {
+    externalMcpDeclared: hasExternalMcpDeclared(rec),
+    extraPluginsDeclared: hasExtraPluginsDeclared(rec),
+  };
+}
+
+function collectUnsupportedModeKeys(raw: unknown): string[] {
+  const rec = configObject(raw);
+  if (rec === null) return [];
+  const keys: string[] = [];
+  for (const key of ["mode", "sandbox"]) {
+    if (Object.hasOwn(rec, key) && rec[key] !== undefined) keys.push(key);
+  }
+  const teamwork = configObject(Object.hasOwn(rec, "teamwork") ? rec["teamwork"] : undefined);
+  if (teamwork !== null) {
+    for (const key of ["mode", "sandbox"]) {
+      if (Object.hasOwn(teamwork, key) && teamwork[key] !== undefined) keys.push(`teamwork.${key}`);
+    }
+  }
+  return keys;
 }
 
 /**
@@ -1563,11 +1714,27 @@ function unknownExperimental(): ExperimentalConfig {
 }
 
 function absentConfigRead(): ConfigRead {
-  return { found: false, error: null, experimental: unknownExperimental(), present: {} };
+  return {
+    found: false,
+    error: null,
+    experimental: unknownExperimental(),
+    present: {},
+    unsupportedKeys: [],
+    externalMcpDeclared: false,
+    extraPluginsDeclared: false,
+  };
 }
 
 function configErrorRead(message: string): ConfigRead {
-  return { found: true, error: message, experimental: unknownExperimental(), present: {} };
+  return {
+    found: true,
+    error: message,
+    experimental: unknownExperimental(),
+    present: {},
+    unsupportedKeys: [],
+    externalMcpDeclared: false,
+    extraPluginsDeclared: false,
+  };
 }
 
 function configExceptionRead(error: unknown): ConfigRead {
@@ -1590,6 +1757,8 @@ function classifyParsedConfig(parsed: unknown): ConfigRead {
           : "unknown",
     },
     present,
+    unsupportedKeys: collectUnsupportedModeKeys(parsed),
+    ...collectConfigSurface(parsed),
   };
 }
 
@@ -1912,6 +2081,77 @@ function runDoctorProbe(
   }
 }
 
+/** Shipped embedded agent ids (#1343): doctor verifies the live host catalog exposes all five. */
+const TEAMWORK_AGENT_IDS = ["coordinator", "worker", "narrator", "monitor", "verifier"] as const;
+
+/** Plain PATH scan for the installed CLI binary (#1343; allows symlinked global bins). */
+function resolveCliExecutableOnPath(env: EnvMap): string | null {
+  const rawPath = env["PATH"];
+  if (typeof rawPath !== "string" || rawPath === "") return null;
+  for (const dir of rawPath.split(delimiter)) {
+    if (dir === "" || !isAbsolute(dir)) continue;
+    const candidate = join(dir, "opencode-teamwork");
+    try {
+      if (!statSync(candidate).isFile()) continue;
+      accessSync(candidate, fsConstants.X_OK);
+      return candidate;
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
+/** Bounded real `opencode debug agents --standalone` probe (#1343); null on spawn failure/timeout/nonzero. */
+function probeOpencodeAgentsCatalog(binary: string): string | null {
+  try {
+    const result = spawnSync(binary, ["debug", "agents", "--standalone"], {
+      timeout: 5000,
+      killSignal: "SIGKILL",
+      maxBuffer: PROBE_MAX_BUFFER_BYTES,
+      encoding: "utf8",
+    });
+    if (result.error !== undefined || result.status !== 0) return null;
+    return typeof result.stdout === "string" ? result.stdout : "";
+  } catch {
+    return null;
+  }
+}
+
+function catalogAgentIds(output: string): string[] {
+  let parsed: unknown;
+  let parsedOk = false;
+  try {
+    parsed = JSON.parse(output) as unknown;
+    parsedOk = true;
+  } catch {
+    parsedOk = false;
+  }
+  if (parsedOk && Array.isArray(parsed)) {
+    return parsed.flatMap((entry) => {
+      if (typeof entry !== "object" || entry === null) return [];
+      const id = (entry as Record<string, unknown>)["id"];
+      return typeof id === "string" ? [id] : [];
+    });
+  }
+  const ids: string[] = [];
+  for (const match of output.matchAll(/"id"\s*:\s*"([^"]+)"/g)) {
+    if (match[1] !== undefined && !ids.includes(match[1])) ids.push(match[1]);
+  }
+  return ids;
+}
+
+function legacyTeamworkConfigPathFor(configPath: string, configPathError: string | null): string | undefined {
+  if (configPathError !== null) return undefined;
+  const candidate = join(dirname(configPath), "teamwork.json");
+  try {
+    lstatSync(candidate);
+    return candidate;
+  } catch {
+    return undefined;
+  }
+}
+
 function probeDisplayValue(probe: VersionProbeResult, label: string): string {
   if (probe.status === "ok") return probe.version;
   if (probe.status === "not_found") return "not found";
@@ -1987,6 +2227,46 @@ function nodeDisplayValue(io: CliIO, nodeProbe: VersionProbeResult | undefined):
   return probeDisplayLine(nodeProbe, "node").slice("node: ".length);
 }
 
+function doctorConfigErrorRead(error: string): ConfigRead {
+  return {
+    found: false,
+    error,
+    experimental: unknownExperimental(),
+    present: {},
+    unsupportedKeys: [],
+    externalMcpDeclared: false,
+    extraPluginsDeclared: false,
+  };
+}
+
+function doctorGlobalConfig(configPath: string, configPathError: string | null): ConfigRead {
+  return configPathError !== null ? doctorConfigErrorRead(configPathError) : readConfigFile(configPath);
+}
+
+function doctorProjectConfigPath(io: CliIO, projectDir: string | undefined): string | undefined {
+  if (io.projectConfigPath !== undefined) return io.projectConfigPath;
+  return projectDir !== undefined ? join(projectDir, "opencode.json") : undefined;
+}
+
+function doctorAgentsCatalog(
+  io: CliIO,
+  opencodeProbe: VersionProbeResult,
+  env: EnvMap,
+): string | null | undefined {
+  if (io.agentsCatalog !== undefined) return io.agentsCatalog;
+  if (io.probeVersion !== undefined || opencodeProbe.status === "not_found") return undefined;
+  const opencodeBinary = resolveExecutableOnPath("opencode", env);
+  return opencodeBinary === null ? null : probeOpencodeAgentsCatalog(opencodeBinary);
+}
+
+function mergeDoctorConfigKeys(globalConfig: ConfigRead, projectConfig: ConfigRead): string[] {
+  const keys: string[] = [];
+  for (const key of [...globalConfig.unsupportedKeys, ...projectConfig.unsupportedKeys]) {
+    if (!keys.includes(key)) keys.push(key);
+  }
+  return keys;
+}
+
 export function collectDoctorInfo(io: CliIO = {}): DoctorInfo {
   const env = io.env ?? process.env;
   const { configPath, configPathError } = resolveDoctorConfigPath(io, env);
@@ -1994,12 +2274,8 @@ export function collectDoctorInfo(io: CliIO = {}): DoctorInfo {
   const cwdError = io.cwdError ?? cwdResolved.cwdError ?? null;
   const projectDir = cwdResolved.cwd;
 
-  const globalConfig: ConfigRead =
-    configPathError !== null
-      ? { found: false, error: configPathError, experimental: unknownExperimental(), present: {} }
-      : readConfigFile(configPath);
-  const projectConfigPath =
-    io.projectConfigPath ?? (projectDir !== undefined ? join(projectDir, "opencode.json") : undefined);
+  const globalConfig = doctorGlobalConfig(configPath, configPathError);
+  const projectConfigPath = doctorProjectConfigPath(io, projectDir);
   const projectConfig = readProjectConfig(projectConfigPath);
   const experimental = mergeExperimentalConfig(globalConfig.present, projectConfig);
 
@@ -2010,6 +2286,12 @@ export function collectDoctorInfo(io: CliIO = {}): DoctorInfo {
   const opencode = probeDisplayValue(opencodeProbe, "opencode");
   const git = probeDisplayValue(gitProbe, "git");
   const store = probeStoreWritable(env);
+  const cliPath = resolveCliExecutableOnPath(env);
+  const agentsCatalog = doctorAgentsCatalog(io, opencodeProbe, env);
+  const legacyTeamworkConfigPath = legacyTeamworkConfigPathFor(configPath, configPathError);
+  const unsupportedConfigKeys = mergeDoctorConfigKeys(globalConfig, projectConfig);
+  const externalMcpDeclared = globalConfig.externalMcpDeclared || projectConfig.externalMcpDeclared;
+  const extraPluginsDeclared = globalConfig.extraPluginsDeclared || projectConfig.extraPluginsDeclared;
 
   const pluginLocations = doctorPluginLocations(io, projectDir, configPath, configPathError);
   const scan = scanPluginLocations(pluginLocations);
@@ -2044,6 +2326,12 @@ export function collectDoctorInfo(io: CliIO = {}): DoctorInfo {
       : { pluginFound: false }),
     ...(scan.pluginInvalidReason !== undefined ? { pluginInvalidReason: scan.pluginInvalidReason } : {}),
     cwdError,
+    cliPath,
+    ...(agentsCatalog !== undefined ? { agentsCatalog } : {}),
+    ...(legacyTeamworkConfigPath !== undefined ? { legacyTeamworkConfigPath } : {}),
+    ...(unsupportedConfigKeys.length > 0 ? { unsupportedConfigKeys } : {}),
+    ...(externalMcpDeclared ? { externalMcpDeclared } : {}),
+    ...(extraPluginsDeclared ? { extraPluginsDeclared } : {}),
   };
 }
 
@@ -3688,10 +3976,149 @@ async function appendAndPrint(
   await updateAuthorReceipt(core, runDir, from, message.seq, projectDir, env, io);
 }
 
+const CONTROL_WAIT_DEFAULT_MS = 10_000;
+
+function extractOfflineFlag(args: string[]): { offline: boolean; rest: string[] } {
+  let offline = false;
+  let sawTerminator = false;
+  const rest: string[] = [];
+  for (const arg of args) {
+    if (sawTerminator) {
+      rest.push(arg);
+      continue;
+    }
+    if (arg === "--") {
+      sawTerminator = true;
+      rest.push(arg);
+      continue;
+    }
+    if (arg === "--offline") {
+      offline = true;
+      continue;
+    }
+    rest.push(arg);
+  }
+  return { offline, rest };
+}
+
+function controlDirectoryExistsCli(runDir: string): boolean {
+  try {
+    lstatSync(join(runDir, "control"));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function emitControlFallbackNote(io: ResolvedIO, runDir: string, timedOut: boolean): void {
+  if (!timedOut && !controlDirectoryExistsCli(runDir)) return;
+  try {
+    io.stderr("note: no live plugin session; fell back to cooperative mode");
+  } catch {
+    return;
+  }
+}
+
+function tryReadLiveControlCli(runDir: string, env: EnvMap): boolean {
+  try {
+    return readLiveControlHeartbeat(runDir, storeOptsForEnv(env)) !== null;
+  } catch {
+    return false;
+  }
+}
+
+interface ControlDispatchResult {
+  handled: boolean;
+  code: number;
+  timedOut: boolean;
+}
+
+function controlWaitMsFor(io: ResolvedIO, override?: number): number {
+  if (override !== undefined) return override;
+  const raw = io.raw.controlWaitMs;
+  return typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? raw : CONTROL_WAIT_DEFAULT_MS;
+}
+
+function printControlResponse(io: ResolvedIO, response: ControlResponse): number {
+  if (response.ok) {
+    if (response.output !== "") io.stdout(response.output);
+    return response.exitCode;
+  }
+  const detail = response.error ?? (response.output !== "" ? response.output : "control request failed");
+  io.stderr(detail.startsWith("ERROR:") ? detail : `ERROR: ${detail}`);
+  return response.exitCode === 0 ? 1 : response.exitCode;
+}
+
+type ControlWaitOutcome =
+  | { kind: "response"; response: ControlResponse }
+  | { kind: "withdrawn" }
+  | { kind: "owned" };
+
+/**
+ * Wait for the plugin response; on timeout atomically withdraw an unclaimed
+ * request so cooperative fallback cannot race a later poller execution.
+ * When the plugin already claimed the request (or withdrawal cannot be
+ * proven), return `owned` so callers never repeat the effect.
+ */
+async function waitForControlOutcome(
+  runDir: string,
+  requestId: string,
+  waitMs: number,
+  opts: StoreOptions,
+): Promise<ControlWaitOutcome> {
+  const response = await waitForControlResponse(runDir, requestId, waitMs, opts);
+  if (response !== null) return { kind: "response", response };
+  let withdrawn = false;
+  try {
+    withdrawn = withdrawControlRequest(runDir, requestId, opts);
+  } catch {
+    return { kind: "owned" };
+  }
+  if (withdrawn) return { kind: "withdrawn" };
+  const late = await waitForControlResponse(runDir, requestId, 0, opts);
+  if (late !== null) return { kind: "response", response: late };
+  return { kind: "owned" };
+}
+
+function reportOwnedControlTimeout(io: ResolvedIO, op: string, requestId: string): void {
+  io.stderr(
+    `ERROR: ${op} control request ${requestId} was already claimed by the live plugin but produced no response; outcome unknown — check the board/status before retrying`,
+  );
+}
+
+async function maybeDispatchControlRequest(
+  op: ControlOp,
+  args: Record<string, unknown>,
+  runDir: string,
+  io: ResolvedIO,
+  offline: boolean,
+): Promise<ControlDispatchResult> {
+  if (offline) return { handled: false, code: 0, timedOut: false };
+  if (!tryReadLiveControlCli(runDir, io.env)) return { handled: false, code: 0, timedOut: false };
+  const opts = storeOptsForEnv(io.env);
+  let requestId: string;
+  try {
+    requestId = enqueueControlRequest(runDir, { op, args }, opts).id;
+  } catch (error) {
+    io.stderr(`ERROR: ${errorMessageOf(error)}`);
+    return { handled: true, code: 1, timedOut: false };
+  }
+  const outcome = await waitForControlOutcome(runDir, requestId, controlWaitMsFor(io), opts);
+  if (outcome.kind === "response") {
+    return { handled: true, code: printControlResponse(io, outcome.response), timedOut: false };
+  }
+  if (outcome.kind === "withdrawn") {
+    return { handled: false, code: 0, timedOut: true };
+  }
+  reportOwnedControlTimeout(io, op, requestId);
+  return { handled: true, code: 1, timedOut: true };
+}
+
 async function runPost(args: string[], io: ResolvedIO): Promise<number> {
   const runId = args[0];
   if (!isRunIdToken(runId)) return usageExit(io);
-  const { projectDir: flagProject, rest, error: projectError } = takeProjectFlag(args.slice(1));
+  const offlineParsed = extractOfflineFlag(args.slice(1));
+  const { projectDir: flagProject, rest, error: projectError } = takeProjectFlag(offlineParsed.rest);
   if (projectError !== undefined) return flagErrorExit(io, projectError);
   const from = rest[0];
   const text = rest.slice(1).join(" ");
@@ -3712,6 +4139,15 @@ async function runPost(args: string[], io: ResolvedIO): Promise<number> {
   if (projectDir === undefined) return 1;
   const core = await loadCore(io.raw);
   const runDir = await seamResolveRunDir(core, runId, projectDir, io.env);
+  const dispatched = await maybeDispatchControlRequest(
+    "post",
+    { runId, from: normalizedFrom, text },
+    runDir,
+    io,
+    offlineParsed.offline,
+  );
+  if (dispatched.handled) return dispatched.code;
+  if (!offlineParsed.offline) emitControlFallbackNote(io, runDir, dispatched.timedOut);
   await appendAndPrint(core, runDir, from, text, projectDir, io.env, io);
   return 0;
 }
@@ -3776,7 +4212,8 @@ async function runWake(args: string[], io: ResolvedIO): Promise<number> {
   }
   const memberError = memberArgShapeError(member);
   if (memberError !== undefined) return flagErrorExit(io, memberError);
-  const { projectDir: flagProject, rest, error: projectError } = takeProjectFlag(args.slice(2), WAKE_VALUE_FLAGS);
+  const offlineParsed = extractOfflineFlag(args.slice(2));
+  const { projectDir: flagProject, rest, error: projectError } = takeProjectFlag(offlineParsed.rest, WAKE_VALUE_FLAGS);
   if (projectError !== undefined) return flagErrorExit(io, projectError);
   const parsedText = parseWakeText(rest);
   if (!parsedText.ok) return flagErrorExit(io, parsedText.error);
@@ -3801,6 +4238,17 @@ async function runWake(args: string[], io: ResolvedIO): Promise<number> {
   if (memberRecord?.["state"] === "killed") {
     throw new Error(`cannot wake killed member: ${canonical}`);
   }
+  const wakeArgs: Record<string, unknown> = { runId, member: canonical };
+  if (text !== undefined) wakeArgs["text"] = text;
+  const dispatched = await maybeDispatchControlRequest(
+    "wake",
+    wakeArgs,
+    runDir,
+    io,
+    offlineParsed.offline,
+  );
+  if (dispatched.handled) return dispatched.code;
+  if (!offlineParsed.offline) emitControlFallbackNote(io, runDir, dispatched.timedOut);
   const doorbell = wakeDoorbellText(canonical, text);
   await appendAndPrint(core, runDir, "coordinator", doorbell, projectDir, io.env, io);
   return 0;
@@ -4050,7 +4498,8 @@ async function runAdd(args: string[], io: ResolvedIO): Promise<number> {
   ) {
     return usageExit(io);
   }
-  const { projectDir: flagProject, rest, error: projectError } = takeProjectFlag(args.slice(2), ADD_VALUE_FLAGS);
+  const offlineParsed = extractOfflineFlag(args.slice(2));
+  const { projectDir: flagProject, rest, error: projectError } = takeProjectFlag(offlineParsed.rest, ADD_VALUE_FLAGS);
   if (projectError !== undefined) return flagErrorExit(io, projectError);
   if (!MEMBER_PATTERN.test(name)) {
     return flagErrorExit(io, `member name is not a valid member name: ${safeBoundedEcho(name)}`);
@@ -4076,6 +4525,22 @@ async function runAdd(args: string[], io: ResolvedIO): Promise<number> {
   // status/board/monitor/post/kill/tiers: missing/corrupt board.jsonl refuses
   // mutation before any member or brief write.
   await core.readBoard(runId, { projectDir, env: io.env });
+  const addArgs: Record<string, unknown> = {
+    runId,
+    name,
+    brief: brief ?? `CLI add ${name}`,
+    role: role ?? "worker",
+    workspace: workspaceMode ?? "inherit",
+  };
+  if (model !== undefined) addArgs["model"] = model;
+  const dispatched = await maybeDispatchControlRequest(
+    "add",
+    addArgs,
+    runDir,
+    io,
+    offlineParsed.offline,
+  );
+  if (dispatched.handled) return dispatched.code;
   const briefText = prepareAddBrief(runDir, name, brief);
   const addFn = seamRequired(core.addMember, "addMember");
   const createdMember = await addFn(
@@ -4094,7 +4559,7 @@ async function runAdd(args: string[], io: ResolvedIO): Promise<number> {
     briefSeq = await appendAddBrief(core, runDir, createdMember, briefText, projectDir, io.env);
   }
   io.stdout(
-    `added-unbound ${name} (registered waiting; no host session created — bare CLI has no live plugin session; use teamwork_swarm_add in-session to bind a session)`,
+    `added-unbound ${name} (registered waiting; no host session created — bare CLI has no live plugin session; fell back to cooperative mode; use teamwork_swarm_add in-session to bind a session)`,
   );
   if (briefSeq !== undefined) {
     await updateAuthorReceipt(core, runDir, "coordinator", briefSeq, projectDir, io.env, io);
@@ -4171,7 +4636,8 @@ async function runKill(args: string[], io: ResolvedIO): Promise<number> {
   }
   const memberError = memberArgShapeError(member);
   if (memberError !== undefined) return flagErrorExit(io, memberError);
-  const { projectDir: flagProject, rest, error: projectError } = takeProjectFlag(args.slice(2));
+  const offlineParsed = extractOfflineFlag(args.slice(2));
+  const { projectDir: flagProject, rest, error: projectError } = takeProjectFlag(offlineParsed.rest);
   if (projectError !== undefined) return flagErrorExit(io, projectError);
   const parsedFlags = parseKillFlags(rest);
   if (!parsedFlags.ok) return flagErrorExit(io, parsedFlags.error);
@@ -4207,6 +4673,14 @@ async function runKill(args: string[], io: ResolvedIO): Promise<number> {
     io.stdout(`already killed ${canonical}`);
     return 0;
   }
+  const dispatched = await maybeDispatchControlRequest(
+    "kill",
+    { runId, name: canonical, force },
+    runDir,
+    io,
+    offlineParsed.offline,
+  );
+  if (dispatched.handled) return dispatched.code;
   if (!force) {
     await assertLandableForKill(getMemberFn, landFn, runDir, canonical, projectDir, io.env);
   }
@@ -4217,6 +4691,7 @@ async function runKill(args: string[], io: ResolvedIO): Promise<number> {
   io.stdout(
     `flagged ${canonical} killed (cooperative flag set; NOT confirmed dead — host interrupt requires a live plugin session, use teamwork_swarm_kill in-session; run void unless the member is parked in board_wait)`,
   );
+  if (!offlineParsed.offline) emitControlFallbackNote(io, runDir, dispatched.timedOut);
   return 4;
 }
 
@@ -4413,6 +4888,168 @@ async function runTiers(args: string[], io: ResolvedIO): Promise<number> {
   return 0;
 }
 
+const WORKFLOW_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  "--script",
+  "--script-path",
+  "--description",
+  "--timeout",
+]);
+
+interface ParsedWorkflowArgs {
+  runId: string;
+  projectDir: string | undefined;
+  script?: string;
+  scriptPath?: string;
+  description?: string;
+  timeoutMs?: number;
+}
+
+type WorkflowArgsParse = { ok: true; parsed: ParsedWorkflowArgs } | { ok: false; message: string; usage: boolean };
+
+interface WorkflowFlagState {
+  script?: string;
+  scriptPath?: string;
+  description?: string;
+  timeoutMs?: number;
+}
+
+type WorkflowFlagApplication = { ok: true } | { ok: false; message: string };
+
+function findWorkflowFlag(token: string): string | undefined {
+  for (const candidate of ["--script", "--script-path", "--description", "--timeout"]) {
+    if (isFlagPresent(token, candidate)) return candidate;
+  }
+  return undefined;
+}
+
+function parseWorkflowTimeoutValue(raw: string): { ok: true; value: number } | { ok: false; message: string } {
+  const invalid = `--timeout must be a positive integer in ms: ${safeBoundedEcho(raw)}`;
+  if (!/^\d+$/.test(raw)) return { ok: false, message: invalid };
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) return { ok: false, message: invalid };
+  return { ok: true, value: parsed };
+}
+
+function applyWorkflowFlag(flag: string, value: string, state: WorkflowFlagState): WorkflowFlagApplication {
+  if (flag === "--script") {
+    if (state.script !== undefined) return { ok: false, message: "--script given more than once" };
+    state.script = value;
+    return { ok: true };
+  }
+  if (flag === "--script-path") {
+    if (state.scriptPath !== undefined) return { ok: false, message: "--script-path given more than once" };
+    state.scriptPath = value;
+    return { ok: true };
+  }
+  if (flag === "--description") {
+    if (state.description !== undefined) return { ok: false, message: "--description given more than once" };
+    state.description = value;
+    return { ok: true };
+  }
+  if (state.timeoutMs !== undefined) return { ok: false, message: "--timeout given more than once" };
+  const parsed = parseWorkflowTimeoutValue(value);
+  if (!parsed.ok) return { ok: false, message: parsed.message };
+  state.timeoutMs = parsed.value;
+  return { ok: true };
+}
+
+function finishWorkflowArgs(
+  runId: string,
+  projectDir: string | undefined,
+  state: WorkflowFlagState,
+): WorkflowArgsParse {
+  if ((state.script === undefined) === (state.scriptPath === undefined)) {
+    return { ok: false, message: "workflow requires exactly one of --script or --script-path", usage: false };
+  }
+  const parsed: ParsedWorkflowArgs = { runId, projectDir };
+  if (state.script !== undefined) parsed.script = state.script;
+  if (state.scriptPath !== undefined) parsed.scriptPath = state.scriptPath;
+  if (state.description !== undefined) parsed.description = state.description;
+  if (state.timeoutMs !== undefined) parsed.timeoutMs = state.timeoutMs;
+  return { ok: true, parsed };
+}
+
+function parseWorkflowArgs(args: string[]): WorkflowArgsParse {
+  const runId = args[0];
+  if (!isRunIdToken(runId)) return { ok: false, message: "usage", usage: true };
+  const { projectDir, rest, error: projectError } = takeProjectFlag(args.slice(1), WORKFLOW_VALUE_FLAGS);
+  if (projectError !== undefined) return { ok: false, message: projectError, usage: false };
+  const state: WorkflowFlagState = {};
+  for (let i = 0; i < rest.length; i += 1) {
+    const token = rest[i] as string;
+    const flag = findWorkflowFlag(token);
+    if (flag === undefined) {
+      if (token.startsWith("-")) return { ok: false, message: `unknown workflow flag: ${boundedEcho(token)}`, usage: false };
+      return { ok: false, message: `unexpected workflow argument: ${boundedEcho(token)}`, usage: false };
+    }
+    const taken = takeAddFlagValue(token, flag, rest[i + 1]);
+    if (!taken.ok) return { ok: false, message: taken.error, usage: false };
+    if (taken.consumedNext) i += 1;
+    const applied = applyWorkflowFlag(flag, taken.value, state);
+    if (!applied.ok) return { ok: false, message: applied.message, usage: false };
+  }
+  return finishWorkflowArgs(runId, projectDir, state);
+}
+
+function buildWorkflowControlArgs(
+  runId: string,
+  description: string | undefined,
+  script: string | undefined,
+  scriptPath: string | undefined,
+): Record<string, unknown> {
+  const workflowArgs: Record<string, unknown> = {
+    runId,
+    description: description ?? "CLI workflow",
+  };
+  if (script !== undefined) workflowArgs["script"] = script;
+  if (scriptPath !== undefined) workflowArgs["scriptPath"] = scriptPath;
+  return workflowArgs;
+}
+
+function hasLiveControlHeartbeatCli(runDir: string, opts: StoreOptions): boolean {
+  try {
+    return readLiveControlHeartbeat(runDir, opts) !== null;
+  } catch {
+    return false;
+  }
+}
+
+async function runWorkflow(args: string[], io: ResolvedIO): Promise<number> {
+  const parsedResult = parseWorkflowArgs(args);
+  if (!parsedResult.ok) {
+    return parsedResult.usage ? usageExit(io) : flagErrorExit(io, parsedResult.message);
+  }
+  const { runId, projectDir: flagProject, script, scriptPath, description, timeoutMs } = parsedResult.parsed;
+  const projectDir = effectiveProjectDir(io, flagProject);
+  if (projectDir === undefined) return 1;
+  const core = await loadCore(io.raw);
+  const runDir = await seamResolveRunDir(core, runId, projectDir, io.env);
+  const opts = storeOptsForEnv(io.env);
+  if (!hasLiveControlHeartbeatCli(runDir, opts)) {
+    io.stderr(
+      `ERROR: workflow requires a live plugin session (no active plugin heartbeat in ${join(runDir, "control", "plugin.lock")})`,
+    );
+    return 1;
+  }
+  let requestId: string;
+  try {
+    const workflowArgs = buildWorkflowControlArgs(runId, description, script, scriptPath);
+    requestId = enqueueControlRequest(runDir, { op: "workflow", args: workflowArgs }, opts).id;
+  } catch (error) {
+    io.stderr(`ERROR: ${errorMessageOf(error)}`);
+    return 1;
+  }
+  const waitMs = controlWaitMsFor(io, timeoutMs);
+  const outcome = await waitForControlOutcome(runDir, requestId, waitMs, opts);
+  if (outcome.kind === "response") return printControlResponse(io, outcome.response);
+  if (outcome.kind === "withdrawn") {
+    io.stderr(`ERROR: workflow request timed out after ${waitMs}ms waiting for a live plugin response`);
+    return 1;
+  }
+  reportOwnedControlTimeout(io, "workflow", requestId);
+  return 1;
+}
+
 function isHelpToken(token: string | undefined): boolean {
   return token === "--help" || token === "-h";
 }
@@ -4429,9 +5066,10 @@ const HELP_VERBS = new Set([
   "kill",
   "land",
   "tiers",
+  "workflow",
 ]);
 /** Verbs whose first positional is `<runId>` (`<verb> <runId> --help`). */
-const HELP_ONE_POSITIONAL_VERBS = new Set(["board", "monitor", "tiers", "kill", "land"]);
+const HELP_ONE_POSITIONAL_VERBS = new Set(["board", "monitor", "tiers", "kill", "land", "workflow"]);
 /** Verbs with `<runId> <member>` positionals (`<verb> <runId> <member> --help`). */
 const HELP_TWO_POSITIONAL_VERBS = new Set(["wake", "add", "kill", "land"]);
 
@@ -4530,6 +5168,7 @@ const CLI_COMMAND_HANDLERS: ReadonlyMap<string, CommandHandler> = new Map([
   ["kill", runKill],
   ["land", runLand],
   ["tiers", runTiers],
+  ["workflow", runWorkflow],
 ]);
 
 async function dispatchCommand(
@@ -4548,6 +5187,19 @@ async function dispatchCommand(
   const handler = command === undefined ? undefined : CLI_COMMAND_HANDLERS.get(command);
   if (handler === undefined) return usageExit(io);
   return handler(rest, io);
+}
+
+function unsupportedModeSandboxFlagError(argv: readonly string[]): string | undefined {
+  for (const token of argv) {
+    if (token === "--") break;
+    if (token === "--mode" || token.startsWith("--mode=")) {
+      return 'unsupported flag --mode — OpenCode v2.6.7 has no host mode/sandbox API; use agent frontmatter permissions, --auto, and workspace:"share"|"branch" isolation instead.';
+    }
+    if (token === "--sandbox" || token.startsWith("--sandbox=")) {
+      return 'unsupported flag --sandbox — OpenCode v2.6.7 has no host mode/sandbox API; use agent frontmatter permissions, --auto, and workspace:"share"|"branch" isolation instead.';
+    }
+  }
+  return undefined;
 }
 
 function handleMainError(error: unknown, command: string | undefined, io: ResolvedIO): number {
@@ -4580,6 +5232,9 @@ export async function main(
   // meaning (unknown flag / goal text).
   const normalizedArgv = argv[0] === "--" ? argv.slice(1) : argv;
   const [command, ...rest] = normalizedArgv;
+  const unsupportedFlagError =
+    command === "doctor" ? undefined : unsupportedModeSandboxFlagError(normalizedArgv);
+  if (unsupportedFlagError !== undefined) return flagErrorExit(io, unsupportedFlagError);
   const helpIndex = helpTokenIndex(normalizedArgv);
   try {
     if (helpIndex >= 0) return handleHelpRequest(command, normalizedArgv, helpIndex, io);

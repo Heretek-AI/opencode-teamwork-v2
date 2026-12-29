@@ -297,17 +297,22 @@ members (briefs, receipts, wake/kill, channels).
   `verifier-1`, `verifier-2`, …: address each brief to its exact member
   name; it posts/waits as that name.
 
-## CLI (core-only — live plugin only where noted)
+## CLI fallback (prefer in-session tools)
 
-`opencode-teamwork status [--project <dir>]` lists runs + member sublines
-(`state/role/workspace/lastReadSeq`); exits 1 on corrupt runs/boards/members.
-`opencode-teamwork monitor <runId> [--project <dir>]` prints `stall: none` (exit 0) or stall (exit 3).
-`opencode-teamwork kill <runId> <member> [--force] [--project <dir>]` sets the cooperative flag (host kill needs a live plugin session; use `teamwork_swarm_kill`).
-`opencode-teamwork land <runId> <member> [--project <dir>]` records landing for clean or dirty trees after cherry-pick/unmerged commit; dirty edits veto non-force CLI kill (plugin: dirty share/branch only).
-`opencode-teamwork post <runId> <from> <text...> [--project <dir>]` appends board text (doorbell for parked `board_wait`).
-`opencode-teamwork wake <runId> <member> [--text <text>] [--project <dir>]` posts `@<member> wake` (parked members).
-`opencode-teamwork add <runId> <name> [--brief <text>] [--role <r>] [--workspace inherit|share|branch] [--model <provider/model[#variant]>] [--project <dir>]` registers unbound member (exit 4; bind via `teamwork_swarm_add`).
-`opencode-teamwork tiers <runId> [--list|<tier> <provider/model[#variant]>|--clear <tier>] [--project <dir>]` sets operator workflow tiers for `teamwork_workflow_run`; `tiers` runs host-free; workflow execution blocked (`opencode run --session <id>`).
+Always use in-session `teamwork_*` tools (`teamwork_swarm_status`,
+`teamwork_board_read`, `teamwork_board_post`, `teamwork_swarm_add`,
+`teamwork_swarm_kill`, `teamwork_swarm_prompt`, `teamwork_monitor_wait`)
+instead of shelling out to `opencode-teamwork`. CLI `post <runId> <from>
+<text...> [--project <dir>]`, `wake <runId> <member> [--text <text>]
+[--project <dir>]`, and `add <runId> <name> [--brief <text>] [--role <r>]
+[--workspace inherit|share|branch] [--model <provider/model[#variant]>]
+[--project <dir>]` remain fallbacks.
+
+Two verbs are CLI-only: `land <runId> <member> [--project <dir>]` (records
+landing after cherry-pick/unmerged commit; dirty work still vetoes non-force
+kill) and `opencode-teamwork tiers <runId> [--list|<tier> <provider/model[#variant]>|--clear <tier>] [--project <dir>]` (operator workflow tiers). Before invoking either,
+check `command -v opencode-teamwork`; if missing, fall back to
+`bunx @heretek-ai/opencode-teamwork-v2 <verb> ...`.
 
 ## Hard rules
 
