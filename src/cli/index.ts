@@ -65,7 +65,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   CHANNEL_PATTERN,
@@ -292,6 +292,12 @@ export interface DoctorInfo {
   storeWritable?: boolean;
   /** Why the store probe failed (unwritable, bad XDG, ...), if it did. */
   storeError?: string | null;
+  /** Resolved `opencode-teamwork` executable found on PATH, or null when absent (#1343). */
+  cliPath?: string | null;
+  /** Raw `opencode debug agents --standalone` stdout used for the shipped-agent check (#1343); null when the probe failed. */
+  agentsCatalog?: string | null;
+  /** Present legacy `~/.config/opencode/teamwork.json` path (#1343). */
+  legacyTeamworkConfigPath?: string;
 }
 
 /**
@@ -719,6 +725,31 @@ function doctorPluginWarnLines(info: DoctorInfo): string[] {
   return [];
 }
 
+function doctorInstallWarnLines(info: DoctorInfo): string[] {
+  const lines: string[] = [];
+  if (info.cliPath === null) {
+    lines.push(
+      'WARN: opencode-teamwork CLI not found on PATH — run "bun add -g @heretek-ai/opencode-teamwork-v2" (or "bun link" in a checkout).',
+    );
+  }
+  if (info.agentsCatalog !== undefined) {
+    const present =
+      info.agentsCatalog === null ? [] : catalogAgentIds(info.agentsCatalog);
+    const missing = TEAMWORK_AGENT_IDS.filter((id) => !present.includes(id));
+    if (missing.length > 0) {
+      lines.push(
+        `WARN: missing teamwork agents in OpenCode catalog (${missing.join(", ")}) — upgrade to a release with agent.transform or copy agents/*.md into ~/.config/opencode/agents/.`,
+      );
+    }
+  }
+  if (info.legacyTeamworkConfigPath !== undefined) {
+    lines.push(
+      "WARN: stale legacy ~/.config/opencode/teamwork.json detected (unused by v1.3+; safe to archive or remove).",
+    );
+  }
+  return lines;
+}
+
 export function doctorLines(info: DoctorInfo): string[] {
   const lines = [
     info.opencodeProbe !== undefined ? probeDisplayLine(info.opencodeProbe) : `opencode: ${boundedEcho(info.opencode)}`,
@@ -739,6 +770,7 @@ export function doctorLines(info: DoctorInfo): string[] {
     ...doctorStoreWarnLines(info),
     ...doctorConfigWarnLines(info),
     ...doctorPluginWarnLines(info),
+    ...doctorInstallWarnLines(info),
   ];
   return lines.map((line) => escapeControlChars(line));
 }
@@ -1066,6 +1098,8 @@ export interface CliIO {
   pluginPath?: string;
   /** process.cwd() failure carried from resolveIO (deleted cwd, #145). */
   cwdError?: string;
+  /** Test seam for `opencode debug agents --standalone` output (#1343); undefined = probe when not using injected probeVersion. */
+  agentsCatalog?: string | null;
   core?: Partial<CoreSeam>;
 }
 
@@ -1912,6 +1946,77 @@ function runDoctorProbe(
   }
 }
 
+/** Shipped embedded agent ids (#1343): doctor verifies the live host catalog exposes all five. */
+const TEAMWORK_AGENT_IDS = ["coordinator", "worker", "narrator", "monitor", "verifier"] as const;
+
+/** Plain PATH scan for the installed CLI binary (#1343; allows symlinked global bins). */
+function resolveCliExecutableOnPath(env: EnvMap): string | null {
+  const rawPath = env["PATH"];
+  if (typeof rawPath !== "string" || rawPath === "") return null;
+  for (const dir of rawPath.split(delimiter)) {
+    if (dir === "" || !isAbsolute(dir)) continue;
+    const candidate = join(dir, "opencode-teamwork");
+    try {
+      if (!statSync(candidate).isFile()) continue;
+      accessSync(candidate, fsConstants.X_OK);
+      return candidate;
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
+/** Bounded real `opencode debug agents --standalone` probe (#1343); null on spawn failure/timeout/nonzero. */
+function probeOpencodeAgentsCatalog(binary: string): string | null {
+  try {
+    const result = spawnSync(binary, ["debug", "agents", "--standalone"], {
+      timeout: 5000,
+      killSignal: "SIGKILL",
+      maxBuffer: PROBE_MAX_BUFFER_BYTES,
+      encoding: "utf8",
+    });
+    if (result.error !== undefined || result.status !== 0) return null;
+    return typeof result.stdout === "string" ? result.stdout : "";
+  } catch {
+    return null;
+  }
+}
+
+function catalogAgentIds(output: string): string[] {
+  let parsed: unknown;
+  let parsedOk = false;
+  try {
+    parsed = JSON.parse(output) as unknown;
+    parsedOk = true;
+  } catch {
+    parsedOk = false;
+  }
+  if (parsedOk && Array.isArray(parsed)) {
+    return parsed.flatMap((entry) => {
+      if (typeof entry !== "object" || entry === null) return [];
+      const id = (entry as Record<string, unknown>)["id"];
+      return typeof id === "string" ? [id] : [];
+    });
+  }
+  const ids: string[] = [];
+  for (const match of output.matchAll(/"id"\s*:\s*"([^"]+)"/g)) {
+    if (match[1] !== undefined && !ids.includes(match[1])) ids.push(match[1]);
+  }
+  return ids;
+}
+
+function legacyTeamworkConfigPathFor(configPath: string, configPathError: string | null): string | undefined {
+  if (configPathError !== null) return undefined;
+  const candidate = join(dirname(configPath), "teamwork.json");
+  try {
+    lstatSync(candidate);
+    return candidate;
+  } catch {
+    return undefined;
+  }
+}
+
 function probeDisplayValue(probe: VersionProbeResult, label: string): string {
   if (probe.status === "ok") return probe.version;
   if (probe.status === "not_found") return "not found";
@@ -2010,6 +2115,15 @@ export function collectDoctorInfo(io: CliIO = {}): DoctorInfo {
   const opencode = probeDisplayValue(opencodeProbe, "opencode");
   const git = probeDisplayValue(gitProbe, "git");
   const store = probeStoreWritable(env);
+  const cliPath = resolveCliExecutableOnPath(env);
+  let agentsCatalog: string | null | undefined;
+  if (io.agentsCatalog !== undefined) {
+    agentsCatalog = io.agentsCatalog;
+  } else if (io.probeVersion === undefined && opencodeProbe.status !== "not_found") {
+    const opencodeBinary = resolveExecutableOnPath("opencode", env);
+    agentsCatalog = opencodeBinary === null ? null : probeOpencodeAgentsCatalog(opencodeBinary);
+  }
+  const legacyTeamworkConfigPath = legacyTeamworkConfigPathFor(configPath, configPathError);
 
   const pluginLocations = doctorPluginLocations(io, projectDir, configPath, configPathError);
   const scan = scanPluginLocations(pluginLocations);
@@ -2044,6 +2158,9 @@ export function collectDoctorInfo(io: CliIO = {}): DoctorInfo {
       : { pluginFound: false }),
     ...(scan.pluginInvalidReason !== undefined ? { pluginInvalidReason: scan.pluginInvalidReason } : {}),
     cwdError,
+    cliPath,
+    ...(agentsCatalog !== undefined ? { agentsCatalog } : {}),
+    ...(legacyTeamworkConfigPath !== undefined ? { legacyTeamworkConfigPath } : {}),
   };
 }
 
