@@ -13,6 +13,10 @@ permissions:
   contents: read
 
 jobs:
+  shared:
+    name: Shared checks
+    uses: Heretek-AI/.github/.github/workflows/checks.yml@0bf1c007012cc22ef1e0f143f6845b908c9c0427 # main
+
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -162,3 +166,19 @@ jobs:
           for (const problem of preinstallProblems) console.error("scripts.preinstall must stay pinned: " + problem);
           process.exit(missing.length + extra.length + runtimeProblems.length + devProblems.length + enginesProblems.length + preinstallProblems.length ? 1 : 0);
           '
+
+  # The one result a merge depends on. List every job above under `needs`.
+  required:
+    name: Required
+    # Runs even when a job above failed: GitHub counts a skipped check as passed.
+    if: always()
+    needs: [shared, check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every job above must have succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.value.result)\t\(.key)"'
+          echo "$NEEDS" | jq -e 'length > 0 and all(.[]; .result == "success")' > /dev/null
