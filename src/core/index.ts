@@ -6795,6 +6795,39 @@ function cloneMember(member: MemberRecord): MemberRecord {
   }) as MemberRecord;
 }
 
+function applyStoredMemberOptionalFields(raw: Record<string, unknown>, member: MemberRecord, what: string): void {
+  const quotaRaw = ownField(raw, "quotaRemaining");
+  if (quotaRaw !== undefined) {
+    member.quotaRemaining = parseQuotaRemaining(quotaRaw, `${what}.quotaRemaining`);
+  }
+  const autoResumeRaw = ownField(raw, "autoResume");
+  if (autoResumeRaw !== undefined) {
+    if (typeof autoResumeRaw !== "boolean") failInvalidMember(`${what}.autoResume must be a boolean`);
+    member.autoResume = autoResumeRaw;
+  }
+  const autoResumeCountRaw = ownField(raw, "autoResumeCount");
+  if (autoResumeCountRaw !== undefined) {
+    member.autoResumeCount = requireNonNegativeInt(autoResumeCountRaw, `${what}.autoResumeCount`);
+  }
+  const maxAutoResumesRaw = ownField(raw, "maxAutoResumes");
+  if (maxAutoResumesRaw !== undefined) {
+    member.maxAutoResumes = parseMaxAutoResumes(maxAutoResumesRaw, `${what}.maxAutoResumes`);
+  }
+  const lastAutoResumeAtRaw = ownField(raw, "lastAutoResumeAt");
+  if (lastAutoResumeAtRaw !== undefined) {
+    member.lastAutoResumeAt = requireNonNegativeInt(lastAutoResumeAtRaw, `${what}.lastAutoResumeAt`);
+  }
+  const isolatedRaw = ownField(raw, "isolated");
+  if (isolatedRaw !== undefined) {
+    if (typeof isolatedRaw !== "boolean") failInvalidMember(`${what}.isolated must be a boolean`);
+    member.isolated = isolatedRaw;
+  }
+  const killedAtRaw = ownField(raw, "killedAt");
+  if (killedAtRaw !== undefined) {
+    member.killedAt = requireRegistryString(killedAtRaw, `${what}.killedAt`);
+  }
+}
+
 function parseStoredMember(raw: unknown, index: number, path: string): MemberRecord {
   const what = `members[${index}] in ${path}`;
   if (!isRecord(raw)) return failInvalidMember(`${what} is not an object`);
@@ -6843,31 +6876,7 @@ function parseStoredMember(raw: unknown, index: number, path: string): MemberRec
     createdAt: requireRegistryString(ownField(raw, "createdAt"), `${what}.createdAt`),
     updatedAt: requireRegistryString(ownField(raw, "updatedAt"), `${what}.updatedAt`),
   };
-  if (ownField(raw, "quotaRemaining") !== undefined) {
-    member.quotaRemaining = parseQuotaRemaining(ownField(raw, "quotaRemaining"), `${what}.quotaRemaining`);
-  }
-  if (ownField(raw, "autoResume") !== undefined) {
-    const autoResume = ownField(raw, "autoResume");
-    if (typeof autoResume !== "boolean") return failInvalidMember(`${what}.autoResume must be a boolean`);
-    member.autoResume = autoResume;
-  }
-  if (ownField(raw, "autoResumeCount") !== undefined) {
-    member.autoResumeCount = requireNonNegativeInt(ownField(raw, "autoResumeCount"), `${what}.autoResumeCount`);
-  }
-  if (ownField(raw, "maxAutoResumes") !== undefined) {
-    member.maxAutoResumes = parseMaxAutoResumes(ownField(raw, "maxAutoResumes"), `${what}.maxAutoResumes`);
-  }
-  if (ownField(raw, "lastAutoResumeAt") !== undefined) {
-    member.lastAutoResumeAt = requireNonNegativeInt(ownField(raw, "lastAutoResumeAt"), `${what}.lastAutoResumeAt`);
-  }
-  if (ownField(raw, "isolated") !== undefined) {
-    const isolated = ownField(raw, "isolated");
-    if (typeof isolated !== "boolean") return failInvalidMember(`${what}.isolated must be a boolean`);
-    member.isolated = isolated;
-  }
-  if (ownField(raw, "killedAt") !== undefined) {
-    member.killedAt = requireRegistryString(ownField(raw, "killedAt"), `${what}.killedAt`);
-  }
+  applyStoredMemberOptionalFields(raw, member, what);
   return Object.assign(Object.create(null) as object, member) as MemberRecord;
 }
 
@@ -7233,27 +7242,37 @@ function validateAddMemberInput(input: AddMemberInput): ValidatedAddMemberInput 
     sessionID,
     agent,
   };
-  if (ownField(input, "quotaRemaining") !== undefined) {
-    validated.quotaRemaining = parseQuotaRemaining(ownField(input, "quotaRemaining"), "quotaRemaining");
-  }
-  if (ownField(input, "autoResume") !== undefined) {
-    if (typeof ownField(input, "autoResume") !== "boolean") return failInvalidMember("autoResume must be a boolean");
-    validated.autoResume = ownField(input, "autoResume") as boolean;
-  }
-  if (ownField(input, "autoResumeCount") !== undefined) {
-    validated.autoResumeCount = requireNonNegativeInt(ownField(input, "autoResumeCount"), "autoResumeCount");
-  }
-  if (ownField(input, "maxAutoResumes") !== undefined) {
-    validated.maxAutoResumes = parseMaxAutoResumes(ownField(input, "maxAutoResumes"), "maxAutoResumes");
-  }
-  if (ownField(input, "lastAutoResumeAt") !== undefined) {
-    validated.lastAutoResumeAt = requireNonNegativeInt(ownField(input, "lastAutoResumeAt"), "lastAutoResumeAt");
-  }
-  if (ownField(input, "isolated") !== undefined) {
-    if (typeof ownField(input, "isolated") !== "boolean") return failInvalidMember("isolated must be a boolean");
-    validated.isolated = ownField(input, "isolated") as boolean;
-  }
+  validateAddMemberOptionalFields(input, validated);
   return Object.assign(Object.create(null) as object, validated) as ValidatedAddMemberInput;
+}
+
+function validateAddMemberOptionalFields(input: AddMemberInput, validated: ValidatedAddMemberInput): void {
+  const quotaRaw = ownField(input, "quotaRemaining");
+  if (quotaRaw !== undefined) {
+    validated.quotaRemaining = parseQuotaRemaining(quotaRaw, "quotaRemaining");
+  }
+  const autoResumeRaw = ownField(input, "autoResume");
+  if (autoResumeRaw !== undefined) {
+    if (typeof autoResumeRaw !== "boolean") failInvalidMember("autoResume must be a boolean");
+    validated.autoResume = autoResumeRaw;
+  }
+  const autoResumeCountRaw = ownField(input, "autoResumeCount");
+  if (autoResumeCountRaw !== undefined) {
+    validated.autoResumeCount = requireNonNegativeInt(autoResumeCountRaw, "autoResumeCount");
+  }
+  const maxAutoResumesRaw = ownField(input, "maxAutoResumes");
+  if (maxAutoResumesRaw !== undefined) {
+    validated.maxAutoResumes = parseMaxAutoResumes(maxAutoResumesRaw, "maxAutoResumes");
+  }
+  const lastAutoResumeAtRaw = ownField(input, "lastAutoResumeAt");
+  if (lastAutoResumeAtRaw !== undefined) {
+    validated.lastAutoResumeAt = requireNonNegativeInt(lastAutoResumeAtRaw, "lastAutoResumeAt");
+  }
+  const isolatedRaw = ownField(input, "isolated");
+  if (isolatedRaw !== undefined) {
+    if (typeof isolatedRaw !== "boolean") failInvalidMember("isolated must be a boolean");
+    validated.isolated = isolatedRaw;
+  }
 }
 
 /**
@@ -14647,7 +14666,7 @@ function controlSubdir(
   return paths.at(-1) ?? controlDir;
 }
 
-function readControlJson(filePath: string): unknown | null {
+function readControlJson(filePath: string): unknown {
   let fd: number;
   try {
     fd = openRegularFileNoFollow(filePath);
@@ -14678,25 +14697,27 @@ function readControlJson(filePath: string): unknown | null {
   }
 }
 
+function cleanupControlTemp(filePath: string, tmpPath: string, primaryError: unknown): never {
+  let cleanupFailure: string | undefined;
+  try {
+    rmSync(tmpPath, { force: true });
+  } catch (cleanupError) {
+    cleanupFailure = errorMessage(cleanupError);
+  }
+  if (primaryError instanceof RunError) throw primaryError;
+  if (cleanupFailure !== undefined) {
+    fail("io", `cannot write ${boundedEcho(filePath)} (${errorMessage(primaryError)}); cleanup failed: ${cleanupFailure}`);
+  }
+  fail("io", `cannot write ${boundedEcho(filePath)}: ${errorMessage(primaryError)}`);
+}
+
 function controlWriteJson(filePath: string, value: unknown): void {
   assertFileSafe(filePath);
-  const content = `${JSON.stringify(value, null, 2)}\n`;
-  const encoded = Buffer.from(content, "utf8");
+  const encoded = Buffer.from(`${JSON.stringify(value, null, 2)}\n`, "utf8");
   if (encoded.byteLength > CONTROL_PAYLOAD_MAX_BYTES) {
     fail("invalid_input", `control payload exceeds ${CONTROL_PAYLOAD_MAX_BYTES} bytes`);
   }
-  const tmpPath = `${filePath}.tmp`;
-  try {
-    const tmpStats = lstatSync(tmpPath);
-    if (tmpStats.isSymbolicLink()) fail("symlink", `refusing symlinked control temp: ${boundedEcho(tmpPath)}`);
-    if (!tmpStats.isFile()) fail("invalid_input", `control temp is not a regular file: ${boundedEcho(tmpPath)}`);
-    rmSync(tmpPath, { force: true });
-  } catch (error) {
-    if (error instanceof RunError) throw error;
-    if (errorCode(error) !== "ENOENT") {
-      fail("io", `cannot inspect control temp ${boundedEcho(tmpPath)}: ${errorMessage(error)}`);
-    }
-  }
+  const tmpPath = `${filePath}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
   let fd: number | undefined;
   try {
     fd = openSync(
@@ -14711,20 +14732,14 @@ function controlWriteJson(filePath: string, value: unknown): void {
     fd = undefined;
     const closeFailure = closeSyncGuarded(closingFd);
     if (closeFailure !== undefined) throw new Error(`close failed: ${closeFailure}`);
-    renameSync(tmpPath, filePath);
   } catch (error) {
     if (fd !== undefined) closeSyncGuarded(fd);
-    let cleanupFailure: string | undefined;
-    try {
-      rmSync(tmpPath, { force: true });
-    } catch (cleanupError) {
-      cleanupFailure = errorMessage(cleanupError);
-    }
-    if (error instanceof RunError) throw error;
-    if (cleanupFailure !== undefined) {
-      fail("io", `cannot write ${boundedEcho(filePath)} (${errorMessage(error)}); cleanup failed: ${cleanupFailure}`);
-    }
-    fail("io", `cannot write ${boundedEcho(filePath)}: ${errorMessage(error)}`);
+    cleanupControlTemp(filePath, tmpPath, error);
+  }
+  try {
+    renameSync(tmpPath, filePath);
+  } catch (error) {
+    cleanupControlTemp(filePath, tmpPath, error);
   }
   fsyncDirectorySync(dirname(filePath));
 }
@@ -14751,7 +14766,7 @@ export function writeControlHeartbeat(
   if (!isRecord(info)) return fail("invalid_input", "control heartbeat info must be an object");
   const sessionId = requireControlString(info.sessionId, "heartbeat sessionId");
   const token = requireControlString(info.token, "heartbeat token");
-  const pid = info.pid === undefined ? process.pid : info.pid;
+  const pid = info.pid ?? process.pid;
   if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0) {
     fail("invalid_input", "heartbeat pid must be a positive safe integer");
   }
@@ -14770,7 +14785,7 @@ export function clearControlHeartbeat(runDir: string, token: string, options?: S
   const raw = readControlJson(lockPath);
   if (raw === null) return;
   const heartbeat = validateControlHeartbeat(raw);
-  if (heartbeat === null || heartbeat.token !== requiredToken) return;
+  if (heartbeat?.token !== requiredToken) return;
   try {
     lstatSync(lockPath);
   } catch (error) {
@@ -14792,7 +14807,7 @@ export function readLiveControlHeartbeat(runDir: string, options?: ControlWaitOp
   }
   const controlDir = controlSubdir(runDir, options, undefined, false);
   if (controlDir === null) return null;
-  let raw: unknown | null;
+  let raw: unknown;
   try {
     raw = readControlJson(join(controlDir, "plugin.lock"));
   } catch (error) {
@@ -14847,7 +14862,11 @@ export function listPendingControlRequests(
     if (raw === null) continue;
     requests.push(validateStoredControlRequest(raw, id));
   }
-  requests.sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  requests.sort((a, b) => {
+    if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
+    if (a.id === b.id) return 0;
+    return a.id < b.id ? -1 : 1;
+  });
   return requests;
 }
 
@@ -14887,6 +14906,20 @@ export function claimControlRequest(
   } finally {
     rmSync(claimedPath, { force: true });
   }
+}
+
+/**
+ * Atomically withdraw a still-pending control request (#1344): claims (renames
+ * aside + removes) it through the same primitive the plugin poller uses.
+ * Returns true only when this call withdrew the request; false means absent
+ * or already claimed by the plugin (outcome must not be duplicated).
+ */
+export function withdrawControlRequest(
+  runDir: string,
+  reqId: string,
+  options?: StoreOptions,
+): boolean {
+  return claimControlRequest(runDir, reqId, options) !== null;
 }
 
 /** Atomically write a control response under `<runDir>/control/responses/` (#1344). */

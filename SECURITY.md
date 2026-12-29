@@ -47,13 +47,20 @@ with exploit details.
   every swarm worker session inherits host/project plugins and MCP servers.
   Opt-in `isolateWorkers: true` on `run_create` (or per-member `isolated: true`
   on `swarm_add`) enforces best-effort MCP denial in the
-  `permission.evaluate` hook for bound worker sessions whose `action`/`tool`
-  starts with `mcp` (the probe showed MCP tool action names may be
-  `<server>_<tool>` instead of an `mcp*` prefix). That denial is enforced only
-  for tools that assert permission; custom tools/Code Mode surfaces are not
-  stripped, and the hook cannot remove plugins or MCP servers from a session.
-  For untrusted repositories run workers in isolated OpenCode profiles or the
-  containerized sandbox (`contrib/opencode-sandbox/`).
+  `permission.evaluate` hook for bound worker sessions: it matches legacy
+  `mcp*` action/tool names and the recorded `<server>_<tool>` shape for MCP
+  server names configured in OpenCode config or `OPENCODE_CONFIG_CONTENT`
+  (e.g. configured server `spike` → action `spike_echo`), while preserving
+  non-MCP tools. That denial is enforced only for tools that assert
+  permission; custom tools/Code Mode surfaces are not stripped, and the hook
+  cannot remove plugins or MCP servers from a session. For untrusted
+  repositories run workers in isolated OpenCode profiles or the containerized
+  sandbox (`contrib/opencode-sandbox/`): the default mock profile uses
+  `network_mode: none` (network-isolated), while the live-model Magpie profile
+  (`--backend magpie`, compose profile `magpie`) uses `network_mode: host`,
+  allowing worker commands to reach host-network services; both mount the
+  repository read-only at `/repo` and keep a writable `/workspace`, not
+  unrestricted host filesystem access.
 - **No shell interpolation.** The complete subprocess inventory is six
   argv-array sites with no shell (no `shell:true`, never a shell string):
   the core account-home fallback (`src/core/index.ts:585`, `spawnSync`

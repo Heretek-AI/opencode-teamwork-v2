@@ -49,12 +49,15 @@ All notable changes documented here (Keep a Changelog, Semver).
 - **Worker MCP/plugin isolation & trust boundary (#1349):** opt-in
   `run_create` `isolateWorkers` (persisted on `run.json`) and per-member
   `swarm_add` `isolated` (persisted on `members.json`); `permission.evaluate`
-  denies `mcp*` actions for isolated bound workers with
+  denies `mcp*` actions and `<server>_<tool>` actions for configured MCP
+  servers (config / `OPENCODE_CONFIG_CONTENT`) for isolated bound workers with
   `worker session is isolated: MCP tool calls denied (#1349)` while preserving
-  read/write/shell. `doctor` emits a trust-boundary INFO line when config
-  declares external MCP servers or extra plugins; SECURITY/README document that
-  v2.6.7 does not strip plugins/MCP at `session.create` and recommend isolated
-  profiles/sandboxes for untrusted repos.
+  read/write/shell and non-MCP tools. `doctor` emits a trust-boundary INFO line
+  when config declares external MCP servers or extra plugins; SECURITY/README
+  document that v2.6.7 does not strip plugins/MCP at `session.create` and
+  qualify the sandbox recommendation by profile (default mock is
+  `network_mode: none`; live `magpie` profile is `network_mode: host`; `/repo`
+  read-only, `/workspace` writable).
 - **Plugin agent registration:** `setup(ctx)` now registers the five shipped
   agents (`coordinator`, `worker`, `narrator`, `monitor`, `verifier`) through
   OpenCode's `agent.transform` API using embedded copies of `agents/*.md`

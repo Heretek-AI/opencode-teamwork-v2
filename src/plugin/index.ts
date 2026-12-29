@@ -992,6 +992,8 @@ interface PluginSetupState {
   controlPollers: Map<string, ControlPollerRecord>;
   /** Starts (or reuses) the control poller for a run dir (#1344); set in setup(). */
   controlEnsureRun?: (runDir: string) => void;
+  /** Configured MCP server names per project dir (#1349), resolved lazily. */
+  mcpServerNamesByProject: Map<string, string[]>;
 }
 
 interface ControlPollerRecord {
@@ -1015,6 +1017,7 @@ function createSetupState(): PluginSetupState {
     completedSwarmAddKeys: new Set(),
     allWakeBreakerStates: new Map(),
     controlPollers: new Map(),
+    mcpServerNamesByProject: new Map(),
   };
   liveSetupStates.add(state);
   return state;
@@ -1090,8 +1093,8 @@ function readSubagentDepthFromConfigText(content: string, sourceLabel: string): 
   if (typeof depth !== "number" || !Number.isFinite(depth) || !Number.isInteger(depth) || depth < 0) throw new Error(`config experimental.subagent_depth is invalid: ${boundedEcho(depth)} in ${boundedEcho(sourceLabel)}`);
   return { hasExperimental: true, depth };
 }
-/** Read depth from one config file (#558): O_NONBLOCK fd + fstat guard; symlinks followed (#1202). */
-function readSubagentDepthFromConfig(filePath: string): { hasExperimental: boolean; depth: number | undefined } | undefined {
+/** Read one host config file (#558/#1202): O_NONBLOCK fd + fstat guard; symlinks followed. */
+function readHostConfigFileText(filePath: string): string | undefined {
   let fd: number;
   try { fd = openSync(filePath, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0)); } catch (error) {
     const code = configErrnoCode(error);
@@ -1107,7 +1110,84 @@ function readSubagentDepthFromConfig(filePath: string): { hasExperimental: boole
   try { closeSync(fd); } catch (error) { failure ??= `cannot close config ${boundedEcho(filePath)}: ${detailText(error)}`; }
   if (failure !== undefined) throw new Error(failure);
   if (content === undefined) throw new Error(`config could not be read: ${boundedEcho(filePath)}`);
+  return content;
+}
+
+/** Read depth from one config file (#558): O_NONBLOCK fd + fstat guard; symlinks followed (#1202). */
+function readSubagentDepthFromConfig(filePath: string): { hasExperimental: boolean; depth: number | undefined } | undefined {
+  const content = readHostConfigFileText(filePath);
+  if (content === undefined) return undefined;
   return readSubagentDepthFromConfigText(content, filePath);
+}
+
+function configRecordField(
+  record: Record<string, unknown>,
+  key: string,
+): Record<string, unknown> | null {
+  const value = Object.hasOwn(record, key) ? record[key] : undefined;
+  return isRecord(value) ? value : null;
+}
+
+function addMcpServerName(names: string[], name: string, entry: unknown): void {
+  if (name.trim() === "" || names.includes(name)) return;
+  if (isRecord(entry) && entry["enabled"] === false) return;
+  names.push(name);
+}
+
+function addMcpServerRecordEntries(
+  names: string[],
+  record: Record<string, unknown>,
+  skipKey?: string,
+): void {
+  for (const [name, entry] of Object.entries(record)) {
+    if (name === skipKey || !isRecord(entry)) continue;
+    addMcpServerName(names, name, entry);
+  }
+}
+
+function readMcpServerNamesFromConfigText(content: string): string[] {
+  const parsed = JSON.parse(stripJsoncSyntax(content)) as unknown;
+  if (!isRecord(parsed)) return [];
+  const names: string[] = [];
+  const mcp = configRecordField(parsed, "mcp");
+  if (mcp !== null) {
+    const servers = configRecordField(mcp, "servers");
+    if (servers !== null) addMcpServerRecordEntries(names, servers);
+    addMcpServerRecordEntries(names, mcp, "servers");
+  }
+  const legacy = configRecordField(parsed, "mcpServers");
+  if (legacy !== null) addMcpServerRecordEntries(names, legacy);
+  return names;
+}
+
+function resolveConfiguredMcpServerNames(projectDir: string): string[] {
+  const names: string[] = [];
+  const addNames = (list: readonly string[]): void => {
+    for (const name of list) if (!names.includes(name)) names.push(name);
+  };
+  for (const configPath of collectHostConfigPaths(projectDir)) {
+    let content: string | undefined;
+    try {
+      content = readHostConfigFileText(configPath);
+    } catch {
+      content = undefined;
+    }
+    if (content === undefined) continue;
+    try {
+      addNames(readMcpServerNamesFromConfigText(content));
+    } catch {
+      continue;
+    }
+  }
+  const inline = process.env["OPENCODE_CONFIG_CONTENT"];
+  if (typeof inline === "string" && inline.trim() !== "") {
+    try {
+      addNames(readMcpServerNamesFromConfigText(inline));
+    } catch {
+      return names;
+    }
+  }
+  return names;
 }
 /** Ancestor directories of the project, nearest first, matching host discovery (#1169). */
 function projectConfigSearchDirs(projectDir: string): string[] {
@@ -1122,7 +1202,7 @@ function projectConfigSearchDirs(projectDir: string): string[] {
   return dirs;
 }
 /** Ordered host-valid config sources (#1169): global dir, OPENCODE_CONFIG, project direct files then .opencode files (far->near). */
-function collectSpawnDepthConfigPaths(projectDir: string): string[] {
+function collectHostConfigPaths(projectDir: string): string[] {
   const paths: string[] = [];
   const push = (configPath: string): void => { if (!paths.some((existing) => normalize(existing) === normalize(configPath))) paths.push(configPath); };
   const globalDir = globalOpencodeConfigDir(projectDir);
@@ -1137,7 +1217,7 @@ function collectSpawnDepthConfigPaths(projectDir: string): string[] {
 /** Resolve the effective host spawn-depth budget for a project (#558/#1169). */
 function resolveSubagentDepthBudget(projectDir: string): number {
   let depth: number | undefined;
-  for (const configPath of collectSpawnDepthConfigPaths(projectDir)) { const doc = readSubagentDepthFromConfig(configPath); if (doc?.hasExperimental) depth = doc.depth; }
+  for (const configPath of collectHostConfigPaths(projectDir)) { const doc = readSubagentDepthFromConfig(configPath); if (doc?.hasExperimental) depth = doc.depth; }
   const inline = process.env["OPENCODE_CONFIG_CONTENT"];
   if (typeof inline === "string" && inline.trim() !== "") { const doc = readSubagentDepthFromConfigText(inline, "OPENCODE_CONFIG_CONTENT"); if (doc.hasExperimental) depth = doc.depth; }
   return depth ?? DEFAULT_HOST_SUBAGENT_DEPTH;
@@ -2612,11 +2692,11 @@ function resolveMemberForkSession(fromMember: string, runDir: string): string {
   return sourceSessionID;
 }
 
-async function resolveForkSource(
+function resolveForkSource(
   forkRaw: unknown,
   runDir: string,
   callCtx: unknown,
-): Promise<string> {
+): string {
   if (typeof forkRaw === "string") {
     return resolveForkRosterSource(forkRaw.trim(), runDir, callCtx);
   }
@@ -2641,7 +2721,7 @@ async function resolveForkPrefix(
   callCtx: unknown,
   ctx: unknown,
 ): Promise<string> {
-  const source = await resolveForkSource(forkRaw, runDir, callCtx);
+  const source = resolveForkSource(forkRaw, runDir, callCtx);
   return await fetchForkPrefix(source === "" ? null : source, ctx);
 }
 
@@ -8732,8 +8812,10 @@ async function resumeBoundSwarmMember(
     createdSeq: briefPost.seq,
     resumed: true,
     ...(updatedExisting.model !== null ? { model: updatedExisting.model } : {}),
-    ...(state.forkRequested
-      ? { forkMode: state.nativeForkCandidate ? "native" : "context-injection" }
+    // Bound-session resume never forks; only the fetched-prefix path actually
+    // injects context into the resumed prompt (native candidate omits forkMode).
+    ...(state.forkRequested && !state.nativeForkCandidate
+      ? { forkMode: "context-injection" }
       : {}),
   };
 }
@@ -9126,6 +9208,62 @@ async function addNewSwarmMember(
   }
 }
 
+interface SwarmForkPlan {
+  forkPrefix: string;
+  forkRequested: boolean;
+  forkSourceSessionID: string | null;
+  nativeForkCandidate: boolean;
+}
+
+async function resolveSwarmForkPlan(
+  ctx: unknown,
+  record: Record<string, unknown>,
+  runDir: string,
+  callCtx: unknown,
+): Promise<SwarmForkPlan> {
+  // Fork resolution BEFORE creating anything for any member (§R4): the
+  // source context tail is fetched first, so an unresolvable source fails
+  // with zero side effects.
+  const forkRaw = Object.hasOwn(record, "fork") ? record["fork"] : undefined;
+  if (forkRaw === undefined) {
+    return { forkPrefix: "", forkRequested: false, forkSourceSessionID: null, nativeForkCandidate: false };
+  }
+  const source = resolveForkSource(forkRaw, runDir, callCtx);
+  const forkSourceSessionID = source === "" ? null : source;
+  const nativeForkCandidate = hasNativeSessionFork(ctx) && forkSourceSessionID !== null;
+  const forkPrefix = nativeForkCandidate ? "" : await fetchForkPrefix(forkSourceSessionID, ctx);
+  return { forkPrefix, forkRequested: true, forkSourceSessionID, nativeForkCandidate };
+}
+
+async function swarmMemberFromPlan(
+  state: SwarmAddState,
+  plan: ResolvedSwarmAddPlan,
+  parentMember: string,
+): Promise<Record<string, unknown>> {
+  const existing = plan.existing;
+  if (existing !== null && existing.state === "killed") {
+    throw new InputError(`member ${plan.name} is killed and its name cannot be reused`);
+  }
+  if (existing !== null && existing.sessionID !== null) {
+    return await resumeBoundSwarmMember(state, plan, existing, existing.sessionID);
+  }
+  return await addNewSwarmMember(state, plan, existing, parentMember);
+}
+
+function swarmAddJsonResult(membersOut: Array<Record<string, unknown>>, forkRequested: boolean): ToolResult {
+  if (!forkRequested) return jsonResult({ members: membersOut });
+  const modes = new Set(
+    membersOut
+      .map((member) => member["forkMode"])
+      .filter((mode): mode is string => typeof mode === "string"),
+  );
+  if (modes.size === 1) return jsonResult({ members: membersOut, forkMode: [...modes][0] });
+  if (modes.has("context-injection")) {
+    return jsonResult({ members: membersOut, forkMode: "context-injection" });
+  }
+  return jsonResult({ members: membersOut });
+}
+
 async function swarmAddTool(
   setupState: PluginSetupState,
   ctx: unknown,
@@ -9142,23 +9280,7 @@ async function swarmAddTool(
   const callerSpawnDepth = assertSpawnAllowed(setupState, runDir, callCtx, "swarm_add", resolveCwd(ctx));
   assertSwarmAddCoordinatorAuthorized(runDir, callCtx);
   const fields = await parseSwarmAddFields(ctx, record);
-  // Fork resolution BEFORE creating anything for any member (§R4):
-  // the source context tail is fetched first, so an unresolvable
-  // source fails with zero side effects.
-  let forkPrefix = "";
-  let forkRequested = false;
-  let forkSourceSessionID: string | null = null;
-  let nativeForkCandidate = false;
-  const forkRaw = Object.hasOwn(record, "fork") ? record["fork"] : undefined;
-  if (forkRaw !== undefined) {
-    forkRequested = true;
-    const source = await resolveForkSource(forkRaw, runDir, callCtx);
-    forkSourceSessionID = source === "" ? null : source;
-    nativeForkCandidate = hasNativeSessionFork(ctx) && forkSourceSessionID !== null;
-    if (!nativeForkCandidate) {
-      forkPrefix = await fetchForkPrefix(forkSourceSessionID, ctx);
-    }
-  }
+  const forkPlan = await resolveSwarmForkPlan(ctx, record, runDir, callCtx);
   // Preflight the session functions before any member is created:
   // absence fails clean, while a mid-sequence create *failure*
   // leaves the unbound record for a resume retry (below).
@@ -9198,10 +9320,10 @@ async function swarmAddTool(
     runDir,
     projectDir,
     activeWorkflow,
-    forkPrefix,
-    forkRequested,
-    forkSourceSessionID,
-    nativeForkCandidate,
+    forkPrefix: forkPlan.forkPrefix,
+    forkRequested: forkPlan.forkRequested,
+    forkSourceSessionID: forkPlan.forkSourceSessionID,
+    nativeForkCandidate: forkPlan.nativeForkCandidate,
     createFn,
     promptFn,
     roleOpt: fields.roleOpt,
@@ -9214,27 +9336,9 @@ async function swarmAddTool(
   };
   const membersOut: Array<Record<string, unknown>> = [];
   for (const plan of resolvedPlans) {
-    const memberName = plan.name;
-    const existing = plan.existing;
-    if (existing !== null && existing.state === "killed") {
-      throw new InputError(`member ${memberName} is killed and its name cannot be reused`);
-    }
-    if (existing !== null && existing.sessionID !== null) {
-      membersOut.push(await resumeBoundSwarmMember(state, plan, existing, existing.sessionID));
-      continue;
-    }
-    membersOut.push(await addNewSwarmMember(state, plan, existing, parentMember));
+    membersOut.push(await swarmMemberFromPlan(state, plan, parentMember));
   }
-  if (forkRequested) {
-    const modes = new Set(
-      membersOut
-        .map((member) => member["forkMode"])
-        .filter((mode): mode is string => typeof mode === "string"),
-    );
-    const forkMode = modes.size === 1 ? [...modes][0] : "context-injection";
-    return jsonResult({ members: membersOut, forkMode });
-  }
-  return jsonResult({ members: membersOut });
+  return swarmAddJsonResult(membersOut, forkPlan.forkRequested);
 }
 
 
@@ -11456,6 +11560,110 @@ async function workflowStatusTool(
 }
 
 
+interface ParsedBoardPostInput {
+  runId: string;
+  from: string;
+  text: string;
+  kind: string | undefined;
+  homeChannel: string | undefined;
+  resumeStopped: boolean;
+}
+
+function parseBoardPostInput(input: unknown): ParsedBoardPostInput {
+  const record = requireInputObject(input);
+  assertAllowedKeys(record, ["runId", "from", "text", "kind", "channel", "resumeStopped"]);
+  const resumeStopped = optionalBooleanField(record, "resumeStopped") ?? false;
+  const runId = requireRunId(record);
+  const from = requireValidMemberName(requireNonEmptyString(record, "from"), "from");
+  const text = requireNonEmptyString(record, "text");
+  const kind = optionalString(record, "kind");
+  if (kind !== undefined && kind !== "message" && kind !== "done") {
+    throw new InputError(`kind must be "message" or "done": ${boundedEcho(kind)}`);
+  }
+  return { runId, from, text, kind, homeChannel: optionalHomeChannel(record), resumeStopped };
+}
+
+function persistedBoardPostText(text: string, kind: string | undefined): string {
+  return kind === "done" && !text.startsWith("[done]") ? `[done] ${text}` : text;
+}
+
+function assertPersistedBoardPostBytes(kind: string | undefined, persistedText: string): void {
+  const persistedBytes = persistedJsonStringBytes(persistedText);
+  if (persistedBytes <= MAX_BOARD_TEXT_BYTES) return;
+  const label = kind === "done" ? "done message text" : "message text";
+  throw new InputError(
+    `${label} must be at most ${MAX_BOARD_TEXT_BYTES} bytes (persisted JSON string bytes, got ${persistedBytes})`,
+  );
+}
+
+function assertBoardPostAuthor(from: string, callCtx: unknown, ctx: unknown, runId: string): void {
+  // #1137: a coordinator-role swarm member spawned under its own non-reserved
+  // name may author as itself when bound to this session.
+  assertBoardPostIdentity(from, callCtx, (author) => {
+    const entry = registryMemberEntry(runDirFor(ctx, runId), author).member;
+    if (entry?.role.trim().toLowerCase() !== "coordinator") return false;
+    const sessionID = callSessionID(callCtx);
+    if (entry.sessionID !== null) return sameSessionID(entry.sessionID, sessionID);
+    return sessionID !== null;
+  });
+}
+
+function boardPostInactiveMentionAllowList(
+  runDir: string,
+  persistedText: string,
+  resumeStopped: boolean,
+): string[] {
+  // #1348 opt-in gate: only allow stopped mentions when the post either
+  // requests resumeStopped or the member opted into autoResume; otherwise
+  // preserve core's default refusal for mentions of inactive members.
+  const mentionedNames = mentionsFromText(persistedText);
+  const allowed: string[] = [];
+  for (const member of listMembers(runDir)) {
+    if (member.state !== "stopped" || !mentionedNames.includes(member.name)) continue;
+    if (resumeStopped || member.autoResume === true) allowed.push(member.name);
+  }
+  return allowed;
+}
+
+function appendBoardPostWithBinding(
+  setupState: PluginSetupState,
+  runDir: string,
+  from: string,
+  bindingPlan: FirstTouchBindingPlan,
+  boardInput: BoardMessageInput,
+): BoardMessage {
+  if (bindingPlan.action === "bind" || bindingPlan.action === "refresh") {
+    const atomic = appendBoardMessageWithFirstTouchBinding(runDir, boardInput, {
+      member: from,
+      sessionID: bindingPlan.sessionID ?? "",
+      agent: bindingPlan.agent,
+    });
+    registerBoundSessionID(setupState, atomic.member.sessionID ?? "", atomic.member.name);
+    return atomic.message;
+  }
+  const message = appendBoardMessage(runDir, boardInput);
+  commitFirstTouchBindingPlan(setupState, runDir, bindingPlan);
+  return message;
+}
+
+function recordBoardPostAuthorReceipt(
+  ctx: unknown,
+  runDir: string,
+  from: string,
+  authorEntry: ReturnType<typeof registryMemberEntry>,
+  seq: number,
+): void {
+  const failures: string[] = [];
+  try {
+    if (authorEntry.member !== null) {
+      bestEffortUpdateMember(runDir, from, { lastPostSeq: seq, state: "working" }, failures);
+    }
+  } catch (error) {
+    failures.push(errorMessage(error));
+  }
+  reportBestEffortFailures(ctx, "board_post receipt", failures);
+}
+
 function registerTools(
   ctx: unknown,
   editor: ToolEditor,
@@ -11626,45 +11834,25 @@ function registerTools(
     options: { namespace: "teamwork", codemode: false },
     execute: (input, callCtx) =>
       guard(async () => {
-        const record = requireInputObject(input);
-        assertAllowedKeys(record, ["runId", "from", "text", "kind", "channel", "resumeStopped"]);
-        const resumeStopped = optionalBooleanField(record, "resumeStopped") ?? false;
-        const runId = requireRunId(record);
-        const from = requireValidMemberName(requireNonEmptyString(record, "from"), "from");
-        const text = requireNonEmptyString(record, "text");
-        const kind = optionalString(record, "kind");
-        const homeChannel = optionalHomeChannel(record);
-        if (kind !== undefined && kind !== "message" && kind !== "done") {
-          throw new InputError(`kind must be "message" or "done": ${boundedEcho(kind)}`);
-        }
+        const parsed = parseBoardPostInput(input);
         // #622/#981: the schema maxLength counts characters while core
-        // enforces MAX_BOARD_TEXT_BYTES persisted JSON string bytes (and kind "done" adds the
-        // "[done] " prefix via doneMessage). Enforce the exact persisted
-        // payload cap BEFORE first-touch binding or any other side effect.
-        const persistedText =
-          kind === "done" && !text.startsWith("[done]") ? `[done] ${text}` : text;
-        const persistedBytes = persistedJsonStringBytes(persistedText);
-        if (persistedBytes > MAX_BOARD_TEXT_BYTES) {
-          const label = kind === "done" ? "done message text" : "message text";
-          throw new InputError(
-            `${label} must be at most ${MAX_BOARD_TEXT_BYTES} bytes (persisted JSON string bytes, got ${persistedBytes})`,
-          );
-        }
-        // #1137: a coordinator-role swarm member spawned under its own
-        // non-reserved name (wire-consistently path; existing spawn-denial
-        // contract keeps role coordinator creatable) may author as itself
-        // when bound to this session.
-        assertBoardPostIdentity(from, callCtx, (author) => {
-          const entry = registryMemberEntry(runDirFor(ctx, runId), author).member;
-          if (entry?.role.trim().toLowerCase() !== "coordinator") return false;
-          const sessionID = callSessionID(callCtx);
-          if (entry.sessionID !== null) return sameSessionID(entry.sessionID, sessionID);
-          return sessionID !== null;
-        });
-        const runDir = runDirFor(ctx, runId);
-        assertBoardPostStandingRoleBinding(setupState, runDir, from, callCtx, resolveCwd(ctx));
+        // enforces MAX_BOARD_TEXT_BYTES persisted JSON string bytes (and kind
+        // "done" adds the "[done] " prefix via doneMessage). Enforce the exact
+        // persisted payload cap BEFORE first-touch binding or any other side
+        // effect.
+        const persistedText = persistedBoardPostText(parsed.text, parsed.kind);
+        assertPersistedBoardPostBytes(parsed.kind, persistedText);
+        assertBoardPostAuthor(parsed.from, callCtx, ctx, parsed.runId);
+        const runDir = runDirFor(ctx, parsed.runId);
+        assertBoardPostStandingRoleBinding(setupState, runDir, parsed.from, callCtx, resolveCwd(ctx));
         // #588: absent channel defaults to author channels[0]; explicit wins.
-        const { authorEntry, resolvedHomeChannel } = preflightBoardPost(runDir, from, homeChannel, persistedText, kind === "done");
+        const { authorEntry, resolvedHomeChannel } = preflightBoardPost(
+          runDir,
+          parsed.from,
+          parsed.homeChannel,
+          persistedText,
+          parsed.kind === "done",
+        );
         // #937: refuse role="narrator" before first-touch binding or append.
         if (authorEntry.member?.role.trim().toLowerCase() === "narrator") {
           throw new InputError("board_post denied: narrator is files-only and must never post to the board");
@@ -11673,44 +11861,27 @@ function registerTools(
         // (different session or killed errors), but persist the binding only
         // AFTER appendBoardMessage succeeds (#1270) so a failed board write
         // leaves no member/session side effect.
-        const bindingPlan = planFirstTouchBinding(runDir, from, callCtx, "error", resolveCwd(ctx));
+        const bindingPlan = planFirstTouchBinding(runDir, parsed.from, callCtx, "error", resolveCwd(ctx));
         // Tier 3E-A (#213): kind "done" reaches core's structured done post
-        // end-to-end (author rules above apply unchanged — identity and
-        // first-touch binding preflight run before either append). Both
-        // message and done forms carry the resolved home channel.
-        const mentionedNames = mentionsFromText(persistedText);
-        const allowInactiveMentions: string[] = [];
-        for (const member of listMembers(runDir)) {
-          if (member.state === "stopped" && mentionedNames.includes(member.name)) {
-            allowInactiveMentions.push(member.name);
-          }
-        }
-        const baseBoardInput = kind === "done" ? doneMessage(text, from, resolvedHomeChannel) : { from, text, channel: resolvedHomeChannel };
+        // end-to-end; both forms carry the resolved home channel.
+        const allowInactiveMentions = boardPostInactiveMentionAllowList(
+          runDir,
+          persistedText,
+          parsed.resumeStopped,
+        );
+        const baseBoardInput =
+          parsed.kind === "done"
+            ? doneMessage(parsed.text, parsed.from, resolvedHomeChannel)
+            : { from: parsed.from, text: parsed.text, channel: resolvedHomeChannel };
         const boardInput: BoardMessageInput = {
           ...baseBoardInput,
           ...(allowInactiveMentions.length > 0 ? { allowInactiveMentions } : {}),
         };
-        let message: BoardMessage;
-        if (bindingPlan.action === "bind" || bindingPlan.action === "refresh") {
-          const atomic = appendBoardMessageWithFirstTouchBinding(runDir, boardInput, { member: from, sessionID: bindingPlan.sessionID ?? "", agent: bindingPlan.agent });
-          message = atomic.message;
-          registerBoundSessionID(setupState, atomic.member.sessionID ?? "", atomic.member.name);
-        } else {
-          message = appendBoardMessage(runDir, boardInput);
-          commitFirstTouchBindingPlan(setupState, runDir, bindingPlan);
-        }
-        // Best-effort author receipt: the post already landed, so a
-        // registry write failure never fails it (board is truth).
-        const postReceiptFailures: string[] = [];
-        try {
-          if (authorEntry.member !== null) {
-            bestEffortUpdateMember(runDir, from, { lastPostSeq: message.seq, state: "working" }, postReceiptFailures);
-          }
-        } catch (error) {
-          postReceiptFailures.push(errorMessage(error));
-        }
-        reportBestEffortFailures(ctx, "board_post receipt", postReceiptFailures);
-        const autoResume = await applyBoardPostAutoResume(ctx, runDir, message, resumeStopped);
+        const message = appendBoardPostWithBinding(setupState, runDir, parsed.from, bindingPlan, boardInput);
+        // Best-effort author receipt: the post already landed, so a registry
+        // write failure never fails it (board is truth).
+        recordBoardPostAuthorReceipt(ctx, runDir, parsed.from, authorEntry, message.seq);
+        const autoResume = await applyBoardPostAutoResume(ctx, runDir, message, parsed.resumeStopped);
         return jsonResult({
           ...message,
           resumed: autoResume.resumed,
@@ -18213,21 +18384,38 @@ function isMcpPermissionName(value: string): boolean {
   return value.trim().toLowerCase().startsWith("mcp");
 }
 
-function isIsolatedBoundWorkerSession(hostCtx: unknown, sessionID: string): boolean {
+function configuredMcpServerNames(setupState: PluginSetupState, projectDir: string): string[] {
+  const cached = setupState.mcpServerNamesByProject.get(projectDir);
+  if (cached !== undefined) return cached;
+  const names = resolveConfiguredMcpServerNames(projectDir);
+  setupState.mcpServerNamesByProject.set(projectDir, names);
+  return names;
+}
+
+function matchesConfiguredMcpServerName(value: string, serverNames: readonly string[]): boolean {
+  const normalized = value.trim().toLowerCase();
+  if (normalized === "") return false;
+  return serverNames.some((name) => {
+    const server = name.trim().toLowerCase();
+    return server !== "" && normalized.startsWith(`${server}_`);
+  });
+}
+
+function isolatedWorkerProjectDir(hostCtx: unknown, sessionID: string): string | null {
   try {
     const projectDir = resolveCwd(hostCtx);
     const listing = listRunsDetailed(projectDir);
     for (const run of listing.runs) {
       const member = memberBySession(run.runDir, sessionID);
       if (member === null) continue;
-      if (member.role.trim().toLowerCase() !== "worker") return false;
-      if (member.isolated === true) return true;
-      return loadRun(run.runDir).isolateWorkers === true;
+      if (member.role.trim().toLowerCase() !== "worker") return null;
+      if (member.isolated === true || loadRun(run.runDir).isolateWorkers === true) return projectDir;
+      return null;
     }
   } catch {
-    return false;
+    return null;
   }
-  return false;
+  return null;
 }
 
 function evaluatePermissionIsolationDenial(
@@ -18236,12 +18424,28 @@ function evaluatePermissionIsolationDenial(
   action: string,
   tool: string,
   notes: string[],
+  setupState: PluginSetupState,
   hostCtx: unknown,
 ): void {
-  if (!isMcpPermissionName(action) && !isMcpPermissionName(tool)) return;
+  const legacyMcp = isMcpPermissionName(action) || isMcpPermissionName(tool);
+  // Recorded v2.6.7 MCP action shape is `<server>_<tool>` (e.g. spike_echo):
+  // only actions carrying that separator can match a configured server name.
+  if (!legacyMcp && !action.includes("_") && !tool.includes("_")) return;
   const sessionID = eventSessionID(source);
   if (sessionID === null) return;
-  if (!isIsolatedBoundWorkerSession(hostCtx, sessionID)) return;
+  if (!legacyMcp) {
+    let projectDir: string;
+    try {
+      projectDir = resolveCwd(hostCtx);
+    } catch {
+      return;
+    }
+    const names = configuredMcpServerNames(setupState, projectDir);
+    if (!matchesConfiguredMcpServerName(action, names) && !matchesConfiguredMcpServerName(tool, names)) {
+      return;
+    }
+  }
+  if (isolatedWorkerProjectDir(hostCtx, sessionID) === null) return;
   markDenied(
     event,
     notes,
@@ -18262,7 +18466,7 @@ function evaluatePermissionHookDecision(
   const display = boundedEcho(agent === "" ? (agentNameCandidates(source)[0] ?? "<unknown>") : agent);
   const action = asString(safeGet(source, "action"));
   const tool = toolNameOf(source);
-  evaluatePermissionIsolationDenial(event, source, action, tool, notes, hostCtx);
+  evaluatePermissionIsolationDenial(event, source, action, tool, notes, setupState, hostCtx);
   evaluatePermissionShellDenials(event, source, action, tool, display, notes, hostCtx);
   evaluatePermissionSpawnDenial({
     event,
@@ -19556,61 +19760,166 @@ function directBoardMentionedNames(message: BoardMessage): string[] {
   return names;
 }
 
+interface AutoResumeReservation {
+  name: string;
+  sessionID: string;
+  reservedCount: number;
+  reservedAt: number;
+  priorLastAutoResumeAt: number | undefined;
+}
+
+type AutoResumeReserveOutcome =
+  | { kind: "reserved"; reservation: AutoResumeReservation }
+  | { kind: "skipped"; reason: string }
+  | { kind: "none" };
+
+const autoResumeMemberQueues = new Map<string, Promise<void>>();
+
+async function withAutoResumeMemberLock<T>(key: string, operation: () => T | Promise<T>): Promise<T> {
+  const previous = autoResumeMemberQueues.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolveGate) => {
+    release = resolveGate;
+  });
+  const tail = previous.then(() => gate);
+  autoResumeMemberQueues.set(key, tail);
+  await previous;
+  try {
+    return await operation();
+  } finally {
+    release();
+    if (autoResumeMemberQueues.get(key) === tail) autoResumeMemberQueues.delete(key);
+  }
+}
+
+async function reserveAutoResumeMember(
+  runDir: string,
+  name: string,
+  resumeStopped: boolean,
+): Promise<AutoResumeReserveOutcome> {
+  return await withAutoResumeMemberLock(`${runDir}\0${name}`, () => {
+    let member: MemberRecord | null;
+    try {
+      member = registryMember(runDir, name);
+    } catch {
+      return { kind: "none" };
+    }
+    // Killed/working/waiting and unbound members are never reserved.
+    if (member === null || member.state !== "stopped" || member.sessionID === null) {
+      return { kind: "none" };
+    }
+    if (!(member.autoResume === true || resumeStopped)) return { kind: "none" };
+    const now = Date.now();
+    const count = member.autoResumeCount ?? 0;
+    const max = member.maxAutoResumes ?? AUTO_RESUME_DEFAULT_MAX;
+    if (count >= max) {
+      return { kind: "skipped", reason: `${name}: maxAutoResumes reached (${count}/${max})` };
+    }
+    if (now - (member.lastAutoResumeAt ?? 0) < AUTO_RESUME_COOLDOWN_MS) {
+      return { kind: "skipped", reason: `${name}: cooldown active (${AUTO_RESUME_COOLDOWN_MS}ms)` };
+    }
+    try {
+      // Persist the reservation (working + count + cooldown) BEFORE prompting
+      // so concurrent posts see a working member and cannot double-prompt.
+      updateMember(runDir, name, {
+        state: "working",
+        autoResumeCount: count + 1,
+        lastAutoResumeAt: now,
+      });
+    } catch (error) {
+      return { kind: "skipped", reason: `${name}: state update failed (${errorMessage(error)})` };
+    }
+    return {
+      kind: "reserved",
+      reservation: {
+        name,
+        sessionID: member.sessionID,
+        reservedCount: count + 1,
+        reservedAt: now,
+        priorLastAutoResumeAt: member.lastAutoResumeAt,
+      },
+    };
+  });
+}
+
+async function rollbackAutoResumeReservation(
+  runDir: string,
+  reservation: AutoResumeReservation,
+): Promise<void> {
+  await withAutoResumeMemberLock(`${runDir}\0${reservation.name}`, () => {
+    let member: MemberRecord | null;
+    try {
+      member = registryMember(runDir, reservation.name);
+    } catch {
+      return;
+    }
+    // Never overwrite a newer state/count/timestamp written while the prompt
+    // was in flight (for example a kill or host state update).
+    if (
+      member === null ||
+      member.state !== "working" ||
+      member.autoResumeCount !== reservation.reservedCount ||
+      member.lastAutoResumeAt !== reservation.reservedAt
+    ) {
+      return;
+    }
+    try {
+      updateMember(runDir, reservation.name, {
+        state: "stopped",
+        autoResumeCount: reservation.reservedCount - 1,
+        ...(reservation.priorLastAutoResumeAt !== undefined
+          ? { lastAutoResumeAt: reservation.priorLastAutoResumeAt }
+          : {}),
+      });
+    } catch {
+      // A concurrent kill/removal owns the member now; keep its state.
+      return;
+    }
+  });
+}
+
+async function promptAutoResumedMember(
+  promptFn: HostFn,
+  message: BoardMessage,
+  reservation: AutoResumeReservation,
+): Promise<string | null> {
+  try {
+    await promptFn({
+      sessionID: reservation.sessionID,
+      text: `[auto-resume] Direct board mention #${message.seq} from ${message.from}: ${message.text}`,
+    });
+    return null;
+  } catch (error) {
+    return `${reservation.name}: prompt failed (${errorMessage(error)})`;
+  }
+}
+
 async function applyBoardPostAutoResume(
   ctx: unknown,
   runDir: string,
   message: BoardMessage,
   resumeStopped: boolean,
 ): Promise<AutoResumeOutcome> {
-  const mentioned = new Set(directBoardMentionedNames(message));
-  if (mentioned.size === 0) return { resumed: [], skipped: [] };
+  const names = directBoardMentionedNames(message);
+  if (names.length === 0) return { resumed: [], skipped: [] };
   const promptFn = hostFn(ctx, "session", "prompt");
   if (promptFn === undefined) return { resumed: [], skipped: [] };
-  const now = Date.now();
   const resumed: string[] = [];
   const skipped: string[] = [];
-  let members: MemberRecord[];
-  try {
-    members = listMembers(runDir);
-  } catch {
-    return { resumed, skipped };
-  }
-  for (const member of members) {
-    if (!mentioned.has(member.name)) continue;
-    // Killed members are terminal (#831) and never match the stopped filter.
-    if (member.state !== "stopped") continue;
-    if (member.sessionID === null) continue;
-    if (!(member.autoResume === true || resumeStopped)) continue;
-    const count = member.autoResumeCount ?? 0;
-    const max = member.maxAutoResumes ?? AUTO_RESUME_DEFAULT_MAX;
-    if (count >= max) {
-      skipped.push(`${member.name}: maxAutoResumes reached (${count}/${max})`);
+  for (const name of names) {
+    const outcome = await reserveAutoResumeMember(runDir, name, resumeStopped);
+    if (outcome.kind === "none") continue;
+    if (outcome.kind === "skipped") {
+      skipped.push(outcome.reason);
       continue;
     }
-    if (now - (member.lastAutoResumeAt ?? 0) < AUTO_RESUME_COOLDOWN_MS) {
-      skipped.push(`${member.name}: cooldown active (${AUTO_RESUME_COOLDOWN_MS}ms)`);
+    const failure = await promptAutoResumedMember(promptFn, message, outcome.reservation);
+    if (failure !== null) {
+      await rollbackAutoResumeReservation(runDir, outcome.reservation);
+      skipped.push(failure);
       continue;
     }
-    try {
-      await promptFn({
-        sessionID: member.sessionID,
-        text: `[auto-resume] Direct board mention #${message.seq} from ${message.from}: ${message.text}`,
-      });
-    } catch (error) {
-      skipped.push(`${member.name}: prompt failed (${errorMessage(error)})`);
-      continue;
-    }
-    try {
-      updateMember(runDir, member.name, {
-        state: "working",
-        autoResumeCount: count + 1,
-        lastAutoResumeAt: now,
-      });
-    } catch (error) {
-      skipped.push(`${member.name}: state update failed (${errorMessage(error)})`);
-      continue;
-    }
-    resumed.push(member.name);
+    resumed.push(outcome.reservation.name);
   }
   return { resumed, skipped };
 }
@@ -19997,8 +20306,10 @@ const plugin = {
         );
       }
     };
-    // Control queue (#1344): start a per-run poller + heartbeat for existing
-    // project runs; run_create and any tool touching a runId start theirs too.
+    // Control queue (#1344): start a per-run poller + heartbeat lazily when
+    // this setup creates a run or executes a tool touching a runId. Eagerly
+    // polling every historical project run at setup was O(runs × setups)
+    // timers/fsyncs and stalled active sessions on large stores.
     const controlToken = randomUUID();
     const controlDeps: ControlPollerDeps = {
       hostCtx,
@@ -20011,17 +20322,6 @@ const plugin = {
       retainDispose: (label, dispose) => retainRegistrationDispose(label, dispose),
     };
     setupState.controlEnsureRun = (runDir: string) => ensureControlPoller(controlDeps, runDir);
-    let existingControlRuns: ReturnType<typeof listRunsDetailed> | null = null;
-    try {
-      existingControlRuns = listRunsDetailed(resolveCwd(hostCtx));
-    } catch {
-      existingControlRuns = null;
-    }
-    if (existingControlRuns !== null) {
-      for (const run of existingControlRuns.runs) {
-        ensureControlPoller(controlDeps, run.runDir);
-      }
-    }
     try {
       const toolObj = safeGet(hostCtx, "tool");
       const transform = safeGet(toolObj, "transform");

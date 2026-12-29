@@ -87,8 +87,10 @@ import {
   wakesMember,
   storeRootPath,
   waitForControlResponse,
+  withdrawControlRequest,
   VERSION,
   type ControlOp,
+  type ControlResponse,
 } from "../core/index.js";
 
 /** Package version for `--version` (core VERSION; kept in sync with package.json by test). */
@@ -758,9 +760,12 @@ function doctorInstallWarnLines(info: DoctorInfo): string[] {
       'WARN: opencode-teamwork CLI not found on PATH — run "bun add -g @heretek-ai/opencode-teamwork-v2" (or "bun link" in a checkout).',
     );
   }
-  if (info.agentsCatalog !== undefined) {
-    const present =
-      info.agentsCatalog === null ? [] : catalogAgentIds(info.agentsCatalog);
+  if (info.agentsCatalog === null) {
+    lines.push(
+      "WARN: OpenCode agent catalog could not be verified (opencode debug agents probe unavailable or failed) — shipped teamwork agents were not checked.",
+    );
+  } else if (info.agentsCatalog !== undefined) {
+    const present = catalogAgentIds(info.agentsCatalog);
     const missing = TEAMWORK_AGENT_IDS.filter((id) => !present.includes(id));
     if (missing.length > 0) {
       lines.push(
@@ -1128,6 +1133,8 @@ export interface CliIO {
   cwdError?: string;
   /** Test seam for `opencode debug agents --standalone` output (#1343); undefined = probe when not using injected probeVersion. */
   agentsCatalog?: string | null;
+  /** Test seam: override the control-queue wait timeout (ms; default 10000). */
+  controlWaitMs?: number;
   core?: Partial<CoreSeam>;
 }
 
@@ -1628,48 +1635,58 @@ function isTeamworkPluginEntry(entry: unknown): boolean {
   return false;
 }
 
-function collectConfigSurface(raw: unknown): { externalMcpDeclared: boolean; extraPluginsDeclared: boolean } {
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
-    return { externalMcpDeclared: false, extraPluginsDeclared: false };
-  }
-  const rec = raw as Record<string, unknown>;
-  let externalMcpDeclared = false;
-  const mcp = Object.hasOwn(rec, "mcp") ? rec["mcp"] : undefined;
-  if (typeof mcp === "object" && mcp !== null && !Array.isArray(mcp)) {
-    const mcpRec = mcp as Record<string, unknown>;
-    externalMcpDeclared = nonEmptySurface(Object.hasOwn(mcpRec, "servers") ? mcpRec["servers"] : undefined);
-  }
-  if (!externalMcpDeclared && Object.hasOwn(rec, "mcpServers")) {
-    externalMcpDeclared = nonEmptySurface(rec["mcpServers"]);
-  }
-  let extraPluginsDeclared = false;
-  for (const key of ["plugins", "plugin"]) {
-    if (!Object.hasOwn(rec, key)) continue;
-    const value = rec[key];
-    if (Array.isArray(value)) {
-      extraPluginsDeclared = value.some((entry) => !isTeamworkPluginEntry(entry));
-    } else if (typeof value === "object" && value !== null) {
-      extraPluginsDeclared = Object.keys(value as Record<string, unknown>).some(
-        (name) => !name.includes("opencode-teamwork-v2"),
-      );
+function configObject(raw: unknown): Record<string, unknown> | null {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
+  return raw as Record<string, unknown>;
+}
+
+function hasExternalMcpDeclared(rec: Record<string, unknown>): boolean {
+  const mcp = configObject(Object.hasOwn(rec, "mcp") ? rec["mcp"] : undefined);
+  if (mcp !== null) {
+    if (nonEmptySurface(Object.hasOwn(mcp, "servers") ? mcp["servers"] : undefined)) return true;
+    for (const [key, value] of Object.entries(mcp)) {
+      if (key === "servers") continue;
+      if (configObject(value) !== null) return true;
     }
-    if (extraPluginsDeclared) break;
   }
-  return { externalMcpDeclared, extraPluginsDeclared };
+  return Object.hasOwn(rec, "mcpServers") && nonEmptySurface(rec["mcpServers"]);
+}
+
+function pluginListHasExtra(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some((entry) => !isTeamworkPluginEntry(entry));
+  if (configObject(value) === null) return false;
+  return Object.keys(value as Record<string, unknown>).some(
+    (name) => !name.includes("opencode-teamwork-v2"),
+  );
+}
+
+function hasExtraPluginsDeclared(rec: Record<string, unknown>): boolean {
+  for (const key of ["plugins", "plugin"]) {
+    if (Object.hasOwn(rec, key) && pluginListHasExtra(rec[key])) return true;
+  }
+  return false;
+}
+
+function collectConfigSurface(raw: unknown): { externalMcpDeclared: boolean; extraPluginsDeclared: boolean } {
+  const rec = configObject(raw);
+  if (rec === null) return { externalMcpDeclared: false, extraPluginsDeclared: false };
+  return {
+    externalMcpDeclared: hasExternalMcpDeclared(rec),
+    extraPluginsDeclared: hasExtraPluginsDeclared(rec),
+  };
 }
 
 function collectUnsupportedModeKeys(raw: unknown): string[] {
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return [];
-  const rec = raw as Record<string, unknown>;
+  const rec = configObject(raw);
+  if (rec === null) return [];
   const keys: string[] = [];
   for (const key of ["mode", "sandbox"]) {
     if (Object.hasOwn(rec, key) && rec[key] !== undefined) keys.push(key);
   }
-  const teamwork = Object.hasOwn(rec, "teamwork") ? rec["teamwork"] : undefined;
-  if (typeof teamwork === "object" && teamwork !== null && !Array.isArray(teamwork)) {
-    const block = teamwork as Record<string, unknown>;
+  const teamwork = configObject(Object.hasOwn(rec, "teamwork") ? rec["teamwork"] : undefined);
+  if (teamwork !== null) {
     for (const key of ["mode", "sandbox"]) {
-      if (Object.hasOwn(block, key) && block[key] !== undefined) keys.push(`teamwork.${key}`);
+      if (Object.hasOwn(teamwork, key) && teamwork[key] !== undefined) keys.push(`teamwork.${key}`);
     }
   }
   return keys;
@@ -2210,6 +2227,46 @@ function nodeDisplayValue(io: CliIO, nodeProbe: VersionProbeResult | undefined):
   return probeDisplayLine(nodeProbe, "node").slice("node: ".length);
 }
 
+function doctorConfigErrorRead(error: string): ConfigRead {
+  return {
+    found: false,
+    error,
+    experimental: unknownExperimental(),
+    present: {},
+    unsupportedKeys: [],
+    externalMcpDeclared: false,
+    extraPluginsDeclared: false,
+  };
+}
+
+function doctorGlobalConfig(configPath: string, configPathError: string | null): ConfigRead {
+  return configPathError !== null ? doctorConfigErrorRead(configPathError) : readConfigFile(configPath);
+}
+
+function doctorProjectConfigPath(io: CliIO, projectDir: string | undefined): string | undefined {
+  if (io.projectConfigPath !== undefined) return io.projectConfigPath;
+  return projectDir !== undefined ? join(projectDir, "opencode.json") : undefined;
+}
+
+function doctorAgentsCatalog(
+  io: CliIO,
+  opencodeProbe: VersionProbeResult,
+  env: EnvMap,
+): string | null | undefined {
+  if (io.agentsCatalog !== undefined) return io.agentsCatalog;
+  if (io.probeVersion !== undefined || opencodeProbe.status === "not_found") return undefined;
+  const opencodeBinary = resolveExecutableOnPath("opencode", env);
+  return opencodeBinary === null ? null : probeOpencodeAgentsCatalog(opencodeBinary);
+}
+
+function mergeDoctorConfigKeys(globalConfig: ConfigRead, projectConfig: ConfigRead): string[] {
+  const keys: string[] = [];
+  for (const key of [...globalConfig.unsupportedKeys, ...projectConfig.unsupportedKeys]) {
+    if (!keys.includes(key)) keys.push(key);
+  }
+  return keys;
+}
+
 export function collectDoctorInfo(io: CliIO = {}): DoctorInfo {
   const env = io.env ?? process.env;
   const { configPath, configPathError } = resolveDoctorConfigPath(io, env);
@@ -2217,20 +2274,8 @@ export function collectDoctorInfo(io: CliIO = {}): DoctorInfo {
   const cwdError = io.cwdError ?? cwdResolved.cwdError ?? null;
   const projectDir = cwdResolved.cwd;
 
-  const globalConfig: ConfigRead =
-    configPathError !== null
-      ? {
-          found: false,
-          error: configPathError,
-          experimental: unknownExperimental(),
-          present: {},
-          unsupportedKeys: [],
-          externalMcpDeclared: false,
-          extraPluginsDeclared: false,
-        }
-      : readConfigFile(configPath);
-  const projectConfigPath =
-    io.projectConfigPath ?? (projectDir !== undefined ? join(projectDir, "opencode.json") : undefined);
+  const globalConfig = doctorGlobalConfig(configPath, configPathError);
+  const projectConfigPath = doctorProjectConfigPath(io, projectDir);
   const projectConfig = readProjectConfig(projectConfigPath);
   const experimental = mergeExperimentalConfig(globalConfig.present, projectConfig);
 
@@ -2242,18 +2287,9 @@ export function collectDoctorInfo(io: CliIO = {}): DoctorInfo {
   const git = probeDisplayValue(gitProbe, "git");
   const store = probeStoreWritable(env);
   const cliPath = resolveCliExecutableOnPath(env);
-  let agentsCatalog: string | null | undefined;
-  if (io.agentsCatalog !== undefined) {
-    agentsCatalog = io.agentsCatalog;
-  } else if (io.probeVersion === undefined && opencodeProbe.status !== "not_found") {
-    const opencodeBinary = resolveExecutableOnPath("opencode", env);
-    agentsCatalog = opencodeBinary === null ? null : probeOpencodeAgentsCatalog(opencodeBinary);
-  }
+  const agentsCatalog = doctorAgentsCatalog(io, opencodeProbe, env);
   const legacyTeamworkConfigPath = legacyTeamworkConfigPathFor(configPath, configPathError);
-  const unsupportedConfigKeys: string[] = [];
-  for (const key of [...globalConfig.unsupportedKeys, ...projectConfig.unsupportedKeys]) {
-    if (!unsupportedConfigKeys.includes(key)) unsupportedConfigKeys.push(key);
-  }
+  const unsupportedConfigKeys = mergeDoctorConfigKeys(globalConfig, projectConfig);
   const externalMcpDeclared = globalConfig.externalMcpDeclared || projectConfig.externalMcpDeclared;
   const extraPluginsDeclared = globalConfig.extraPluginsDeclared || projectConfig.extraPluginsDeclared;
 
@@ -3997,6 +4033,59 @@ interface ControlDispatchResult {
   timedOut: boolean;
 }
 
+function controlWaitMsFor(io: ResolvedIO, override?: number): number {
+  if (override !== undefined) return override;
+  const raw = io.raw.controlWaitMs;
+  return typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? raw : CONTROL_WAIT_DEFAULT_MS;
+}
+
+function printControlResponse(io: ResolvedIO, response: ControlResponse): number {
+  if (response.ok) {
+    if (response.output !== "") io.stdout(response.output);
+    return response.exitCode;
+  }
+  const detail = response.error ?? (response.output !== "" ? response.output : "control request failed");
+  io.stderr(detail.startsWith("ERROR:") ? detail : `ERROR: ${detail}`);
+  return response.exitCode === 0 ? 1 : response.exitCode;
+}
+
+type ControlWaitOutcome =
+  | { kind: "response"; response: ControlResponse }
+  | { kind: "withdrawn" }
+  | { kind: "owned" };
+
+/**
+ * Wait for the plugin response; on timeout atomically withdraw an unclaimed
+ * request so cooperative fallback cannot race a later poller execution.
+ * When the plugin already claimed the request (or withdrawal cannot be
+ * proven), return `owned` so callers never repeat the effect.
+ */
+async function waitForControlOutcome(
+  runDir: string,
+  requestId: string,
+  waitMs: number,
+  opts: StoreOptions,
+): Promise<ControlWaitOutcome> {
+  const response = await waitForControlResponse(runDir, requestId, waitMs, opts);
+  if (response !== null) return { kind: "response", response };
+  let withdrawn = false;
+  try {
+    withdrawn = withdrawControlRequest(runDir, requestId, opts);
+  } catch {
+    return { kind: "owned" };
+  }
+  if (withdrawn) return { kind: "withdrawn" };
+  const late = await waitForControlResponse(runDir, requestId, 0, opts);
+  if (late !== null) return { kind: "response", response: late };
+  return { kind: "owned" };
+}
+
+function reportOwnedControlTimeout(io: ResolvedIO, op: string, requestId: string): void {
+  io.stderr(
+    `ERROR: ${op} control request ${requestId} was already claimed by the live plugin but produced no response; outcome unknown — check the board/status before retrying`,
+  );
+}
+
 async function maybeDispatchControlRequest(
   op: ControlOp,
   args: Record<string, unknown>,
@@ -4014,15 +4103,15 @@ async function maybeDispatchControlRequest(
     io.stderr(`ERROR: ${errorMessageOf(error)}`);
     return { handled: true, code: 1, timedOut: false };
   }
-  const response = await waitForControlResponse(runDir, requestId, CONTROL_WAIT_DEFAULT_MS, opts);
-  if (response === null) return { handled: false, code: 0, timedOut: true };
-  if (response.ok) {
-    if (response.output !== "") io.stdout(response.output);
-    return { handled: true, code: response.exitCode, timedOut: false };
+  const outcome = await waitForControlOutcome(runDir, requestId, controlWaitMsFor(io), opts);
+  if (outcome.kind === "response") {
+    return { handled: true, code: printControlResponse(io, outcome.response), timedOut: false };
   }
-  const detail = response.error ?? (response.output !== "" ? response.output : "control request failed");
-  io.stderr(detail.startsWith("ERROR:") ? detail : `ERROR: ${detail}`);
-  return { handled: true, code: response.exitCode === 0 ? 1 : response.exitCode, timedOut: false };
+  if (outcome.kind === "withdrawn") {
+    return { handled: false, code: 0, timedOut: true };
+  }
+  reportOwnedControlTimeout(io, op, requestId);
+  return { handled: true, code: 1, timedOut: true };
 }
 
 async function runPost(args: string[], io: ResolvedIO): Promise<number> {
@@ -4817,24 +4906,78 @@ interface ParsedWorkflowArgs {
 
 type WorkflowArgsParse = { ok: true; parsed: ParsedWorkflowArgs } | { ok: false; message: string; usage: boolean };
 
+interface WorkflowFlagState {
+  script?: string;
+  scriptPath?: string;
+  description?: string;
+  timeoutMs?: number;
+}
+
+type WorkflowFlagApplication = { ok: true } | { ok: false; message: string };
+
+function findWorkflowFlag(token: string): string | undefined {
+  for (const candidate of ["--script", "--script-path", "--description", "--timeout"]) {
+    if (isFlagPresent(token, candidate)) return candidate;
+  }
+  return undefined;
+}
+
+function parseWorkflowTimeoutValue(raw: string): { ok: true; value: number } | { ok: false; message: string } {
+  const invalid = `--timeout must be a positive integer in ms: ${safeBoundedEcho(raw)}`;
+  if (!/^\d+$/.test(raw)) return { ok: false, message: invalid };
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) return { ok: false, message: invalid };
+  return { ok: true, value: parsed };
+}
+
+function applyWorkflowFlag(flag: string, value: string, state: WorkflowFlagState): WorkflowFlagApplication {
+  if (flag === "--script") {
+    if (state.script !== undefined) return { ok: false, message: "--script given more than once" };
+    state.script = value;
+    return { ok: true };
+  }
+  if (flag === "--script-path") {
+    if (state.scriptPath !== undefined) return { ok: false, message: "--script-path given more than once" };
+    state.scriptPath = value;
+    return { ok: true };
+  }
+  if (flag === "--description") {
+    if (state.description !== undefined) return { ok: false, message: "--description given more than once" };
+    state.description = value;
+    return { ok: true };
+  }
+  if (state.timeoutMs !== undefined) return { ok: false, message: "--timeout given more than once" };
+  const parsed = parseWorkflowTimeoutValue(value);
+  if (!parsed.ok) return { ok: false, message: parsed.message };
+  state.timeoutMs = parsed.value;
+  return { ok: true };
+}
+
+function finishWorkflowArgs(
+  runId: string,
+  projectDir: string | undefined,
+  state: WorkflowFlagState,
+): WorkflowArgsParse {
+  if ((state.script === undefined) === (state.scriptPath === undefined)) {
+    return { ok: false, message: "workflow requires exactly one of --script or --script-path", usage: false };
+  }
+  const parsed: ParsedWorkflowArgs = { runId, projectDir };
+  if (state.script !== undefined) parsed.script = state.script;
+  if (state.scriptPath !== undefined) parsed.scriptPath = state.scriptPath;
+  if (state.description !== undefined) parsed.description = state.description;
+  if (state.timeoutMs !== undefined) parsed.timeoutMs = state.timeoutMs;
+  return { ok: true, parsed };
+}
+
 function parseWorkflowArgs(args: string[]): WorkflowArgsParse {
   const runId = args[0];
   if (!isRunIdToken(runId)) return { ok: false, message: "usage", usage: true };
   const { projectDir, rest, error: projectError } = takeProjectFlag(args.slice(1), WORKFLOW_VALUE_FLAGS);
   if (projectError !== undefined) return { ok: false, message: projectError, usage: false };
-  let script: string | undefined;
-  let scriptPath: string | undefined;
-  let description: string | undefined;
-  let timeoutMs: number | undefined;
+  const state: WorkflowFlagState = {};
   for (let i = 0; i < rest.length; i += 1) {
     const token = rest[i] as string;
-    let flag: string | undefined;
-    for (const candidate of ["--script", "--script-path", "--description", "--timeout"]) {
-      if (isFlagPresent(token, candidate)) {
-        flag = candidate;
-        break;
-      }
-    }
+    const flag = findWorkflowFlag(token);
     if (flag === undefined) {
       if (token.startsWith("-")) return { ok: false, message: `unknown workflow flag: ${boundedEcho(token)}`, usage: false };
       return { ok: false, message: `unexpected workflow argument: ${boundedEcho(token)}`, usage: false };
@@ -4842,36 +4985,33 @@ function parseWorkflowArgs(args: string[]): WorkflowArgsParse {
     const taken = takeAddFlagValue(token, flag, rest[i + 1]);
     if (!taken.ok) return { ok: false, message: taken.error, usage: false };
     if (taken.consumedNext) i += 1;
-    if (flag === "--script") {
-      if (script !== undefined) return { ok: false, message: "--script given more than once", usage: false };
-      script = taken.value;
-    } else if (flag === "--script-path") {
-      if (scriptPath !== undefined) return { ok: false, message: "--script-path given more than once", usage: false };
-      scriptPath = taken.value;
-    } else if (flag === "--description") {
-      if (description !== undefined) return { ok: false, message: "--description given more than once", usage: false };
-      description = taken.value;
-    } else {
-      if (timeoutMs !== undefined) return { ok: false, message: "--timeout given more than once", usage: false };
-      if (!/^\d+$/.test(taken.value)) {
-        return { ok: false, message: `--timeout must be a positive integer in ms: ${safeBoundedEcho(taken.value)}`, usage: false };
-      }
-      const parsedTimeout = Number(taken.value);
-      if (!Number.isSafeInteger(parsedTimeout) || parsedTimeout < 1) {
-        return { ok: false, message: `--timeout must be a positive integer in ms: ${safeBoundedEcho(taken.value)}`, usage: false };
-      }
-      timeoutMs = parsedTimeout;
-    }
+    const applied = applyWorkflowFlag(flag, taken.value, state);
+    if (!applied.ok) return { ok: false, message: applied.message, usage: false };
   }
-  if ((script === undefined) === (scriptPath === undefined)) {
-    return { ok: false, message: "workflow requires exactly one of --script or --script-path", usage: false };
+  return finishWorkflowArgs(runId, projectDir, state);
+}
+
+function buildWorkflowControlArgs(
+  runId: string,
+  description: string | undefined,
+  script: string | undefined,
+  scriptPath: string | undefined,
+): Record<string, unknown> {
+  const workflowArgs: Record<string, unknown> = {
+    runId,
+    description: description ?? "CLI workflow",
+  };
+  if (script !== undefined) workflowArgs["script"] = script;
+  if (scriptPath !== undefined) workflowArgs["scriptPath"] = scriptPath;
+  return workflowArgs;
+}
+
+function hasLiveControlHeartbeatCli(runDir: string, opts: StoreOptions): boolean {
+  try {
+    return readLiveControlHeartbeat(runDir, opts) !== null;
+  } catch {
+    return false;
   }
-  const parsed: ParsedWorkflowArgs = { runId, projectDir };
-  if (script !== undefined) parsed.script = script;
-  if (scriptPath !== undefined) parsed.scriptPath = scriptPath;
-  if (description !== undefined) parsed.description = description;
-  if (timeoutMs !== undefined) parsed.timeoutMs = timeoutMs;
-  return { ok: true, parsed };
 }
 
 async function runWorkflow(args: string[], io: ResolvedIO): Promise<number> {
@@ -4885,44 +5025,29 @@ async function runWorkflow(args: string[], io: ResolvedIO): Promise<number> {
   const core = await loadCore(io.raw);
   const runDir = await seamResolveRunDir(core, runId, projectDir, io.env);
   const opts = storeOptsForEnv(io.env);
-  let live = false;
-  try {
-    live = readLiveControlHeartbeat(runDir, opts) !== null;
-  } catch {
-    live = false;
-  }
-  if (!live) {
+  if (!hasLiveControlHeartbeatCli(runDir, opts)) {
     io.stderr(
       `ERROR: workflow requires a live plugin session (no active plugin heartbeat in ${join(runDir, "control", "plugin.lock")})`,
     );
     return 1;
   }
-  const workflowArgs: Record<string, unknown> = {
-    runId,
-    description: description ?? "CLI workflow",
-  };
-  if (script !== undefined) workflowArgs["script"] = script;
-  if (scriptPath !== undefined) workflowArgs["scriptPath"] = scriptPath;
   let requestId: string;
   try {
+    const workflowArgs = buildWorkflowControlArgs(runId, description, script, scriptPath);
     requestId = enqueueControlRequest(runDir, { op: "workflow", args: workflowArgs }, opts).id;
   } catch (error) {
     io.stderr(`ERROR: ${errorMessageOf(error)}`);
     return 1;
   }
-  const waitMs = timeoutMs ?? CONTROL_WAIT_DEFAULT_MS;
-  const response = await waitForControlResponse(runDir, requestId, waitMs, opts);
-  if (response === null) {
+  const waitMs = controlWaitMsFor(io, timeoutMs);
+  const outcome = await waitForControlOutcome(runDir, requestId, waitMs, opts);
+  if (outcome.kind === "response") return printControlResponse(io, outcome.response);
+  if (outcome.kind === "withdrawn") {
     io.stderr(`ERROR: workflow request timed out after ${waitMs}ms waiting for a live plugin response`);
     return 1;
   }
-  if (response.ok) {
-    if (response.output !== "") io.stdout(response.output);
-    return response.exitCode;
-  }
-  const detail = response.error ?? (response.output !== "" ? response.output : "control request failed");
-  io.stderr(detail.startsWith("ERROR:") ? detail : `ERROR: ${detail}`);
-  return response.exitCode === 0 ? 1 : response.exitCode;
+  reportOwnedControlTimeout(io, "workflow", requestId);
+  return 1;
 }
 
 function isHelpToken(token: string | undefined): boolean {
@@ -5107,7 +5232,8 @@ export async function main(
   // meaning (unknown flag / goal text).
   const normalizedArgv = argv[0] === "--" ? argv.slice(1) : argv;
   const [command, ...rest] = normalizedArgv;
-  const unsupportedFlagError = unsupportedModeSandboxFlagError(normalizedArgv);
+  const unsupportedFlagError =
+    command === "doctor" ? undefined : unsupportedModeSandboxFlagError(normalizedArgv);
   if (unsupportedFlagError !== undefined) return flagErrorExit(io, unsupportedFlagError);
   const helpIndex = helpTokenIndex(normalizedArgv);
   try {

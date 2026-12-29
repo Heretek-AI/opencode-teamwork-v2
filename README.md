@@ -128,11 +128,18 @@ plugin inherit kill deletes nothing). Worker sessions are not plugin/MCP-free:
 §9), so workers inherit host/project plugins and MCP servers. Opt-in
 `isolateWorkers: true` on `run_create` (or per-member `isolated: true` on
 `swarm_add`) enforces best-effort MCP denial in the `permission.evaluate` hook
-for bound worker sessions whose `action`/`tool` starts with `mcp`; enforcement
-is limited to tools that assert permission (and the probe showed MCP tool
-action names may be `<server>_<tool>` rather than an `mcp*` prefix). For
-untrusted repositories run workers in isolated OpenCode profiles or the
-containerized sandbox (`contrib/opencode-sandbox/`).
+for bound worker sessions: legacy `mcp*` action/tool names plus `<server>_<tool>`
+actions whose server name is configured in OpenCode config or
+`OPENCODE_CONFIG_CONTENT` (the recorded v2.6.7 MCP shape, e.g. configured
+server `spike` → action `spike_echo`); non-MCP tools are preserved, and
+enforcement is limited to tools that assert permission (custom Code Mode
+tools are not stripped). For untrusted repositories run workers in isolated
+OpenCode profiles or the containerized sandbox (`contrib/opencode-sandbox/`):
+the default mock profile (`sandbox`) uses `network_mode: none` (network-isolated),
+while the live-model Magpie profile (`sandbox-magpie`, `--backend magpie`)
+uses `network_mode: host`, allowing worker commands to reach host-network
+services; both mount the repository read-only at `/repo` and keep a writable
+`/workspace` (not unrestricted host filesystem access).
 
 ### Honest limits (degraded / blocked)
 
@@ -180,11 +187,15 @@ containerized sandbox (`contrib/opencode-sandbox/`).
   broadcasts never trigger it, and killed members are never resumed.
 - **Worker isolation is best-effort:** OpenCode v2.6.7 does not strip
   plugins/MCP at `session.create`; `isolateWorkers: true` on `run_create` or
-  `isolated: true` on `swarm_add` denies `mcp*` permission events in
-  `permission.evaluate` for bound workers (enforced for tools that assert
-  permission; custom tools are not blocked by the hook, and MCP action names
-  may be `<server>_<tool>`). For untrusted repositories use isolated OpenCode
-  profiles or `contrib/opencode-sandbox/`.
+  `isolated: true` on `swarm_add` denies `mcp*` permission events and
+  `<server>_<tool>` actions for servers configured in OpenCode config /
+  `OPENCODE_CONFIG_CONTENT` in `permission.evaluate` for bound workers
+  (enforced for tools that assert permission; custom tools are not blocked by
+  the hook). For untrusted repositories use isolated OpenCode profiles or
+  `contrib/opencode-sandbox/`: the default mock profile is network-isolated
+  (`network_mode: none`), the live `magpie` profile uses `network_mode: host`
+  (host-network reachable), and both mount `/repo` read-only with a writable
+  `/workspace`.
 
 ### Setup
 

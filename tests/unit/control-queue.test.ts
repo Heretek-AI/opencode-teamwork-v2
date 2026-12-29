@@ -24,6 +24,7 @@ import {
   readLiveControlHeartbeat,
   updateMember,
   waitForControlResponse,
+  withdrawControlRequest,
   writeControlHeartbeat,
   writeControlResponse,
 } from "../../src/core/index.ts";
@@ -116,6 +117,18 @@ describe("control queue core primitives (#1344)", () => {
     const resp = await waitForControlResponse(fx.runDir, "req-missing-1", 80, fx.options);
     expect(resp).toBeNull();
     expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  test("withdrawControlRequest atomically withdraws pending only and fails after claim", () => {
+    const fx = makeRun("withdraw");
+    const req = enqueueControlRequest(fx.runDir, { id: "req-withdraw1", op: "post", args: {} }, fx.options);
+    expect(withdrawControlRequest(fx.runDir, req.id, fx.options)).toBe(true);
+    expect(listPendingControlRequests(fx.runDir, fx.options)).toEqual([]);
+    expect(withdrawControlRequest(fx.runDir, req.id, fx.options)).toBe(false);
+
+    const claimedReq = enqueueControlRequest(fx.runDir, { id: "req-withdraw2", op: "post", args: {} }, fx.options);
+    expect(claimControlRequest(fx.runDir, claimedReq.id, fx.options)).not.toBeNull();
+    expect(withdrawControlRequest(fx.runDir, claimedReq.id, fx.options)).toBe(false);
   });
 
   test("heartbeat round-trip, stale ignored, and token-scoped clear", () => {
@@ -278,21 +291,6 @@ function makeLiveFixture(label: string): {
   return { root, xdg, cfg, project, runId: handle.runId, runDir: handle.runDir, options, env };
 }
 
-function withPluginStoreEnv<T>(fx: { xdg: string; cfg: string }, body: () => T): T {
-  const savedData = process.env["XDG_DATA_HOME"];
-  const savedConfig = process.env["XDG_CONFIG_HOME"];
-  process.env["XDG_DATA_HOME"] = fx.xdg;
-  process.env["XDG_CONFIG_HOME"] = fx.cfg;
-  try {
-    return body();
-  } finally {
-    if (savedData === undefined) delete process.env["XDG_DATA_HOME"];
-    else process.env["XDG_DATA_HOME"] = savedData;
-    if (savedConfig === undefined) delete process.env["XDG_CONFIG_HOME"];
-    else process.env["XDG_CONFIG_HOME"] = savedConfig;
-  }
-}
-
 function setupLivePlugin(project: string): {
   tools: ToolDefinition[];
   prompts: Array<Record<string, unknown>>;
@@ -379,6 +377,11 @@ describe("control queue live plugin dispatch and CLI fallback (#1344 part 2)", (
     try {
       const live = setupLivePlugin(fx.project);
       cleanup = live.cleanup;
+      // Pollers now start lazily on a tool touching the run (restoring the
+      // session's presence) instead of eagerly at setup for every run.
+      const boardRead = live.tools.find((tool) => tool.name === "board_read");
+      if (boardRead === undefined) throw new Error("missing board_read tool");
+      await boardRead.execute({ runId: fx.runId, member: "coordinator" }, { agent: "coordinator", sessionID: "ses_live_coord" });
       await waitForHeartbeat(fx.runDir, fx.options);
 
       // post
@@ -468,5 +471,103 @@ describe("control queue live plugin dispatch and CLI fallback (#1344 part 2)", (
     expect(workflow.err[0]).toBe(
       `ERROR: workflow requires a live plugin session (no active plugin heartbeat in ${join(fx.runDir, "control", "plugin.lock")})`,
     );
+  });
+
+  test("control timeout withdraws a queued request before cooperative fallback (no duplicate)", async () => {
+    const fx = makeLiveFixture("timeout-queued");
+    writeControlHeartbeat(fx.runDir, { sessionId: "ses_live", token: "tok_timeout" }, fx.options);
+    const cap = captureIO({ env: fx.env, projectDir: fx.project, controlWaitMs: 25 });
+    expect(await main(["post", fx.runId, "coordinator", "queued fallback", "--project", fx.project], cap.io)).toBe(0);
+    expect(cap.err.join("\n")).toContain("no live plugin session; fell back to cooperative mode");
+    expect(readBoard(fx.runDir, 0, fx.options).map((message) => message.text)).toEqual(["queued fallback"]);
+    expect(listPendingControlRequests(fx.runDir, fx.options)).toEqual([]);
+  });
+
+  test("control timeout with an already-claimed request reports outcome unknown and never duplicates", async () => {
+    const fx = makeLiveFixture("timeout-claimed");
+    writeControlHeartbeat(fx.runDir, { sessionId: "ses_live", token: "tok_claimed" }, fx.options);
+    let claimedId: string | undefined;
+    const watcher = setInterval(() => {
+      if (claimedId !== undefined) return;
+      const pending = listPendingControlRequests(fx.runDir, fx.options);
+      const first = pending[0];
+      if (first === undefined) return;
+      const claimed = claimControlRequest(fx.runDir, first.id, fx.options);
+      if (claimed !== null) claimedId = claimed.id;
+    }, 5);
+    try {
+      const cap = captureIO({ env: fx.env, projectDir: fx.project, controlWaitMs: 40 });
+      const code = await main(["post", fx.runId, "coordinator", "owned by plugin", "--project", fx.project], cap.io);
+      expect(code).toBe(1);
+      expect(cap.err.join("\n")).toContain("already claimed by the live plugin");
+      expect(cap.err.join("\n")).toContain("outcome unknown");
+      expect(cap.err.join("\n")).not.toContain("fell back to cooperative mode");
+      expect(readBoard(fx.runDir, 0, fx.options)).toEqual([]);
+      expect(claimedId).toBeDefined();
+      // The slow plugin handler completing later writes its response; the
+      // CLI must not have posted a duplicate while it was in flight.
+      writeControlResponse(
+        fx.runDir,
+        { id: claimedId as string, ok: true, exitCode: 0, output: "late plugin response", completedAt: Date.now() },
+        fx.options,
+      );
+      expect(readBoard(fx.runDir, 0, fx.options)).toEqual([]);
+    } finally {
+      clearInterval(watcher);
+    }
+  });
+
+  test("control timeout with a claimed request and missing response reports unknown, no fallback", async () => {
+    const fx = makeLiveFixture("timeout-missing-response");
+    addMember(fx.runDir, { name: "alpha", role: "worker" }, fx.options);
+    writeControlHeartbeat(fx.runDir, { sessionId: "ses_live", token: "tok_missing" }, fx.options);
+    const watcher = setInterval(() => {
+      for (const req of listPendingControlRequests(fx.runDir, fx.options)) {
+        claimControlRequest(fx.runDir, req.id, fx.options);
+      }
+    }, 5);
+    try {
+      const cap = captureIO({ env: fx.env, projectDir: fx.project, controlWaitMs: 40 });
+      const code = await main(["kill", fx.runId, "alpha", "--project", fx.project], cap.io);
+      expect(code).toBe(1);
+      expect(cap.err.join("\n")).toContain("already claimed by the live plugin");
+      expect(cap.err.join("\n")).toContain("outcome unknown");
+      expect(getMember(fx.runDir, "alpha", fx.options).state).not.toBe("killed");
+    } finally {
+      clearInterval(watcher);
+    }
+  });
+
+  test("workflow timeout withdraws queued request; claimed workflow reports outcome unknown", async () => {
+    const fx = makeLiveFixture("timeout-workflow");
+    addMember(fx.runDir, { name: "alpha", role: "worker" }, fx.options);
+    writeControlHeartbeat(fx.runDir, { sessionId: "ses_live", token: "tok_workflow" }, fx.options);
+    const script = JSON.stringify({ steps: [{ log: "hi" }], result: "ok" });
+    const queued = captureIO({ env: fx.env, projectDir: fx.project });
+    const queuedCode = await main(
+      ["workflow", fx.runId, "--script", script, "--timeout", "25", "--project", fx.project],
+      queued.io,
+    );
+    expect(queuedCode).toBe(1);
+    expect(queued.err.join("\n")).toContain("workflow request timed out after 25ms");
+    expect(listPendingControlRequests(fx.runDir, fx.options)).toEqual([]);
+
+    const watcher = setInterval(() => {
+      for (const req of listPendingControlRequests(fx.runDir, fx.options)) {
+        claimControlRequest(fx.runDir, req.id, fx.options);
+      }
+    }, 5);
+    try {
+      const claimed = captureIO({ env: fx.env, projectDir: fx.project });
+      const claimedCode = await main(
+        ["workflow", fx.runId, "--script", script, "--timeout", "40", "--project", fx.project],
+        claimed.io,
+      );
+      expect(claimedCode).toBe(1);
+      expect(claimed.err.join("\n")).toContain("workflow control request");
+      expect(claimed.err.join("\n")).toContain("outcome unknown");
+    } finally {
+      clearInterval(watcher);
+    }
   });
 });

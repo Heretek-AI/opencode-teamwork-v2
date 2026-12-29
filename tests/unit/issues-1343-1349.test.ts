@@ -157,6 +157,26 @@ describe("#1343 doctor install ergonomics warnings", () => {
     expect(cap.out.some((line) => line.includes("missing teamwork agents in OpenCode catalog"))).toBe(false);
   });
 
+  test("reports an unavailable catalog as unverified instead of all five agents missing", async () => {
+    const fixture = doctorFixture("agents-unverified", "/nonexistent-bin");
+    const cap = captureIO(doctorIO(fixture, null));
+    expect(await main(["doctor"], cap.io)).toBe(0);
+    expect(cap.out).toContain(
+      "WARN: OpenCode agent catalog could not be verified (opencode debug agents probe unavailable or failed) — shipped teamwork agents were not checked.",
+    );
+    expect(cap.out.some((line) => line.includes("missing teamwork agents in OpenCode catalog"))).toBe(false);
+  });
+
+  test("doctor still exits 0 with --mode/--sandbox tokens (doctor flag scan exemption)", async () => {
+    const fixture = doctorFixture("doctor-flags", "/nonexistent-bin");
+    for (const argv of [["doctor", "--mode", "x"], ["doctor", "--sandbox"]]) {
+      const cap = captureIO(doctorIO(fixture));
+      expect(await main(argv, cap.io)).toBe(0);
+      expect(cap.out.some((line) => line.startsWith("opencode:"))).toBe(true);
+      expect(cap.err.join("\n")).not.toContain("unsupported flag");
+    }
+  });
+
   test("warns on stale legacy ~/.config/opencode/teamwork.json", async () => {
     const fixture = doctorFixture("legacy-config", "/nonexistent-bin");
     writeFileSync(join(fixture.root, "config", "opencode", "teamwork.json"), '{"version":"1.0.3"}\n');
@@ -239,6 +259,7 @@ function setupAutoResumeFixture(
     model?: Record<string, unknown>;
     provider?: unknown;
     runOptions?: { isolateWorkers?: boolean };
+    mcpServers?: readonly string[];
   } = {},
 ): {
   runId: string;
@@ -249,6 +270,11 @@ function setupAutoResumeFixture(
   cleanup: () => string[];
 } {
   const projectDir = makeTemp(`auto-${label}`);
+  if (options.mcpServers !== undefined) {
+    const servers: Record<string, unknown> = {};
+    for (const name of options.mcpServers) servers[name] = { type: "local", command: ["true"] };
+    writeFileSync(join(projectDir, "opencode.json"), JSON.stringify({ mcp: { servers } }), "utf8");
+  }
   const run = createRun(projectDir, {
     goal: `auto resume ${label}`,
     ...(options.runOptions ?? {}),
@@ -325,7 +351,7 @@ function boardPostResult(result: ToolResult): Record<string, unknown> {
 }
 
 describe("#1348 opt-in auto-resume for stopped bound members", () => {
-  test("default autoResume false does not resume a stopped bound member", async () => {
+  test("default autoResume false preserves core refusal for stopped-only mentions", async () => {
     const fx = setupAutoResumeFixture("default");
     try {
       bindStoppedMember(fx.runDir, "alpha");
@@ -333,8 +359,9 @@ describe("#1348 opt-in auto-resume for stopped bound members", () => {
         { runId: fx.runId, from: "coordinator", text: "@alpha wake up" },
         { agent: "coordinator", sessionID: "ses_coord_auto" },
       );
-      const parsed = boardPostResult(result);
-      expect(parsed["resumed"]).toEqual([]);
+      const text = resultText(result);
+      expect(text).toStartWith("ERROR:");
+      expect(text).toContain("@alpha addressed nobody (inactive member)");
       expect(fx.prompts).toHaveLength(0);
       expect(getMember(fx.runDir, "alpha").state).toBe("stopped");
     } finally {
@@ -369,22 +396,156 @@ describe("#1348 opt-in auto-resume for stopped bound members", () => {
   test("@all and @prefix non-exact mentions do not auto-resume", async () => {
     const fx = setupAutoResumeFixture("all");
     try {
-      bindStoppedMember(fx.runDir, "alpha", { autoResume: true });
-      addMember(fx.runDir, { name: "beta", role: "worker" });
+      bindStoppedMember(fx.runDir, "alpha-1", { autoResume: true });
+      addMember(fx.runDir, { name: "alpha-2", role: "worker" });
       const all = await toolByName(fx.tools, "board_post").execute(
         { runId: fx.runId, from: "coordinator", text: "@all everyone check in" },
         { agent: "coordinator", sessionID: "ses_coord_auto" },
       );
       expect(boardPostResult(all)["resumed"]).toEqual([]);
       const other = await toolByName(fx.tools, "board_post").execute(
-        { runId: fx.runId, from: "coordinator", text: "@beta hello" },
+        { runId: fx.runId, from: "coordinator", text: "@alpha hello" },
         { agent: "coordinator", sessionID: "ses_coord_auto" },
       );
       expect(boardPostResult(other)["resumed"]).toEqual([]);
       expect(fx.prompts).toHaveLength(0);
-      expect(getMember(fx.runDir, "alpha").state).toBe("stopped");
+      expect(getMember(fx.runDir, "alpha-1").state).toBe("stopped");
     } finally {
       fx.cleanup();
+    }
+  });
+
+  test("concurrent board_post mentions reserve auto-resume once (no double prompt)", async () => {
+    let releasePrompt: (() => void) | undefined;
+    const promptGate = new Promise<void>((resolve) => {
+      releasePrompt = resolve;
+    });
+    const promptCalls: Array<Record<string, unknown>> = [];
+    const fx = setupAutoResumeFixture("concurrent", {
+      session: {
+        prompt: async (arg?: unknown) => {
+          promptCalls.push((arg ?? {}) as Record<string, unknown>);
+          await promptGate;
+          return { id: "msg_auto" };
+        },
+      },
+    });
+    try {
+      bindStoppedMember(fx.runDir, "alpha", { autoResume: true });
+      const first = toolByName(fx.tools, "board_post").execute(
+        { runId: fx.runId, from: "coordinator", text: "@alpha first" },
+        { agent: "coordinator", sessionID: "ses_coord_auto" },
+      );
+      for (let i = 0; i < 200 && promptCalls.length === 0; i += 1) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 1));
+      }
+      expect(promptCalls).toHaveLength(1);
+      const second = await toolByName(fx.tools, "board_post").execute(
+        { runId: fx.runId, from: "coordinator", text: "@alpha second" },
+        { agent: "coordinator", sessionID: "ses_coord_auto" },
+      );
+      expect(boardPostResult(second)["resumed"]).toEqual([]);
+      releasePrompt?.();
+      const firstResult = await first;
+      expect(boardPostResult(firstResult)["resumed"]).toEqual(["alpha"]);
+      expect(promptCalls).toHaveLength(1);
+      const member = getMember(fx.runDir, "alpha");
+      expect(member.state).toBe("working");
+      expect(member.autoResumeCount).toBe(1);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("member killed during an earlier member's prompt is never prompted", async () => {
+    let releasePrompt: (() => void) | undefined;
+    const promptGate = new Promise<void>((resolve) => {
+      releasePrompt = resolve;
+    });
+    const promptCalls: Array<Record<string, unknown>> = [];
+    const fx = setupAutoResumeFixture("killed-mid-wait", {
+      session: {
+        prompt: async (arg?: unknown) => {
+          promptCalls.push((arg ?? {}) as Record<string, unknown>);
+          await promptGate;
+          return { id: "msg_auto" };
+        },
+      },
+    });
+    try {
+      bindStoppedMember(fx.runDir, "alpha", { autoResume: true });
+      bindStoppedMember(fx.runDir, "beta", { autoResume: true });
+      const pending = toolByName(fx.tools, "board_post").execute(
+        { runId: fx.runId, from: "coordinator", text: "@alpha @beta status" },
+        { agent: "coordinator", sessionID: "ses_coord_auto" },
+      );
+      for (let i = 0; i < 200 && promptCalls.length === 0; i += 1) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 1));
+      }
+      expect(promptCalls).toHaveLength(1);
+      markMemberKilled(fx.runDir, "beta");
+      releasePrompt?.();
+      const result = await pending;
+      const parsed = boardPostResult(result);
+      expect(parsed["resumed"]).toEqual(["alpha"]);
+      expect(promptCalls).toHaveLength(1);
+      expect(promptCalls[0]?.["sessionID"]).toBe("ses_alpha");
+      expect(getMember(fx.runDir, "beta").state).toBe("killed");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("prompt failure rolls back the reservation without overwriting newer member state", async () => {
+    const fx = setupAutoResumeFixture("rollback", {
+      session: {
+        prompt: async () => {
+          throw new Error("host prompt failed");
+        },
+      },
+    });
+    try {
+      bindStoppedMember(fx.runDir, "alpha", { autoResume: true });
+      const failed = await toolByName(fx.tools, "board_post").execute(
+        { runId: fx.runId, from: "coordinator", text: "@alpha retry" },
+        { agent: "coordinator", sessionID: "ses_coord_auto" },
+      );
+      const parsed = boardPostResult(failed);
+      expect(parsed["resumed"]).toEqual([]);
+      const skipped = parsed["autoResumeSkipped"] as string[];
+      expect(skipped.some((line) => line.includes("prompt failed"))).toBe(true);
+      const rolledBack = getMember(fx.runDir, "alpha");
+      expect(rolledBack.state).toBe("stopped");
+      expect(rolledBack.autoResumeCount ?? 0).toBe(0);
+    } finally {
+      fx.cleanup();
+    }
+
+    let rejectPrompt: ((error: Error) => void) | undefined;
+    const fx2 = setupAutoResumeFixture("rollback-newer-state", {
+      session: {
+        prompt: () =>
+          new Promise((_resolve, reject) => {
+            rejectPrompt = reject;
+          }),
+      },
+    });
+    try {
+      bindStoppedMember(fx2.runDir, "alpha", { autoResume: true });
+      const pending = toolByName(fx2.tools, "board_post").execute(
+        { runId: fx2.runId, from: "coordinator", text: "@alpha status" },
+        { agent: "coordinator", sessionID: "ses_coord_auto" },
+      );
+      for (let i = 0; i < 200 && rejectPrompt === undefined; i += 1) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 1));
+      }
+      markMemberKilled(fx2.runDir, "alpha");
+      rejectPrompt?.(new Error("prompt failed after kill"));
+      const result = await pending;
+      expect(boardPostResult(result)["resumed"]).toEqual([]);
+      expect(getMember(fx2.runDir, "alpha").state).toBe("killed");
+    } finally {
+      fx2.cleanup();
     }
   });
 
@@ -586,6 +747,73 @@ describe("#1345/#1347 feature-detected native fork and host quota", () => {
     }
   });
 
+  test("bound-session fork resume omits unapplied native forkMode and preserves context-injection", async () => {
+    const forkCalls: Array<Record<string, unknown>> = [];
+    const fx = setupAutoResumeFixture("fork-resume-native", {
+      session: {
+        fork: async (arg?: unknown) => {
+          forkCalls.push((arg ?? {}) as Record<string, unknown>);
+          return { id: "ses_fork_unexpected" };
+        },
+      },
+    });
+    try {
+      addMember(fx.runDir, { name: "alpha", role: "worker" });
+      bindMemberSession(fx.runDir, "alpha", "ses_existing_resume", "worker", { role: "worker" });
+      const posted = await toolByName(fx.tools, "board_post").execute(
+        { runId: fx.runId, from: "coordinator", text: "@alpha work alpha" },
+        { agent: "coordinator", sessionID: "ses_coord_fork_resume" },
+      );
+      expect(resultText(posted).startsWith("ERROR:")).toBe(false);
+      const result = await toolByName(fx.tools, "swarm_add").execute(
+        { runId: fx.runId, name: "alpha", brief: "work alpha", fork: { fromMember: "alpha" } },
+        { agent: "coordinator" },
+      );
+      const text = resultText(result);
+      expect(text.startsWith("ERROR:")).toBe(false);
+      const parsed = JSON.parse(text) as {
+        forkMode?: unknown;
+        members?: Array<Record<string, unknown>>;
+      };
+      expect(parsed.forkMode).toBeUndefined();
+      expect(parsed.members?.[0]?.["forkMode"]).toBeUndefined();
+      expect(parsed.members?.[0]?.["resumed"]).toBe(true);
+      expect(forkCalls).toHaveLength(0);
+      expect(getMember(fx.runDir, "alpha").sessionID).toBe("ses_existing_resume");
+    } finally {
+      fx.cleanup();
+    }
+
+    const fx2 = setupAutoResumeFixture("fork-resume-context", {
+      session: {
+        context: async () => [{ role: "user", content: "resume source context" }],
+      },
+    });
+    try {
+      addMember(fx2.runDir, { name: "alpha", role: "worker" });
+      bindMemberSession(fx2.runDir, "alpha", "ses_existing_context", "worker", { role: "worker" });
+      const posted = await toolByName(fx2.tools, "board_post").execute(
+        { runId: fx2.runId, from: "coordinator", text: "@alpha work alpha" },
+        { agent: "coordinator", sessionID: "ses_coord_fork_context" },
+      );
+      expect(resultText(posted).startsWith("ERROR:")).toBe(false);
+      const result = await toolByName(fx2.tools, "swarm_add").execute(
+        { runId: fx2.runId, name: "alpha", brief: "work alpha", fork: { fromMember: "alpha" } },
+        { agent: "coordinator" },
+      );
+      const parsed = JSON.parse(resultText(result)) as {
+        forkMode?: unknown;
+        members?: Array<Record<string, unknown>>;
+      };
+      expect(parsed.forkMode).toBe("context-injection");
+      expect(parsed.members?.[0]?.["forkMode"]).toBe("context-injection");
+      expect(fx2.prompts).toHaveLength(1);
+      expect(String(fx2.prompts[0]?.["text"] ?? "")).toContain("resume source context");
+    } finally {
+      fx2.cleanup();
+    }
+  });
+
   test("swarm_add falls back to context-injection when ctx.session.fork is absent (v2.6.7)", async () => {
     const fx = setupAutoResumeFixture("fork-fallback", {
       session: {
@@ -761,6 +989,45 @@ describe("#1349 worker MCP/plugin isolation", () => {
         expect(event["effect"], `action ${action}`).toBe("allow");
         expect(event["denied"], `action ${action}`).not.toBe(true);
       }
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("isolated worker denies recorded spike_echo (<server>_<tool>) from configured MCP config", () => {
+    const fx = setupAutoResumeFixture("iso-mcp-action", { mcpServers: ["spike"] });
+    try {
+      addMember(fx.runDir, { name: "alpha", role: "worker", isolated: true });
+      bindMemberSession(fx.runDir, "alpha", "ses_worker_spike", "worker", { role: "worker" });
+      const handler = fx.permissionHandlers[0];
+      if (handler === undefined) throw new Error("missing permission.evaluate handler");
+      const event: Record<string, unknown> = {
+        sessionID: "ses_worker_spike",
+        agent: "worker",
+        action: "spike_echo",
+        resources: ["*"],
+        metadata: { input: { text: "probe" } },
+        source: { type: "tool", messageID: "msg_2bf9495e8001sP0V4iAevkubyc", id: "call_2" },
+        effect: "allow",
+      };
+      handler(event);
+      expect(event["effect"]).toBe("deny");
+      expect(event["denied"]).toBe(true);
+
+      const unconfigured: Record<string, unknown> = { ...event, action: "other_echo", effect: "allow" };
+      delete unconfigured["denied"];
+      handler(unconfigured);
+      expect(unconfigured["effect"]).toBe("allow");
+
+      const readEvent: Record<string, unknown> = {
+        sessionID: "ses_worker_spike",
+        agent: "worker",
+        action: "read",
+        resources: ["*.ts"],
+        effect: "allow",
+      };
+      handler(readEvent);
+      expect(readEvent["effect"]).toBe("allow");
     } finally {
       fx.cleanup();
     }

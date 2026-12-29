@@ -997,8 +997,9 @@ Discoveries:
   timers/heartbeat) dispatches `kill`/`add`/`post`/`wake`/`workflow` to the
   real registered tool handlers; CLI `kill`/`add`/`post`/`wake` use the queue
   with `--offline` and preserve cooperative fallback (exit 4 kill/add); CLI
-  `workflow` verb requires a live heartbeat (exit 1 otherwise). `doctor` and
-  plugin settle heartbeats across all project runs; tests cover live dispatch
+  `workflow` verb requires a live heartbeat (exit 1 otherwise). Plugin
+  pollers/heartbeats start lazily when a run is created or a tool touches its
+  runId (no eager sweep of historical project runs); tests cover live dispatch
   and no-plugin fallback.
 - **M5 (#1348):** `MemberRecord`/`AddMemberInput`/`UpdateMemberPatch` add
   `autoResume`, `autoResumeCount`, `maxAutoResumes` (1..20), `lastAutoResumeAt`;
@@ -1020,10 +1021,25 @@ Discoveries:
   present, preserving the exact degraded fallback absent on v2.6.7.
 - **M8 (#1349):** core `RunRecord.isolateWorkers` / `MemberRecord.isolated`;
   plugin `run_create.isolateWorkers` / `swarm_add.isolated`;
-  `permission.evaluate` denies `mcp*` actions for isolated bound workers while
-  preserving read/write/shell; doctor INFO trust-boundary line for external
-  MCP/plugins; SECURITY/README document the v2.6.7 no-session-create-strip
-  boundary and sandbox recommendation.
+  `permission.evaluate` denies `mcp*` actions plus `<server>_<tool>` actions
+  for configured MCP servers (config / `OPENCODE_CONFIG_CONTENT`) for isolated
+  bound workers while preserving read/write/shell and non-MCP tools; doctor
+  INFO trust-boundary line for external MCP/plugins; SECURITY/README document
+  the v2.6.7 no-session-create-strip boundary and sandbox profile boundaries
+  (`network_mode: none` mock vs `network_mode: host` magpie; `/repo` read-only,
+  `/workspace` writable).
 - **M9:** docs synced (README, CHANGELOG `[Unreleased]`, GROUND_TRUTH §11,
   SECURITY); package file whitelist remains the exact 21 files and the tool
   surface remains 19 tools.
+- **PR #1350 review remediation:** control timeout now atomically withdraws
+  unclaimed requests before cooperative fallback (owned/claimed requests report
+  outcome unknown without duplicate execution) and control temp writes use
+  unique per-writer temp paths; plugin control pollers start lazily per touched
+  run (no eager project-run sweep); doctor catalog-null reports unverified
+  (not five missing agents) and `doctor` is exempt from the global
+  `--mode`/`--sandbox` scan; `board_post` restores the opt-in stopped-mention
+  gate; bound-resume forkMode reports only an applied mode; auto-resume
+  serializes reservation/rollback per member and re-reads eligibility before
+  persisting state; MCP isolation matches configured server names against the
+  recorded `spike_echo` action shape; CodeQL/Sonar findings in the touched
+  control/doctor/plugin/member helpers were resolved.
