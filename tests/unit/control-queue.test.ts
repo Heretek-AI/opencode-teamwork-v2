@@ -58,6 +58,8 @@ function makeRun(label: string): {
   mkdirSync(project, { recursive: true });
   const options = { xdgDataHome: xdg };
   const handle = createRun(project, { goal: `goal ${label}`, xdgDataHome: xdg });
+  // #1394: control requests bind to a live heartbeat token.
+  writeControlHeartbeat(handle.runDir, { sessionId: "ses_test", token: "tok_test" }, options);
   return { root, xdg, project, runDir: handle.runDir, options };
 }
 
@@ -74,13 +76,14 @@ describe("control queue core primitives (#1344)", () => {
       },
       fx.options,
     );
-    expect(req).toEqual({
+    expect(req).toMatchObject({
       version: 1,
       id: "req-12345678",
       op: "post",
       args: { runId: "run-a", from: "coordinator", text: "@alpha hi" },
       createdAt: 1000,
     });
+    expect(req.auth).toMatch(/^[0-9a-f]{64}$/);
     expect(listPendingControlRequests(fx.runDir, fx.options)).toEqual([req]);
     expect(claimControlRequest(fx.runDir, req.id, fx.options)).toEqual(req);
     expect(listPendingControlRequests(fx.runDir, fx.options)).toEqual([]);
@@ -251,6 +254,36 @@ describe("control queue core primitives (#1344)", () => {
     }
     expect(thrown).toBeInstanceOf(RunError);
     expect((thrown as RunError).code).toBe("invalid_input");
+  });
+
+  test("#1394 unsigned or tampered control requests are ignored by list/claim", async () => {
+    const fx = makeRun("auth");
+    const requestsDir = join(fx.runDir, "control", "requests");
+    mkdirSync(requestsDir, { recursive: true, mode: 0o700 });
+    const unsigned = { version: 1, id: "req-forged001", op: "post", args: { text: "forged" }, createdAt: 1 };
+    writeFileSync(join(requestsDir, "req-forged001.json"), JSON.stringify(unsigned));
+    expect(listPendingControlRequests(fx.runDir, fx.options)).toEqual([]);
+    expect(claimControlRequest(fx.runDir, "req-forged001", fx.options)).toBeNull();
+    const signed = enqueueControlRequest(
+      fx.runDir,
+      { id: "req-tampered1", op: "post", args: { text: "ok" }, createdAt: 2 },
+      fx.options,
+    );
+    const tampered = { ...signed, args: { text: "changed" } };
+    writeFileSync(join(requestsDir, "req-tampered1.json"), JSON.stringify(tampered));
+    expect(listPendingControlRequests(fx.runDir, fx.options)).toEqual([]);
+    expect(claimControlRequest(fx.runDir, "req-tampered1", fx.options)).toBeNull();
+    // Wrong caller token cannot validate a request signed with the live token.
+    const legit = enqueueControlRequest(
+      fx.runDir,
+      { id: "req-legit001", op: "post", args: { text: "legit" }, createdAt: 3 },
+      fx.options,
+    );
+    expect(
+      claimControlRequest(fx.runDir, "req-legit001", { ...fx.options, controlToken: "tok_other" }),
+    ).toBeNull();
+    expect(listPendingControlRequests(fx.runDir, { ...fx.options, controlToken: "tok_other" })).toEqual([]);
+    expect(claimControlRequest(fx.runDir, "req-legit001", fx.options)).toEqual(legit);
   });
 });
 

@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HookHandler, ToolDefinition } from "../../src/plugin/index.ts";
@@ -257,7 +257,7 @@ describe("/teamwork flat session orchestration, depth budget, rotation and owner
     cleanup();
   });
 
-  test("milestone rotation retires generation N and spawns a clean-context successor from artifacts only", async () => {
+  test("#1422 OpenCode-native per-milestone rotation deviation (not agy 32-spawn succession @0x9bb6a04) retires generation N from artifacts only", async () => {
     const host = makeHost("OLD_ORCHESTRATOR_TRANSCRIPT_MARKER");
     const { cleanup, runId, runDir } = await setupApprovedRun(host, "rotation goal");
     const spawn = host.tools.get("spawn");
@@ -279,6 +279,8 @@ describe("/teamwork flat session orchestration, depth budget, rotation and owner
     expect(successor.agent).toBe("teamwork-orchestrator");
     const prompt = successor.prompts.at(-1) ?? "";
     expect(prompt).toContain("[teamwork orchestrator rotation] generation=2");
+    expect(prompt).toContain("OpenCode-native per-milestone deviation");
+    expect(prompt).toContain("0x9bb6a04");
     expect(prompt).toContain("## Request artifact");
     expect(prompt).toContain("## Project Plan artifact");
     expect(prompt).toContain("## Progress artifact");
@@ -693,5 +695,152 @@ describe("/teamwork flat session orchestration, depth budget, rotation and owner
     expect(busyConflict).toContain("busy or not confirmed idle");
     expect(busyHost.sessions.get(String(busyFirst["sessionID"]))?.interrupted).toBe(false);
     busyRun.cleanup();
+  });
+
+  test("#1392 worker/implementer shell mutations are denied and read/test commands stay allowed", async () => {
+    const host = makeHost();
+    const { cleanup, runId } = await setupApprovedRun(host, "worker shell confinement");
+    const spawn = host.tools.get("spawn");
+    const hook = host.hooks.permission;
+    if (!spawn || !hook) throw new Error("missing spawn/permission hook");
+    const worker = parseJson(
+      await spawn.execute({ runId, role: "implementer", trackId: "t1", milestoneId: "m1" }, { agent: "build" }),
+    );
+    const sessionID = String(worker["sessionID"]);
+    const runShell = (resources: unknown): Record<string, unknown> => {
+      const event: Record<string, unknown> = { sessionID, agent: "build", action: "shell", resources, effect: "allow" };
+      hook(event);
+      return event;
+    };
+    for (const command of [
+      "touch src/b.ts",
+      "sed -i s/x/y/ src/b.ts",
+      'python3 -c "open(\'src/b.ts\',\'w\').write(\'x\')"',
+      "echo pwn > src/b.ts",
+      'node -e "require(\'fs\').writeFileSync(\'src/b.ts\',\'x\')"',
+      "rm src/a.ts",
+      "mv src/b.ts src/c.ts",
+      "cp src/a.ts src/b.ts",
+      "chmod 777 src/a.ts",
+      "git commit -m pwn",
+    ]) {
+      const event = runShell([command]);
+      expect(event["effect"], command).toBe("deny");
+      expect(event["denied"], command).toBe(true);
+    }
+    for (const command of ["bun test", "grep -n x src/b.ts", "cp src/a.ts /tmp/a.ts", "touch /tmp/teamwork-shell-ok"]) {
+      const event = runShell([command]);
+      expect(event["effect"], command).toBe("allow");
+    }
+    cleanup();
+  });
+
+  test("#1393 permission.evaluate canonicalizes ownedPaths and denies symlink escapes", async () => {
+    const host = makeHost();
+    const { cleanup, runId } = await setupApprovedRun(host, "symlink ownership confinement");
+    const spawn = host.tools.get("spawn");
+    const hook = host.hooks.permission;
+    if (!spawn || !hook) throw new Error("missing spawn/permission hook");
+    const worker = parseJson(
+      await spawn.execute({ runId, role: "implementer", trackId: "t1", milestoneId: "m1" }, { agent: "build" }),
+    );
+    const sessionID = String(worker["sessionID"]);
+    mkdirSync(join(workspace, "src"), { recursive: true });
+    const outside = join(root, "outside-symlink-target");
+    mkdirSync(outside, { recursive: true });
+    symlinkSync(outside, join(workspace, "src", "linkdir"), "dir");
+    symlinkSync(join(workspace, "src", "b.ts"), join(workspace, "src", "alias.ts"));
+    symlinkSync(join(outside, "missing.txt"), join(workspace, "src", "dangling.ts"));
+
+    const runEdit = (resource: string): Record<string, unknown> => {
+      const event: Record<string, unknown> = {
+        sessionID,
+        agent: "build",
+        action: "edit",
+        resources: [resource],
+        effect: "allow",
+      };
+      hook(event);
+      return event;
+    };
+    for (const resource of ["src/linkdir/victim.txt", "src/alias.ts", "src/dangling.ts"]) {
+      const event = runEdit(resource);
+      expect(event["effect"], resource).toBe("deny");
+      expect(event["denied"], resource).toBe(true);
+    }
+    const control = runEdit("src/a.ts");
+    expect(control["effect"]).toBe("allow");
+    // The exact owned path itself is a symlink to outside: lexical containment
+    // would allow it, canonicalization must deny it.
+    const outsideTarget = join(outside, "secret.ts");
+    mkdirSync(join(workspace, "src"), { recursive: true });
+    rmSync(join(workspace, "src", "a.ts"), { force: true });
+    symlinkSync(outsideTarget, join(workspace, "src", "a.ts"));
+    const ownedSymlink = runEdit("src/a.ts");
+    expect(ownedSymlink["effect"]).toBe("deny");
+    expect(ownedSymlink["denied"]).toBe(true);
+    // A missing file whose longest existing ancestor is inside the workspace and
+    // whose relative path matches ownership stays editable.
+    rmSync(join(workspace, "src", "a.ts"), { force: true });
+    const missingOwned = runEdit("src/a.ts");
+    expect(missingOwned["effect"]).toBe("allow");
+    cleanup();
+  });
+
+  test("#1395 cross-process permission lookup re-scans and denies sessions persisted after first scan", async () => {
+    const previousTestXdg = process.env["XDG_DATA_HOME"];
+    const freshXdg = join(root, "xdg-1395");
+    mkdirSync(freshXdg, { recursive: true });
+    process.env["XDG_DATA_HOME"] = freshXdg;
+    try {
+    const hostA = makeHost();
+    const runA = await setupApprovedRun(hostA, "stale session scan");
+    const spawnA = hostA.tools.get("spawn");
+    if (!spawnA) throw new Error("missing spawn tool");
+    const worker1 = parseJson(
+      await spawnA.execute({ runId: runA.runId, role: "implementer", trackId: "t1", milestoneId: "m1" }, { agent: "build" }),
+    );
+    const hostB = makeHost();
+    const cleanupB = plugin.setup(hostB.ctx as never);
+    const hookB = hostB.hooks.permission;
+    if (!hookB) throw new Error("permission hook not registered");
+    const prime: Record<string, unknown> = {
+      sessionID: String(worker1["sessionID"]),
+      agent: "build",
+      action: "edit",
+      resources: ["src/a.ts"],
+      effect: "allow",
+    };
+    hookB(prime);
+    expect(prime["effect"]).toBe("allow");
+    const reviewer = parseJson(await spawnA.execute({ runId: runA.runId, role: "reviewer", milestoneId: "m1" }, { agent: "build" }));
+    const postScan: Record<string, unknown> = {
+      sessionID: String(reviewer["sessionID"]),
+      agent: "build",
+      action: "edit",
+      resources: ["src/a.ts"],
+      effect: "allow",
+    };
+    hookB(postScan);
+    expect(postScan["effect"]).toBe("deny");
+    expect(postScan["denied"]).toBe(true);
+    const worker2 = parseJson(
+      await spawnA.execute({ runId: runA.runId, role: "implementer", trackId: "t2", milestoneId: "m1" }, { agent: "build" }),
+    );
+    const crossTrack: Record<string, unknown> = {
+      sessionID: String(worker2["sessionID"]),
+      agent: "build",
+      action: "edit",
+      resources: ["src/a.ts"],
+      effect: "allow",
+    };
+    hookB(crossTrack);
+    expect(crossTrack["effect"]).toBe("deny");
+    cleanupB();
+    runA.cleanup();
+    } finally {
+      if (previousTestXdg === undefined) delete process.env["XDG_DATA_HOME"];
+      else process.env["XDG_DATA_HOME"] = previousTestXdg;
+    }
   });
 });

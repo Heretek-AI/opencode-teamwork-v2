@@ -251,3 +251,7 @@ plain `text`, and `finishReason`. Mount a custom scenario with
   secrets or private keys into the image).
 - The agy binary is pinned by sha256 and never patched; every run records its
   hash in `command.json`. Keep this harness offline/local for analysis.
+
+## Audit pin vs live host drift (#1427)
+
+The sandbox keeps the **audited 1.6.4 tarball pin** (`AGY_VERSION=1.6.4`, sha256 `043f28fe…132c9b9`) immutable for reproducible evidence. During audit cycle `2026-12-29-r1` the live host binary auto-updated to 1.6.5 (`effda636…`, BuildID `c902d4f6…`); Wave-2 semantics were re-confirmed on 1.6.5 and recorded in `docs/GROUND_TRUTH.md` §1. Deliberate decision: do not bump the sandbox tarball pin to an unverified hash; disable host auto-update for reproducible audits (`AGY_CLI_DISABLE_AUTO_UPDATE=true`) and record any future drift as a dated pin-bump decision.

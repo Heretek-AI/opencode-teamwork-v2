@@ -68,7 +68,7 @@ AGENT_BODY_MARKERS = {
 PLUGIN_LOAD_LOG_LINES = (
     "loading plugin",
     PLUGIN_FILENAME,
-    "[teamwork] registered 19 tools",
+    "[teamwork] registered 26 tools",
     "[teamwork] registered hook: permission hook (evaluate)",
     "[teamwork] registered hook: tool hook (execute.before)",
 )
@@ -1482,7 +1482,7 @@ def tier0_plugin_only_agents(
     failures.extend(
         check_plugin_log(
             result["stderr"],
-            required=("loading plugin", "[teamwork] registered 19 tools"),
+            required=("loading plugin", "[teamwork] registered 26 tools"),
         )
     )
     if (project / OPENCODE_DIR / "agents").exists():

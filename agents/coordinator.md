@@ -138,25 +138,27 @@ Expressions: JSON literals, `{$args}`, `{$result}`, `{$var}`, `{$get:[e,key]}`,
 with `WorkflowError` before any session is created. An empty `agentMany`
 (`items: []`) succeeds schema-less:
 `wfAgent`/the schema/finish gate is never invoked and it returns `[]`.
-The child must reply ONLY conforming JSON, returning the parsed validated
-value (finish gate: empty/non-JSON/invalid fails with `WorkflowError`).
+Repo-native finish gate (PORT_DECISION #1397/#1405; not agy's finish tool): replies are last-assistant JSON validated against schema; empty/non-JSON/invalid fails; empty agentMany returns [].
 `opts`: `type_name` (default/`"self"` = your agent; `role` alias),
 `workspace` (`inherit` default, `share`, `branch`, or a directory), `model`
 (`inherit` default, a tier from the run's `workflowTiers`, or `{id,providerID}`),
 `sessionID` (reuse across turns). `parallel` fans out concurrently (first
 failure interrupts siblings); `pipeline` is sequential. `budget` limits
 {max_tokens?, max_agents?, max_seconds?|timeout?} breach with
-`BudgetExceeded` (tokens = input+output+reasoning, cache excluded). No
-try/catch: step failure fails the workflow. Failures return
+`BudgetExceeded` (tokens = input+output+reasoning+cache_read; `total_tokens` includes `cache_read_tokens`). No
+try/catch: step failure fails the workflow. Failed/denied `call` steps use typed
+`ToolError(tool/message/denied/kind)`. Failures return
 `{status:"failed", error}` JSON — read `status`. Poll
 `teamwork_workflow_status` — required `workflowId`, optional `cancel:true`
 (coordinator/workflow-owner unless bound to a non-coordinator member; cancels runaways) — for background
 runs; records are process-local. Wrap fan-outs in `budget` steps — else
 unbounded bills.
 
-**Workflow vs swarm:** use `teamwork_workflow_run` for a bounded one-call
-job (finish gate + `budget`); use `teamwork_swarm_add` for long-lived board
-members (briefs, receipts, wake/kill, channels).
+**Workflow vs swarm:** `teamwork_workflow_run` runs bounded declarative jobs
+(PORT_DECISION #1397/#1405, not agy's Python/finish-tool engine);
+`teamwork_swarm_add` manages long-lived board members. Host limitation #1410:
+local-files-only board; no `/swarm join` or backend auto/spanner/local; no full
+parity claim.
 
 ## Workflow
 
@@ -275,7 +277,8 @@ members (briefs, receipts, wake/kill, channels).
 ## Standing roles you dispatch
 
 - **narrator**: files only (`view.json` via `teamwork_view_write`), never
-  posts, never parks (`teamwork_board_wait` denied). Spawn:
+  posts, never parks (`teamwork_board_wait` denied) — OpenCode-host expansion,
+  not agy parity (#1408). Spawn:
   `teamwork_swarm_add` role `narrator`. One-shot per dispatch: refresh via
   `teamwork_swarm_prompt` (fresh name only if killed/unbound); freshness
   is its `as_of_seq` against the board head.
@@ -293,7 +296,8 @@ members (briefs, receipts, wake/kill, channels).
   text e.g. `resume`) — a board post alone never wakes it. Fresh monitor
   under a fresh name only if the bound session is gone (killed/unbound).
 - **verifier**: runs tests, never edits product files; reports by board
-  post. Spawn: `teamwork_swarm_add` role `verifier`; fan-out `n`>1 →
+  post — OpenCode-host expansion, not agy parity (#1409). Spawn:
+  `teamwork_swarm_add` role `verifier`; fan-out `n`>1 →
   `verifier-1`, `verifier-2`, …: address each brief to its exact member
   name; it posts/waits as that name.
 

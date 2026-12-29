@@ -2414,10 +2414,10 @@ test("#600 call_tool classifies EACCES as WorkflowError while keeping explicit d
   });
 
   expect({ eaccesText, deniedText, deniedHostText, eaccesThrow }).toEqual({
-    eaccesText: { status: "failed", errorName: "WorkflowError", denied: false },
-    deniedText: { status: "failed", errorName: "ToolDeniedError", denied: true },
-    deniedHostText: { status: "failed", errorName: "ToolDeniedError", denied: true },
-    eaccesThrow: { status: "failed", errorName: "WorkflowError", denied: false },
+    eaccesText: { status: "failed", errorName: "ToolError", denied: false },
+    deniedText: { status: "failed", errorName: "ToolError", denied: true },
+    deniedHostText: { status: "failed", errorName: "ToolError", denied: true },
+    eaccesThrow: { status: "failed", errorName: "ToolError", denied: false },
   });
 });
 

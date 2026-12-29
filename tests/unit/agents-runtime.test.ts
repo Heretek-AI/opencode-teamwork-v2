@@ -424,7 +424,7 @@ describe("plugin tool-body frontmatter gates", () => {
       expect(lineFor("brokenone")).toContain("sessionLookup=failed");
       expect(lineFor("brokenone")).toContain("tokens=unknown");
       expect(lineFor("okone")).not.toContain("sessionLookup=failed");
-      expect(lineFor("okone")).toContain("tokens=17");
+      expect(lineFor("okone")).toContain("tokens=1016");
       expect(
         captured.host.warns.some((warn) => warn.includes("swarm_status")),
         `expected a swarm_status WARN, got: ${captured.host.warns.join(" | ")}`,

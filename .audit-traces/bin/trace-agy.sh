@@ -38,6 +38,20 @@
 # logged, and raw captures live only in a mktemp dir that is removed via
 # `rm -rf` on exit (trap 'rm -rf "$RAW_DIR"' EXIT).
 #
+# INCOMPLETE marker (#1402): every bundle gets INCOMPLETE.txt at creation
+# and only a successful finish_manifest removes it. An externally killed
+# harness (TERM/INT trap writes the marker synchronously) therefore always
+# leaves a self-evident INCOMPLETE.txt with no MANIFEST.sha256, instead of
+# a silently unverifiable bundle.
+#
+# TIMEOUT BUDGET (#1402): fixed costs before MANIFEST generation are the
+# pre-trace `agy --version` probe (<=20s), post-exit quiesce (QUIESCE_SECS
+# default 10s, max 120s), two sequential snapshot passes for four state
+# dirs (each find <=TRACE_SNAPSHOT_TIMEOUT_SECS default 30s), plus swarm
+# hash, git status and copy/skipped/final passes. Preflight-class runs MUST
+# pass --timeout >= 120 (default is 600s) and MUST NOT run concurrently with
+# `bun run check` under a 60s cap; a 60s cap truncates bundles mid-snapshot.
+#
 # STATE MUTATION — BY DESIGN, BOUNDED (#470):
 # Running this harness is NOT read-only w.r.t. ~/.gemini. It spawns `agy`
 # (plus a pre-trace `agy --version` probe), and `agy` by design
@@ -285,8 +299,13 @@ RUN_BASE="$(date -u +%Y%m%dT%H%M%SZ)-$$"
 BUNDLE="$(mktemp -d "$AUDIT_ROOT/$TEAM_ID/${RUN_BASE}-XXXXXX")" || exit 1
 RUN_ID="${BUNDLE##*/}"
 mkdir -p "$BUNDLE/state-snapshot" "$BUNDLE/agent-traces" || exit 1
+# #1402: placeholder marker removed only after a successful finish_manifest.
+INCOMPLETE_MARKER="$BUNDLE/INCOMPLETE.txt"
+printf '# INCOMPLETE: harness started but capture not finalized (#1402)\n' >"$INCOMPLETE_MARKER" || exit 1
 RAW_DIR="$(mktemp -d /tmp/trace-agy.XXXXXX)" || exit 1
 trap 'rm -rf "$RAW_DIR"' EXIT
+trap 'printf "# INCOMPLETE: harness terminated by SIGTERM before finalize (#1402)\n" >"$INCOMPLETE_MARKER" 2>/dev/null || true; exit 143' TERM
+trap 'printf "# INCOMPLETE: harness interrupted by SIGINT before finalize (#1402)\n" >"$INCOMPLETE_MARKER" 2>/dev/null || true; exit 130' INT
 # Staged INCOMPLETE markers for sibling sort failures (#661 P3) whose
 # sites run before skipped-files.log exists; flushed into that log
 # before finish_manifest so the failure is self-evident in-bundle.
@@ -1431,8 +1450,8 @@ with open(out, "w", encoding="utf-8") as f:
 PYEOF
 }
 
-manifest_expected_count() { # bundle files the MANIFEST must list (recipe excludes MANIFEST.sha256 + .MANIFEST.tmp)
-  (cd "$BUNDLE" && find . -type f ! -name MANIFEST.sha256 ! -name .MANIFEST.tmp -print0 2>/dev/null | tr -cd '\000' | wc -c) | awk '{print $1 + 0}'
+manifest_expected_count() { # bundle files the MANIFEST must list (excludes MANIFEST.sha256, .MANIFEST.tmp and the transient INCOMPLETE.txt marker)
+  (cd "$BUNDLE" && find . -type f ! -name MANIFEST.sha256 ! -name .MANIFEST.tmp ! -name INCOMPLETE.txt -print0 2>/dev/null | tr -cd '\000' | wc -c) | awk '{print $1 + 0}'
 }
 
 finish_manifest() {
@@ -1451,7 +1470,7 @@ finish_manifest() {
     (
       set -o pipefail
       cd "$BUNDLE" || exit 1
-      find . -type f ! -name MANIFEST.sha256 ! -name .MANIFEST.tmp -print0 | sort -z | xargs -0 sha256sum >".MANIFEST.tmp"
+      find . -type f ! -name MANIFEST.sha256 ! -name .MANIFEST.tmp ! -name INCOMPLETE.txt -print0 | sort -z | xargs -0 sha256sum >".MANIFEST.tmp"
       inner_rc=$?
       mv ".MANIFEST.tmp" MANIFEST.sha256 || exit 1
       exit "$inner_rc"
@@ -1469,6 +1488,9 @@ finish_manifest() {
     '' | *[!0-9]*) manifest_lines=0 ;;
     esac
     if [ "$gen_rc" -eq 0 ] && [ "$expected" = "$manifest_lines" ]; then
+      # #1402: remove the transient INCOMPLETE placeholder only after the
+      # manifest actually verified complete.
+      rm -f "$INCOMPLETE_MARKER" || true
       if [ "$mismatch" -eq 0 ]; then
         return 0
       fi

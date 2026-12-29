@@ -1,8 +1,9 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ToolDefinition } from "../../src/plugin/index.ts";
+import { teamworkRequiredGates, teamworkRouteById } from "../../src/core/index.ts";
 
 const previousXdg = process.env["XDG_DATA_HOME"];
 const root = realpathSync.native(mkdtempSync(join(tmpdir(), "teamwork-gates-new-")));
@@ -161,6 +162,8 @@ describe("/teamwork adversarial verification gates and integrity modes", () => {
       ["critic", "teamwork-critic"],
       ["auditor", "teamwork-auditor"],
       ["victory_auditor", "teamwork-victory-auditor"],
+      ["optimizer_victory_auditor", "teamwork-optimizer-victory-auditor"],
+      ["document_victory_auditor", "teamwork-document-victory-auditor"],
     ] as const;
     for (const [role, agentId] of roles) {
       const spawned = parseJson(await spawn.execute({ runId, role, milestoneId: "m1" }, { agent: "build" }));
@@ -202,9 +205,12 @@ describe("/teamwork adversarial verification gates and integrity modes", () => {
     }
   });
 
-  test("gate failure blocks milestone advance; both General gates must pass and evidence is recorded", async () => {
+  test("gate failure blocks milestone advance; General project wave requires reviewer+challenger+auditor and evidence is recorded", async () => {
     const host = makeHost();
     const { cleanup, runId, gate } = await setupRun(host);
+    expect(teamworkRequiredGates("general")).toEqual(["test_writer", "reviewer", "challenger", "auditor"]);
+    expect(teamworkRouteById("general")?.requiresVictoryAudit).toBe(false);
+    expect(teamworkRouteById("general")?.finalAuditGate).toBe("final_gate");
     const fail = parseJson(
       await gate.execute(
         {
@@ -248,14 +254,42 @@ describe("/teamwork adversarial verification gates and integrity modes", () => {
           op: "verdict",
           gate: "reviewer",
           verdict: "PASS",
-          evidence: "reviewer verdict PASS on owned diff",
+          evidence: "reviewer PASS on owned diff",
           milestoneId: "m1",
         },
         { agent: "build" },
       ),
     );
-    expect(secondPass["milestonePassed"]).toBe(true);
-    expect(secondPass["phase"]).toBe("final_audit");
+    expect(secondPass["milestonePassed"]).toBe(false);
+    const thirdPass = parseJson(
+      await gate.execute(
+        {
+          runId,
+          op: "verdict",
+          gate: "challenger",
+          verdict: "PASS",
+          evidence: "challenger PASS on edge cases",
+          milestoneId: "m1",
+        },
+        { agent: "build" },
+      ),
+    );
+    expect(thirdPass["milestonePassed"]).toBe(false);
+    const fourthPass = parseJson(
+      await gate.execute(
+        {
+          runId,
+          op: "verdict",
+          gate: "auditor",
+          verdict: "PASS",
+          evidence: "auditor CLEAN on integrity mode",
+          milestoneId: "m1",
+        },
+        { agent: "build" },
+      ),
+    );
+    expect(fourthPass["milestonePassed"]).toBe(true);
+    expect(fourthPass["phase"]).toBe("final_audit");
 
     const wrongMode = textOf(
       await gate.execute(
@@ -289,61 +323,55 @@ describe("/teamwork adversarial verification gates and integrity modes", () => {
     );
     expect(integrityViolation["integrityViolation"]).toBe(true);
     expect(integrityViolation["rollbackRequired"]).toBe(true);
+    expect(integrityViolation["milestonePassed"]).toBe(false);
     expect((integrityViolation["progress"] as { deadEnds: string[] }).deadEnds.join("\n")).toContain(
       "INTEGRITY VIOLATION",
     );
-    // Restore passed gates on the final tree before testing final audit.
-    parseJson(
-      await gate.execute(
-        {
-          runId,
-          op: "verdict",
-          gate: "test_writer",
-          verdict: "PASS",
-          evidence: "bun test -> 10 pass 0 fail",
-          milestoneId: "m1",
-        },
-        { agent: "build" },
-      ),
-    );
-    parseJson(
-      await gate.execute(
-        {
-          runId,
-          op: "verdict",
-          gate: "reviewer",
-          verdict: "PASS",
-          evidence: "reviewer verdict PASS on owned diff",
-          milestoneId: "m1",
-        },
-        { agent: "build" },
-      ),
-    );
+    // Full re-PASS wave after the integrity veto (auditor non-skippable).
+    const wave = [
+      ["test_writer", "bun test -> 10 pass 0 fail after rollback"],
+      ["reviewer", "reviewer PASS after rollback"],
+      ["challenger", "challenger PASS after rollback"],
+      ["auditor", "auditor CLEAN after rollback"],
+    ] as const;
+    let lastWave: Record<string, unknown> | undefined;
+    for (const [gateName, evidence] of wave) {
+      lastWave = parseJson(
+        await gate.execute(
+          { runId, op: "verdict", gate: gateName, verdict: "PASS", evidence, milestoneId: "m1" },
+          { agent: "build" },
+        ),
+      );
+      if (gateName !== "auditor") expect(lastWave["milestonePassed"]).toBe(false);
+    }
+    expect(lastWave?.["milestonePassed"]).toBe(true);
     cleanup();
   });
 
-  test("completion is blocked without final audit PASS and route-correct Victory Auditor gate", async () => {
+  test("completion is blocked without final audit PASS and document route uses distinct document_victory_auditor gate", async () => {
     const host = makeHost();
     const { cleanup, runId, gate } = await setupRun(host, { route: "document" });
+    expect(teamworkRequiredGates("document")).toEqual(["test_writer", "reviewer", "challenger"]);
+    expect(teamworkRouteById("document")?.finalAuditGate).toBe("document_victory_auditor");
     const notPassed = textOf(await gate.execute({ runId, op: "complete" }, { agent: "build" }));
     expect(notPassed).toStartWith("ERROR:");
 
-    const auditorPass = parseJson(
-      await gate.execute(
-        {
-          runId,
-          op: "verdict",
-          gate: "auditor",
-          verdict: "PASS",
-          evidence: "auditor PASS on document diff",
-          milestoneId: "m1",
-        },
-        { agent: "build" },
-      ),
-    );
-    expect(auditorPass["milestonePassed"]).toBe(true);
-    expect(auditorPass["phase"]).toBe("final_audit");
-
+    for (const gateName of ["test_writer", "reviewer", "challenger"] as const) {
+      const pass = parseJson(
+        await gate.execute(
+          {
+            runId,
+            op: "verdict",
+            gate: gateName,
+            verdict: "PASS",
+            evidence: `${gateName} PASS on document diff`,
+            milestoneId: "m1",
+          },
+          { agent: "build" },
+        ),
+      );
+      expect(pass["milestonePassed"]).toBe(gateName === "challenger");
+    }
     const blockedComplete = textOf(await gate.execute({ runId, op: "complete" }, { agent: "build" }));
     expect(blockedComplete).toStartWith("ERROR:");
     expect(blockedComplete).toContain("final audit PASS");
@@ -353,15 +381,15 @@ describe("/teamwork adversarial verification gates and integrity modes", () => {
         {
           runId,
           op: "final_audit",
-          gate: "final_gate",
+          gate: "victory_auditor",
           verdict: "PASS",
-          evidence: "general gate not valid on document route",
+          evidence: "generic victory auditor not valid on document route",
         },
         { agent: "build" },
       ),
     );
     expect(wrongFinalGate).toStartWith("ERROR:");
-    expect(wrongFinalGate).toContain("victory_auditor");
+    expect(wrongFinalGate).toContain("document_victory_auditor");
 
     const rejected = parseJson(
       await gate.execute(
@@ -388,7 +416,7 @@ describe("/teamwork adversarial verification gates and integrity modes", () => {
         { agent: "build" },
       ),
     );
-    expect((confirmed["finalAudit"] as Record<string, unknown>)["gate"]).toBe("victory_auditor");
+    expect((confirmed["finalAudit"] as Record<string, unknown>)["gate"]).toBe("document_victory_auditor");
     expect((confirmed["finalAudit"] as Record<string, unknown>)["verdict"]).toBe("PASS");
     const completed = parseJson(await gate.execute({ runId, op: "complete" }, { agent: "build" }));
     expect(completed["phase"]).toBe("completed");
@@ -397,4 +425,95 @@ describe("/teamwork adversarial verification gates and integrity modes", () => {
     ).toContain("bun test -> 12 pass 0 fail");
     cleanup();
   });
-});
+
+  test("optimizer uses distinct optimizer_victory_auditor, lean/proof complete without victory auditor, and proof requires final_proof.tex", async () => {
+    expect(teamworkRouteById("optimizer")?.finalAuditGate).toBe("optimizer_victory_auditor");
+    expect(teamworkRouteById("lean")?.requiresVictoryAudit).toBe(false);
+    expect(teamworkRouteById("proof")?.finalAuditGate).toBe("final_gate");
+    expect(teamworkRouteById("proof-large")?.requiresVictoryAudit).toBe(false);
+
+    const optimizerHost = makeHost();
+    const optimizer = await setupRun(optimizerHost, { route: "optimizer" });
+    for (const gateName of ["test_writer", "reviewer", "challenger"] as const) {
+      parseJson(
+        await optimizer.gate.execute(
+          { runId: optimizer.runId, op: "verdict", gate: gateName, verdict: "PASS", evidence: `${gateName} PASS`, milestoneId: "m1" },
+          { agent: "build" },
+        ),
+      );
+    }
+    const wrongOptimizerGate = textOf(
+      await optimizer.gate.execute(
+        { runId: optimizer.runId, op: "final_audit", gate: "victory_auditor", verdict: "PASS", evidence: "wrong gate" },
+        { agent: "build" },
+      ),
+    );
+    expect(wrongOptimizerGate).toStartWith("ERROR:");
+    expect(wrongOptimizerGate).toContain("optimizer_victory_auditor");
+    const optimizerConfirmed = parseJson(
+      await optimizer.gate.execute(
+        { runId: optimizer.runId, op: "final_audit", verdict: "VICTORY CONFIRMED", evidence: "optimizer timeline/integrity verified" },
+        { agent: "build" },
+      ),
+    );
+    expect((optimizerConfirmed["finalAudit"] as Record<string, unknown>)["gate"]).toBe("optimizer_victory_auditor");
+    optimizer.cleanup();
+
+    const leanHost = makeHost();
+    const lean = await setupRun(leanHost, { route: "lean" });
+    for (const gateName of ["test_writer", "reviewer", "challenger"] as const) {
+      parseJson(
+        await lean.gate.execute(
+          { runId: lean.runId, op: "verdict", gate: gateName, verdict: "PASS", evidence: `${gateName} PASS`, milestoneId: "m1" },
+          { agent: "build" },
+        ),
+      );
+    }
+    const leanMissingKernel = textOf(
+      await lean.gate.execute(
+        { runId: lean.runId, op: "final_audit", verdict: "PASS", evidence: "generic summary" },
+        { agent: "build" },
+      ),
+    );
+    expect(leanMissingKernel).toStartWith("ERROR:");
+    expect(leanMissingKernel).toContain("kernel-checked");
+    const leanConfirmed = parseJson(
+      await lean.gate.execute(
+        { runId: lean.runId, op: "final_audit", verdict: "PASS", evidence: "kernel-checked proof accepted" },
+        { agent: "build" },
+      ),
+    );
+    expect((leanConfirmed["finalAudit"] as Record<string, unknown>)["gate"]).toBe("final_gate");
+    expect(parseJson(await lean.gate.execute({ runId: lean.runId, op: "complete" }, { agent: "build" }))["phase"]).toBe("completed");
+    lean.cleanup();
+
+    const proofHost = makeHost();
+    const proof = await setupRun(proofHost, { route: "proof" });
+    for (const gateName of ["test_writer", "reviewer", "challenger"] as const) {
+      parseJson(
+        await proof.gate.execute(
+          { runId: proof.runId, op: "verdict", gate: gateName, verdict: "PASS", evidence: `${gateName} PASS`, milestoneId: "m1" },
+          { agent: "build" },
+        ),
+      );
+    }
+    const proofMissingFile = textOf(
+      await proof.gate.execute(
+        { runId: proof.runId, op: "final_audit", verdict: "PASS", evidence: "accepted proof; final_proof.tex exists" },
+        { agent: "build" },
+      ),
+    );
+    expect(proofMissingFile).toStartWith("ERROR:");
+    expect(proofMissingFile).toContain("final_proof.tex");
+    writeFileSync(join(workspace, "final_proof.tex"), "accepted proof\n", "utf8");
+    const proofConfirmed = parseJson(
+      await proof.gate.execute(
+        { runId: proof.runId, op: "final_audit", verdict: "PASS", evidence: "accepted proof; final_proof.tex exists" },
+        { agent: "build" },
+      ),
+    );
+    expect((proofConfirmed["finalAudit"] as Record<string, unknown>)["gate"]).toBe("final_gate");
+    expect(parseJson(await proof.gate.execute({ runId: proof.runId, op: "complete" }, { agent: "build" }))["phase"]).toBe("completed");
+    proof.cleanup();
+  });
+ });

@@ -1474,13 +1474,17 @@ describe("never-throw setup + degraded visibility (#149/#150/#163/#196/#199/#201
         // test is the tools signal alone.)
         expect(captured.tools).toHaveLength(0);
         expect(lines.join("\n")).not.toContain("[teamwork] registered 26 tools");
-        expect(lines.join("\n")).not.toContain("degraded");
+        // #1399 added a synchronous loud WARN when ctx.command.transform is
+        // absent (this fake omits command); the deferred TOOL surface must
+        // still not report tool degradation before its transform fires.
+        expect(lines.join("\n")).not.toContain("tool registration degraded");
+        expect(lines.join("\n")).not.toContain("never fired");
         await waitUntil(() => captured.tools.length === 26, "deferred transform to register 26 tools");
       } finally {
         console.warn = original;
       }
       expect(lines.join("\n")).toContain("[teamwork] registered 26 tools");
-      expect(lines.join("\n")).not.toContain("degraded");
+      expect(lines.join("\n")).not.toContain("tool registration degraded");
       expect(lines.join("\n")).not.toContain("never fired");
       // Tool USE after deferred registration (the sync-fake blind spot):
       const ping = await toolByName(captured.tools, "ping").execute({ message: "deferred" });
@@ -2547,9 +2551,11 @@ describe("Tier 2C #221: agents/*.md frontmatter host contract", () => {
       "teamwork-challenger.md",
       "teamwork-critic.md",
       "teamwork-dependency.md",
+      "teamwork-document-victory-auditor.md",
       "teamwork-explorer.md",
       "teamwork-implementer.md",
       "teamwork-interviewer.md",
+      "teamwork-optimizer-victory-auditor.md",
       "teamwork-orchestrator.md",
       "teamwork-reviewer.md",
       "teamwork-spec-miner.md",
@@ -3825,11 +3831,9 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     addMember(handle.runDir, { name: "killedone", sessionID: "ses_status_killed", agent: "worker" });
     markMemberKilled(handle.runDir, "killedone");
     addMember(handle.runDir, { name: "brokenone", sessionID: "ses_status_broken", agent: "worker" });
-    // #416: token expectations derive from THIS test's controlled host
-    // tokens (cache excluded per GROUND_TRUTH §8 live-stream semantics),
-    // never from the fake get()'s default breakdown.
+    // #1406: total_tokens includes cache_read_tokens (agy contract).
     captured.host.tokensOverride = { input: 10, output: 5, reasoning: 2, cache: { read: 999, write: 7 } };
-    const expectedTokens = 10 + 5 + 2;
+    const expectedTokens = 10 + 5 + 2 + 999;
     captured.host.getBusy.add("ses_status_busy");
     captured.host.getThrow.add("ses_status_broken");
 
@@ -3844,7 +3848,7 @@ describe("Tier 3D1: swarm lifecycle tools (#176 #180 #191 #232 #243-residual #24
     expect(byName.get("busyone")).toContain("model=declared-1");
     expect(byName.get("busyone")).toContain("channels=main");
     expect(byName.get("busyone")).toContain(`tokens=${expectedTokens}`);
-    expect(byName.get("busyone")).not.toContain(`tokens=${expectedTokens + 999}`);
+    expect(byName.get("busyone")).not.toContain("tokens=17");
     expect(byName.get("idleone")).toContain("state=waiting");
     expect(byName.get("idleone")).toContain(`tokens=${expectedTokens}`);
     expect(byName.get("stoppedone")).toContain("state=stopped");
@@ -5363,11 +5367,9 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     expect(Date.now() - okStarted).toBeGreaterThanOrEqual(25);
   });
 
-  test("agent happy path: schema parse+validate, inherit model, tokens excludes cache, cleanup removes session", async () => {
+  test("agent happy path: schema parse+validate, inherit model, tokens include cache_read, cleanup removes session", async () => {
     const captured = wfSetup();
-    // #416: controlled host tokens, deliberately distinct from the fake's
-    // defaults (input 30 + output 7 + reasoning 3 = 40; cache 999/7 excluded
-    // from total_tokens per GROUND_TRUTH §8, so 1046 would prove inclusion).
+    // #1406: total_tokens = input 30 + output 7 + reasoning 3 + cache_read 999 = 1039.
     captured.host.tokensOverride = { input: 30, output: 7, reasoning: 3, cache: { read: 999, write: 7 } };
     captured.host.assistantForPrompt = (_sid, text) => (text.includes("turn-happy") ? '{"n":7}' : undefined);
     const out = await runWorkflow(captured, {
@@ -5382,13 +5384,19 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
               tu: { $tokens_used: true },
             },
           },
-          { return: { n: { $get: [{ $var: "r" }, "n"] }, total: { $get: [{ $var: "tu" }, "total_tokens"] } } },
+          {
+            return: {
+              n: { $get: [{ $var: "r" }, "n"] },
+              total: { $get: [{ $var: "tu" }, "total_tokens"] },
+              cache: { $get: [{ $var: "tu" }, "cache_read_tokens"] },
+            },
+          },
         ],
       }),
     });
     expect(out["status"]).toBe("completed");
-    // Controlled tokens above: 30 + 7 + 3 = 40 total, cache excluded.
-    expect(out["result"]).toEqual({ n: 7, total: 40 });
+    // Controlled tokens above: 30 + 7 + 3 + 999 = 1039 total, cache_read reported.
+    expect(out["result"]).toEqual({ n: 7, total: 1039, cache: 999 });
     expect(out["phases"]).toEqual(["main"]);
     expect(out["logs"]).toEqual(expect.arrayContaining([expect.stringContaining("starting")]));
     const creates = hostCreateArgs(captured);
@@ -5847,9 +5855,9 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     // return" shape is gone by design (see TIER3_DESIGN §7 note).
     expect(out["status"]).toBe("failed");
     expect(errorOf(out).name).toBe("BudgetExceeded");
-    // Each fake session snapshot is 17 (input10+output5+reasoning2); both
-    // agents ran (34 > 20 breach checked at completion of the scope).
-    expect(hostCreateArgs(captured)).toHaveLength(2);
+    // #1406: each fake session snapshot is 1016 (input10+output5+reasoning2+
+    // cache_read 999), so the first completed agent already breaches max_tokens 20.
+    expect(hostCreateArgs(captured)).toHaveLength(1);
   });
 
   test("with_budget: max_agents breach is enforced before creating the excess agent", async () => {
@@ -6007,7 +6015,7 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     expect(interruptedSessions(captured)).toContain(slowSession);
   });
 
-  test("tokens_used fallback extraction: total minus cache fields when no breakdown present", async () => {
+  test("tokens_used fallback extraction: host total_tokens includes cache_read and reports real cache_read_tokens", async () => {
     const captured = wfSetup();
     captured.host.assistantForPrompt = () => '{"n":1}';
     captured.host.tokensOverride = { total: 1000, cache: { read: 400, write: 100 } };
@@ -6022,7 +6030,29 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
       }),
     });
     expect(out["status"]).toBe("completed");
-    expect(out["result"]).toEqual({ total: 500, cache: 0 });
+    expect(out["result"]).toEqual({ total: 1000, cache: 400 });
+  });
+
+  test("#1406 max_tokens budget counts cache_read_tokens (cache-inclusive breach)", async () => {
+    const captured = wfSetup();
+    captured.host.assistantForPrompt = () => '{"n":1}';
+    captured.host.tokensOverride = { input: 10, output: 5, reasoning: 2, cache: { read: 999, write: 0 } };
+    const out = await runWorkflow(captured, {
+      description: "cache-budget-breach",
+      script: JSON.stringify({
+        steps: [
+          {
+            budget: {
+              limits: { max_tokens: 100 },
+              steps: [{ agent: { prompt: "tokcache", schema: { type: "object" } } }],
+            },
+          },
+        ],
+      }),
+    });
+    expect(out["status"]).toBe("failed");
+    expect(errorOf(out).name).toBe("BudgetExceeded");
+    expect(errorOf(out).message).toContain("max_tokens=100");
   });
 
   test("trajectory: caller context sliced by last/types/tools (defensive filters)", async () => {
@@ -6116,7 +6146,7 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
       throwingCtx,
     );
     expect(viaThrow["status"]).toBe("failed");
-    expect(errorOf(viaThrow).name).toBe("WorkflowError");
+    expect(errorOf(viaThrow).name).toBe("ToolError");
     expect(errorOf(viaThrow).message).toContain("host-call-boom");
     expect(readBoard(runHandle.runDir, 0).map((m) => m.text)).toEqual(["@alpha dup-check"]);
 
@@ -6135,10 +6165,13 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
       errorTextCtx,
     );
     expect(viaErrorText["status"]).toBe("failed");
-    // Seam (#398 x #346): denied-text host ERROR: surfaces as the typed
-    // denial (ToolDeniedError, denied:true), not a generic WorkflowError.
-    expect(errorOf(viaErrorText).name).toBe("ToolDeniedError");
+    // Seam (#398 x #346 x #1407): denied-text host ERROR: surfaces as the
+    // typed agy ToolError shape carrying tool/denied/kind.
+    expect(errorOf(viaErrorText).name).toBe("ToolError");
     expect((errorOf(viaErrorText) as Record<string, unknown>)["denied"]).toBe(true);
+    expect((errorOf(viaErrorText) as Record<string, unknown>)["tool"]).toBe("ping");
+    expect((errorOf(viaErrorText) as Record<string, unknown>)["kind"]).toBe("denied");
+    expect((errorOf(viaErrorText) as Record<string, unknown>)["denial_kind"]).toBe("denied");
     expect(errorOf(viaErrorText).message).toContain("ERROR: denied-host");
 
     const unknown = await runWorkflow(captured, {
@@ -6501,9 +6534,11 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
       generalCtx,
     );
     expect(denied["status"]).toBe("failed");
-    const deniedError = denied["error"] as { name: string; message: string; denied?: boolean };
-    expect(deniedError.name).toBe("ToolDeniedError");
+    const deniedError = denied["error"] as { name: string; message: string; denied?: boolean; tool?: string; kind?: string };
+    expect(deniedError.name).toBe("ToolError");
     expect(deniedError.denied).toBe(true);
+    expect(deniedError.tool).toBe("plan_write");
+    expect(deniedError.kind).toBe("denied");
     expect(deniedError.message).toContain("denied");
 
     const generic = await runWorkflow(
@@ -6515,9 +6550,11 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
       generalCtx,
     );
     expect(generic["status"]).toBe("failed");
-    const genericError = generic["error"] as { name: string; message: string; denied?: boolean };
-    expect(genericError.name).toBe("WorkflowError");
-    expect(genericError.denied).toBeUndefined();
+    const genericError = generic["error"] as { name: string; message: string; denied?: boolean; tool?: string; kind?: string };
+    expect(genericError.name).toBe("ToolError");
+    expect(genericError.denied).toBe(false);
+    expect(genericError.tool).toBe("board_read");
+    expect(genericError.kind).toBe("");
   });
 
   test("#333 workflow_status cancel:true interrupts in-flight child, settles cancelled, removes sessions, creates nothing new", async () => {
@@ -7177,7 +7214,7 @@ describe("Tier 3E-A: monitor_wait + quota + effort + done-kind (#187 #212 #213 #
     expect(stallPosts(handle.runDir)).toHaveLength(1);
   });
 
-  test("quota: cumulative cache-excluded tokens reaching the DECLARED allowance warns once per allowance", async () => {
+  test("quota: cumulative cache-inclusive tokens reaching the DECLARED allowance warns once per allowance", async () => {
     const captured = monitorSetup();
     captured.host.tokensOverride = { input: 100, output: 50, reasoning: 0, cache: { read: 9999, write: 9999 } };
     const handle = createRun(projectDir, { goal: "tier3ea-quota" });

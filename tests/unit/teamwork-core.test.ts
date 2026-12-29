@@ -24,6 +24,7 @@ import {
   RunError,
   sanitizeTeamworkProjectName,
   selectTeamworkRoute,
+  teamworkRouteById,
   teamworkScratchDir,
   teamworkScratchPath,
   transitionTeamworkPhase,
@@ -159,6 +160,11 @@ describe("teamwork core project workspace and integrity rules", () => {
     expect(selectTeamworkRoute("Iterative coding keep it small keep it focused").id).toBe("general");
     expect(selectTeamworkRoute("use teamwork_swe for this").id).toBe("swe-light");
     expect(selectTeamworkRoute("use teamwork_legacy_orchestrator").id).toBe("swe-project");
+    // #1396: repo alias ids map to GT target TypeNames; dependency is preflight, not a route.
+    expect(teamworkRouteById("proof-large")?.typeName).toBe("teamwork_proof");
+    expect(teamworkRouteById("swe-light")?.typeName).toBe("teamwork_swe");
+    expect(teamworkRouteById("swe-project")?.typeName).toBe("teamwork_legacy_orchestrator");
+    expect(teamworkRouteById("dependency")).toBeUndefined();
     rejectsWithCode(() => selectTeamworkRoute("build", "swe-light"), "invalid_input");
   });
 
@@ -282,11 +288,23 @@ describe("teamwork core request, approval gate, plan ownership and artifacts", (
       verdict: "PASS",
       evidence: "bun test -> 10 pass 0 fail",
     });
-    const gated = recordTeamworkGateVerdict(runDir, {
+    recordTeamworkGateVerdict(runDir, {
       milestoneId: "m1",
       gate: "reviewer",
       verdict: "PASS",
       evidence: "reviewer PASS on diff",
+    });
+    recordTeamworkGateVerdict(runDir, {
+      milestoneId: "m1",
+      gate: "challenger",
+      verdict: "PASS",
+      evidence: "challenger PASS on edge cases",
+    });
+    const gated = recordTeamworkGateVerdict(runDir, {
+      milestoneId: "m1",
+      gate: "auditor",
+      verdict: "PASS",
+      evidence: "auditor CLEAN on integrity mode",
     });
     expect(gated.milestonePassed).toBe(true);
     const finalAudit = recordTeamworkFinalAudit(runDir, {
@@ -484,11 +502,25 @@ describe("teamwork core request, approval gate, plan ownership and artifacts", (
     });
     expect(afterFailure.milestonePassed).toBe(false);
     expect(afterFailure.progress.phase).toBe("verifying");
-    const passed = recordTeamworkGateVerdict(runDir, {
+    recordTeamworkGateVerdict(runDir, {
       milestoneId: "m1",
       gate: "test_writer",
       verdict: "PASS",
       evidence: "tests pass on new tree",
+      treeHash: "tree-new",
+    });
+    recordTeamworkGateVerdict(runDir, {
+      milestoneId: "m1",
+      gate: "challenger",
+      verdict: "PASS",
+      evidence: "challenge pass on new tree",
+      treeHash: "tree-new",
+    });
+    const passed = recordTeamworkGateVerdict(runDir, {
+      milestoneId: "m1",
+      gate: "auditor",
+      verdict: "PASS",
+      evidence: "audit CLEAN on new tree",
       treeHash: "tree-new",
     });
     expect(passed.milestonePassed).toBe(true);
@@ -500,6 +532,8 @@ describe("teamwork core request, approval gate, plan ownership and artifacts", (
     writeTeamworkPlan(runDir, makePlan(runId, { goal: "final audit invalidation" }));
     recordTeamworkGateVerdict(runDir, { milestoneId: "m1", gate: "test_writer", verdict: "PASS", evidence: "tests pass" });
     recordTeamworkGateVerdict(runDir, { milestoneId: "m1", gate: "reviewer", verdict: "PASS", evidence: "review pass" });
+    recordTeamworkGateVerdict(runDir, { milestoneId: "m1", gate: "challenger", verdict: "PASS", evidence: "challenge pass" });
+    recordTeamworkGateVerdict(runDir, { milestoneId: "m1", gate: "auditor", verdict: "PASS", evidence: "audit CLEAN" });
     const audited = recordTeamworkFinalAudit(runDir, { verdict: "PASS", evidence: "audit PASS" });
     expect(audited.finalAudit?.verdict).toBe("PASS");
     rejectsWithCode(
@@ -521,6 +555,8 @@ describe("teamwork core request, approval gate, plan ownership and artifacts", (
     writeTeamworkPlan(rotationRun.runDir, makePlan(rotationRun.runId, { goal: "rotation clears final audit" }));
     recordTeamworkGateVerdict(rotationRun.runDir, { milestoneId: "m1", gate: "test_writer", verdict: "PASS", evidence: "tests pass" });
     recordTeamworkGateVerdict(rotationRun.runDir, { milestoneId: "m1", gate: "reviewer", verdict: "PASS", evidence: "review pass" });
+    recordTeamworkGateVerdict(rotationRun.runDir, { milestoneId: "m1", gate: "challenger", verdict: "PASS", evidence: "challenge pass" });
+    recordTeamworkGateVerdict(rotationRun.runDir, { milestoneId: "m1", gate: "auditor", verdict: "PASS", evidence: "audit CLEAN" });
     recordTeamworkFinalAudit(rotationRun.runDir, { verdict: "PASS", evidence: "audit PASS" });
     const rotatedAfterAudit = rotateTeamworkOrchestrator(rotationRun.runDir);
     expect(rotatedAfterAudit.progress.phase).toBe("rotating");

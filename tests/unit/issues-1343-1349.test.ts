@@ -70,6 +70,8 @@ const FULL_AGENT_CATALOG = JSON.stringify([
   { id: "teamwork-critic" },
   { id: "teamwork-auditor" },
   { id: "teamwork-victory-auditor" },
+  { id: "teamwork-optimizer-victory-auditor" },
+  { id: "teamwork-document-victory-auditor" },
   { id: "teamwork-dependency" },
   { id: "teamwork-explorer" },
   { id: "teamwork-worker" },
@@ -161,7 +163,7 @@ describe("#1343 doctor install ergonomics warnings", () => {
     );
     expect(await main(["doctor"], cap.io)).toBe(0);
     expect(cap.out).toContain(
-      "WARN: missing teamwork agents in OpenCode catalog (narrator, monitor, verifier, teamwork, teamwork-interviewer, teamwork-orchestrator, teamwork-spec-miner, teamwork-spec-reviewer, teamwork-test-writer, teamwork-implementer, teamwork-reviewer, teamwork-challenger, teamwork-critic, teamwork-auditor, teamwork-victory-auditor, teamwork-dependency, teamwork-explorer, teamwork-worker) — upgrade to a release with agent.transform or copy agents/*.md into ~/.config/opencode/agents/.",
+      "WARN: missing teamwork agents in OpenCode catalog (narrator, monitor, verifier, teamwork, teamwork-interviewer, teamwork-orchestrator, teamwork-spec-miner, teamwork-spec-reviewer, teamwork-test-writer, teamwork-implementer, teamwork-reviewer, teamwork-challenger, teamwork-critic, teamwork-auditor, teamwork-victory-auditor, teamwork-optimizer-victory-auditor, teamwork-document-victory-auditor, teamwork-dependency, teamwork-explorer, teamwork-worker) — upgrade to a release with agent.transform or copy agents/*.md into ~/.config/opencode/agents/.",
     );
   });
 

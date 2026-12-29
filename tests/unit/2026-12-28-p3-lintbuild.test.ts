@@ -163,6 +163,8 @@ const EXPECTED_PACKED = [
   "agents/teamwork-spec-reviewer.md",
   "agents/teamwork-test-writer.md",
   "agents/teamwork-victory-auditor.md",
+  "agents/teamwork-optimizer-victory-auditor.md",
+  "agents/teamwork-document-victory-auditor.md",
   "agents/teamwork-worker.md",
   "agents/teamwork.md",
   "dist/cli/index.d.ts",
@@ -175,6 +177,7 @@ const EXPECTED_PACKED = [
   "package.json",
   "src/cli/index.ts",
   "src/core/index.ts",
+  "src/plugin/embedded-agents.ts",
   "src/plugin/index.ts",
 ];
 

@@ -2,6 +2,8 @@
 # backend. See contrib/agy-sandbox/README.md.
 FROM ubuntu:24.04
 
+# #1427 deliberate audit pin: keep 1.6.4 tarball + sha for reproducibility;
+# live-host auto-update drift to 1.6.5 is recorded in docs/GROUND_TRUTH.md §1.
 ARG AGY_VERSION=1.6.4
 ARG AGY_SHA256=043f28fec0cb2dcf11e48e3789bef1c3588ed820a852bb0f02ddcd666132c9b9
 ARG AGY_TARBALL_SHA256=67034c90fbd89a50bf474a1031c2aef8a4af9233ee9bab085a103636cd417ff0

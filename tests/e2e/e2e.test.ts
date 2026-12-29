@@ -31,21 +31,16 @@ describe("e2e scaffold (M2 placeholder, real runtime in runtime.test.ts)", () =>
     expect(VERSION.length).toBeGreaterThan(0);
   });
 
-  test("setup registers all 26 tools (set + namespace/codemode), ping executes, hooks register + permission denies (#416/#647)", async () => {
+  test("setup registers all 26 tools (set + namespace/codemode) and ping executes with cliPath metadata (#416)", async () => {
     const tools: Array<{
       name: string;
       options?: { namespace?: unknown; codemode?: unknown };
-      execute: (input: Record<string, unknown>) => Promise<{ content: Array<{ type: string; text: string }> }>;
+      execute: (input: Record<string, unknown>) => Promise<{
+        content: Array<{ type: string; text: string }>;
+        metadata?: Record<string, unknown>;
+      }>;
     }> = [];
     const namespaceCalls: Array<{ name?: unknown; description?: unknown }> = [];
-    type HookHandler = (event: Record<string, unknown>) => void;
-    // #647: mirror the real host ToolDomain/permission registrar shapes:
-    // `permission.hook("evaluate", handler)` and
-    // `tool.hook("execute.before", handler)`; there is no `tool.execute`.
-    const permissionHookNames: string[] = [];
-    const permissionHandlers: HookHandler[] = [];
-    const toolHookNames: string[] = [];
-    const toolHandlers: HookHandler[] = [];
     const ctx = {
       location: { directory: import.meta.dir },
       tool: {
@@ -54,91 +49,108 @@ describe("e2e scaffold (M2 placeholder, real runtime in runtime.test.ts)", () =>
             namespace: (ns: never) => namespaceCalls.push(ns as never),
             add: (tool: never) => tools.push(tool as never),
           }),
+        hook: () => ({ dispose: () => {} }),
+      },
+      permission: { hook: () => ({ dispose: () => {} }) },
+    };
+    const cleanup = plugin.setup(ctx as unknown as Parameters<typeof plugin.setup>[0]);
+    try {
+      expect(namespaceCalls).toEqual([{ name: "teamwork", description: expect.any(String) }]);
+      const registeredNames = tools.map((tool) => tool.name);
+      expect(new Set(registeredNames).size).toBe(registeredNames.length);
+      expect(new Set(registeredNames)).toEqual(
+        new Set([
+          "ping",
+          "run_create",
+          "run_list",
+          "board_post",
+          "board_read",
+          "board_wait",
+          "view_write",
+          "plan_write",
+          "swarm_add",
+          "swarm_status",
+          "swarm_kill",
+          "swarm_prompt",
+          "swarm_model",
+          "swarm_models",
+          "swarm_title",
+          "swarm_channel",
+          "monitor_wait",
+          "workflow_run",
+          "workflow_status",
+          "start",
+          "interview",
+          "plan",
+          "spawn",
+          "rotate",
+          "gate",
+          "status",
+        ]),
+      );
+      for (const tool of tools) {
+        expect(tool.options).toEqual({ namespace: "teamwork", codemode: false });
+      }
+      const ping = tools.find((tool) => tool.name === "ping");
+      if (!ping) throw new Error("ping tool not registered by scaffold setup");
+      const result = await ping.execute({ message: "scaffold" });
+      expect(result.content).toEqual([{ type: "text", text: "pong:scaffold" }]);
+      // #1343: ping always returns cliPath metadata (string, may be not-on-path).
+      expect(typeof result.metadata?.["cliPath"]).toBe("string");
+      expect(String(result.metadata?.["cliPath"] ?? "").length).toBeGreaterThan(0);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("setup registers canonical short hooks and permission.evaluate denies narrator shell (#416/#647)", () => {
+    type HookHandler = (event: Record<string, unknown>) => void;
+    const permissionHookNames: string[] = [];
+    const permissionHandlers: HookHandler[] = [];
+    const toolHookNames: string[] = [];
+    const toolHandlers: HookHandler[] = [];
+    const ctx = {
+      location: { directory: import.meta.dir },
+      tool: {
+        transform: (fn: (editor: { namespace: (ns: never) => void; add: (t: never) => void }) => void) =>
+          fn({ namespace: () => undefined, add: () => undefined }),
         hook: (name: string, handler: HookHandler) => {
           toolHookNames.push(name);
           toolHandlers.push(handler);
+          return { dispose: () => {} };
         },
       },
       permission: {
         hook: (name: string, handler: HookHandler) => {
           permissionHookNames.push(name);
           permissionHandlers.push(handler);
+          return { dispose: () => {} };
         },
       },
     };
-    plugin.setup(ctx as unknown as Parameters<typeof plugin.setup>[0]);
+    const cleanup = plugin.setup(ctx as unknown as Parameters<typeof plugin.setup>[0]);
+    try {
+      expect(permissionHookNames).toEqual(["evaluate"]);
+      expect(toolHookNames).toEqual(["execute.before"]);
+      expect(permissionHookNames).not.toContain("permission.evaluate");
+      expect(toolHookNames).not.toContain("tool.execute.before");
+      const permission = permissionHandlers[0];
+      const before = toolHandlers[0];
+      if (!permission || !before) throw new Error("expected registered permission.evaluate and tool.execute.before handlers");
 
-    expect(namespaceCalls).toEqual([{ name: "teamwork", description: expect.any(String) }]);
-    const registeredNames = tools.map((tool) => tool.name);
-    expect(new Set(registeredNames).size).toBe(registeredNames.length);
-    expect(new Set(registeredNames)).toEqual(
-      new Set([
-        "ping",
-        "run_create",
-        "run_list",
-        "board_post",
-        "board_read",
-        "board_wait",
-        "view_write",
-        "plan_write",
-        "swarm_add",
-        "swarm_status",
-        "swarm_kill",
-        "swarm_prompt",
-        "swarm_model",
-        "swarm_models",
-        "swarm_title",
-        "swarm_channel",
-        "monitor_wait",
-        "workflow_run",
-        "workflow_status",
-        "start",
-        "interview",
-        "plan",
-        "spawn",
-        "rotate",
-        "gate",
-        "status",
-      ]),
-    );
-    for (const tool of tools) {
-      expect(tool.options).toEqual({ namespace: "teamwork", codemode: false });
+      const narratorShell: Record<string, unknown> = { agent: "narrator", action: "shell", effect: "allow" };
+      permission(narratorShell);
+      expect(narratorShell["effect"]).toBe("deny");
+
+      const workerShell: Record<string, unknown> = { agent: "alice", action: "shell", effect: "allow" };
+      permission(workerShell);
+      expect(workerShell["effect"]).toBe("allow");
+
+      expect(() => {
+        before({ tool: "teamwork_view_write", agent: "alice", effect: "allow" });
+      }).not.toThrow();
+    } finally {
+      cleanup();
     }
-
-    const ping = tools.find((tool) => tool.name === "ping");
-    if (!ping) throw new Error("ping tool not registered by scaffold setup");
-    expect(await ping.execute({ message: "scaffold" })).toEqual({
-      content: [{ type: "text", text: "pong:scaffold" }],
-    });
-
-    // #647: host-visible hook registration happens under the canonical SHORT
-    // names on the real host registrar shapes (never the long aliases).
-    expect(permissionHookNames).toEqual(["evaluate"]);
-    expect(toolHookNames).toEqual(["execute.before"]);
-    expect(permissionHookNames).not.toContain("permission.evaluate");
-    expect(toolHookNames).not.toContain("tool.execute.before");
-    const permission = permissionHandlers[0];
-    const before = toolHandlers[0];
-    if (!permission || !before) throw new Error("expected registered permission.evaluate and tool.execute.before handlers");
-
-    // permission.evaluate is the host-enforced surface on v2.6.6 (GROUND_TRUTH
-    // §9): invoking the registered handler denies narrator shell and allows
-    // worker shell.
-    const narratorShell: Record<string, unknown> = { agent: "narrator", action: "shell", effect: "allow" };
-    permission(narratorShell);
-    expect(narratorShell["effect"]).toBe("deny");
-
-    const workerShell: Record<string, unknown> = { agent: "alice", action: "shell", effect: "allow" };
-    permission(workerShell);
-    expect(workerShell["effect"]).toBe("allow");
-
-    // tool.execute.before: assert only host-visible registration (callable, no
-    // throw). The host discards `effect`/`denied` on tool.execute.before
-    // (GROUND_TRUTH §9 / src/plugin/index.ts comment above registerHooks);
-    // tool-body gates are the enforcement surface, so the handler's internal
-    // deny effect is NOT asserted as host enforcement here.
-    expect(() => {
-      before({ tool: "teamwork_view_write", agent: "alice", effect: "allow" });
-    }).not.toThrow();
   });
 });

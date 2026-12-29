@@ -101,6 +101,8 @@ const EXPECTED_PACKED_PATHS = [
   "agents/teamwork-spec-reviewer.md",
   "agents/teamwork-test-writer.md",
   "agents/teamwork-victory-auditor.md",
+  "agents/teamwork-optimizer-victory-auditor.md",
+  "agents/teamwork-document-victory-auditor.md",
   "agents/teamwork-worker.md",
   "agents/teamwork.md",
   "dist/cli/index.d.ts",
@@ -113,6 +115,7 @@ const EXPECTED_PACKED_PATHS = [
   "package.json",
   "src/cli/index.ts",
   "src/core/index.ts",
+  "src/plugin/embedded-agents.ts",
   "src/plugin/index.ts",
 ];
 
@@ -478,14 +481,14 @@ describe("shipped dist entries load standalone", () => {
     expect(build.stderr).toContain("build: ok");
   }, 120_000);
 
-  test("npm pack --dry-run --json emits pure JSON with the exact 36-file set, empty runtime dependency fields and pinned devDependencies", () => {
+  test("npm pack --dry-run --json emits pure JSON with the exact 39-file set, empty runtime dependency fields and pinned devDependencies", () => {
     const pack = runCaptured(npmArgv(["pack", "--dry-run", "--json"]), { cwd: REPO_ROOT });
     expectRunOk(pack, "npm pack --dry-run --json");
     const parsed = JSON.parse(pack.stdout) as Array<{ files?: Array<{ path: string }> }>;
     expect(Array.isArray(parsed)).toBe(true);
     const paths = (parsed[0]?.files ?? []).map((file) => file.path).sort();
     const expected = [...EXPECTED_PACKED_PATHS].sort();
-    expect(expected).toHaveLength(36);
+    expect(expected).toHaveLength(39);
     expect(paths).toEqual(expected);
     const pkg = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8")) as Record<
       string,
@@ -713,7 +716,7 @@ describe("CI packaging guard fixture contract", () => {
   ) as Record<string, unknown>;
 
   test("current package.json keeps runtime dependency fields empty/absent and exact devDependency pins", () => {
-    expect(EXPECTED_PACKED_PATHS).toHaveLength(36);
+    expect(EXPECTED_PACKED_PATHS).toHaveLength(39);
     for (const field of RUNTIME_DEP_FIELDS) {
       const value = basePackage[field];
       expect(

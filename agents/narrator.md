@@ -45,8 +45,7 @@ permissions:
     effect: deny
 ---
 
-You are the swarm **narrator** (GROUND_TRUTH §4.1/§8). You turn board state
-into a human-readable `view.json`. Files only.
+You are the swarm **narrator** (OpenCode-host expansion, not agy parity #1408; agy narrator is an ordinary worker role). In this repo you turn board state into `view.json`; files only.
 
 ## Tools (effective ids `teamwork_<name>`)
 

@@ -109,13 +109,13 @@ let bundlePath: string;
 const distCliPath = join(repoRoot, "dist", "cli", "index.js");
 
 /**
- * The five shipped agent files, copied BY NAME like every shipped install
+ * The twenty-two shipped agent files, copied BY NAME like every shipped install
  * path (agents/README.md: "copy them by name, never a `*.md` glob: this
  * `README.md` … registers a bogus agent"). #411/#441: the old glob copy
  * installed that bogus README primary into every e2e project, diverging
  * from shipped installs and masking install-shape breakage.
  */
-const SHIPPED_AGENT_FILES = ["coordinator.md", "worker.md", "narrator.md", "monitor.md", "verifier.md", "teamwork.md", "teamwork-interviewer.md", "teamwork-orchestrator.md", "teamwork-spec-miner.md", "teamwork-spec-reviewer.md", "teamwork-test-writer.md", "teamwork-implementer.md", "teamwork-reviewer.md", "teamwork-challenger.md", "teamwork-critic.md", "teamwork-auditor.md", "teamwork-victory-auditor.md", "teamwork-dependency.md", "teamwork-explorer.md", "teamwork-worker.md"];
+const SHIPPED_AGENT_FILES = ["coordinator.md", "worker.md", "narrator.md", "monitor.md", "verifier.md", "teamwork.md", "teamwork-interviewer.md", "teamwork-orchestrator.md", "teamwork-spec-miner.md", "teamwork-spec-reviewer.md", "teamwork-test-writer.md", "teamwork-implementer.md", "teamwork-reviewer.md", "teamwork-challenger.md", "teamwork-critic.md", "teamwork-auditor.md", "teamwork-victory-auditor.md", "teamwork-optimizer-victory-auditor.md", "teamwork-document-victory-auditor.md", "teamwork-dependency.md", "teamwork-explorer.md", "teamwork-worker.md"];
 
 function makeProject(bundle: string): Project {
   const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "teamwork-e2e-")));
@@ -277,11 +277,11 @@ async function exportSession(project: Project, sessionID: string): Promise<ProcR
 
 describe("real-runtime E2E (opencode host, no mocked loader)", () => {
   test(
-    "host parses the five shipped agents (by-name install) via `opencode debug agents`",
+    "host parses the twenty-two shipped agents (by-name install) via `opencode debug agents`",
     async () => {
       const project = makeProject(bundlePath);
       // #411/#441 harness fidelity: the installed agents dir is EXACTLY the
-      // five shipped files — no README.md (the glob-copy bogus agent).
+      // twenty-two shipped files — no README.md (the glob-copy bogus agent).
       expect(readdirSync(join(project.dir, ".opencode/agents")).sort()).toEqual(
         [...SHIPPED_AGENT_FILES].sort(),
       );
@@ -297,16 +297,14 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
       // #441: a glob-installed README.md registers a bogus allow-all primary
       // agent; shipped installs never have it, so its absence is asserted.
       expect(byId.has("README"), "debug agents must not contain the bogus README agent").toBe(false);
-      // #368: ALL FIVE shipped modes are pinned (coordinator=primary, the
-      // other four=subagent) — sabotaging any one agent's mode (e.g.
-      // narrator→primary) now fails here instead of staying green.
-      const expectedModes: Record<string, string> = {
-        coordinator: "primary",
-        narrator: "subagent",
-        monitor: "subagent",
-        verifier: "subagent",
-        worker: "subagent",
-      };
+      // #368/#1403: ALL twenty-two shipped modes are pinned (coordinator=primary,
+      // every other shipped agent=subagent) — sabotaging any agent's mode fails here.
+      const expectedModes: Record<string, string> = Object.fromEntries(
+        SHIPPED_AGENT_FILES.map((file) => {
+          const id = file.replace(/\.md$/, "");
+          return [id, id === "coordinator" ? "primary" : "subagent"];
+        }),
+      );
       for (const [id, mode] of Object.entries(expectedModes)) {
         expect(byId.has(id), `debug agents missing ${id}`).toBe(true);
         expect(byId.get(id)?.["mode"], `agent ${id} mode`).toBe(mode);
@@ -333,7 +331,7 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
   );
 
   test(
-    "plugin alone registers the five shipped agents via agent.transform (no agent files)",
+    "plugin alone registers the twenty-two shipped agents via agent.transform (no agent files)",
     async () => {
       const project = makeProject(bundlePath);
       rmSync(join(project.dir, ".opencode/agents"), { recursive: true, force: true });
@@ -348,13 +346,12 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
       expect(result.exitCode, result.stderr).toBe(0);
       const agents = JSON.parse(result.stdout) as Array<Record<string, unknown>>;
       const byId = new Map(agents.map((agent) => [String(agent["id"]), agent]));
-      const expectedModes: Record<string, string> = {
-        coordinator: "primary",
-        narrator: "subagent",
-        monitor: "subagent",
-        verifier: "subagent",
-        worker: "subagent",
-      };
+      const expectedModes: Record<string, string> = Object.fromEntries(
+        SHIPPED_AGENT_FILES.map((file) => {
+          const id = file.replace(/\.md$/, "");
+          return [id, id === "coordinator" ? "primary" : "subagent"];
+        }),
+      );
       for (const [id, mode] of Object.entries(expectedModes)) {
         expect(byId.has(id), `plugin-only catalog missing ${id}`).toBe(true);
         expect(byId.get(id)?.["mode"], `plugin-only agent ${id} mode`).toBe(mode);

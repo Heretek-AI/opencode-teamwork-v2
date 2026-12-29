@@ -29,22 +29,23 @@ OpenCode `mode`/`permissions` are accepted but silently ignored, leaving the
 default six tools — see `docs/GROUND_TRUTH.md` §3. Do not copy these files
 there expecting OpenCode semantics.
 
-Files here use YAML frontmatter plus body = system prompt. All twenty carry
+Files here use YAML frontmatter plus body = system prompt. All twenty-two carry
 `name`/`description`/`mode`; every agent except coordinator carries a
 `permissions:` block (layer 2 of 2 role enforcement) listing
 `action`/`resource`/`effect` rules whose effect is `allow`, `deny`, or `ask`.
-The twenty shipped files are the five swarm roles (`coordinator`, `worker`,
-`narrator`, `monitor`, `verifier`) plus the fifteen `/teamwork` roles
+The twenty-two shipped files are the five swarm roles (`coordinator`, `worker`,
+`narrator`, `monitor`, `verifier`) plus the seventeen `/teamwork` roles
 (`teamwork` Sentinel, `teamwork-interviewer`, `teamwork-orchestrator`,
 `teamwork-spec-miner`, `teamwork-spec-reviewer`, `teamwork-test-writer`,
 `teamwork-implementer`, `teamwork-reviewer`, `teamwork-challenger`,
 `teamwork-critic`, `teamwork-auditor`, `teamwork-victory-auditor`,
+`teamwork-optimizer-victory-auditor`, `teamwork-document-victory-auditor`,
 `teamwork-dependency`, `teamwork-explorer`, `teamwork-worker`).
 All-channel roles are only `coordinator`, `narrator` (incl. `narrator-N`
 shards), and `monitor` (incl. `monitor-N` shards); `verifier` is not
 all-channel — its default view is `main`+subscriptions unless
 `channel:"*"`. Install **only the shipped agent files by name** into `.opencode/agents/`
-(prefer plugin registration, which embeds all twenty; never copy a `*.md`
+(prefer plugin registration, which embeds all twenty-two; never copy a `*.md`
 glob: this `README.md` is not an agent definition and installing it registers
 a bogus agent). The agent id is the `name` field (fallback: filename).
 
@@ -53,10 +54,10 @@ a bogus agent). The agent id is the `name` field (fallback: filename).
 | File | Role | GROUND_TRUTH |
 |---|---|---|
 | `coordinator.md` | Creates the run, writes `plan.json`, briefs workers via `@name` posts, waits, dispatches verifiers; does small/coupled work itself (§4.1 sizing variant). `mode: primary`. | §4.1, §8 (`plan.json`), §11 |
-| `narrator.md` | Maintains `view.json` only (schema/enums §8); never posts, never edits code. | §4.1, §8 |
+| `narrator.md` | OpenCode-host expansion (#1408, not agy parity): maintains `view.json` only (schema/enums §8); never posts, never edits code. | OpenCode expansion, §8 |
 | `monitor.md` | Parks in `teamwork_monitor_wait` (deterministic registry+board stall check per slice): stall = every live member except monitor-role members and `monitor`/`monitor-N` names (any role), coordinator included, `waiting\|stopped\|error` — or `working` with stale registry receipts older than 600000ms (10 minutes), classed `hung` — with the job unfinished; dormant on coordinator `[done]` as newest non-monitor board post (trailing monitor posts ignored; any later non-monitor post breaks it), 5 quiet ticks only when nobody is `working` (a working member keeps it ticking, #603), or every non-monitor member killed incl. coordinator (`no-live-members` — needs the coordinator record killed too, but both `swarm_kill` and CLI `kill` refuse the coordinator record — unreachable in normal operation, legacy coordinator-less runs only, see monitor.md). | §4.1 |
-| `verifier.md` | Runs tests only (1 per 2–4 workers), never edits product files, reports PASS/FAIL by board post. | §4.1 |
-| `/teamwork` roles | 15 role prompts: Sentinel `teamwork`, interviewer, orchestrator, spec miner/reviewer, test writer, implementer, reviewer, challenger, critic, auditor, victory auditor, dependency, legacy explorer/worker. | §4.3 |
+| `verifier.md` | OpenCode-host expansion (#1409, not agy parity): runs tests only (1 per 2–4 workers), never edits product files, reports PASS/FAIL by board post. | OpenCode expansion |
+| `/teamwork` roles | 17 role prompts: Sentinel `teamwork`, interviewer, orchestrator, spec miner/reviewer, test writer, implementer, reviewer, challenger, critic, auditor, victory auditor, distinct optimizer/document victory auditors, dependency, legacy explorer/worker. | §4.3 |
 | `worker.md` | Executes one `@name` brief; board-only teamwork channel variant (no subagent spawn, no peer-messaging tool offered; plugins/MCP are host-config governed, not stripped by `swarm_add`); wakes only on `@own-name\|@prefix\|@all\|@#channel` (`@#channel` wakes from any home channel for subscribed channels; `main` implicit; `@#main` refused; only coordinator/narrator/monitor are all-channel (incl. `narrator-N`/`monitor-N` shards), `verifier` is not); posts structured `kind:"done"` `[done] brief=#<N>`. | §4.1, §8 |
 
 ## Tool ids (plugin contract, `codemode:false`)

@@ -2,6 +2,14 @@
 
 All notable changes documented here (Keep a Changelog, Semver).
 
+## [Unreleased]
+
+2026-12-29-r1 remediation of Wave-2 verified findings in `[Full Port Audit Epic]` #1385 (Remediation Epic #1428):
+- **P1 fixes:** #1392 worker/implementer/test_writer shell-mutation denial with hardened classifier; #1393 realpath/lstat canonicalized ownedPaths edit confinement (symlink/dangling fail-closed); #1406 cache-inclusive `total_tokens`/`max_tokens` accounting with real `cache_read_tokens` and success-only turn metering; #1423 route-aligned gate waves (General test_writer+reviewer+challenger+auditor, flat test_writer+reviewer+challenger), distinct `optimizer_victory_auditor`/`document_victory_auditor` agents+gates, lean kernel-checked and proof `final_proof.tex` no-victory-auditor completion rules.
+- **P2 fixes:** #1394 HMAC-authenticated control-queue requests bound to heartbeat token; #1395 cross-process session re-scan; #1396 route aliases/dependency preflight labelled; #1397/#1405 `run_workflow` declarative/finish-gate PORT_DECISION labels; #1400 e2e scaffold fixed and run in `bun run check` (`test:e2e:scaffold`); #1401 complete per-agent permission pins; #1402 trace harness `INCOMPLETE.txt` + TERM/INT traps + >=120s preflight budget; #1407 agy `ToolError(tool,message,denied,kind)` shape; #1408 narrator files-only and #1409 verifier re-declared OpenCode-host expansions; #1410 `/swarm` join/backend unsupported limitations declared; #1419 sandbox Tier0 expects 26 tools; #1422 rotation labelled OpenCode-native deviation; #1424 workspace/XDG inversion labelled deviation; #1427 mid-cycle agy 1.6.5 drift decision (retain 1.6.4 audit pin, disable auto-update guidance).
+- **P3 fixes:** #1398 generated embedded agents split into `src/plugin/embedded-agents.ts` (pretty-printed, packaged, bundled); #1399 `/teamwork` slash executor returns structured `{ok:false,error}` and missing transform warns loudly; #1403 test anchor cross-checks (22 agents, tool inventories, sandbox list); #1425 external `REPORT.md` corrected (Victory Auditor per-route, one `[skip-interview]` shortcut, four a–d behaviours).
+- **Docs/sync:** README, AGENTS.md, SECURITY.md, GROUND_TRUTH §1/§4.1–4.3/§8/§11, NOTES, CHANGELOG, contrib sandbox docs updated; packed files 39 (22 agents + generated embedded-agents module).
+
 ## [1.5.0] - 2026-12-29 — `/teamwork` Sentinel pipeline port
 
 Closes the Wave-2 verified `/teamwork` port audit (`audit-cycle:2026-12-29-teamwork-port`,

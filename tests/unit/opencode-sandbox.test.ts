@@ -1978,3 +1978,36 @@ with tempfile.TemporaryDirectory() as td:
     expect(readme).toContain("Host Python 3.9+");
   });
 });
+
+describe("#1419/#1403 sandbox tool-count anchor matches plugin registration", () => {
+  test("EXPECTED_TOOLS equals registered teamwork namespace ids and sandbox harness expects 26", async () => {
+    const pluginModule = await import("../../src/plugin/index.ts");
+    const tools: Array<{ name: string; options?: { namespace?: unknown } }> = [];
+    const ctx = {
+      location: { directory: REPO_ROOT },
+      tool: {
+        transform: (fn: (editor: { namespace: () => void; add: (tool: unknown) => void }) => void) =>
+          fn({ namespace: () => undefined, add: (tool) => tools.push(tool as never) }),
+        hook: () => ({ dispose: () => undefined }),
+      },
+      permission: { hook: () => ({ dispose: () => undefined }) },
+    };
+    const cleanup = pluginModule.default.setup(ctx as never);
+    try {
+      const registered = tools
+        .filter((tool) => (tool.options as { namespace?: unknown } | undefined)?.namespace === "teamwork")
+        .map((tool) => `teamwork_${tool.name}`)
+        .sort();
+      expect([...EXPECTED_TOOLS].sort()).toEqual(registered);
+      expect(EXPECTED_TOOLS).toHaveLength(26);
+    } finally {
+      cleanup();
+    }
+    const runner = readFileSync(join(SANDBOX_DIR, "suite_runner.py"), "utf8");
+    expect(runner).toContain("[teamwork] registered 26 tools");
+    expect(runner).not.toContain("[teamwork] registered 19 tools");
+    const readme = readFileSync(join(SANDBOX_DIR, "README.md"), "utf8");
+    expect(readme).toContain("registered 26");
+    expect(readme).not.toContain("all 19 `teamwork_*` tools");
+  });
+});

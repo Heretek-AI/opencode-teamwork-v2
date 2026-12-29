@@ -2089,7 +2089,7 @@ function runDoctorProbe(
 }
 
 /** Shipped embedded agent ids (#1343): doctor verifies the live host catalog exposes all twenty (swarm + /teamwork roles). */
-const TEAMWORK_AGENT_IDS = ["coordinator", "worker", "narrator", "monitor", "verifier", "teamwork", "teamwork-interviewer", "teamwork-orchestrator", "teamwork-spec-miner", "teamwork-spec-reviewer", "teamwork-test-writer", "teamwork-implementer", "teamwork-reviewer", "teamwork-challenger", "teamwork-critic", "teamwork-auditor", "teamwork-victory-auditor", "teamwork-dependency", "teamwork-explorer", "teamwork-worker"] as const;
+const TEAMWORK_AGENT_IDS = ["coordinator", "worker", "narrator", "monitor", "verifier", "teamwork", "teamwork-interviewer", "teamwork-orchestrator", "teamwork-spec-miner", "teamwork-spec-reviewer", "teamwork-test-writer", "teamwork-implementer", "teamwork-reviewer", "teamwork-challenger", "teamwork-critic", "teamwork-auditor", "teamwork-victory-auditor", "teamwork-optimizer-victory-auditor", "teamwork-document-victory-auditor", "teamwork-dependency", "teamwork-explorer", "teamwork-worker"] as const;
 
 /** Plain PATH scan for the installed CLI binary (#1343; allows symlinked global bins). */
 function resolveCliExecutableOnPath(env: EnvMap): string | null {
@@ -4074,14 +4074,6 @@ function emitControlFallbackNote(io: ResolvedIO, runDir: string, timedOut: boole
   }
 }
 
-function tryReadLiveControlCli(runDir: string, env: EnvMap): boolean {
-  try {
-    return readLiveControlHeartbeat(runDir, storeOptsForEnv(env)) !== null;
-  } catch {
-    return false;
-  }
-}
-
 interface ControlDispatchResult {
   handled: boolean;
   code: number;
@@ -4149,8 +4141,14 @@ async function maybeDispatchControlRequest(
   offline: boolean,
 ): Promise<ControlDispatchResult> {
   if (offline) return { handled: false, code: 0, timedOut: false };
-  if (!tryReadLiveControlCli(runDir, io.env)) return { handled: false, code: 0, timedOut: false };
-  const opts = storeOptsForEnv(io.env);
+  let heartbeat;
+  try {
+    heartbeat = readLiveControlHeartbeat(runDir, storeOptsForEnv(io.env));
+  } catch {
+    heartbeat = null;
+  }
+  if (heartbeat === null) return { handled: false, code: 0, timedOut: false };
+  const opts = { ...storeOptsForEnv(io.env), controlToken: heartbeat.token };
   let requestId: string;
   try {
     requestId = enqueueControlRequest(runDir, { op, args }, opts).id;
@@ -5079,13 +5077,26 @@ async function runWorkflow(args: string[], io: ResolvedIO): Promise<number> {
   if (projectDir === undefined) return 1;
   const core = await loadCore(io.raw);
   const runDir = await seamResolveRunDir(core, runId, projectDir, io.env);
-  const opts = storeOptsForEnv(io.env);
-  if (!hasLiveControlHeartbeatCli(runDir, opts)) {
+  const baseOpts = storeOptsForEnv(io.env);
+  if (!hasLiveControlHeartbeatCli(runDir, baseOpts)) {
     io.stderr(
       `ERROR: workflow requires a live plugin session (no active plugin heartbeat in ${join(runDir, "control", "plugin.lock")})`,
     );
     return 1;
   }
+  let heartbeat;
+  try {
+    heartbeat = readLiveControlHeartbeat(runDir, baseOpts);
+  } catch {
+    heartbeat = null;
+  }
+  if (heartbeat === null) {
+    io.stderr(
+      `ERROR: workflow requires a live plugin session (no active plugin heartbeat in ${join(runDir, "control", "plugin.lock")})`,
+    );
+    return 1;
+  }
+  const opts = { ...baseOpts, controlToken: heartbeat.token };
   let requestId: string;
   try {
     const workflowArgs = buildWorkflowControlArgs(runId, description, script, scriptPath);

@@ -56,7 +56,7 @@
  * runtime-supplied allowance number.
  */
 import { spawnSync } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   chmodSync,
   closeSync,
@@ -69,6 +69,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  existsSync,
   openSync,
   readFileSync, readlinkSync,
   readSync,
@@ -5608,7 +5609,7 @@ function appendUnderLock(
   // lock was removed/replaced while we waited (CodeRabbit #111 Major).
   boardLockOwnershipCheckHookForTest?.(lockPath, "before-seq");
   assertBoardLockOwned(lock, lockPath);
-  // #312/#857/#937: registry enforcement under the lock — unregistered/killed/narrator
+  // #312/#857/#937/#1408: registry enforcement under the lock — unregistered/killed/narrator
   // (name or role) authors fail closed; corrupt members.json fails closed (#307).
   const narratorAuthor = validated.from === "narrator" || /^narrator-\d+$/.test(validated.from);
   if (narratorAuthor) fail("invalid_board_message", `board author ${validated.from} is refused: narrator is files-only and must never post to the board`);
@@ -14470,6 +14471,8 @@ export interface ControlRequest {
   op: ControlOp;
   args: Record<string, unknown>;
   createdAt: number;
+  /** #1394: HMAC-SHA256 over the canonical request fields keyed by the live heartbeat token. */
+  auth: string;
 }
 
 export interface ControlRequestInput {
@@ -14499,8 +14502,65 @@ export interface ControlResponseInput {
   completedAt?: number;
 }
 
-export interface ControlWaitOptions extends StoreOptions {
+export interface ControlAuthOptions extends StoreOptions {
+  /** #1394: explicit heartbeat token (plugin poller passes its own in-memory token). */
+  controlToken?: string;
+}
+
+export interface ControlWaitOptions extends ControlAuthOptions {
   maxAgeMs?: number;
+}
+
+function canonicalControlJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map((entry) => canonicalControlJson(entry)).join(",")}]`;
+  if (isRecord(value)) {
+    const keys = Object.keys(value).sort();
+    return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalControlJson(value[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function controlRequestSigningPayload(req: Pick<ControlRequest, "version" | "id" | "op" | "args" | "createdAt">): string {
+  return canonicalControlJson({
+    version: req.version,
+    id: req.id,
+    op: req.op,
+    args: req.args,
+    createdAt: req.createdAt,
+  });
+}
+
+export function signControlRequest(
+  req: Pick<ControlRequest, "version" | "id" | "op" | "args" | "createdAt">,
+  token: string,
+): string {
+  return createHmac("sha256", token).update(controlRequestSigningPayload(req)).digest("hex");
+}
+
+function verifyControlRequestAuth(req: ControlRequest, token: string): boolean {
+  if (typeof req.auth !== "string" || !/^[0-9a-f]{64}$/.test(req.auth)) return false;
+  const expected = signControlRequest(req, token);
+  try {
+    return timingSafeEqual(Buffer.from(req.auth, "hex"), Buffer.from(expected, "hex"));
+  } catch {
+    return false;
+  }
+}
+
+function resolveControlAuthToken(runDir: string, options?: ControlAuthOptions): string | null {
+  if (options?.controlToken !== undefined) {
+    try {
+      return requireControlString(options.controlToken, "control heartbeat token");
+    } catch {
+      return null;
+    }
+  }
+  try {
+    return readLiveControlHeartbeat(runDir, options)?.token ?? null;
+  } catch {
+    return null;
+  }
 }
 
 function requireControlRequestId(raw: unknown, what = "control request id"): string {
@@ -14576,7 +14636,11 @@ function validateStoredControlRequest(raw: unknown, expectedId: string): Control
   if (typeof createdAt !== "number" || !Number.isSafeInteger(createdAt) || createdAt < 0) {
     fail("invalid_json", `control request ${expectedId} has invalid createdAt`);
   }
-  return { version: 1, id, op: op as ControlOp, args, createdAt };
+  const auth = raw["auth"];
+  if (auth !== undefined && (typeof auth !== "string" || auth.length === 0 || auth.length > 256)) {
+    fail("invalid_json", `control request ${expectedId} has invalid auth`);
+  }
+  return { version: 1, id, op: op as ControlOp, args, createdAt, auth: typeof auth === "string" ? auth : "" };
 }
 
 function validateStoredControlResponse(raw: unknown, expectedId: string): ControlResponse {
@@ -14829,14 +14893,19 @@ export function readLiveControlHeartbeat(runDir: string, options?: ControlWaitOp
 export function enqueueControlRequest(
   runDir: string,
   req: ControlRequestInput,
-  options?: StoreOptions,
+  options?: ControlAuthOptions,
 ): ControlRequest {
   if (!isRecord(req)) return fail("invalid_input", "control request must be an object");
   const id = req.id === undefined ? `req-${randomBytes(8).toString("hex")}` : requireControlRequestId(req.id);
   const op = requireControlOp(req.op);
   const args = normalizeControlArgs(req.args);
   const createdAt = req.createdAt === undefined ? Date.now() : requireControlTimestamp(req.createdAt, "request createdAt");
-  const request: ControlRequest = { version: 1, id, op, args, createdAt };
+  const token = resolveControlAuthToken(runDir, options);
+  if (token === null) {
+    fail("invalid_input", "control request refused: no live plugin heartbeat token to authenticate against");
+  }
+  const unsigned = { version: 1 as const, id, op, args, createdAt };
+  const request: ControlRequest = { ...unsigned, auth: signControlRequest(unsigned, token) };
   const requestsDir = controlSubdir(runDir, options, "requests", true) as string;
   controlWriteJson(join(requestsDir, `${id}.json`), request);
   return request;
@@ -14845,10 +14914,12 @@ export function enqueueControlRequest(
 /** List pending control requests in enqueue order (#1344); malformed tmp files ignored. */
 export function listPendingControlRequests(
   runDir: string,
-  options?: StoreOptions,
+  options?: ControlAuthOptions,
 ): ControlRequest[] {
   const requestsDir = controlSubdir(runDir, options, "requests", false);
   if (requestsDir === null) return [];
+  const token = resolveControlAuthToken(runDir, options);
+  if (token === null) return [];
   let entries;
   try {
     entries = readdirSync(requestsDir, { withFileTypes: true });
@@ -14863,7 +14934,10 @@ export function listPendingControlRequests(
     if (!CONTROL_REQUEST_ID_PATTERN.test(id)) continue;
     const raw = readControlJson(join(requestsDir, entry.name));
     if (raw === null) continue;
-    requests.push(validateStoredControlRequest(raw, id));
+    const request = validateStoredControlRequest(raw, id);
+    // #1394: poller ignores unsigned/forged requests instead of executing them.
+    if (!verifyControlRequestAuth(request, token)) continue;
+    requests.push(request);
   }
   requests.sort((a, b) => {
     if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
@@ -14880,11 +14954,13 @@ export function listPendingControlRequests(
 export function claimControlRequest(
   runDir: string,
   reqId: string,
-  options?: StoreOptions,
+  options?: ControlAuthOptions,
 ): ControlRequest | null {
   const id = requireControlRequestId(reqId);
   const requestsDir = controlSubdir(runDir, options, "requests", false);
   if (requestsDir === null) return null;
+  const token = resolveControlAuthToken(runDir, options);
+  if (token === null) return null;
   const requestPath = join(requestsDir, `${id}.json`);
   let stats;
   try {
@@ -14895,6 +14971,11 @@ export function claimControlRequest(
   }
   if (stats.isSymbolicLink()) fail("symlink", `refusing symlinked control request: ${boundedEcho(requestPath)}`);
   if (!stats.isFile()) fail("invalid_input", `control request is not a regular file: ${boundedEcho(requestPath)}`);
+  // #1394: validate auth before claiming so an unauthenticated request is never executed.
+  const pendingRaw = readControlJson(requestPath);
+  if (pendingRaw === null) return null;
+  const pending = validateStoredControlRequest(pendingRaw, id);
+  if (!verifyControlRequestAuth(pending, token)) return null;
   const claimedPath = `${requestPath}.claimed-${process.pid}-${randomBytes(4).toString("hex")}`;
   try {
     renameSync(requestPath, claimedPath);
@@ -14905,7 +14986,8 @@ export function claimControlRequest(
   try {
     const raw = readControlJson(claimedPath);
     if (raw === null) return null;
-    return validateStoredControlRequest(raw, id);
+    const claimed = validateStoredControlRequest(raw, id);
+    return verifyControlRequestAuth(claimed, token) ? claimed : null;
   } finally {
     rmSync(claimedPath, { force: true });
   }
@@ -14920,7 +15002,7 @@ export function claimControlRequest(
 export function withdrawControlRequest(
   runDir: string,
   reqId: string,
-  options?: StoreOptions,
+  options?: ControlAuthOptions,
 ): boolean {
   return claimControlRequest(runDir, reqId, options) !== null;
 }
@@ -14986,9 +15068,12 @@ export async function waitForControlResponse(
 // ---------------------------------------------------------------------------
 
 /**
- * Verified 1.6.4 route table (H10): six current routes plus two legacy
- * opt-ins selected only when explicitly requested by their exact TypeName.
- * There is no Iterative/Distributed coding route in the pinned ground truth.
+ * Route table (H10 + #1396): the six GT target TypeNames plus two repo-alias
+ * legacy opt-ins (`swe-light`/`swe-project`, target TypeNames `teamwork_swe`/
+ * `teamwork_legacy_orchestrator`). The `proof-large` id is a repo alias for
+ * `teamwork_proof` (GT has no `proof-large` literal); `swe-light`/`swe-project`
+ * ids are repo aliases too. There is no Iterative/Distributed coding route in
+ * pinned 1.6.4 GT.
  */
 export const TEAMWORK_ROUTE_IDS = [
   "document",
@@ -15001,6 +15086,11 @@ export const TEAMWORK_ROUTE_IDS = [
   "swe-project",
 ] as const;
 export type TeamworkRouteId = (typeof TEAMWORK_ROUTE_IDS)[number];
+export type TeamworkFinalAuditGate =
+  | "victory_auditor"
+  | "optimizer_victory_auditor"
+  | "document_victory_auditor"
+  | "final_gate";
 
 export interface TeamworkRouteDefinition {
   readonly id: TeamworkRouteId;
@@ -15008,6 +15098,7 @@ export interface TeamworkRouteDefinition {
   readonly legacy: boolean;
   readonly requiresPreflight: boolean;
   readonly requiresVictoryAudit: boolean;
+  readonly finalAuditGate: TeamworkFinalAuditGate;
   readonly workspaceOverride?: "inherit";
   readonly description: string;
 }
@@ -15019,6 +15110,7 @@ export const TEAMWORK_ROUTES: readonly TeamworkRouteDefinition[] = [
     legacy: false,
     requiresPreflight: true,
     requiresVictoryAudit: true,
+    finalAuditGate: "document_victory_auditor",
     description: "Document Review",
   },
   {
@@ -15026,7 +15118,8 @@ export const TEAMWORK_ROUTES: readonly TeamworkRouteDefinition[] = [
     typeName: "teamwork_lean",
     legacy: false,
     requiresPreflight: true,
-    requiresVictoryAudit: true,
+    requiresVictoryAudit: false,
+    finalAuditGate: "final_gate",
     description: "Formal Math / Lean 4 (LEMMA)",
   },
   {
@@ -15034,7 +15127,8 @@ export const TEAMWORK_ROUTES: readonly TeamworkRouteDefinition[] = [
     typeName: "teamwork_proof",
     legacy: false,
     requiresPreflight: false,
-    requiresVictoryAudit: true,
+    requiresVictoryAudit: false,
+    finalAuditGate: "final_gate",
     description: "Math/Proof (Large Team)",
   },
   {
@@ -15042,7 +15136,8 @@ export const TEAMWORK_ROUTES: readonly TeamworkRouteDefinition[] = [
     typeName: "teamwork_pipeline",
     legacy: false,
     requiresPreflight: false,
-    requiresVictoryAudit: true,
+    requiresVictoryAudit: false,
+    finalAuditGate: "final_gate",
     description: "Math/Proof",
   },
   {
@@ -15051,6 +15146,7 @@ export const TEAMWORK_ROUTES: readonly TeamworkRouteDefinition[] = [
     legacy: false,
     requiresPreflight: true,
     requiresVictoryAudit: true,
+    finalAuditGate: "optimizer_victory_auditor",
     workspaceOverride: "inherit",
     description: "Codebase Optimization",
   },
@@ -15060,6 +15156,7 @@ export const TEAMWORK_ROUTES: readonly TeamworkRouteDefinition[] = [
     legacy: false,
     requiresPreflight: false,
     requiresVictoryAudit: false,
+    finalAuditGate: "final_gate",
     description: "General",
   },
   {
@@ -15068,6 +15165,7 @@ export const TEAMWORK_ROUTES: readonly TeamworkRouteDefinition[] = [
     legacy: true,
     requiresPreflight: false,
     requiresVictoryAudit: true,
+    finalAuditGate: "victory_auditor",
     description: "SWE Light (legacy opt-in)",
   },
   {
@@ -15076,6 +15174,7 @@ export const TEAMWORK_ROUTES: readonly TeamworkRouteDefinition[] = [
     legacy: true,
     requiresPreflight: false,
     requiresVictoryAudit: true,
+    finalAuditGate: "victory_auditor",
     description: "SWE Project (legacy opt-in)",
   },
 ];
@@ -15259,7 +15358,14 @@ export function sanitizeTeamworkProjectName(projectName: string): string {
   return slug === "" ? "project" : slug;
 }
 
-/** H11 default new-project directory: lowercase `~/teamwork_projects/<project_name>`. */
+/**
+ * Default new-project directory: lowercase `~/teamwork_projects/<project_name>`.
+ * #1424 deliberate OpenCode-native deviation: primary agy keeps code in the
+ * existing working directory and run state under appDataDir scratch
+ * (`~/.gemini/antigravity-cli/scratch/teamwork/<run_id>/.agents/teamwork/`),
+ * not XDG. This repo uses the XDG run store + `~/teamwork_projects`; do not
+ * present that layout as verified agy behaviour.
+ */
 export function defaultTeamworkProjectDir(projectName: string, homeDir: string = homedir()): string {
   if (typeof homeDir !== "string" || !isAbsolute(homeDir)) {
     fail("invalid_input", "homeDir must be an absolute path");
@@ -15401,6 +15507,8 @@ export const TEAMWORK_ROLES = [
   "critic",
   "auditor",
   "victory_auditor",
+  "optimizer_victory_auditor",
+  "document_victory_auditor",
   "dependency",
   "explorer",
   "worker",
@@ -15418,6 +15526,8 @@ export const TEAMWORK_READ_ONLY_ROLES: ReadonlySet<TeamworkRole> = new Set<Teamw
   "critic",
   "auditor",
   "victory_auditor",
+  "optimizer_victory_auditor",
+  "document_victory_auditor",
   "dependency",
   "explorer",
 ]);
@@ -15429,6 +15539,8 @@ export const TEAMWORK_GATES = [
   "critic",
   "auditor",
   "victory_auditor",
+  "optimizer_victory_auditor",
+  "document_victory_auditor",
   "dependency",
   "final_gate",
 ] as const;
@@ -15534,7 +15646,7 @@ export interface TeamworkGateVerdictRecord {
 }
 
 export interface TeamworkFinalAuditRecord {
-  gate: "victory_auditor" | "final_gate";
+  gate: TeamworkFinalAuditGate;
   verdict: "PASS" | "FAIL";
   mode: TeamworkIntegrityMode;
   evidence: string;
@@ -16340,7 +16452,12 @@ function validateTeamworkFinalAudit(raw: unknown, what: string): TeamworkFinalAu
   const code: RunErrorCode = "invalid_progress";
   if (!isRecord(raw)) fail(code, `${what} must be an object`);
   requireExactKeys(code, raw, ["gate", "verdict", "mode", "evidence", "at"], what);
-  const gate = requireEnum(code, raw["gate"], ["victory_auditor", "final_gate"] as const, `${what}.gate`);
+  const gate = requireEnum(
+    code,
+    raw["gate"],
+    ["victory_auditor", "optimizer_victory_auditor", "document_victory_auditor", "final_gate"] as const,
+    `${what}.gate`,
+  );
   const verdict = requireEnum(code, raw["verdict"], ["PASS", "FAIL"] as const, `${what}.verdict`);
   const mode = requireEnum(code, raw["mode"], TEAMWORK_INTEGRITY_MODES, `${what}.mode`);
   const evidence = teamworkText(code, raw["evidence"], `${what}.evidence`, true, TEAMWORK_MAX_ARTIFACT_BYTES);
@@ -16483,28 +16600,42 @@ function renderBriefingMarkdown(
 }
 
 function teamworkRequiredGatesForRoute(routeId: TeamworkRouteId): readonly TeamworkGateName[] {
-  switch (routeId) {
-    case "general":
-      return ["test_writer", "reviewer"];
-    case "optimizer":
-      return ["test_writer", "auditor"];
-    case "swe-light":
-    case "swe-project":
-      return ["reviewer", "challenger", "auditor"];
-    case "document":
-    case "lean":
-    case "proof-large":
-    case "proof":
-      return ["auditor"];
+  // #1423: two GT gate archetypes — project (`teamwork_orchestrator`/General)
+  // requires Gate 1 test_writer plus the parallel reviewer+challenger+
+  // forensic-auditor wave (auditor BINARY VETO, all gates required); flat
+  // routes require Gate 1 test_writer plus Gate 2 reviewer+challengers.
+  if (routeId === "general") return ["test_writer", "reviewer", "challenger", "auditor"];
+  return ["test_writer", "reviewer", "challenger"];
+}
+
+export function teamworkRequiredGates(routeId: TeamworkRouteId): readonly TeamworkGateName[] {
+  return teamworkRequiredGatesForRoute(routeId);
+}
+
+function resolveFinalAuditRequestedGate(route: TeamworkRouteDefinition): TeamworkFinalAuditGate {
+  return route.finalAuditGate;
+}
+
+function assertRouteCompletionEvidence(
+  route: TeamworkRouteDefinition,
+  evidence: string,
+  request: TeamworkRequestArtifact | undefined,
+): void {
+  // GT per-route completion rules (#1423): lean needs a kernel-checked proof
+  // (no auditor); proof/pipeline and proof-large need an accepted proof plus
+  // final_proof.tex in the workspace (no auditor).
+  if (route.id === "lean" && !/kernel[-\s]?checked/i.test(evidence)) {
+    fail("invalid_progress", "lean completion requires a recorded kernel-checked proof (no Victory Auditor)");
   }
-}
-
-export function teamworkRequiredGates(route: TeamworkRouteId): readonly TeamworkGateName[] {
-  return teamworkRequiredGatesForRoute(route);
-}
-
-function resolveFinalAuditRequestedGate(route: TeamworkRouteDefinition): "victory_auditor" | "final_gate" {
-  return route.requiresVictoryAudit ? "victory_auditor" : "final_gate";
+  if (route.id === "proof" || route.id === "proof-large") {
+    if (!/final_proof\.tex/i.test(evidence)) {
+      fail("invalid_progress", `${route.id} completion requires accepted proof + final_proof.tex evidence (no Victory Auditor)`);
+    }
+    const workspace = request?.projectWorkspace;
+    if (workspace === undefined || !existsSync(join(workspace, "final_proof.tex"))) {
+      fail("invalid_progress", `${route.id} completion requires final_proof.tex to exist in the workspace`);
+    }
+  }
 }
 
 function normalizeFinalAuditVerdict(verdict: TeamworkGateVerdict): "PASS" | "FAIL" {
@@ -16562,6 +16693,7 @@ function validateCompletedProgress(
       `completed requires final audit gate ${expectedGate} for route ${route.id} (got ${finalAudit.gate})`,
     );
   }
+  assertRouteCompletionEvidence(route, finalAudit.evidence, request);
 }
 
 /** Validate state-machine invariants that every persisted write must obey. */
@@ -16988,7 +17120,7 @@ export function recordTeamworkGateVerdict(
 }
 
 export interface TeamworkFinalAuditInput {
-  gate?: "victory_auditor" | "final_gate";
+  gate?: TeamworkFinalAuditGate;
   verdict: TeamworkGateVerdict | "PASS" | "FAIL";
   evidence: string;
   mode?: TeamworkIntegrityMode;
@@ -17024,6 +17156,7 @@ export function recordTeamworkFinalAudit(
   }
   const normalizedVerdict = normalizeFinalAuditVerdict(input.verdict as TeamworkGateVerdict);
   const evidence = teamworkText("invalid_input", input.evidence, "final audit evidence", true, TEAMWORK_MAX_ARTIFACT_BYTES);
+  if (normalizedVerdict === "PASS") assertRouteCompletionEvidence(route, evidence, request);
   const at = options?.now ?? input.at ?? new Date().toISOString();
   const finalAudit: TeamworkFinalAuditRecord = {
     gate: expectedGate,
@@ -17072,7 +17205,13 @@ export interface TeamworkRotationResult {
   handoffPath: string;
 }
 
-/** Deterministic milestone-orchestrator rotation: increments generation, writes artifact-only handoff. */
+/**
+ * Deterministic OpenCode-native per-milestone rotation (deliberate deviation
+ * from agy's 32-spawn/idle state-folder succession protocol, #1422; agy GT
+ * `# Succession Protocol` @0x9bb6a04, threshold 32 @0x9bb6aba, all-idle
+ * @0x9bb6ac5, `_gen<N>` copy-state @0x9bb725d): increments generation and
+ * writes an artifact-only handoff; it is not presented as agy behaviour.
+ */
 export function rotateTeamworkOrchestrator(
   runDir: string,
   options?: StoreOptions & { now?: string; expectedGeneration?: number },
@@ -17121,7 +17260,7 @@ export function rotateTeamworkOrchestrator(
     "- project-plan.json / PROJECT_PLAN.md / PEERS.md",
     "- progress.json / progress.md",
     "",
-    "The successor Orchestrator starts from these artifacts only; no prior chat transcript is carried across the rotation.",
+    "OpenCode-native per-milestone deviation (#1422; agy uses 32-spawn/idle state-folder succession): the successor Orchestrator starts from these artifacts only; no prior chat transcript is carried across the rotation.",
     "",
   ].join("\n");
   const handoffPath = join(tdir, "handoff.md");

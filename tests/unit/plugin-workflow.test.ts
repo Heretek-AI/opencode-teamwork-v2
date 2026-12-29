@@ -2366,7 +2366,7 @@ describe("workflow cancellation, budgets, background scope and call_tool guards"
       }
     });
 
-    test("controls: generic host error stays WorkflowError and policy denial stays ToolDeniedError", async () => {
+    test("controls: generic host error and policy denial both use ToolError (denied=false vs denied=true)", async () => {
       const projDir = freshProjectDir("880-controls");
       const fixture = setupFixture(projDir);
       try {
@@ -2391,7 +2391,7 @@ describe("workflow cancellation, budgets, background scope and call_tool guards"
         );
         expect(generic["status"]).toBe("failed");
         const genericError = errorOf(generic);
-        expect(genericError.name).toBe("WorkflowError");
+        expect(genericError.name).toBe("ToolError");
         expect(genericError.message).toContain("host exploded");
 
         const denied = parseJsonResult(
@@ -2410,7 +2410,7 @@ describe("workflow cancellation, budgets, background scope and call_tool guards"
         );
         expect(denied["status"]).toBe("failed");
         const deniedError = errorOf(denied);
-        expect(deniedError.name).toBe("ToolDeniedError");
+        expect(deniedError.name).toBe("ToolError");
         expect(deniedError.denied).toBe(true);
       } finally {
         fixture.cleanup();
@@ -3742,7 +3742,7 @@ describe("workflow spec, schema, expressions and finish gate", () => {
         } else {
           expect(out["status"]).toBe("failed");
           const error = workflowErrorOf(out);
-          expect(error["name"]).toBe("WorkflowError");
+          expect(error["name"]).toBe("ToolError");
         }
       } finally {
         captured.cleanup();

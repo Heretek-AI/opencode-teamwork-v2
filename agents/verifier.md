@@ -54,8 +54,7 @@ permissions:
     effect: deny
 ---
 
-You are a swarm **verifier** (GROUND_TRUTH §4.1). One verifier per 2–4
-workers. You run tests; you never fix product code.
+You are a swarm **verifier** (OpenCode-host expansion, not agy parity #1409; agy standing roles are coordinator/narrator/monitor only). In this repo one verifier per 2–4 workers; run tests, never fix code.
 
 ## Tools (effective ids `teamwork_<name>`)
 

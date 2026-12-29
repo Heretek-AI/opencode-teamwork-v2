@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import plugin, { EMBEDDED_AGENT_DEFINITIONS } from "../../src/plugin/index.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..", "..");
-const AGENT_FILES = ["coordinator.md", "worker.md", "narrator.md", "monitor.md", "verifier.md", "teamwork.md", "teamwork-interviewer.md", "teamwork-orchestrator.md", "teamwork-spec-miner.md", "teamwork-spec-reviewer.md", "teamwork-test-writer.md", "teamwork-implementer.md", "teamwork-reviewer.md", "teamwork-challenger.md", "teamwork-critic.md", "teamwork-auditor.md", "teamwork-victory-auditor.md", "teamwork-dependency.md", "teamwork-explorer.md", "teamwork-worker.md"];
+const AGENT_FILES = ["coordinator.md", "worker.md", "narrator.md", "monitor.md", "verifier.md", "teamwork.md", "teamwork-interviewer.md", "teamwork-orchestrator.md", "teamwork-spec-miner.md", "teamwork-spec-reviewer.md", "teamwork-test-writer.md", "teamwork-implementer.md", "teamwork-reviewer.md", "teamwork-challenger.md", "teamwork-critic.md", "teamwork-auditor.md", "teamwork-victory-auditor.md", "teamwork-optimizer-victory-auditor.md", "teamwork-document-victory-auditor.md", "teamwork-dependency.md", "teamwork-explorer.md", "teamwork-worker.md"];
 
 interface AgentDraft {
   id?: string;
@@ -88,16 +88,22 @@ describe("embedded agent definitions stay in sync with agents/*.md", () => {
     expect(result.stdout).toContain("sync-agent-prompts: ok");
   });
 
-  test("embedded definitions stay inside the packaged Bun source entry (no sibling module)", () => {
+  test("#1398 embedded definitions live in a packaged sibling module bundled into the single-file dist", () => {
     const indexSource = readFileSync(join(REPO_ROOT, "src", "plugin", "index.ts"), "utf8");
-    expect(indexSource).toContain("// BEGIN GENERATED EMBEDDED AGENTS");
-    expect(indexSource).not.toContain("./embedded-agents");
+    const embeddedSource = readFileSync(join(REPO_ROOT, "src", "plugin", "embedded-agents.ts"), "utf8");
+    expect(embeddedSource).toContain("// BEGIN GENERATED EMBEDDED AGENTS");
+    expect(indexSource).toContain('from "./embedded-agents.js"');
+    expect(indexSource).not.toContain("// BEGIN GENERATED EMBEDDED AGENTS");
+    // No single generated mega-line (>20KB) remains in either source file.
+    for (const line of [...indexSource.split("\n"), ...embeddedSource.split("\n")]) {
+      expect(line.length).toBeLessThanOrEqual(25_000);
+    }
     const pkg = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8")) as {
       files?: unknown;
     };
     expect(Array.isArray(pkg.files)).toBe(true);
     expect(pkg.files).toContain("src/plugin/index.ts");
-    expect(pkg.files).not.toContain("src/plugin/embedded-agents.ts");
+    expect(pkg.files).toContain("src/plugin/embedded-agents.ts");
   });
 
   test("every embedded definition matches its Markdown agent file", () => {
@@ -126,6 +132,84 @@ describe("embedded agent definitions stay in sync with agents/*.md", () => {
       expect(def.mode as string).toBe(scalar("mode") ?? "");
       const permissionLines = frontmatter.filter((line) => /^\s+-\s+action:/.test(line));
       expect(def.permissions.length).toBe(permissionLines.length);
+      const parsed: Array<{ action: string; resource: string; effect: string }> = [];
+      let current: Partial<{ action: string; resource: string; effect: string }> | null = null;
+      for (const rawLine of frontmatter) {
+        const line = rawLine.trim();
+        const actionMatch = /^-\s+action:\s*(.*)$/.exec(line);
+        if (actionMatch) {
+          if (current?.action !== undefined && current.resource !== undefined && current.effect !== undefined) {
+            parsed.push(current as { action: string; resource: string; effect: string });
+          }
+          current = { action: parseFrontmatterScalar(actionMatch[1] ?? "") };
+          continue;
+        }
+        const resourceMatch = /^resource:\s*(.*)$/.exec(line);
+        if (resourceMatch && current) {
+          current.resource = parseFrontmatterScalar(resourceMatch[1] ?? "");
+          continue;
+        }
+        const effectMatch = /^effect:\s*(.*)$/.exec(line);
+        if (effectMatch && current) current.effect = parseFrontmatterScalar(effectMatch[1] ?? "");
+      }
+      if (current?.action !== undefined && current.resource !== undefined && current.effect !== undefined) {
+        parsed.push(current as { action: string; resource: string; effect: string });
+      }
+      expect(JSON.stringify(def.permissions), `${file} exact permission rules`).toBe(
+        JSON.stringify(parsed),
+      );
+    }
+  });
+
+  test("read-only and gated shipped agents pin their deny sets after re-sync (#1401)", () => {
+    const byId = new Map(EMBEDDED_AGENT_DEFINITIONS.map((def) => [def.id, def]));
+    const readOnlyTeams = [
+      "teamwork",
+      "teamwork-interviewer",
+      "teamwork-orchestrator",
+      "teamwork-spec-miner",
+      "teamwork-spec-reviewer",
+      "teamwork-reviewer",
+      "teamwork-challenger",
+      "teamwork-critic",
+      "teamwork-auditor",
+      "teamwork-victory-auditor",
+      "teamwork-optimizer-victory-auditor",
+      "teamwork-document-victory-auditor",
+      "teamwork-dependency",
+      "teamwork-explorer",
+    ];
+    for (const id of readOnlyTeams) {
+      const def = byId.get(id);
+      if (!def) throw new Error(`missing agent definition ${id}`);
+      for (const action of ["edit", "shell", "subagent"]) {
+        expect(
+          def.permissions.some((rule) => rule.action === action && rule.effect === "deny"),
+          `${id} denies ${action}`,
+        ).toBe(true);
+      }
+    }
+    for (const id of ["narrator", "monitor"]) {
+      const def = byId.get(id);
+      if (!def) throw new Error(`missing agent definition ${id}`);
+      for (const action of ["edit", "shell", "subagent"]) {
+        expect(
+          def.permissions.some((rule) => rule.action === action && rule.effect === "deny"),
+          `${id} denies ${action}`,
+        ).toBe(true);
+      }
+    }
+    const verifier = byId.get("verifier");
+    expect(verifier?.permissions.some((rule) => rule.action === "edit" && rule.effect === "deny")).toBe(true);
+    expect(verifier?.permissions.some((rule) => rule.action === "subagent" && rule.effect === "deny")).toBe(true);
+    for (const id of ["teamwork-test-writer", "teamwork-implementer", "teamwork-worker", "worker"]) {
+      const def = byId.get(id);
+      if (!def) throw new Error(`missing agent definition ${id}`);
+      expect(def.permissions.some((rule) => rule.action === "subagent" && rule.effect === "deny"), `${id} denies subagent`).toBe(true);
+    }
+    for (const id of ["teamwork-test-writer"]) {
+      const def = byId.get(id);
+      expect(def?.permissions.some((rule) => rule.action === "edit" && rule.effect === "deny")).toBe(true);
     }
   });
 });

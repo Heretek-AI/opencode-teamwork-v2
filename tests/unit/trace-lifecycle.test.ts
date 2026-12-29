@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -20,6 +20,7 @@ import {
   allFiles,
   createTraceFixture,
   expectManifestStrict,
+  bundlesUnder,
   readIfExists,
   runHarness,
   withTraceFixture,
@@ -552,5 +553,81 @@ describe("trace lifecycle, completeness markers and safety", () => {
       expect(result.skippedLog).not.toContain(`conversations/${uuid}.jsonl\tsize`);
       expectManifestStrict(result.bundle);
     });
+  }, 30_000);
+
+  test("#1402 externally killed harness leaves INCOMPLETE.txt and no MANIFEST; successful run removes marker", async () => {
+    const slowStub = "sleep 5\nprintf 'SLOW_DONE\\n'";
+    const fixture = createTraceFixture(slowStub);
+    try {
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        HOME: fixture.home,
+        PATH: `${fixture.binDir}${delimiter}${process.env["PATH"] ?? ""}`,
+        QUIESCE_SECS: "0",
+        TRACE_PROC_POLL_SECS: "0.01",
+        STUB_INVOKED_MARKER: fixture.markerPath,
+      };
+      for (const name of [
+        "AGY_MODEL",
+        "ANTIGRAVITY_MODEL",
+        "GEMINI_MODEL",
+        "AGY_LLM_GATEWAY_URL",
+        "AGY_LLM_GATEWAY_WIRE_PROTOCOL",
+      ]) {
+        delete env[name];
+      }
+      rmSync(fixture.markerPath, { force: true });
+      const before = new Set(bundlesUnder(fixture.auditedRoot, "trace-unit"));
+      const child = spawn(
+        "bash",
+        [
+          fixture.harness,
+          "trace-unit",
+          "--workspace",
+          fixture.workspace,
+          "--timeout",
+          "20",
+          "--",
+          "--model",
+          LOCKED_MODEL,
+          "--print=kill-test",
+        ],
+        { cwd: fixture.root, env, stdio: "ignore" },
+      );
+      const deadline = Date.now() + 8000;
+      while (!existsSync(fixture.markerPath) && Date.now() < deadline) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+      }
+      expect(existsSync(fixture.markerPath)).toBe(true);
+      child.kill("SIGTERM");
+      const exitPromise = new Promise<number | null>((resolve) => {
+        child.on("close", (code) => resolve(code));
+      });
+      const code = await Promise.race([
+        exitPromise,
+        new Promise<number | null>((resolve) => setTimeout(() => resolve(null), 8000)),
+      ]);
+      expect(code).not.toBe(0);
+      const bundles = bundlesUnder(fixture.auditedRoot, "trace-unit").filter((b) => !before.has(b));
+      const bundle = bundles.at(-1) ?? "";
+      expect(bundle).not.toBe("");
+      expect(readIfExists(join(bundle, "INCOMPLETE.txt"))).toContain("# INCOMPLETE:");
+      expect(existsSync(join(bundle, "MANIFEST.sha256"))).toBe(false);
+    } finally {
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+
+    const ok = createTraceFixture(RESULT_STUB);
+    try {
+      const result = runHarness(ok, {
+        agyArgs: ["--model", LOCKED_MODEL, "--print=ok"],
+      });
+      expect(result.status).toBe(0);
+      const bundle = requireBundle(result);
+      expect(existsSync(join(bundle, "INCOMPLETE.txt"))).toBe(false);
+      expectManifestStrict(bundle);
+    } finally {
+      rmSync(ok.root, { recursive: true, force: true });
+    }
   }, 30_000);
 });

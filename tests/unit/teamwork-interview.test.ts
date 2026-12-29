@@ -375,4 +375,33 @@ describe("/teamwork CLI status visibility", () => {
     expect(err.join("\n")).toContain("WARN: teamwork artifacts corrupt or unreadable");
     cleanup();
   });
+
+  test("#1399 slash executor returns structured errors instead of undefined and missing command.transform warns loudly", async () => {
+    const warnings: string[] = [];
+    const fake = makeContext({ sessionCreate: async () => ({ id: "ses_sentinel_err" }) });
+    fake.ctx["log"] = { info: () => {}, warn: (line: unknown) => warnings.push(String(line)), error: () => {}, debug: () => {} };
+    const cleanup = plugin.setup(fake.ctx as never);
+    try {
+      const command = fake.commands.get("teamwork");
+      if (!command?.execute) throw new Error("missing /teamwork command");
+      const empty = (await command.execute({
+        sessionID: "ses_root",
+        prompt: { text: "   ", files: [], agents: [] },
+        delivery: "steer",
+      })) as Record<string, unknown> | undefined;
+      expect(empty).toBeDefined();
+      expect(empty?.["ok"]).toBe(false);
+      expect(String(empty?.["error"] ?? "")).toContain("usage: /teamwork <goal>");
+      expect(warnings.join("\n")).toContain("/teamwork command failed");
+    } finally {
+      cleanup();
+    }
+
+    const missingWarnings: string[] = [];
+    const missing = makeContext({ withCommand: false });
+    missing.ctx["log"] = { info: () => {}, warn: (line: unknown) => missingWarnings.push(String(line)), error: () => {}, debug: () => {} };
+    const missingNotes = plugin.setup(missing.ctx as never)();
+    expect(missingNotes.some((line) => line.includes("command registration skipped"))).toBe(true);
+    expect(missingWarnings.join("\n")).toContain("command registration degraded: host exposes no command.transform API");
+  });
 });

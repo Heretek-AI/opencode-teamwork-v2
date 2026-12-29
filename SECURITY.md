@@ -21,8 +21,11 @@ with exploit details.
   agent identity plus `narrator-<digits>` fan-out shards (e.g. `narrator-1`;
   non-digit lookalikes like `narrator-x` denied, #384) and `plan_write`
   requires exact `coordinator` (unknown agents denied, #113). `board_post` refuses unknown/empty/non-string agent
-  identities outright (#168), and a `narrator` identity never posts
-  (files-only). Exact standing roles are bound to their own member
+  identities outright (#168), and a `narrator` identity never posts — an
+  OpenCode-host files-only expansion, not agy parity (#1408; agy narrator is
+  an ordinary worker role). The verifier standing role is likewise an
+  OpenCode-host expansion (#1409; agy standing roles are
+  coordinator/narrator/monitor only). Exact standing roles are bound to their own member
   name — coordinator exact-only, verifier/monitor also as a
   `<role>-<digits>` fan-out shard — and a standing-role author name in
   `from` (exact or `<role>-<digits>` shard, after stripping ALL leading
@@ -53,10 +56,15 @@ with exploit details.
   `sessions.json` by sessionID with role/depth/workspace/ownedPaths/readOnly;
   `permission.evaluate` denies edit outside a worker's disjoint plan-owned
   paths (and scratch dir), rejects overlapping/parent-child plan ownership,
-  denies edit and shell for read-only gate roles, and denies obvious shell
-  mutations for `test_writer`. Shell confinement for writable workers is not
-  airtight (documented escape limit) and unmapped non-teamwork sessions keep
-  existing behavior. Integrity modes (`development`/`demo`/`benchmark`) are
+  denies edit and shell for read-only gate roles, and denies known-mutating
+  shell commands for `test_writer`, implementer and worker through the hardened
+  classifier (touch, interpreter inline scripts, fs/git mutators, redirection,
+  sed/perl in-place, formatter write flags; #1392). Edit resource/root
+  confinement canonicalizes with `realpathSync.native`/`lstat` and fails closed
+  on symlink or dangling-link escapes (#1393); cross-process session cache
+  misses re-scan persisted session maps (#1395). Shell confinement remains
+  defense-in-depth, not airtight (documented escape limit) and unmapped
+  non-teamwork sessions keep existing behavior. Integrity modes (`development`/`demo`/`benchmark`) are
   recorded in the request and injected into gate prompts/verdicts as
   prompt-level policy, not a host runtime policy. The `/teamwork` slash command
   is TUI-only via `ctx.command.transform`; headless usage goes through the
@@ -80,6 +88,15 @@ with exploit details.
   allowing worker commands to reach host-network services; both mount the
   repository read-only at `/repo` and keep a writable `/workspace`, not
   unrestricted host filesystem access.
+- **Control queue authentication (#1394).** `<runDir>/control/requests/<id>.json`
+  requests carry an HMAC-SHA256 `auth` over canonical
+  `{version,id,op,args,createdAt}` keyed by the live plugin heartbeat token in
+  `plugin.lock` (owner-only modes). `enqueueControlRequest` refuses without a
+  live token; `listPendingControlRequests`/`claimControlRequest` ignore
+  unsigned, tampered, or wrong-token requests, and the plugin poller validates
+  against its own in-memory token. This is an authentication boundary against
+  unauthenticated file drops, not a defense against a same-UID process that can
+  read `plugin.lock`; run/control dirs remain `0700`/`0600`.
 - **No shell interpolation.** The complete subprocess inventory is six
   argv-array sites with no shell (no `shell:true`, never a shell string):
   the core account-home fallback (`src/core/index.ts:585`, `spawnSync`
@@ -125,6 +142,6 @@ credentials as usual.
 Containment does not defend against a same-UID local writer able to swap
 files between checks (TOCTOU within the run dir). Role boundaries in
 `agents/*.md` are prompts, not enforcement, except where noted above
-(audit F3). The code itself performs no cryptographic signing/provenance;
-npm releases published by `.github/workflows/publish.yml` carry npm
-provenance via OIDC trusted publishing.
+(audit F3). The code uses no cryptographic signing/provenance beyond the control-queue
+HMAC request authentication (#1394) and npm releases published by
+`.github/workflows/publish.yml` carry npm provenance via OIDC trusted publishing.

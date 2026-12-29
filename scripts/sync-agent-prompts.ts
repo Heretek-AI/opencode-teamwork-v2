@@ -1,12 +1,12 @@
 #!/usr/bin/env bun
 /**
- * Regenerate the embedded agent definitions in `src/plugin/index.ts` from the
- * twenty shipped `agents/*.md` files so the plugin can register the same agents
- * at runtime through OpenCode's `agent.transform` API.
+ * Regenerate the embedded agent definitions in `src/plugin/embedded-agents.ts`
+ * from the shipped `agents/*.md` files so the plugin can register the same
+ * agents at runtime through OpenCode's `agent.transform` API.
  *
- * Definitions live inside `src/plugin/index.ts` itself (not a sibling module)
- * so the package's Bun source entry (`exports["."].bun`) remains self-contained
- * while the npm `files` allowlist keeps the explicit shipped-agent contract.
+ * #1398: the generated definitions live in a dedicated sibling module (packed
+ * and bundled by scripts/build.mjs into the single-file plugin artifact) so
+ * src/plugin/index.ts stays readable instead of carrying one ~80KB line.
  *
  * The agent Markdown files remain the single source of truth. Run this script
  * after editing any of them:
@@ -23,7 +23,7 @@ import { fileURLToPath } from "node:url";
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(SCRIPT_DIR, "..");
 const AGENTS_DIR = join(ROOT, "agents");
-const TARGET = join(ROOT, "src", "plugin", "index.ts");
+const TARGET = join(ROOT, "src", "plugin", "embedded-agents.ts");
 const BEGIN_MARKER = "// BEGIN GENERATED EMBEDDED AGENTS (scripts/sync-agent-prompts.ts)";
 const END_MARKER = "// END GENERATED EMBEDDED AGENTS";
 const AGENT_FILES = [
@@ -44,6 +44,8 @@ const AGENT_FILES = [
   "teamwork-critic.md",
   "teamwork-auditor.md",
   "teamwork-victory-auditor.md",
+  "teamwork-optimizer-victory-auditor.md",
+  "teamwork-document-victory-auditor.md",
   "teamwork-dependency.md",
   "teamwork-explorer.md",
   "teamwork-worker.md",
@@ -292,23 +294,42 @@ function parseAgentMarkdown(file: string, raw: string): AgentDefinition {
   };
 }
 
+const FILE_HEADER = `/**
+ * Generated embedded agent definitions (#1398 split from src/plugin/index.ts).
+ * Source of truth: agents/*.md. Regenerate with:
+ *   bun scripts/sync-agent-prompts.ts
+ */
+export type EmbeddedAgentMode = "primary" | "subagent" | "all";
+export type EmbeddedAgentEffect = "allow" | "deny" | "ask";
+
+export interface EmbeddedAgentPermission {
+  readonly action: string;
+  readonly resource: string;
+  readonly effect: EmbeddedAgentEffect;
+}
+
+export interface EmbeddedAgentDefinition {
+  readonly id: string;
+  readonly name: string;
+  readonly description: string;
+  readonly mode: EmbeddedAgentMode;
+  readonly system: string;
+  readonly permissions: readonly EmbeddedAgentPermission[];
+}
+`;
+
 function renderBlock(agents: readonly AgentDefinition[]): string {
-  const compact = JSON.stringify(agents);
+  // Pretty-printed multiple lines (no 80KB single generated line, #1398).
+  const formatted = JSON.stringify(agents, null, 2);
   return [
     BEGIN_MARKER,
-    `export const EMBEDDED_AGENT_DEFINITIONS: readonly EmbeddedAgentDefinition[] = ${compact};`,
+    `export const EMBEDDED_AGENT_DEFINITIONS: readonly EmbeddedAgentDefinition[] = ${formatted};`,
     END_MARKER,
   ].join("\n");
 }
 
-function replaceBlock(current: string, block: string): string {
-  const start = current.indexOf(BEGIN_MARKER);
-  const end = current.indexOf(END_MARKER);
-  if (start !== -1 && end > start) {
-    const afterEnd = end + END_MARKER.length;
-    return `${current.slice(0, start)}${block}${current.slice(afterEnd)}`;
-  }
-  return `${current.trimEnd()}\n\n${block}\n`;
+function renderFile(agents: readonly AgentDefinition[]): string {
+  return `${FILE_HEADER}\n${renderBlock(agents)}\n`;
 }
 
 function loadDefinitions(): AgentDefinition[] {
@@ -329,25 +350,30 @@ function loadDefinitions(): AgentDefinition[] {
 }
 
 const definitions = loadDefinitions();
+const updated = renderFile(definitions);
 let current = "";
 try {
   current = readFileSync(TARGET, "utf8");
 } catch (error) {
   const message = error instanceof Error ? error.message : String(error);
+  if (!process.argv.includes("--check")) {
+    writeFileSync(TARGET, updated, "utf8");
+    console.log(`sync-agent-prompts: wrote ${TARGET} (${definitions.length} agents)`);
+    process.exit(0);
+  }
   console.error(`sync-agent-prompts: cannot read ${TARGET}: ${message}`);
   process.exit(1);
 }
-const updated = replaceBlock(current, renderBlock(definitions));
 
 if (process.argv.includes("--check")) {
   if (updated !== current) {
     console.error(
-      "sync-agent-prompts: embedded agent block in src/plugin/index.ts is stale; run `bun scripts/sync-agent-prompts.ts`",
+      "sync-agent-prompts: src/plugin/embedded-agents.ts is stale; run `bun scripts/sync-agent-prompts.ts`",
     );
     process.exit(1);
   }
   console.log("sync-agent-prompts: ok");
 } else {
   writeFileSync(TARGET, updated, "utf8");
-  console.log(`sync-agent-prompts: wrote embedded block in ${TARGET} (${definitions.length} agents)`);
+  console.log(`sync-agent-prompts: wrote ${TARGET} (${definitions.length} agents)`);
 }

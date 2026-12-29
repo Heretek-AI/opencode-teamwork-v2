@@ -518,6 +518,8 @@ const AGENT_FILES = [
   "teamwork-critic.md",
   "teamwork-auditor.md",
   "teamwork-victory-auditor.md",
+  "teamwork-optimizer-victory-auditor.md",
+  "teamwork-document-victory-auditor.md",
   "teamwork-dependency.md",
   "teamwork-explorer.md",
   "teamwork-worker.md",
@@ -582,55 +584,57 @@ describe("agents frontmatter contract", () => {
       "teamwork-critic.md": ["description", "mode", "name", "permissions"],
       "teamwork-auditor.md": ["description", "mode", "name", "permissions"],
       "teamwork-victory-auditor.md": ["description", "mode", "name", "permissions"],
+      "teamwork-optimizer-victory-auditor.md": ["description", "mode", "name", "permissions"],
+      "teamwork-document-victory-auditor.md": ["description", "mode", "name", "permissions"],
       "teamwork-dependency.md": ["description", "mode", "name", "permissions"],
       "teamwork-explorer.md": ["description", "mode", "name", "permissions"],
       "teamwork-worker.md": ["description", "mode", "name", "permissions"],
     };
     const expectedAllow: Record<string, string[]> = {
-      "worker.md": [
-        "read",
-        "glob",
-        "grep",
-        "edit",
-        "shell",
-        "external_directory",
-        "teamwork_board_read",
-        "teamwork_board_post",
-        "teamwork_board_wait",
-        "teamwork_swarm_channel",
-      ],
-      "verifier.md": [
-        "read",
-        "glob",
-        "grep",
-        "shell",
-        "external_directory",
-        "teamwork_board_read",
-        "teamwork_board_post",
-        "teamwork_board_wait",
-        "teamwork_swarm_status",
-        "teamwork_swarm_channel",
-      ],
-      "monitor.md": [
-        "read",
-        "teamwork_board_read",
-        "teamwork_board_wait",
-        "teamwork_board_post",
-        "teamwork_monitor_wait",
-        "teamwork_swarm_channel",
-      ],
-      "narrator.md": [
-        "read",
-        "teamwork_board_read",
-        "teamwork_view_write",
-        "teamwork_swarm_channel",
-      ],
+      "monitor.md": ["read", "teamwork_board_read", "teamwork_board_wait", "teamwork_board_post", "teamwork_monitor_wait", "teamwork_swarm_channel"],
+      "narrator.md": ["read", "teamwork_board_read", "teamwork_view_write", "teamwork_swarm_channel"],
+      "teamwork-auditor.md": ["read", "glob", "grep", "teamwork_board_read", "teamwork_board_post", "teamwork_board_wait", "teamwork_status", "teamwork_gate", "teamwork_rotate", "teamwork_spawn", "teamwork_interview", "teamwork_plan"],
+      "teamwork-challenger.md": ["read", "glob", "grep", "teamwork_board_read", "teamwork_board_post", "teamwork_board_wait", "teamwork_status", "teamwork_gate", "teamwork_rotate", "teamwork_spawn", "teamwork_interview", "teamwork_plan"],
+      "teamwork-critic.md": ["read", "glob", "grep", "teamwork_board_read", "teamwork_board_post", "teamwork_board_wait", "teamwork_status", "teamwork_gate", "teamwork_rotate", "teamwork_spawn", "teamwork_interview", "teamwork_plan"],
+      "teamwork-dependency.md": ["read", "glob", "grep", "teamwork_board_read", "teamwork_board_post", "teamwork_board_wait", "teamwork_status", "teamwork_gate", "teamwork_rotate", "teamwork_spawn", "teamwork_interview", "teamwork_plan"],
+      "teamwork-document-victory-auditor.md": ["read", "glob", "grep", "teamwork_board_read", "teamwork_board_post", "teamwork_board_wait", "teamwork_status", "teamwork_gate", "teamwork_rotate", "teamwork_spawn", "teamwork_interview", "teamwork_plan"],
+      "teamwork-explorer.md": ["read", "glob", "grep", "teamwork_board_read", "teamwork_board_post", "teamwork_board_wait", "teamwork_status", "teamwork_gate", "teamwork_rotate", "teamwork_spawn", "teamwork_interview", "teamwork_plan"],
+      "teamwork-implementer.md": ["read", "glob", "grep", "edit", "shell", "external_directory", "teamwork_board_read", "teamwork_board_post", "teamwork_board_wait", "teamwork_status"],
+      "teamwork-interviewer.md": ["read", "glob", "grep", "teamwork_board_read", "teamwork_board_post", "teamwork_board_wait", "teamwork_status", "teamwork_gate", "teamwork_rotate", "teamwork_spawn", "teamwork_interview", "teamwork_plan"],
+      "teamwork-optimizer-victory-auditor.md": ["read", "glob", "grep", "teamwork_board_read", "teamwork_board_post", "teamwork_board_wait", "teamwork_status", "teamwork_gate", "teamwork_rotate", "teamwork_spawn", "teamwork_interview", "teamwork_plan"],
+      "teamwork-orchestrator.md": ["read", "glob", "grep", "teamwork_board_read", "teamwork_board_post", "teamwork_board_wait", "teamwork_status", "teamwork_gate", "teamwork_rotate", "teamwork_spawn", "teamwork_interview", "teamwork_plan"],
+      "teamwork-reviewer.md": ["read", "glob", "grep", "teamwork_board_read", "teamwork_board_post", "teamwork_board_wait", "teamwork_status", "teamwork_gate", "teamwork_rotate", "teamwork_spawn", "teamwork_interview", "teamwork_plan"],
+      "teamwork-spec-miner.md": ["read", "glob", "grep", "teamwork_board_read", "teamwork_board_post", "teamwork_board_wait", "teamwork_status", "teamwork_gate", "teamwork_rotate", "teamwork_spawn", "teamwork_interview", "teamwork_plan"],
+      "teamwork-spec-reviewer.md": ["read", "glob", "grep", "teamwork_board_read", "teamwork_board_post", "teamwork_board_wait", "teamwork_status", "teamwork_gate", "teamwork_rotate", "teamwork_spawn", "teamwork_interview", "teamwork_plan"],
+      "teamwork-test-writer.md": ["read", "glob", "grep", "shell", "external_directory", "teamwork_board_read", "teamwork_board_post", "teamwork_board_wait", "teamwork_status", "teamwork_gate"],
+      "teamwork-victory-auditor.md": ["read", "glob", "grep", "teamwork_board_read", "teamwork_board_post", "teamwork_board_wait", "teamwork_status", "teamwork_gate", "teamwork_rotate", "teamwork_spawn", "teamwork_interview", "teamwork_plan"],
+      "teamwork-worker.md": ["read", "glob", "grep", "edit", "shell", "external_directory", "teamwork_board_read", "teamwork_board_post", "teamwork_board_wait", "teamwork_status"],
+      "teamwork.md": ["read", "glob", "grep", "teamwork_board_read", "teamwork_board_post", "teamwork_board_wait", "teamwork_status", "teamwork_gate", "teamwork_rotate", "teamwork_start", "teamwork_spawn", "teamwork_interview", "teamwork_plan"],
+      "verifier.md": ["read", "glob", "grep", "shell", "external_directory", "teamwork_board_read", "teamwork_board_post", "teamwork_board_wait", "teamwork_swarm_status", "teamwork_swarm_channel"],
+      "worker.md": ["read", "glob", "grep", "edit", "shell", "external_directory", "teamwork_board_read", "teamwork_board_post", "teamwork_board_wait", "teamwork_swarm_channel"],
     };
     const expectedDeny: Record<string, string[]> = {
-      "worker.md": ["*", "subagent"],
-      "verifier.md": ["*", "edit", "subagent"],
       "monitor.md": ["*", "edit", "shell", "subagent"],
       "narrator.md": ["*", "teamwork_board_wait", "edit", "shell", "subagent", "teamwork_board_post"],
+      "teamwork-auditor.md": ["*", "edit", "shell", "subagent"],
+      "teamwork-challenger.md": ["*", "edit", "shell", "subagent"],
+      "teamwork-critic.md": ["*", "edit", "shell", "subagent"],
+      "teamwork-dependency.md": ["*", "edit", "shell", "subagent"],
+      "teamwork-document-victory-auditor.md": ["*", "edit", "shell", "subagent"],
+      "teamwork-explorer.md": ["*", "edit", "shell", "subagent"],
+      "teamwork-implementer.md": ["*", "subagent"],
+      "teamwork-interviewer.md": ["*", "edit", "shell", "subagent"],
+      "teamwork-optimizer-victory-auditor.md": ["*", "edit", "shell", "subagent"],
+      "teamwork-orchestrator.md": ["*", "edit", "shell", "subagent"],
+      "teamwork-reviewer.md": ["*", "edit", "shell", "subagent"],
+      "teamwork-spec-miner.md": ["*", "edit", "shell", "subagent"],
+      "teamwork-spec-reviewer.md": ["*", "edit", "shell", "subagent"],
+      "teamwork-test-writer.md": ["*", "edit", "subagent"],
+      "teamwork-victory-auditor.md": ["*", "edit", "shell", "subagent"],
+      "teamwork-worker.md": ["*", "subagent"],
+      "teamwork.md": ["*", "edit", "shell", "subagent"],
+      "verifier.md": ["*", "edit", "subagent"],
+      "worker.md": ["*", "subagent"],
     };
     const parsedByFile = new Map<string, ParsedFrontmatter>();
     for (const file of AGENT_FILES) {
@@ -651,18 +655,14 @@ describe("agents frontmatter contract", () => {
       expect(parsed.permissions.length, `${file} permission rules`).toBeGreaterThan(0);
       const first = parsed.permissions[0];
       expect(first).toMatchObject({ action: "*", resource: "*", effect: "deny" });
-      for (const action of expectedAllow[file] ?? []) {
-        expect(
-          parsed.permissions.some((rule) => rule.action === action && rule.effect === "allow"),
-          `${file} allows ${action}`,
-        ).toBe(true);
-      }
-      for (const action of expectedDeny[file] ?? []) {
-        expect(
-          parsed.permissions.some((rule) => rule.action === action && rule.effect === "deny"),
-          `${file} denies ${action}`,
-        ).toBe(true);
-      }
+      const allowActions = [
+        ...new Set(parsed.permissions.filter((rule) => rule.effect === "allow").map((rule) => rule.action)),
+      ].sort();
+      const denyActions = [
+        ...new Set(parsed.permissions.filter((rule) => rule.effect === "deny").map((rule) => rule.action)),
+      ].sort();
+      expect(allowActions, `${file} exact allow actions`).toEqual([...(expectedAllow[file] ?? [])].sort());
+      expect(denyActions, `${file} exact deny actions`).toEqual([...(expectedDeny[file] ?? [])].sort());
       // Environment-file reads stay ask (or explicitly allowed for .env.example).
       expect(
         parsed.permissions.some(
@@ -743,9 +743,11 @@ describe("agents tool-ID and required-parameter parity", () => {
       "teamwork-challenger.md",
       "teamwork-critic.md",
       "teamwork-dependency.md",
+      "teamwork-document-victory-auditor.md",
       "teamwork-explorer.md",
       "teamwork-implementer.md",
       "teamwork-interviewer.md",
+      "teamwork-optimizer-victory-auditor.md",
       "teamwork-orchestrator.md",
       "teamwork-reviewer.md",
       "teamwork-spec-miner.md",
