@@ -15129,35 +15129,42 @@ const TEAMWORK_ROUTE_SIGNALS: Record<Exclude<TeamworkRouteId, "general" | "swe-l
  * exact TypeName is named in the request; otherwise the current route table
  * is matched in a fixed priority order with General as the default.
  */
+function resolveExplicitTeamworkRoute(explicitRoute: unknown): TeamworkRouteDefinition {
+  const selected =
+    typeof explicitRoute === "string"
+      ? (teamworkRouteById(explicitRoute) ?? teamworkRouteByTypeName(explicitRoute))
+      : undefined;
+  if (selected === undefined) {
+    fail("invalid_input", `unknown teamwork route: ${boundedEcho(explicitRoute)}`);
+  }
+  if (selected.legacy) {
+    fail("invalid_input", `legacy route ${selected.typeName} may only be selected by naming it explicitly in the request`);
+  }
+  return selected;
+}
+
+function matchedTeamworkRouteBySignal(rawRequest: string): TeamworkRouteDefinition | undefined {
+  for (const routeId of TEAMWORK_ROUTE_SIGNAL_ORDER) {
+    const signals = TEAMWORK_ROUTE_SIGNALS[routeId as keyof typeof TEAMWORK_ROUTE_SIGNALS];
+    if (signals.some((signal) => signal.test(rawRequest))) {
+      const route = TEAMWORK_ROUTE_BY_ID.get(routeId);
+      if (route !== undefined) return route;
+    }
+  }
+  return undefined;
+}
+
 export function selectTeamworkRoute(rawRequest: string, explicitRoute?: unknown): TeamworkRouteDefinition {
   if (typeof rawRequest !== "string" || rawRequest.trim() === "") {
     fail("invalid_input", "teamwork request text must be a non-empty string");
   }
   const legacy = teamworkLegacyMentioned(rawRequest);
   if (legacy !== null) return legacy;
-  if (explicitRoute !== undefined) {
-    const selected =
-      typeof explicitRoute === "string"
-        ? (teamworkRouteById(explicitRoute) ?? teamworkRouteByTypeName(explicitRoute))
-        : undefined;
-    if (selected === undefined) {
-      fail("invalid_input", `unknown teamwork route: ${boundedEcho(explicitRoute)}`);
-    }
-    if (selected.legacy) {
-      fail("invalid_input", `legacy route ${selected.typeName} may only be selected by naming it explicitly in the request`);
-    }
-    return selected;
-  }
-  for (const routeId of TEAMWORK_ROUTE_SIGNAL_ORDER) {
-    for (const signal of TEAMWORK_ROUTE_SIGNALS[routeId as keyof typeof TEAMWORK_ROUTE_SIGNALS]) {
-      if (signal.test(rawRequest)) {
-        const route = TEAMWORK_ROUTE_BY_ID.get(routeId);
-        if (route !== undefined) return route;
-      }
-    }
-  }
+  if (explicitRoute !== undefined) return resolveExplicitTeamworkRoute(explicitRoute);
+  const signalRoute = matchedTeamworkRouteBySignal(rawRequest);
+  if (signalRoute !== undefined) return signalRoute;
   const general = TEAMWORK_ROUTE_BY_ID.get("general");
-  if (general === undefined) return fail("io", "teamwork route table is missing the general route");
+  if (general === undefined) fail("io", "teamwork route table is missing the general route");
   return general;
 }
 
@@ -15220,7 +15227,9 @@ export function resolveTeamworkIntegrity(
     shortcuts.externalDelegation,
     shortcuts.readTestSource,
   ].filter(Boolean).length;
-  let mode: TeamworkIntegrityMode = selected === 4 ? "benchmark" : selected > 0 ? "demo" : "development";
+  let mode: TeamworkIntegrityMode = "development";
+  if (selected === 4) mode = "benchmark";
+  else if (selected > 0) mode = "demo";
   const fromScratch = /\bfrom\s+scratch\b/i.test(requestText);
   const forbidsDelegation =
     /\b(?:must\s+not|do\s+not|never|without|no)\s+(?:externally\s+)?delegat(?:e|ion|ing)\b/i.test(requestText) ||
@@ -15232,7 +15241,21 @@ export function resolveTeamworkIntegrity(
 
 export function sanitizeTeamworkProjectName(projectName: string): string {
   const raw = String(projectName ?? "").trim().toLowerCase();
-  const slug = raw.replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 64);
+  const parts: string[] = [];
+  let current = "";
+  for (const ch of raw) {
+    const alnum = (ch >= "a" && ch <= "z") || (ch >= "0" && ch <= "9");
+    if (alnum) {
+      current += ch;
+      continue;
+    }
+    if (current !== "") {
+      parts.push(current);
+      current = "";
+    }
+  }
+  if (current !== "") parts.push(current);
+  const slug = parts.join("_").slice(0, 64);
   return slug === "" ? "project" : slug;
 }
 
@@ -15420,12 +15443,8 @@ export const TEAMWORK_GATE_VERDICTS = [
 ] as const;
 export type TeamworkGateVerdict = (typeof TEAMWORK_GATE_VERDICTS)[number];
 
-const TEAMWORK_ROLE_SET: ReadonlySet<string> = new Set(TEAMWORK_ROLES);
-const TEAMWORK_PHASE_SET: ReadonlySet<string> = new Set(TEAMWORK_PHASES);
 const TEAMWORK_GATE_SET: ReadonlySet<string> = new Set(TEAMWORK_GATES);
 const TEAMWORK_VERDICT_SET: ReadonlySet<string> = new Set(TEAMWORK_GATE_VERDICTS);
-const TEAMWORK_MILESTONE_STATE_SET: ReadonlySet<string> = new Set(TEAMWORK_MILESTONE_STATES);
-const TEAMWORK_MODE_SET: ReadonlySet<string> = new Set(TEAMWORK_INTEGRITY_MODES);
 const TEAMWORK_AGENT_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
 export interface TeamworkRequestArtifact {
@@ -15461,7 +15480,7 @@ export interface TeamworkRequestDraftInput {
   shortcuts?: TeamworkShortcutAnswers;
   projectWorkspace: string;
   existingProject?: boolean;
-  route?: TeamworkRouteId | string;
+  route?: string;
   skipInterview?: boolean;
   now?: string;
 }
@@ -15771,27 +15790,20 @@ export function buildTeamworkPromptDraft(input: {
   integrityMode: TeamworkIntegrityMode;
   projectWorkspace: string;
 }): string {
-  const lines: string[] = [];
-  lines.push(input.goal.trim());
-  lines.push("");
+  const lines: string[] = [input.goal.trim(), ""];
   if (input.scope.trim() !== "") lines.push(input.scope.trim());
   if (input.projectWorkspace.trim() !== "") lines.push(`Working directory: ${input.projectWorkspace}`);
-  lines.push(`Integrity mode: ${input.integrityMode}`);
-  lines.push("The team must NOT:");
+  lines.push(`Integrity mode: ${input.integrityMode}`, "The team must NOT:");
   for (const item of input.forbidden) lines.push(`- ${item}`);
-  lines.push("");
-  lines.push("## Requirements");
+  lines.push("", "## Requirements");
   if (input.objectives.length === 0) {
-    lines.push("### R1.");
-    lines.push(input.goal.trim());
+    lines.push("### R1.", input.goal.trim());
   } else {
     input.objectives.forEach((objective, index) => {
-      lines.push(`### R${index + 1}.`);
-      lines.push(objective.trim());
+      lines.push(`### R${index + 1}.`, objective.trim());
     });
   }
-  lines.push("");
-  lines.push("## Acceptance Criteria");
+  lines.push("", "## Acceptance Criteria");
   if (input.acceptanceCriteria.length === 0) {
     lines.push("- [ ] Complete the stated goal with verifiable evidence.");
   } else {
@@ -15872,7 +15884,7 @@ function teamworkWriteText(filePath: string, content: string): void {
   writeTextAtomic(filePath, content);
 }
 
-function teamworkReadJsonOptional(filePath: string, invalidCode: RunErrorCode, what: string): unknown | undefined {
+function teamworkReadJsonOptional(filePath: string, invalidCode: RunErrorCode, what: string): unknown {
   let content: string;
   try {
     content = readTextNoFollow(filePath, invalidCode);
@@ -15888,9 +15900,18 @@ function teamworkReadJsonOptional(filePath: string, invalidCode: RunErrorCode, w
 }
 
 function renderRequestMarkdown(request: TeamworkRequestArtifact): string {
-  const lines = [`# Original User Request`, "", request.rawRequest.trim(), "", `## Prompt Draft`, "", request.promptDraft.trim(), ""];
-  lines.push(`Integrity mode: ${request.integrityMode}`);
-  lines.push(`Approved: ${request.approved ? "yes" : "no"}`);
+  const lines = [
+    `# Original User Request`,
+    "",
+    request.rawRequest.trim(),
+    "",
+    `## Prompt Draft`,
+    "",
+    request.promptDraft.trim(),
+    "",
+    `Integrity mode: ${request.integrityMode}`,
+    `Approved: ${request.approved ? "yes" : "no"}`,
+  ];
   if (request.approvedAt !== null) lines.push(`Approved at: ${request.approvedAt}`);
   lines.push(`Working directory: ${request.projectWorkspace}`);
   return `${lines.join("\n")}\n`;
@@ -15995,6 +16016,117 @@ function validateTeamworkWorkstream(raw: unknown, what: string): TeamworkWorkstr
   return { trackId, role, title, milestoneId, active };
 }
 
+function validateTeamworkMilestoneList(
+  code: RunErrorCode,
+  raw: unknown,
+): { milestones: TeamworkMilestone[]; milestoneIds: Set<string> } {
+  if (!Array.isArray(raw)) fail(code, "teamwork plan.milestones must be an array");
+  const milestones = raw.map((m, i) => validateTeamworkMilestone(m, `teamwork plan.milestones[${i}]`));
+  if (milestones.length === 0 || milestones.length > TEAMWORK_MAX_MILESTONES) {
+    fail(code, `teamwork plan.milestones must contain 1-${TEAMWORK_MAX_MILESTONES} entries`);
+  }
+  const milestoneIds = new Set<string>();
+  for (const milestone of milestones) {
+    if (milestoneIds.has(milestone.id)) fail(code, `duplicate milestone id ${milestone.id}`);
+    milestoneIds.add(milestone.id);
+  }
+  for (const milestone of milestones) {
+    for (const dep of milestone.dependsOn) {
+      if (dep === milestone.id) fail(code, `milestone ${milestone.id} cannot depend on itself`);
+      if (!milestoneIds.has(dep)) fail(code, `milestone ${milestone.id} depends on unknown milestone ${dep}`);
+    }
+  }
+  return { milestones, milestoneIds };
+}
+
+function validateTeamworkWorkstreamList(
+  code: RunErrorCode,
+  raw: unknown,
+  milestoneIds: ReadonlySet<string>,
+): { workstreams: TeamworkWorkstream[]; trackIds: Set<string> } {
+  if (!Array.isArray(raw)) fail(code, "teamwork plan.workstreams must be an array");
+  const workstreams = raw.map((w, i) => validateTeamworkWorkstream(w, `teamwork plan.workstreams[${i}]`));
+  if (workstreams.length === 0 || workstreams.length > TEAMWORK_MAX_WORKSTREAMS) {
+    fail(code, `teamwork plan.workstreams must contain 1-${TEAMWORK_MAX_WORKSTREAMS} entries`);
+  }
+  const trackIds = new Set<string>();
+  for (const ws of workstreams) {
+    if (trackIds.has(ws.trackId)) fail(code, `duplicate workstream trackId ${ws.trackId}`);
+    trackIds.add(ws.trackId);
+    if (!milestoneIds.has(ws.milestoneId)) {
+      fail(code, `workstream ${ws.trackId} references unknown milestone ${ws.milestoneId}`);
+    }
+  }
+  return { workstreams, trackIds };
+}
+
+function validateMilestoneWorkerTracks(
+  code: RunErrorCode,
+  milestones: readonly TeamworkMilestone[],
+  trackIds: ReadonlySet<string>,
+): void {
+  for (const milestone of milestones) {
+    for (const track of milestone.workerTracks) {
+      if (!trackIds.has(track)) fail(code, `milestone ${milestone.id} references unknown workerTrack ${track}`);
+    }
+  }
+}
+
+function validateOwnershipMap(
+  code: RunErrorCode,
+  raw: unknown,
+  workstreams: readonly TeamworkWorkstream[],
+  trackIds: ReadonlySet<string>,
+): Record<string, string[]> {
+  if (!isRecord(raw)) fail(code, "teamwork plan.ownership must be an object mapping trackId -> ownedPaths[]");
+  const ownership: Record<string, string[]> = {};
+  for (const [trackId, rawPaths] of Object.entries(raw)) {
+    if (!trackIds.has(trackId)) fail(code, `teamwork plan.ownership contains unknown trackId ${boundedEcho(trackId)}`);
+    if (!Array.isArray(rawPaths)) fail(code, `teamwork plan.ownership.${trackId} must be an array`);
+    if (rawPaths.length > TEAMWORK_MAX_OWNED_PATHS) {
+      fail(code, `teamwork plan.ownership.${trackId} exceeds ${TEAMWORK_MAX_OWNED_PATHS} paths`);
+    }
+    const seen = new Set<string>();
+    const normalized: string[] = [];
+    for (const rawPath of rawPaths) {
+      const path = normalizeTeamworkOwnedPath(rawPath, code, `teamwork plan.ownership.${trackId}`);
+      if (seen.has(path)) fail(code, `teamwork plan.ownership.${trackId} lists duplicate path ${path}`);
+      seen.add(path);
+      normalized.push(path);
+    }
+    ownership[trackId] = normalized;
+  }
+  for (const ws of workstreams) {
+    if (!Object.hasOwn(ownership, ws.trackId)) {
+      fail(code, `teamwork plan.ownership is missing workstream ${ws.trackId}`);
+    }
+  }
+  validateTeamworkOwnershipDisjointness(code, workstreams, ownership);
+  return ownership;
+}
+
+function validatePlanDependencyGraph(
+  code: RunErrorCode,
+  raw: unknown,
+  milestones: readonly TeamworkMilestone[],
+  milestoneIds: ReadonlySet<string>,
+): Record<string, string[]> {
+  if (!isRecord(raw)) fail(code, "teamwork plan.dependencyGraph must be an object");
+  const dependencyGraph: Record<string, string[]> = {};
+  for (const [id, rawDeps] of Object.entries(raw)) {
+    if (!milestoneIds.has(id)) fail(code, `teamwork plan.dependencyGraph contains unknown milestone ${boundedEcho(id)}`);
+    const deps = teamworkStringArray(code, rawDeps, `teamwork plan.dependencyGraph.${id}`, { maxItems: 64, itemMaxBytes: 40 });
+    for (const dep of deps) {
+      if (!milestoneIds.has(dep)) fail(code, `dependencyGraph.${id} references unknown milestone ${boundedEcho(dep)}`);
+    }
+    dependencyGraph[id] = deps;
+  }
+  for (const milestone of milestones) {
+    if (!Object.hasOwn(dependencyGraph, milestone.id)) dependencyGraph[milestone.id] = [...milestone.dependsOn];
+  }
+  return dependencyGraph;
+}
+
 export function validateTeamworkPlan(plan: unknown): TeamworkProjectPlan {
   const code: RunErrorCode = "invalid_plan";
   if (!isRecord(plan)) fail(code, "teamwork plan must be an object");
@@ -16025,79 +16157,11 @@ export function validateTeamworkPlan(plan: unknown): TeamworkProjectPlan {
   const integrityMode = requireEnum(code, plan["integrityMode"], TEAMWORK_INTEGRITY_MODES, "teamwork plan.integrityMode");
   const goal = teamworkText(code, plan["goal"], "teamwork plan.goal", true, MAX_GOAL_BYTES);
   const workspace = validateTeamworkProjectWorkspace(plan["workspace"]);
-  if (!Array.isArray(plan["milestones"])) fail(code, "teamwork plan.milestones must be an array");
-  const milestones = plan["milestones"].map((m, i) => validateTeamworkMilestone(m, `teamwork plan.milestones[${i}]`));
-  if (milestones.length === 0 || milestones.length > TEAMWORK_MAX_MILESTONES) {
-    fail(code, `teamwork plan.milestones must contain 1-${TEAMWORK_MAX_MILESTONES} entries`);
-  }
-  const milestoneIds = new Set<string>();
-  for (const milestone of milestones) {
-    if (milestoneIds.has(milestone.id)) fail(code, `duplicate milestone id ${milestone.id}`);
-    milestoneIds.add(milestone.id);
-  }
-  for (const milestone of milestones) {
-    for (const dep of milestone.dependsOn) {
-      if (dep === milestone.id) fail(code, `milestone ${milestone.id} cannot depend on itself`);
-      if (!milestoneIds.has(dep)) fail(code, `milestone ${milestone.id} depends on unknown milestone ${dep}`);
-    }
-  }
-  if (!Array.isArray(plan["workstreams"])) fail(code, "teamwork plan.workstreams must be an array");
-  const workstreams = plan["workstreams"].map((w, i) => validateTeamworkWorkstream(w, `teamwork plan.workstreams[${i}]`));
-  if (workstreams.length === 0 || workstreams.length > TEAMWORK_MAX_WORKSTREAMS) {
-    fail(code, `teamwork plan.workstreams must contain 1-${TEAMWORK_MAX_WORKSTREAMS} entries`);
-  }
-  const trackIds = new Set<string>();
-  for (const ws of workstreams) {
-    if (trackIds.has(ws.trackId)) fail(code, `duplicate workstream trackId ${ws.trackId}`);
-    trackIds.add(ws.trackId);
-    if (!milestoneIds.has(ws.milestoneId)) {
-      fail(code, `workstream ${ws.trackId} references unknown milestone ${ws.milestoneId}`);
-    }
-  }
-  for (const milestone of milestones) {
-    for (const track of milestone.workerTracks) {
-      if (!trackIds.has(track)) fail(code, `milestone ${milestone.id} references unknown workerTrack ${track}`);
-    }
-  }
-  const ownershipRaw = plan["ownership"];
-  if (!isRecord(ownershipRaw)) fail(code, "teamwork plan.ownership must be an object mapping trackId -> ownedPaths[]");
-  const ownership: Record<string, string[]> = {};
-  for (const [trackId, rawPaths] of Object.entries(ownershipRaw)) {
-    if (!trackIds.has(trackId)) fail(code, `teamwork plan.ownership contains unknown trackId ${boundedEcho(trackId)}`);
-    if (!Array.isArray(rawPaths)) fail(code, `teamwork plan.ownership.${trackId} must be an array`);
-    if (rawPaths.length > TEAMWORK_MAX_OWNED_PATHS) {
-      fail(code, `teamwork plan.ownership.${trackId} exceeds ${TEAMWORK_MAX_OWNED_PATHS} paths`);
-    }
-    const seen = new Set<string>();
-    const normalized: string[] = [];
-    for (const rawPath of rawPaths) {
-      const path = normalizeTeamworkOwnedPath(rawPath, code, `teamwork plan.ownership.${trackId}`);
-      if (seen.has(path)) fail(code, `teamwork plan.ownership.${trackId} lists duplicate path ${path}`);
-      seen.add(path);
-      normalized.push(path);
-    }
-    ownership[trackId] = normalized;
-  }
-  for (const ws of workstreams) {
-    if (!Object.hasOwn(ownership, ws.trackId)) {
-      fail(code, `teamwork plan.ownership is missing workstream ${ws.trackId}`);
-    }
-  }
-  validateTeamworkOwnershipDisjointness(code, workstreams, ownership);
-  const graphRaw = plan["dependencyGraph"];
-  if (!isRecord(graphRaw)) fail(code, "teamwork plan.dependencyGraph must be an object");
-  const dependencyGraph: Record<string, string[]> = {};
-  for (const [id, rawDeps] of Object.entries(graphRaw)) {
-    if (!milestoneIds.has(id)) fail(code, `teamwork plan.dependencyGraph contains unknown milestone ${boundedEcho(id)}`);
-    const deps = teamworkStringArray(code, rawDeps, `teamwork plan.dependencyGraph.${id}`, { maxItems: 64, itemMaxBytes: 40 });
-    for (const dep of deps) {
-      if (!milestoneIds.has(dep)) fail(code, `dependencyGraph.${id} references unknown milestone ${boundedEcho(dep)}`);
-    }
-    dependencyGraph[id] = deps;
-  }
-  for (const milestone of milestones) {
-    if (!Object.hasOwn(dependencyGraph, milestone.id)) dependencyGraph[milestone.id] = [...milestone.dependsOn];
-  }
+  const { milestones, milestoneIds } = validateTeamworkMilestoneList(code, plan["milestones"]);
+  const { workstreams, trackIds } = validateTeamworkWorkstreamList(code, plan["workstreams"], milestoneIds);
+  validateMilestoneWorkerTracks(code, milestones, trackIds);
+  const ownership = validateOwnershipMap(code, plan["ownership"], workstreams, trackIds);
+  const dependencyGraph = validatePlanDependencyGraph(code, plan["dependencyGraph"], milestones, milestoneIds);
   const activeGeneration = plan["activeGeneration"];
   if (typeof activeGeneration !== "number" || !Number.isSafeInteger(activeGeneration) || activeGeneration < 1) {
     fail(code, "teamwork plan.activeGeneration must be an integer >= 1");
@@ -16166,7 +16230,7 @@ export function writeTeamworkPlan(
   const handle = loadRun(runDir, options);
   if (validated.runId !== handle.runId) fail("invalid_plan", `plan.runId ${validated.runId} does not match run ${handle.runId}`);
   const request = loadTeamworkRequest(runDir, options);
-  if (request === undefined || !request.approved) {
+  if (request?.approved !== true) {
     fail("invalid_input", "teamwork plan write refused: Phase 1 request is not approved (hard approval gate)");
   }
   if (validated.route !== request.route) {
@@ -16242,6 +16306,32 @@ function validateTeamworkFinalAudit(raw: unknown, what: string): TeamworkFinalAu
   return { gate, verdict, mode, evidence, at };
 }
 
+function validateProgressMilestones(
+  code: RunErrorCode,
+  raw: unknown,
+): Record<string, TeamworkMilestoneProgress> {
+  if (!isRecord(raw)) fail(code, "teamwork progress.milestones must be an object");
+  const milestones: Record<string, TeamworkMilestoneProgress> = {};
+  for (const [id, rawEntry] of Object.entries(raw)) {
+    if (!isValidRunId(id)) fail(code, `invalid milestone id in progress: ${boundedEcho(id)}`);
+    if (!isRecord(rawEntry)) fail(code, `progress.milestones.${id} must be an object`);
+    requireExactKeys(code, rawEntry, ["state", "attempts"], `progress.milestones.${id}`);
+    const state = requireEnum(code, rawEntry["state"], TEAMWORK_MILESTONE_STATES, `progress.milestones.${id}.state`);
+    const attempts = rawEntry["attempts"];
+    if (typeof attempts !== "number" || !Number.isSafeInteger(attempts) || attempts < 0 || attempts > 1000) {
+      fail(code, `progress.milestones.${id}.attempts must be an integer 0..1000`);
+    }
+    milestones[id] = { state, attempts };
+  }
+  return milestones;
+}
+
+function validateProgressGateVerdicts(code: RunErrorCode, raw: unknown): TeamworkGateVerdictRecord[] {
+  if (!Array.isArray(raw)) fail(code, "teamwork progress.gateVerdicts must be an array");
+  if (raw.length > 512) fail(code, "teamwork progress.gateVerdicts exceeds 512 entries");
+  return raw.map((v, i) => validateTeamworkGateVerdictRecord(v, `teamwork progress.gateVerdicts[${i}]`));
+}
+
 export function validateTeamworkProgress(progress: unknown): TeamworkProgressArtifact {
   const code: RunErrorCode = "invalid_progress";
   if (!isRecord(progress)) fail(code, "teamwork progress must be an object");
@@ -16269,20 +16359,7 @@ export function validateTeamworkProgress(progress: unknown): TeamworkProgressArt
   const activeMilestoneRaw = progress["activeMilestone"];
   const activeMilestone =
     activeMilestoneRaw === null ? null : requireId(code, activeMilestoneRaw, "teamwork progress.activeMilestone");
-  const milestonesRaw = progress["milestones"];
-  if (!isRecord(milestonesRaw)) fail(code, "teamwork progress.milestones must be an object");
-  const milestones: Record<string, TeamworkMilestoneProgress> = {};
-  for (const [id, rawEntry] of Object.entries(milestonesRaw)) {
-    if (!isValidRunId(id)) fail(code, `invalid milestone id in progress: ${boundedEcho(id)}`);
-    if (!isRecord(rawEntry)) fail(code, `progress.milestones.${id} must be an object`);
-    requireExactKeys(code, rawEntry, ["state", "attempts"], `progress.milestones.${id}`);
-    const state = requireEnum(code, rawEntry["state"], TEAMWORK_MILESTONE_STATES, `progress.milestones.${id}.state`);
-    const attempts = rawEntry["attempts"];
-    if (typeof attempts !== "number" || !Number.isSafeInteger(attempts) || attempts < 0 || attempts > 1000) {
-      fail(code, `progress.milestones.${id}.attempts must be an integer 0..1000`);
-    }
-    milestones[id] = { state, attempts };
-  }
+  const milestones = validateProgressMilestones(code, progress["milestones"]);
   const generation = progress["generation"];
   if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 1) {
     fail(code, "teamwork progress.generation must be an integer >= 1");
@@ -16297,11 +16374,7 @@ export function validateTeamworkProgress(progress: unknown): TeamworkProgressArt
     fail(code, `teamwork progress.repairIterations must be an integer 0..${TEAMWORK_MAX_REPAIR_ITERATIONS}`);
   }
   const deadEnds = teamworkStringArray(code, progress["deadEnds"], "teamwork progress.deadEnds", { maxItems: 128, itemMaxBytes: 2048 });
-  if (!Array.isArray(progress["gateVerdicts"])) fail(code, "teamwork progress.gateVerdicts must be an array");
-  if (progress["gateVerdicts"].length > 512) fail(code, "teamwork progress.gateVerdicts exceeds 512 entries");
-  const gateVerdicts = progress["gateVerdicts"].map((v, i) =>
-    validateTeamworkGateVerdictRecord(v, `teamwork progress.gateVerdicts[${i}]`),
-  );
+  const gateVerdicts = validateProgressGateVerdicts(code, progress["gateVerdicts"]);
   const finalAuditRaw = progress["finalAudit"];
   const finalAudit = finalAuditRaw === null ? null : validateTeamworkFinalAudit(finalAuditRaw, "teamwork progress.finalAudit");
   const updatedAt = teamworkTimestamp(progress["updatedAt"], "teamwork progress.updatedAt");
@@ -16415,6 +16488,43 @@ function allMilestonesPassed(plan: TeamworkProjectPlan | undefined, progress: Te
   return plan.milestones.every((milestone) => progress.milestones[milestone.id]?.state === "passed");
 }
 
+function validateProgressApproval(request: TeamworkRequestArtifact | undefined, progress: TeamworkProgressArtifact): void {
+  const phaseNeedsApproval =
+    progress.phase !== "scoping" &&
+    progress.phase !== "awaiting_approval" &&
+    progress.phase !== "aborted" &&
+    progress.phase !== "failed";
+  if (phaseNeedsApproval && !request?.approved) {
+    fail("invalid_progress", `phase ${progress.phase} refused: Phase 1 request is not approved`);
+  }
+}
+
+function validateCompletedProgress(
+  progress: TeamworkProgressArtifact,
+  plan: TeamworkProjectPlan,
+  request: TeamworkRequestArtifact | undefined,
+): void {
+  if (!allMilestonesPassed(plan, progress)) {
+    fail("invalid_progress", "completed requires every milestone in state passed");
+  }
+  const finalAudit = progress.finalAudit;
+  if (finalAudit?.verdict !== "PASS") {
+    fail("invalid_progress", "completed requires a recorded final audit PASS verdict with verbatim evidence");
+  }
+  if (request?.integrityMode !== finalAudit.mode) {
+    fail("invalid_progress", "completed final audit mode must match the approved request integrity mode");
+  }
+  const route = teamworkRouteById(plan.route);
+  if (route === undefined) return;
+  const expectedGate = resolveFinalAuditRequestedGate(route);
+  if (finalAudit.gate !== expectedGate) {
+    fail(
+      "invalid_progress",
+      `completed requires final audit gate ${expectedGate} for route ${route.id} (got ${finalAudit.gate})`,
+    );
+  }
+}
+
 /** Validate state-machine invariants that every persisted write must obey. */
 function validateTeamworkProgressInvariants(
   runDir: string,
@@ -16428,39 +16538,21 @@ function validateTeamworkProgressInvariants(
   const request = loadTeamworkRequest(runDir, options);
   const plan = loadTeamworkPlan(runDir, options);
   if (plan !== undefined) assertMilestoneStates(plan, progress);
-  if (progress.phase !== "scoping" && progress.phase !== "awaiting_approval" && progress.phase !== "aborted" && progress.phase !== "failed") {
-    if (request === undefined || !request.approved) {
-      fail("invalid_progress", `phase ${progress.phase} refused: Phase 1 request is not approved`);
-    }
-  }
-  if (progress.phase === "verifying" || progress.phase === "final_audit" || progress.phase === "completed") {
-    if (plan === undefined) fail("invalid_progress", `phase ${progress.phase} requires a project plan`);
-  }
+  validateProgressApproval(request, progress);
+  const planRequired =
+    progress.phase === "verifying" || progress.phase === "final_audit" || progress.phase === "completed";
+  if (planRequired && plan === undefined) fail("invalid_progress", `phase ${progress.phase} requires a project plan`);
   if (progress.phase === "final_audit" && !allMilestonesPassed(plan, progress)) {
     fail("invalid_progress", "final_audit requires all milestones passed");
   }
-  if (progress.phase === "completed") {
-    if (plan === undefined) fail("invalid_progress", "completed requires a project plan");
-    if (!allMilestonesPassed(plan, progress)) {
-      fail("invalid_progress", "completed requires every milestone in state passed");
-    }
-    if (progress.finalAudit === null || progress.finalAudit.verdict !== "PASS") {
-      fail("invalid_progress", "completed requires a recorded final audit PASS verdict with verbatim evidence");
-    }
-    if (request === undefined || progress.finalAudit.mode !== request.integrityMode) {
-      fail("invalid_progress", "completed final audit mode must match the approved request integrity mode");
-    }
-    const route = teamworkRouteById(plan.route);
-    if (route !== undefined) {
-      const expectedGate = resolveFinalAuditRequestedGate(route);
-      if (progress.finalAudit.gate !== expectedGate) {
-        fail(
-          "invalid_progress",
-          `completed requires final audit gate ${expectedGate} for route ${route.id} (got ${progress.finalAudit.gate})`,
-        );
-      }
-    }
+  if (progress.phase === "completed" && plan !== undefined) {
+    validateCompletedProgress(progress, plan, request);
   }
+}
+
+function renderDeadEndsMarkdown(deadEnds: readonly string[]): string {
+  const body = deadEnds.length === 0 ? ["(none)"] : deadEnds.map((item) => "- " + item);
+  return ["# Dead Ends", "", ...body].join("\n") + "\n";
 }
 
 function writeProgressArtifacts(
@@ -16478,8 +16570,7 @@ function writeProgressArtifacts(
   teamworkWriteText(join(tdir, "progress.md"), md);
   const request = loadTeamworkRequest(runDir, options);
   teamworkWriteText(join(tdir, "BRIEFING.md"), renderBriefingMarkdown(request, progress));
-  const deadEnds = progress.deadEnds.length === 0 ? "# Dead Ends\n\n(none)\n" : `# Dead Ends\n\n${progress.deadEnds.map((item) => `- ${item}`).join("\n")}\n`;
-  teamworkWriteText(join(tdir, "DEAD_ENDS.md"), deadEnds);
+  teamworkWriteText(join(tdir, "DEAD_ENDS.md"), renderDeadEndsMarkdown(progress.deadEnds));
 }
 
 export function loadTeamworkProgress(runDir: string, options?: StoreOptions): TeamworkProgressArtifact | undefined {
@@ -16570,7 +16661,7 @@ export function transitionTeamworkPhase(
     updatedAt: options?.now ?? new Date().toISOString(),
   };
   const request = loadTeamworkRequest(runDir, options);
-  if (nextPhase === "executing" && (request === undefined || !request.approved)) {
+  if (nextPhase === "executing" && request?.approved !== true) {
     fail("invalid_progress", "Phase 2 execution refused: Phase 1 request is not approved");
   }
   if (nextPhase === "final_audit") {
@@ -16617,7 +16708,7 @@ function milestonePassedByGates(
   const latest = latestVerdictsForMilestone(progress, milestoneId);
   for (const gate of teamworkRequiredGatesForRoute(routeId)) {
     const record = latest.get(gate);
-    if (record === undefined || record.verdict !== "PASS") return false;
+    if (record?.verdict !== "PASS") return false;
   }
   for (const record of latest.values()) {
     if (record.verdict === "FAIL" || record.verdict === "INTEGRITY VIOLATION" || record.verdict === "VICTORY REJECTED") {
@@ -16644,6 +16735,94 @@ function sameAsPreviousVerdict(
   return false;
 }
 
+function resolveGateMilestoneId(
+  progress: TeamworkProgressArtifact,
+  plan: TeamworkProjectPlan,
+  requested: string | undefined,
+): string {
+  const milestoneId = requested ?? progress.activeMilestone ?? plan.milestones[0]?.id ?? null;
+  if (milestoneId === null || !plan.milestones.some((milestone) => milestone.id === milestoneId)) {
+    fail("invalid_input", `unknown milestone for gate verdict: ${boundedEcho(requested ?? "<active>")}`);
+  }
+  return milestoneId;
+}
+
+function addDeadEndOnce(progress: TeamworkProgressArtifact, message: string): void {
+  if (!progress.deadEnds.includes(message)) progress.deadEnds.push(message);
+}
+
+function finalizeGatePhase(
+  progress: TeamworkProgressArtifact,
+  plan: TeamworkProjectPlan,
+  isFail: boolean,
+  repairCapReached: boolean,
+  milestoneEntry: TeamworkMilestoneProgress,
+): void {
+  const allPassed = plan.milestones.every((milestone) => progress.milestones[milestone.id]?.state === "passed");
+  if (isFail && repairCapReached) {
+    milestoneEntry.state = "blocked";
+    progress.phase = "failed";
+    return;
+  }
+  if (progress.phase === "failed" || progress.phase === "completed") return;
+  progress.phase = allPassed ? "final_audit" : "verifying";
+}
+
+interface AppliedGateVerdict {
+  updated: TeamworkProgressArtifact;
+  milestonePassed: boolean;
+  repairCapReached: boolean;
+  oscillationDetected: boolean;
+  integrityViolation: boolean;
+}
+
+function applyGateVerdictToProgress(
+  previousProgress: TeamworkProgressArtifact,
+  plan: TeamworkProjectPlan,
+  input: TeamworkGateInput,
+  verdictRecord: TeamworkGateVerdictRecord,
+  milestoneId: string,
+  at: string,
+): AppliedGateVerdict {
+  const updated: TeamworkProgressArtifact = {
+    ...previousProgress,
+    gateVerdicts: [...previousProgress.gateVerdicts, verdictRecord],
+    updatedAt: at,
+  };
+  const milestoneEntry = updated.milestones[milestoneId] as TeamworkMilestoneProgress;
+  const isFail = input.verdict !== "PASS" && input.verdict !== "VICTORY CONFIRMED";
+  const isIntegrityViolation = input.verdict === "INTEGRITY VIOLATION";
+  if (isFail) {
+    milestoneEntry.state = "failed";
+    milestoneEntry.attempts += 1;
+    updated.repairIterations = Math.min(TEAMWORK_MAX_REPAIR_ITERATIONS, updated.repairIterations + 1);
+  }
+  const oscillationDetected =
+    isFail && sameAsPreviousVerdict(previousProgress, milestoneId, input.gate, input.verdict, input.evidence);
+  if (oscillationDetected) {
+    addDeadEndOnce(
+      updated,
+      `oscillation on ${milestoneId}/${input.gate}: repeated ${input.verdict} — ${input.evidence.trim().slice(0, 240)}`,
+    );
+  }
+  if (isIntegrityViolation) {
+    addDeadEndOnce(
+      updated,
+      `INTEGRITY VIOLATION on ${milestoneId}/${input.gate}: milestone failed; rollback required — ${input.evidence.trim().slice(0, 240)}`,
+    );
+  }
+  const repairCapReached = updated.repairIterations >= TEAMWORK_MAX_REPAIR_ITERATIONS;
+  const milestonePassed = !isFail && milestonePassedByGates(plan.route, updated, milestoneId);
+  if (milestonePassed) {
+    milestoneEntry.state = "passed";
+  } else if (!isFail) {
+    milestoneEntry.state = "verifying";
+  }
+  updated.activeMilestone = milestoneId;
+  finalizeGatePhase(updated, plan, isFail, repairCapReached, milestoneEntry);
+  return { updated, milestonePassed, repairCapReached, oscillationDetected, integrityViolation: isIntegrityViolation };
+}
+
 export function recordTeamworkGateVerdict(
   runDir: string,
   input: TeamworkGateInput,
@@ -16654,7 +16833,7 @@ export function recordTeamworkGateVerdict(
   const plan = loadTeamworkPlan(runDir, options);
   if (plan === undefined) fail("invalid_progress", "gate verdict requires a project plan");
   const request = loadTeamworkRequest(runDir, options);
-  if (request === undefined || !request.approved) {
+  if (request?.approved !== true) {
     fail("invalid_progress", "gate verdict refused: Phase 1 request is not approved");
   }
   if (!TEAMWORK_GATE_SET.has(input.gate)) fail("invalid_input", `unknown gate ${boundedEcho(input.gate)}`);
@@ -16663,10 +16842,7 @@ export function recordTeamworkGateVerdict(
     fail("invalid_input", `gate verdict mode ${input.mode} does not match recorded integrity mode ${request.integrityMode}`);
   }
   const evidence = teamworkText("invalid_input", input.evidence, "gate verdict evidence", true, TEAMWORK_MAX_ARTIFACT_BYTES);
-  const milestoneId = input.milestoneId ?? progress.activeMilestone ?? plan.milestones[0]?.id ?? null;
-  if (milestoneId === null || !plan.milestones.some((milestone) => milestone.id === milestoneId)) {
-    fail("invalid_input", `unknown milestone for gate verdict: ${boundedEcho(input.milestoneId ?? "<active>")}`);
-  }
+  const milestoneId = resolveGateMilestoneId(progress, plan, input.milestoneId);
   const at = options?.now ?? input.at ?? new Date().toISOString();
   const verdictRecord = validateTeamworkGateVerdictRecord(
     {
@@ -16680,46 +16856,15 @@ export function recordTeamworkGateVerdict(
     },
     "gate verdict",
   );
-  const previousProgress = progress;
-  const updated: TeamworkProgressArtifact = {
-    ...progress,
-    gateVerdicts: [...progress.gateVerdicts, verdictRecord],
-    updatedAt: at,
+  const applied = applyGateVerdictToProgress(progress, plan, input, verdictRecord, milestoneId, at);
+  const written = writeTeamworkProgress(runDir, applied.updated, options);
+  return {
+    progress: written,
+    milestonePassed: applied.milestonePassed,
+    repairCapReached: applied.repairCapReached,
+    oscillationDetected: applied.oscillationDetected,
+    integrityViolation: applied.integrityViolation,
   };
-  const milestoneEntry = updated.milestones[milestoneId] as TeamworkMilestoneProgress;
-  const isFail = input.verdict === "FAIL" || input.verdict === "INTEGRITY VIOLATION" || input.verdict === "VICTORY REJECTED";
-  const isIntegrityViolation = input.verdict === "INTEGRITY VIOLATION";
-  if (isFail) {
-    milestoneEntry.state = isIntegrityViolation ? "failed" : "failed";
-    milestoneEntry.attempts += 1;
-    updated.repairIterations = Math.min(TEAMWORK_MAX_REPAIR_ITERATIONS, updated.repairIterations + 1);
-  }
-  const oscillationDetected = isFail && sameAsPreviousVerdict(previousProgress, milestoneId, input.gate, input.verdict, evidence);
-  if (oscillationDetected) {
-    const deadEnd = `oscillation on ${milestoneId}/${input.gate}: repeated ${input.verdict} — ${evidence.trim().slice(0, 240)}`;
-    if (!updated.deadEnds.includes(deadEnd)) updated.deadEnds.push(deadEnd);
-  }
-  if (isIntegrityViolation) {
-    const deadEnd = `INTEGRITY VIOLATION on ${milestoneId}/${input.gate}: milestone failed; rollback required — ${evidence.trim().slice(0, 240)}`;
-    if (!updated.deadEnds.includes(deadEnd)) updated.deadEnds.push(deadEnd);
-  }
-  const repairCapReached = updated.repairIterations >= TEAMWORK_MAX_REPAIR_ITERATIONS;
-  const milestonePassed = !isFail && milestonePassedByGates(plan.route, updated, milestoneId);
-  if (milestonePassed) {
-    milestoneEntry.state = "passed";
-  } else if (!isFail) {
-    milestoneEntry.state = "verifying";
-  }
-  updated.activeMilestone = milestoneId;
-  const allPassed = plan.milestones.every((milestone) => updated.milestones[milestone.id]?.state === "passed");
-  if (isFail && repairCapReached) {
-    milestoneEntry.state = "blocked";
-    updated.phase = "failed";
-  } else if (updated.phase !== "failed" && updated.phase !== "completed") {
-    updated.phase = allPassed ? "final_audit" : "verifying";
-  }
-  const written = writeTeamworkProgress(runDir, updated, options);
-  return { progress: written, milestonePassed, repairCapReached, oscillationDetected, integrityViolation: isIntegrityViolation };
 }
 
 export interface TeamworkFinalAuditInput {
@@ -16740,7 +16885,7 @@ export function recordTeamworkFinalAudit(
   const plan = loadTeamworkPlan(runDir, options);
   if (plan === undefined) fail("invalid_progress", "final audit requires a project plan");
   const request = loadTeamworkRequest(runDir, options);
-  if (request === undefined || !request.approved) fail("invalid_progress", "final audit refused: request is not approved");
+  if (request?.approved !== true) fail("invalid_progress", "final audit refused: request is not approved");
   if (!allMilestonesPassed(plan, progress)) {
     fail("invalid_progress", "final audit requires all milestones passed");
   }
@@ -16783,7 +16928,7 @@ export function completeTeamworkRun(
 ): TeamworkProgressArtifact {
   const progress = loadTeamworkProgress(runDir, options);
   if (progress === undefined) fail("not_found", "teamwork progress.json does not exist");
-  if (progress.finalAudit === null || progress.finalAudit.verdict !== "PASS") {
+  if (progress.finalAudit?.verdict !== "PASS") {
     fail("invalid_progress", "cannot mark teamwork run completed without a recorded final audit PASS verdict");
   }
   const next: TeamworkProgressArtifact = {
@@ -16811,7 +16956,7 @@ export function rotateTeamworkOrchestrator(
   const plan = loadTeamworkPlan(runDir, options);
   if (plan === undefined) fail("invalid_progress", "orchestrator rotation requires a project plan");
   const request = loadTeamworkRequest(runDir, options);
-  if (request === undefined || !request.approved) fail("invalid_progress", "orchestrator rotation refused: request is not approved");
+  if (request?.approved !== true) fail("invalid_progress", "orchestrator rotation refused: request is not approved");
   if (progress.phase === "completed" || progress.phase === "failed" || progress.phase === "aborted") {
     fail("invalid_progress", `orchestrator rotation refused: run is ${progress.phase}`);
   }

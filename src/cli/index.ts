@@ -3495,12 +3495,12 @@ function formatTeamworkGateVerdicts(
   return verdicts.map((entry) => `${entry.gate}=${entry.verdict}`).join(",");
 }
 
-async function printTeamworkStatus(
+function printTeamworkStatus(
   s: RunSummary,
   projectDir: string,
   env: EnvMap,
   io: ResolvedIO,
-): Promise<boolean> {
+): boolean {
   if (s.runDir === undefined) return false;
   if (!existsSync(join(s.runDir, "teamwork"))) return false;
   let request: ReturnType<typeof loadTeamworkRequest>;
@@ -3518,9 +3518,16 @@ async function printTeamworkStatus(
   if (request === undefined && plan === undefined && progress === undefined) return false;
   const gates = formatTeamworkGateVerdicts(progress?.gateVerdicts ?? []);
   const finalAudit = progress?.finalAudit;
+  const finalAuditText = finalAudit ? finalAudit.gate + ":" + finalAudit.verdict : "none";
+  const phase = progress?.phase ?? "-";
+  const milestone = progress?.activeMilestone ?? "-";
+  const generation = String(progress?.generation ?? "-");
+  const integrity = request?.integrityMode ?? plan?.integrityMode ?? "-";
+  const route = request?.route ?? plan?.route ?? "-";
+  const workspace = request?.projectWorkspace ?? plan?.workspace ?? "-";
   io.stdout(
     escapeControlChars(
-      `  teamwork phase=${progress?.phase ?? "-"} milestone=${progress?.activeMilestone ?? "-"} generation=${String(progress?.generation ?? "-")} integrity=${request?.integrityMode ?? plan?.integrityMode ?? "-"} route=${request?.route ?? plan?.route ?? "-"} gates=${gates} final=${finalAudit ? `${finalAudit.gate}:${finalAudit.verdict}` : "none"} workspace=${request?.projectWorkspace ?? plan?.workspace ?? "-"}`,
+      `  teamwork phase=${phase} milestone=${milestone} generation=${generation} integrity=${integrity} route=${route} gates=${gates} final=${finalAuditText} workspace=${workspace}`,
     ),
   );
   return false;
@@ -3536,7 +3543,7 @@ async function reportRunStatus(
   const view = await boardViewForRun(core, s, projectDir, env, io);
   io.stdout(escapeControlChars(runStatusLine(s, view)));
   const membersBad = await printStatusMembers(core, s, projectDir, env, io);
-  const teamworkBad = await printTeamworkStatus(s, projectDir, env, io);
+  const teamworkBad = printTeamworkStatus(s, projectDir, env, io);
   const viewBad = await checkStoredArtifact(s, projectDir, env, io, core.loadView, "view.json");
   const planBad = await checkStoredArtifact(s, projectDir, env, io, core.loadPlan, "plan.json");
   const lockBad = await checkRunBoardLock(core, s, projectDir, env, io);

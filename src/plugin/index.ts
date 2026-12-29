@@ -163,7 +163,6 @@ import {
   archiveChannel,
   bindMemberSession,
   boundedEcho,
-  buildTeamworkPromptDraft,
   buildTeamworkRequestDraft,
   channelsFromText,
   claimControlRequest,
@@ -208,7 +207,6 @@ import {
   refreshMemberWorkspace,
   registerTeamworkSession,
   removeMemberWorkspace,
-  resolveTeamworkIntegrity,
   resolveRunDir,
   retireTeamworkSession,
   rotateTeamworkOrchestrator,
@@ -219,9 +217,6 @@ import {
   setWorkflowSessionDepthActive,
   setRunTitle,
   subscribeMember,
-  teamworkRequiredGates,
-  teamworkRouteById,
-  teamworkRouteByTypeName,
   teamworkScratchDir,
   TEAMWORK_MAX_DEPTH,
   TEAMWORK_READ_ONLY_ROLES,
@@ -229,7 +224,6 @@ import {
   transitionTeamworkPhase,
   unsubscribeMember,
   updateMember,
-  validateTeamworkPlan,
   wakesMember,
   writeControlHeartbeat,
   writeControlResponse,
@@ -516,7 +510,7 @@ function errorResult(error: unknown): ToolResult {
 }
 
 /** Run `fn`, converting any throw into fail-closed ERROR content (never throws into the host). */
-async function guard(fn: () => Promise<ToolResult>): Promise<ToolResult> {
+async function guard(fn: () => Promise<ToolResult> | ToolResult): Promise<ToolResult> {
   try {
     return await fn();
   } catch (error) {
@@ -12539,7 +12533,7 @@ function registerTools(
       additionalProperties: false,
     },
     options: { namespace: "teamwork", codemode: false },
-    execute: (input, callCtx) => guard(() => teamworkStartTool(setupState, ctx, input, callCtx)),
+    execute: (input) => guard(() => teamworkStartTool(setupState, ctx, input)),
   });
 
   addAndRegister({
@@ -12572,7 +12566,7 @@ function registerTools(
       additionalProperties: false,
     },
     options: { namespace: "teamwork", codemode: false },
-    execute: (input, callCtx) => guard(() => teamworkInterviewTool(setupState, ctx, input, callCtx)),
+    execute: (input) => guard(() => teamworkInterviewTool(ctx, input)),
   });
 
   addAndRegister({
@@ -12589,7 +12583,7 @@ function registerTools(
       additionalProperties: false,
     },
     options: { namespace: "teamwork", codemode: false },
-    execute: (input, callCtx) => guard(() => teamworkPlanTool(setupState, ctx, input, callCtx)),
+    execute: (input) => guard(() => teamworkPlanTool(ctx, input)),
   });
 
   addAndRegister({
@@ -12625,7 +12619,7 @@ function registerTools(
       additionalProperties: false,
     },
     options: { namespace: "teamwork", codemode: false },
-    execute: (input, callCtx) => guard(() => teamworkRotateTool(setupState, ctx, input, callCtx)),
+    execute: (input) => guard(() => teamworkRotateTool(setupState, ctx, input)),
   });
 
   addAndRegister({
@@ -12648,7 +12642,7 @@ function registerTools(
       additionalProperties: false,
     },
     options: { namespace: "teamwork", codemode: false },
-    execute: (input, callCtx) => guard(() => teamworkGateTool(setupState, ctx, input, callCtx)),
+    execute: (input) => guard(() => teamworkGateTool(ctx, input)),
   });
 
   addAndRegister({
@@ -12662,7 +12656,7 @@ function registerTools(
       additionalProperties: false,
     },
     options: { namespace: "teamwork", codemode: false },
-    execute: (input, callCtx) => guard(() => teamworkStatusTool(setupState, ctx, input, callCtx)),
+    execute: (input) => guard(() => teamworkStatusTool(setupState, ctx, input)),
   });
 }
 
@@ -20656,6 +20650,131 @@ function loadPersistedTeamworkSessionsIntoCache(setupState: PluginSetupState, ru
   }
 }
 
+function assertTeamworkSpawnDepth(depth: number): void {
+  if (!Number.isSafeInteger(depth) || depth < 1) {
+    throw new InputError("teamwork_spawn depth must be an integer >= 1");
+  }
+  if (depth > TEAMWORK_MAX_DEPTH) {
+    throw new InputError(
+      `teamwork_spawn refused: depth ${depth} exceeds the explicit /teamwork depth budget ${TEAMWORK_MAX_DEPTH}`,
+    );
+  }
+}
+
+function buildTeamworkSessionRecord(input: {
+  sessionID: string;
+  role: TeamworkRole;
+  depth: number;
+  generation: number;
+  workspace: string;
+  ownedPaths: string[];
+  readOnly: boolean;
+  scratchDir: string;
+  milestoneId: string | null;
+}): TeamworkSessionRecord {
+  return {
+    sessionID: input.sessionID,
+    role: input.role,
+    agentId: TEAMWORK_ROLE_AGENTS[input.role],
+    depth: input.depth,
+    generation: input.generation,
+    workspace: input.workspace,
+    ownedPaths: input.ownedPaths,
+    readOnly: input.readOnly,
+    scratchDir: input.scratchDir,
+    milestoneId: input.milestoneId,
+    createdAt: new Date().toISOString(),
+    retired: false,
+  };
+}
+
+async function createTeamworkHostSession(
+  ctx: unknown,
+  input: { role: TeamworkRole; workspace: string },
+): Promise<{ sessionID: string }> {
+  const createFn = requireHostSessionFn(ctx, "create");
+  const modelRef = await defaultModelRef(ctx);
+  const createArgs: Record<string, unknown> = {
+    agent: TEAMWORK_ROLE_AGENTS[input.role],
+    location: { directory: input.workspace },
+    ...(modelRef === null ? {} : { model: modelRef }),
+  };
+  let createdRaw: unknown;
+  try {
+    createdRaw = await createFn(createArgs);
+  } catch (error) {
+    throw new InputError(`teamwork_spawn session.create failed for ${input.role}: ${detailText(error)}`);
+  }
+  const sessionID = createdSessionID(createdRaw);
+  if (sessionID === null) throw new InputError("teamwork_spawn session.create returned no session id");
+  return { sessionID };
+}
+
+async function rollbackTeamworkSpawnSession(
+  ctx: unknown,
+  input: { sessionID: string; role: TeamworkRole; reason: string; cause: unknown },
+): Promise<never> {
+  const removeFn = hostFn(ctx, "session", "remove");
+  if (removeFn !== undefined) {
+    try {
+      await removeFn({ sessionID: input.sessionID });
+    } catch (cleanupError) {
+      loudSignal(ctx, "warn", `[teamwork] WARN: teamwork_spawn rollback session.remove failed: ${detailText(cleanupError)}`);
+    }
+  }
+  throw new InputError(
+    `teamwork_spawn ${input.reason} failed for ${input.sessionID}: ${detailText(input.cause)}`,
+  );
+}
+
+async function persistTeamworkSessionForSpawn(
+  setupState: PluginSetupState,
+  ctx: unknown,
+  input: { runDir: string; role: TeamworkRole; sessionID: string; record: TeamworkSessionRecord },
+): Promise<void> {
+  try {
+    registerTeamworkSessionCache(setupState, input.runDir, input.sessionID, input.record);
+  } catch (error) {
+    return await rollbackTeamworkSpawnSession(ctx, {
+      sessionID: input.sessionID,
+      role: input.role,
+      reason: "session registry persistence",
+      cause: error,
+    });
+  }
+}
+
+function retireFailedTeamworkSession(
+  setupState: PluginSetupState,
+  ctx: unknown,
+  runDir: string,
+  sessionID: string,
+): void {
+  try {
+    retireTeamworkSession(runDir, sessionID);
+    const cached = setupState.teamworkSessions.get(sessionID);
+    if (cached !== undefined) {
+      setupState.teamworkSessions.set(sessionID, { runDir: cached.runDir, record: { ...cached.record, retired: true } });
+    }
+  } catch (cleanupError) {
+    loudSignal(ctx, "warn", `[teamwork] WARN: teamwork_spawn prompt-failure retirement failed: ${detailText(cleanupError)}`);
+  }
+}
+
+async function promptTeamworkSpawnedSession(
+  setupState: PluginSetupState,
+  ctx: unknown,
+  input: { runDir: string; sessionID: string; prompt: string },
+): Promise<void> {
+  const promptFn = requireHostSessionFn(ctx, "prompt");
+  try {
+    await promptFn({ sessionID: input.sessionID, text: input.prompt });
+  } catch (error) {
+    retireFailedTeamworkSession(setupState, ctx, input.runDir, input.sessionID);
+    throw new InputError(`teamwork_spawn prompt failed for ${input.sessionID}: ${detailText(error)}`);
+  }
+}
+
 async function spawnTeamworkSessionInternal(
   setupState: PluginSetupState,
   ctx: unknown,
@@ -20675,36 +20794,13 @@ async function spawnTeamworkSessionInternal(
     scratchLabel: string;
   },
 ): Promise<{ sessionID: string; record: TeamworkSessionRecord; prompt: string }> {
-  if (!Number.isSafeInteger(input.depth) || input.depth < 1) {
-    throw new InputError("teamwork_spawn depth must be an integer >= 1");
-  }
-  if (input.depth > TEAMWORK_MAX_DEPTH) {
-    throw new InputError(
-      `teamwork_spawn refused: depth ${input.depth} exceeds the explicit /teamwork depth budget ${TEAMWORK_MAX_DEPTH}`,
-    );
-  }
+  assertTeamworkSpawnDepth(input.depth);
   const workspace = ensureTeamworkProjectDir(input.plan.workspace);
   const scratchDir = teamworkScratchDir(input.runDir, input.scratchLabel);
-  const createFn = requireHostSessionFn(ctx, "create");
-  const modelRef = await defaultModelRef(ctx);
-  const createArgs: Record<string, unknown> = {
-    agent: TEAMWORK_ROLE_AGENTS[input.role],
-    location: { directory: workspace },
-    ...(modelRef === null ? {} : { model: modelRef }),
-  };
-  let createdRaw: unknown;
-  try {
-    createdRaw = await createFn(createArgs);
-  } catch (error) {
-    throw new InputError(`teamwork_spawn session.create failed for ${input.role}: ${detailText(error)}`);
-  }
-  const sessionID = createdSessionID(createdRaw);
-  if (sessionID === null) throw new InputError("teamwork_spawn session.create returned no session id");
-  const now = new Date().toISOString();
-  const record: TeamworkSessionRecord = {
-    sessionID,
+  const created = await createTeamworkHostSession(ctx, { role: input.role, workspace });
+  const record = buildTeamworkSessionRecord({
+    sessionID: created.sessionID,
     role: input.role,
-    agentId: TEAMWORK_ROLE_AGENTS[input.role],
     depth: input.depth,
     generation: input.generation,
     workspace,
@@ -20712,22 +20808,13 @@ async function spawnTeamworkSessionInternal(
     readOnly: input.readOnly,
     scratchDir,
     milestoneId: input.milestoneId,
-    createdAt: now,
-    retired: false,
-  };
-  try {
-    registerTeamworkSessionCache(setupState, input.runDir, sessionID, record);
-  } catch (error) {
-    const removeFn = hostFn(ctx, "session", "remove");
-    if (removeFn !== undefined) {
-      try {
-        await removeFn({ sessionID });
-      } catch (cleanupError) {
-        loudSignal(ctx, "warn", `[teamwork] WARN: teamwork_spawn rollback session.remove failed: ${detailText(cleanupError)}`);
-      }
-    }
-    throw new InputError(`teamwork_spawn session registry persistence failed: ${detailText(error)}`);
-  }
+  });
+  await persistTeamworkSessionForSpawn(setupState, ctx, {
+    runDir: input.runDir,
+    role: input.role,
+    sessionID: created.sessionID,
+    record,
+  });
   const prompt =
     input.promptText ??
     buildTeamworkSpawnPrompt({
@@ -20737,28 +20824,19 @@ async function spawnTeamworkSessionInternal(
       record,
       ...(input.brief === undefined ? {} : { brief: input.brief }),
     });
-  const promptFn = requireHostSessionFn(ctx, "prompt");
-  try {
-    await promptFn({ sessionID, text: prompt });
-  } catch (error) {
-    try {
-      retireTeamworkSession(input.runDir, sessionID);
-      const cached = setupState.teamworkSessions.get(sessionID);
-      if (cached !== undefined) setupState.teamworkSessions.set(sessionID, { runDir: cached.runDir, record: { ...cached.record, retired: true } });
-    } catch (cleanupError) {
-      loudSignal(ctx, "warn", `[teamwork] WARN: teamwork_spawn prompt-failure retirement failed: ${detailText(cleanupError)}`);
-    }
-    throw new InputError(`teamwork_spawn prompt failed for ${sessionID}: ${detailText(error)}`);
-  }
-  return { sessionID, record, prompt };
+  await promptTeamworkSpawnedSession(setupState, ctx, {
+    runDir: input.runDir,
+    sessionID: created.sessionID,
+    prompt,
+  });
+  return { sessionID: created.sessionID, record, prompt };
 }
 
-async function teamworkStartTool(
+function teamworkStartTool(
   setupState: PluginSetupState,
   ctx: unknown,
   input: unknown,
-  callCtx: ToolCallContext | undefined,
-): Promise<ToolResult> {
+): ToolResult {
   const record = requireInputObject(input);
   assertAllowedKeys(record, [
     "goal",
@@ -20794,9 +20872,6 @@ async function teamworkStartTool(
     ...(objectives === undefined ? {} : { objectives }),
     ...(acceptanceCriteria === undefined ? {} : { acceptanceCriteria }),
   });
-  // The headless entry also works when a caller wants Sentinel dispatched; the
-  // caller can drive interview/plan/spawn directly from the returned artifacts.
-  void callCtx;
   return jsonResult({
     runId: result.runId,
     runDir: result.runDir,
@@ -20841,12 +20916,35 @@ function applyInterviewDraft(
   });
 }
 
-async function teamworkInterviewTool(
-  setupState: PluginSetupState,
-  ctx: unknown,
-  input: unknown,
-  callCtx: ToolCallContext | undefined,
-): Promise<ToolResult> {
+function ensureInterviewProgress(
+  runDir: string,
+  runId: string,
+): ReturnType<typeof loadTeamworkProgress> & object {
+  let progress = loadTeamworkProgress(runDir);
+  if (progress === undefined) {
+    progress = writeTeamworkProgress(runDir, createTeamworkProgress({ runId, phase: "awaiting_approval" }));
+  } else if (progress.phase === "scoping") {
+    progress = writeTeamworkProgress(runDir, { ...progress, phase: "awaiting_approval" });
+  }
+  return progress;
+}
+
+function approveInterviewRequest(
+  runDir: string,
+  op: "approve" | "skip",
+): { request: TeamworkRequestArtifact; progress: ReturnType<typeof loadTeamworkProgress> & object } {
+  const approved = approveTeamworkRequest(runDir, {
+    ...(op === "skip" ? { approvalToken: `skip-interview-${randomUUID()}` } : {}),
+  });
+  let progress = loadTeamworkProgress(runDir);
+  if (progress === undefined) throw new InputError("teamwork progress.json missing during approval");
+  if (progress.phase === "awaiting_approval" || progress.phase === "scoping") {
+    progress = transitionTeamworkPhase(runDir, "executing");
+  }
+  return { request: approved, progress };
+}
+
+function teamworkInterviewTool(ctx: unknown, input: unknown): ToolResult {
   const record = requireInputObject(input);
   assertAllowedKeys(record, [
     "runId",
@@ -20874,62 +20972,146 @@ async function teamworkInterviewTool(
     }
     throw new InputError("approved teamwork request is immutable");
   }
-  void setupState;
-  void callCtx;
   const draft = applyInterviewDraft(existing, record, op === "skip");
   const request = writeTeamworkRequest(runDir, draft);
-  let progress = loadTeamworkProgress(runDir);
-  if (progress === undefined) {
-    progress = writeTeamworkProgress(runDir, createTeamworkProgress({ runId, phase: "awaiting_approval" }));
-  } else if (progress.phase === "scoping") {
-    progress = writeTeamworkProgress(runDir, { ...progress, phase: "awaiting_approval" });
-  }
+  let progress = ensureInterviewProgress(runDir, runId);
   if (op === "approve" || op === "skip") {
-    const approved = approveTeamworkRequest(runDir, {
-      ...(op === "skip" ? { approvalToken: `skip-interview-${randomUUID()}` } : {}),
-    });
-    if (progress.phase === "awaiting_approval" || progress.phase === "scoping") {
-      progress = transitionTeamworkPhase(runDir, "executing");
-    }
-    return jsonResult({ request: approved, progress, approved: true });
+    const approved = approveInterviewRequest(runDir, op);
+    progress = approved.progress;
+    return jsonResult({ request: approved.request, progress, approved: true });
   }
   return jsonResult({ request, progress, approved: false });
 }
 
-async function teamworkPlanTool(
-  setupState: PluginSetupState,
-  ctx: unknown,
-  input: unknown,
-  callCtx: ToolCallContext | undefined,
-): Promise<ToolResult> {
+function applyPlanToProgress(
+  progress: ReturnType<typeof loadTeamworkProgress> & object,
+  plan: TeamworkProjectPlan,
+): ReturnType<typeof loadTeamworkProgress> & object {
+  const milestones = { ...progress.milestones };
+  for (const milestone of plan.milestones) {
+    if (!Object.hasOwn(milestones, milestone.id)) milestones[milestone.id] = { state: milestone.state, attempts: 0 };
+  }
+  const nextPhase =
+    progress.phase === "scoping" || progress.phase === "awaiting_approval" ? "executing" : progress.phase;
+  return {
+    ...progress,
+    phase: nextPhase,
+    milestones,
+    activeMilestone: progress.activeMilestone ?? plan.milestones[0]?.id ?? null,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function teamworkPlanTool(ctx: unknown, input: unknown): ToolResult {
   const record = requireInputObject(input);
   assertAllowedKeys(record, ["runId", "plan"]);
   const runId = requireRunId(record);
   const planInput = requireObjectField(record, "plan");
   const runDir = runDirFor(ctx, runId);
   const plan = writeTeamworkPlan(runDir, planInput);
-  let progress = loadTeamworkProgress(runDir);
-  if (progress === undefined) {
-    progress = createTeamworkProgress({ runId, phase: "executing", plan });
-  } else {
-    const milestones = { ...progress.milestones };
-    for (const milestone of plan.milestones) {
-      if (!Object.hasOwn(milestones, milestone.id)) milestones[milestone.id] = { state: milestone.state, attempts: 0 };
-    }
-    const nextPhase =
-      progress.phase === "scoping" || progress.phase === "awaiting_approval" ? "executing" : progress.phase;
-    progress = {
-      ...progress,
-      phase: nextPhase,
-      milestones,
-      activeMilestone: progress.activeMilestone ?? plan.milestones[0]?.id ?? null,
-      updatedAt: new Date().toISOString(),
-    };
+  const loaded = loadTeamworkProgress(runDir);
+  const progress =
+    loaded === undefined
+      ? createTeamworkProgress({ runId, phase: "executing", plan })
+      : applyPlanToProgress(loaded, plan);
+  const written = writeTeamworkProgress(runDir, progress);
+  return jsonResult({ plan, progress: written });
+}
+
+function resolveSpawnGeneration(record: Record<string, unknown>, progress: TeamworkProgressArtifact): number {
+  const generation = optionalUnsignedInt(record, "generation") ?? progress.generation;
+  if (generation < 1) throw new InputError("generation must be >= 1");
+  return generation;
+}
+
+function resolveSpawnDepth(
+  setupState: PluginSetupState,
+  callCtx: ToolCallContext | undefined,
+  record: Record<string, unknown>,
+): number {
+  const depthInput = optionalUnsignedInt(record, "depth");
+  if (depthInput !== undefined) {
+    if (depthInput < 1) throw new InputError("teamwork_spawn depth must be an integer >= 1");
+    assertTeamworkSpawnDepth(depthInput);
+    return depthInput;
   }
-  progress = writeTeamworkProgress(runDir, progress);
-  void setupState;
-  void callCtx;
-  return jsonResult({ plan, progress });
+  const callerSessionID = callSessionID(callCtx ?? null);
+  const callerRecord =
+    callerSessionID === null ? null : (setupState.teamworkSessions.get(callerSessionID)?.record ?? null);
+  const depth = callerRecord === null ? 1 : callerRecord.depth + 1;
+  assertTeamworkSpawnDepth(depth);
+  return depth;
+}
+
+function assertNoActiveWorkerConflict(
+  setupState: PluginSetupState,
+  runDir: string,
+  ownedPaths: readonly string[],
+  trackId: string,
+): void {
+  for (const entry of setupState.teamworkSessions.values()) {
+    if (entry.runDir !== runDir || entry.record.retired) continue;
+    if (!TEAMWORK_WORKER_ROLES.has(entry.record.role)) continue;
+    for (const existingPath of entry.record.ownedPaths) {
+      for (const newPath of ownedPaths) {
+        if (
+          existingPath === newPath ||
+          existingPath.startsWith(`${newPath}/`) ||
+          newPath.startsWith(`${existingPath}/`)
+        ) {
+          throw new InputError(
+            `teamwork_spawn refused: exclusive ownership conflict between active worker ${entry.record.sessionID} (${existingPath}) and ${trackId} (${newPath})`,
+          );
+        }
+      }
+    }
+  }
+}
+
+function resolveWorkerOwnedPaths(
+  setupState: PluginSetupState,
+  runDir: string,
+  plan: TeamworkProjectPlan,
+  role: TeamworkRole,
+  trackId: string | undefined,
+): string[] {
+  if (trackId === undefined) {
+    throw new InputError(`teamwork_spawn role ${role} requires trackId bound to the plan ownership map`);
+  }
+  const workstream = plan.workstreams.find((ws) => ws.trackId === trackId);
+  if (workstream === undefined) throw new InputError(`unknown trackId ${boundedEcho(trackId)} in project plan`);
+  const ownedPaths = plan.ownership[trackId] ?? [];
+  if (ownedPaths.length === 0) {
+    throw new InputError(`track ${trackId} has no ownedPaths; a worker cannot hold empty ownership`);
+  }
+  assertNoActiveWorkerConflict(setupState, runDir, ownedPaths, trackId);
+  return ownedPaths;
+}
+
+function resolveSpawnOwnership(
+  setupState: PluginSetupState,
+  runDir: string,
+  plan: TeamworkProjectPlan,
+  record: Record<string, unknown>,
+  role: TeamworkRole,
+): { ownedPaths: string[]; trackId: string | undefined } {
+  const trackId = optionalString(record, "trackId");
+  if (TEAMWORK_READ_ONLY_ROLES.has(role) || role === "test_writer") return { ownedPaths: [], trackId };
+  if (!TEAMWORK_WORKER_ROLES.has(role)) return { ownedPaths: [], trackId };
+  return { ownedPaths: resolveWorkerOwnedPaths(setupState, runDir, plan, role, trackId), trackId };
+}
+
+function resolveSpawnMilestoneId(
+  plan: TeamworkProjectPlan,
+  progress: TeamworkProgressArtifact,
+  record: Record<string, unknown>,
+  trackId: string | undefined,
+): string | null {
+  const requested = optionalString(record, "milestoneId");
+  if (requested !== undefined) return requested;
+  if (trackId === undefined) return progress.activeMilestone;
+  const track = plan.workstreams.find((ws) => ws.trackId === trackId);
+  return track?.milestoneId ?? progress.activeMilestone;
 }
 
 async function teamworkSpawnTool(
@@ -20954,65 +21136,14 @@ async function teamworkSpawnTool(
   if (progress.phase === "completed" || progress.phase === "failed" || progress.phase === "aborted") {
     throw new InputError(`teamwork_spawn refused: run is ${progress.phase}`);
   }
-  const generation = optionalUnsignedInt(record, "generation") ?? progress.generation;
-  if (generation < 1) throw new InputError("generation must be >= 1");
-  const callerSessionID = callSessionID(callCtx ?? null);
-  const callerRecord =
-    callerSessionID === null ? null : (setupState.teamworkSessions.get(callerSessionID)?.record ?? null);
-  const depthInput = optionalUnsignedInt(record, "depth");
-  const depth = depthInput ?? (callerRecord === null ? 1 : callerRecord.depth + 1);
-  if (depth > TEAMWORK_MAX_DEPTH) {
-    throw new InputError(
-      `teamwork_spawn refused: depth ${depth} exceeds the explicit /teamwork depth budget ${TEAMWORK_MAX_DEPTH}`,
-    );
-  }
-  const readOnly = TEAMWORK_READ_ONLY_ROLES.has(role);
-  const trackId = optionalString(record, "trackId");
-  let ownedPaths: string[] = [];
-  if (!readOnly) {
-    if (role === "test_writer") {
-      ownedPaths = [];
-    } else if (TEAMWORK_WORKER_ROLES.has(role)) {
-      if (trackId === undefined) {
-        throw new InputError(`teamwork_spawn role ${role} requires trackId bound to the plan ownership map`);
-      }
-      const workstream = plan.workstreams.find((ws) => ws.trackId === trackId);
-      if (workstream === undefined) throw new InputError(`unknown trackId ${boundedEcho(trackId)} in project plan`);
-      ownedPaths = plan.ownership[trackId] ?? [];
-      if (ownedPaths.length === 0) {
-        throw new InputError(`track ${trackId} has no ownedPaths; a worker cannot hold empty ownership`);
-      }
-      // Tool-body exclusive-ownership guard before session creation: another
-      // active worker session may never share or contain these rows.
-      for (const entry of setupState.teamworkSessions.values()) {
-        if (entry.runDir !== runDir || entry.record.retired) continue;
-        if (!TEAMWORK_WORKER_ROLES.has(entry.record.role)) continue;
-        for (const existingPath of entry.record.ownedPaths) {
-          for (const newPath of ownedPaths) {
-            if (
-              existingPath === newPath ||
-              existingPath.startsWith(`${newPath}/`) ||
-              newPath.startsWith(`${existingPath}/`)
-            ) {
-              throw new InputError(
-                `teamwork_spawn refused: exclusive ownership conflict between active worker ${entry.record.sessionID} (${existingPath}) and ${trackId} (${newPath})`,
-              );
-            }
-          }
-        }
-      }
-    } else {
-      ownedPaths = [];
-    }
-  }
-  const milestoneId =
-    optionalString(record, "milestoneId") ??
-    (trackId === undefined
-      ? progress.activeMilestone
-      : (plan.workstreams.find((ws) => ws.trackId === trackId)?.milestoneId ?? progress.activeMilestone));
+  const generation = resolveSpawnGeneration(record, progress);
+  const depth = resolveSpawnDepth(setupState, callCtx, record);
+  const { ownedPaths, trackId } = resolveSpawnOwnership(setupState, runDir, plan, record, role);
+  const milestoneId = resolveSpawnMilestoneId(plan, progress, record, trackId);
   if (milestoneId !== null && !plan.milestones.some((milestone) => milestone.id === milestoneId)) {
     throw new InputError(`unknown milestoneId ${boundedEcho(milestoneId)}`);
   }
+  const readOnly = TEAMWORK_READ_ONLY_ROLES.has(role);
   const count = teamworkSessionCountForRole(setupState, runDir, role) + 1;
   const scratchLabel = `${role.replaceAll("_", "-")}-${count}`;
   const brief = optionalString(record, "brief");
@@ -21050,14 +21181,13 @@ async function teamworkRotateTool(
   setupState: PluginSetupState,
   ctx: unknown,
   input: unknown,
-  callCtx: ToolCallContext | undefined,
 ): Promise<ToolResult> {
   const record = requireInputObject(input);
   assertAllowedKeys(record, ["runId"]);
   const runId = requireRunId(record);
   const runDir = runDirFor(ctx, runId);
   const previousRequest = loadTeamworkRequest(runDir);
-  if (previousRequest === undefined || !previousRequest.approved) {
+  if (previousRequest?.approved !== true) {
     throw new InputError("teamwork_rotate refused: Phase 1 request is not approved");
   }
   loadPersistedTeamworkSessionsIntoCache(setupState, runDir);
@@ -21105,7 +21235,6 @@ async function teamworkRotateTool(
     scratchLabel: `orchestrator-g${generation}`,
   });
   const executing = transitionTeamworkPhase(runDir, "executing");
-  void callCtx;
   return jsonResult({
     runId,
     generation,
@@ -21118,12 +21247,77 @@ async function teamworkRotateTool(
   });
 }
 
-async function teamworkGateTool(
-  setupState: PluginSetupState,
-  ctx: unknown,
-  input: unknown,
-  callCtx: ToolCallContext | undefined,
-): Promise<ToolResult> {
+function parseOptionalTeamworkMode(record: Record<string, unknown>): TeamworkIntegrityMode | undefined {
+  const mode = optionalString(record, "mode");
+  if (mode === undefined) return undefined;
+  if (!["development", "demo", "benchmark"].includes(mode)) {
+    throw new InputError(`mode must be development, demo, or benchmark: ${boundedEcho(mode)}`);
+  }
+  return mode as TeamworkIntegrityMode;
+}
+
+function runTeamworkGateVerdict(runDir: string, runId: string, record: Record<string, unknown>): ToolResult {
+  assertAllowedKeys(record, ["runId", "op", "gate", "verdict", "evidence", "milestoneId", "treeHash", "mode"]);
+  const gate = teamworkGateOrThrow(requireNonEmptyString(record, "gate"));
+  const verdict = teamworkVerdictOrThrow(requireNonEmptyString(record, "verdict"));
+  const evidence = requireNonEmptyString(record, "evidence");
+  const milestoneId = optionalString(record, "milestoneId");
+  const treeHash = optionalString(record, "treeHash");
+  const mode = parseOptionalTeamworkMode(record);
+  const result = recordTeamworkGateVerdict(runDir, {
+    ...(milestoneId === undefined ? {} : { milestoneId }),
+    gate,
+    verdict,
+    evidence,
+    ...(treeHash === undefined ? {} : { treeHash }),
+    ...(mode === undefined ? {} : { mode }),
+  });
+  return jsonResult({
+    ok: true,
+    runId,
+    phase: result.progress.phase,
+    milestonePassed: result.milestonePassed,
+    repairIterations: result.progress.repairIterations,
+    repairCapReached: result.repairCapReached,
+    oscillationDetected: result.oscillationDetected,
+    integrityViolation: result.integrityViolation,
+    rollbackRequired: result.integrityViolation,
+    progress: result.progress,
+  });
+}
+
+function parseFinalAuditGate(record: Record<string, unknown>): "victory_auditor" | "final_gate" | undefined {
+  const gateRaw = optionalString(record, "gate");
+  if (gateRaw === undefined) return undefined;
+  if (gateRaw === "victory_auditor" || gateRaw === "final_gate") return gateRaw;
+  throw new InputError(`final audit gate must be victory_auditor or final_gate: ${boundedEcho(gateRaw)}`);
+}
+
+function runTeamworkFinalAuditGate(runDir: string, runId: string, record: Record<string, unknown>): ToolResult {
+  assertAllowedKeys(record, ["runId", "op", "gate", "verdict", "evidence", "mode"]);
+  const verdictRaw = requireNonEmptyString(record, "verdict");
+  if (!["PASS", "FAIL", "VICTORY CONFIRMED", "VICTORY REJECTED"].includes(verdictRaw)) {
+    throw new InputError(`final audit verdict must be PASS, FAIL, VICTORY CONFIRMED, or VICTORY REJECTED: ${boundedEcho(verdictRaw)}`);
+  }
+  const evidence = requireNonEmptyString(record, "evidence");
+  const gate = parseFinalAuditGate(record);
+  const mode = parseOptionalTeamworkMode(record);
+  const progress = recordTeamworkFinalAudit(runDir, {
+    ...(gate === undefined ? {} : { gate }),
+    verdict: verdictRaw as "PASS" | "FAIL" | "VICTORY CONFIRMED" | "VICTORY REJECTED",
+    evidence,
+    ...(mode === undefined ? {} : { mode }),
+  });
+  return jsonResult({ ok: true, runId, phase: progress.phase, finalAudit: progress.finalAudit, progress });
+}
+
+function runTeamworkGateComplete(runDir: string, runId: string, record: Record<string, unknown>): ToolResult {
+  assertAllowedKeys(record, ["runId", "op"]);
+  const progress = completeTeamworkRun(runDir);
+  return jsonResult({ ok: true, runId, phase: progress.phase, progress });
+}
+
+function teamworkGateTool(ctx: unknown, input: unknown): ToolResult {
   const record = requireInputObject(input);
   const op = optionalString(record, "op") ?? "verdict";
   if (op !== "verdict" && op !== "final_audit" && op !== "complete") {
@@ -21131,73 +21325,16 @@ async function teamworkGateTool(
   }
   const runId = requireRunId(record);
   const runDir = runDirFor(ctx, runId);
-  if (op === "verdict") {
-    assertAllowedKeys(record, ["runId", "op", "gate", "verdict", "evidence", "milestoneId", "treeHash", "mode"]);
-    const gate = teamworkGateOrThrow(requireNonEmptyString(record, "gate"));
-    const verdict = teamworkVerdictOrThrow(requireNonEmptyString(record, "verdict"));
-    const evidence = requireNonEmptyString(record, "evidence");
-    const milestoneId = optionalString(record, "milestoneId");
-    const treeHash = optionalString(record, "treeHash");
-    const mode = optionalString(record, "mode");
-    if (mode !== undefined && !["development", "demo", "benchmark"].includes(mode)) {
-      throw new InputError(`mode must be development, demo, or benchmark: ${boundedEcho(mode)}`);
-    }
-    const result = recordTeamworkGateVerdict(runDir, {
-      ...(milestoneId === undefined ? {} : { milestoneId }),
-      gate,
-      verdict,
-      evidence,
-      ...(treeHash === undefined ? {} : { treeHash }),
-      ...(mode === undefined ? {} : { mode: mode as TeamworkIntegrityMode }),
-    });
-    return jsonResult({
-      ok: true,
-      runId,
-      phase: result.progress.phase,
-      milestonePassed: result.milestonePassed,
-      repairIterations: result.progress.repairIterations,
-      repairCapReached: result.repairCapReached,
-      oscillationDetected: result.oscillationDetected,
-      integrityViolation: result.integrityViolation,
-      rollbackRequired: result.integrityViolation,
-      progress: result.progress,
-    });
-  }
-  if (op === "final_audit") {
-    assertAllowedKeys(record, ["runId", "op", "gate", "verdict", "evidence", "mode"]);
-    const verdictRaw = requireNonEmptyString(record, "verdict");
-    if (!["PASS", "FAIL", "VICTORY CONFIRMED", "VICTORY REJECTED"].includes(verdictRaw)) {
-      throw new InputError(`final audit verdict must be PASS, FAIL, VICTORY CONFIRMED, or VICTORY REJECTED: ${boundedEcho(verdictRaw)}`);
-    }
-    const evidence = requireNonEmptyString(record, "evidence");
-    const gateRaw = optionalString(record, "gate");
-    const gate = gateRaw === "victory_auditor" || gateRaw === "final_gate" ? gateRaw : undefined;
-    if (gateRaw !== undefined && gate === undefined) throw new InputError(`final audit gate must be victory_auditor or final_gate: ${boundedEcho(gateRaw)}`);
-    const mode = optionalString(record, "mode");
-    if (mode !== undefined && !["development", "demo", "benchmark"].includes(mode)) {
-      throw new InputError(`mode must be development, demo, or benchmark: ${boundedEcho(mode)}`);
-    }
-    const progress = recordTeamworkFinalAudit(runDir, {
-      ...(gate === undefined ? {} : { gate }),
-      verdict: verdictRaw as "PASS" | "FAIL" | "VICTORY CONFIRMED" | "VICTORY REJECTED",
-      evidence,
-      ...(mode === undefined ? {} : { mode: mode as TeamworkIntegrityMode }),
-    });
-    return jsonResult({ ok: true, runId, phase: progress.phase, finalAudit: progress.finalAudit, progress });
-  }
-  assertAllowedKeys(record, ["runId", "op"]);
-  const progress = completeTeamworkRun(runDir);
-  void setupState;
-  void callCtx;
-  return jsonResult({ ok: true, runId, phase: progress.phase, progress });
+  if (op === "verdict") return runTeamworkGateVerdict(runDir, runId, record);
+  if (op === "final_audit") return runTeamworkFinalAuditGate(runDir, runId, record);
+  return runTeamworkGateComplete(runDir, runId, record);
 }
 
-async function teamworkStatusTool(
+function teamworkStatusTool(
   setupState: PluginSetupState,
   ctx: unknown,
   input: unknown,
-  callCtx: ToolCallContext | undefined,
-): Promise<ToolResult> {
+): ToolResult {
   const record = requireInputObject(input);
   assertAllowedKeys(record, ["runId"]);
   const runId = requireRunId(record);
@@ -21212,7 +21349,6 @@ async function teamworkStatusTool(
     if (entry.runDir !== runDir) continue;
     if (!sessions.some((session) => session.sessionID === entry.record.sessionID)) sessions.push(entry.record);
   }
-  void callCtx;
   return jsonResult({
     runId,
     runDir,
@@ -21314,6 +21450,79 @@ function lookupTeamworkSession(
   return setupState.teamworkSessions.get(sessionID) ?? null;
 }
 
+const TEAMWORK_EDIT_ACTION_NAMES: ReadonlySet<string> = new Set(["edit", "write", "write_file", "edit_file"]);
+const TEAMWORK_SHELL_ACTION_NAMES: ReadonlySet<string> = new Set(["shell", "bash", "execute"]);
+
+function teamworkActionKind(action: string, tool: string): "edit" | "shell" | null {
+  const actionName = action.trim().toLowerCase();
+  const toolName = tool.trim().toLowerCase();
+  if (TEAMWORK_EDIT_ACTION_NAMES.has(actionName) || TEAMWORK_EDIT_ACTION_NAMES.has(toolName)) return "edit";
+  if (TEAMWORK_SHELL_ACTION_NAMES.has(actionName) || TEAMWORK_SHELL_ACTION_NAMES.has(toolName)) return "shell";
+  return null;
+}
+
+function teamworkEditResources(event: HookEvent): string[] {
+  try {
+    const resourcesRaw = event["resources"];
+    if (!Array.isArray(resourcesRaw)) return [];
+    return resourcesRaw.filter((entry): entry is string => typeof entry === "string");
+  } catch {
+    return [];
+  }
+}
+
+function evaluateTeamworkShellDenial(
+  event: HookEvent,
+  notes: string[],
+  hostCtx: unknown,
+  record: TeamworkSessionRecord,
+  display: string,
+): void {
+  if (record.role !== "test_writer") return;
+  const mutation = verifierShellMutation(event);
+  if (mutation === null) return;
+  markDenied(
+    event,
+    notes,
+    `teamwork permission denied: ${display} shell mutation refused (${mutation})`,
+    hostCtx,
+    "permission.evaluate",
+  );
+}
+
+function evaluateTeamworkEditDenial(
+  event: HookEvent,
+  notes: string[],
+  hostCtx: unknown,
+  record: TeamworkSessionRecord,
+  action: string,
+  display: string,
+): void {
+  const resources = teamworkEditResources(event);
+  if (resources.length === 0) {
+    markDenied(
+      event,
+      notes,
+      `teamwork permission denied: ${display} edit has no resolvable resource path (fail closed)`,
+      hostCtx,
+      "permission.evaluate",
+    );
+    return;
+  }
+  for (const resource of resources) {
+    const verdict = teamworkPathAllowedForSession(record, record.workspace, resource);
+    if (verdict.allowed) continue;
+    markDenied(
+      event,
+      notes,
+      `teamwork permission denied: ${display} ${teamworkSessionActionHint(action, resources)} — ${verdict.reason}`,
+      hostCtx,
+      "permission.evaluate",
+    );
+    return;
+  }
+}
+
 function evaluateTeamworkPermissionDenial(
   event: HookEvent,
   source: Record<string, unknown>,
@@ -21328,81 +21537,79 @@ function evaluateTeamworkPermissionDenial(
   const entry = lookupTeamworkSession(setupState, hostCtx, sessionID);
   if (entry === null) return;
   const { record } = entry;
-  const normalizedAction = action.trim().toLowerCase();
-  const normalizedTool = tool.trim().toLowerCase();
-  const isEditAction =
-    normalizedAction === "edit" ||
-    normalizedAction === "write" ||
-    normalizedAction === "write_file" ||
-    normalizedAction === "edit_file" ||
-    normalizedTool === "edit" ||
-    normalizedTool === "write" ||
-    normalizedTool === "write_file" ||
-    normalizedTool === "edit_file";
-  const isShellAction =
-    normalizedAction === "shell" ||
-    normalizedAction === "bash" ||
-    normalizedAction === "execute" ||
-    normalizedTool === "shell" ||
-    normalizedTool === "bash";
-  if (!isEditAction && !isShellAction) return;
+  const kind = teamworkActionKind(action, tool);
+  if (kind === null) return;
   const display = `${record.role} session ${boundedEcho(sessionID)}`;
   if (record.readOnly) {
-    const reason = isEditAction
-      ? `teamwork permission denied: read-only role ${display} may not edit`
-      : `teamwork permission denied: read-only role ${display} may not run shell`;
+    const reason =
+      kind === "edit"
+        ? `teamwork permission denied: read-only role ${display} may not edit`
+        : `teamwork permission denied: read-only role ${display} may not run shell`;
     markDenied(event, notes, reason, hostCtx, "permission.evaluate");
     return;
   }
-  if (isShellAction) {
-    if (record.role === "test_writer") {
-      const mutation = verifierShellMutation(event);
-      if (mutation !== null) {
-        markDenied(
-          event,
-          notes,
-          `teamwork permission denied: ${display} shell mutation refused (${mutation})`,
-          hostCtx,
-          "permission.evaluate",
-        );
-      }
-    }
+  if (kind === "shell") {
+    evaluateTeamworkShellDenial(event, notes, hostCtx, record, display);
     return;
   }
-  // Edit/write confinement (H15: write and edit both fire action:"edit").
-  // Read resources only here, after a teamwork session was identified: #664
-  // requires hostile non-teamwork resource getters to stay untouched.
-  let resources: string[] = [];
+  evaluateTeamworkEditDenial(event, notes, hostCtx, record, action, display);
+}
+
+function buildTeamworkSentinelPrompt(
+  runId: string,
+  request: TeamworkRequestArtifact,
+  progress: TeamworkProgressArtifact,
+): string {
+  return [
+    "[teamwork sentinel]",
+    `runId=${runId}`,
+    `phase=${progress.phase}`,
+    `integrityMode=${request.integrityMode}`,
+    `workspace=${request.projectWorkspace}`,
+    `rawRequest preserved: ${request.rawRequest}`,
+    "Do not perform task work in the entry/root role. Drive Phase 1 scoping with the interviewer, obtain a single explicit approval recorded in request.json (or honor [skip-interview]), then write the route-correct project plan and dispatch flat sessions.",
+    "",
+    "## Request artifact",
+    JSON.stringify(request, null, 2),
+  ].join("\n");
+}
+
+async function dispatchTeamworkSentinel(
+  setupState: PluginSetupState,
+  ctx: unknown,
+  started: ReturnType<typeof startTeamworkRunInternal>,
+): Promise<{ sessionID: string | null; error?: string }> {
   try {
-    const resourcesRaw = event["resources"];
-    if (Array.isArray(resourcesRaw)) {
-      resources = resourcesRaw.filter((entry): entry is string => typeof entry === "string");
-    }
-  } catch {
-    resources = [];
-  }
-  if (resources.length === 0) {
-    markDenied(
-      event,
-      notes,
-      `teamwork permission denied: ${display} edit has no resolvable resource path (fail closed)`,
-      hostCtx,
-      "permission.evaluate",
-    );
-    return;
-  }
-  for (const resource of resources) {
-    const verdict = teamworkPathAllowedForSession(record, entry.record.workspace, resource);
-    if (!verdict.allowed) {
-      markDenied(
-        event,
-        notes,
-        `teamwork permission denied: ${display} ${teamworkSessionActionHint(action, resources)} — ${verdict.reason}`,
-        hostCtx,
-        "permission.evaluate",
-      );
-      return;
-    }
+    const sentinelCount = teamworkSessionCountForRole(setupState, started.runDir, "sentinel") + 1;
+    const promptText = buildTeamworkSentinelPrompt(started.runId, started.request, started.progress);
+    const createFn = requireHostSessionFn(ctx, "create");
+    const modelRef = await defaultModelRef(ctx);
+    const created = await createFn({
+      agent: TEAMWORK_ROLE_AGENTS.sentinel,
+      location: { directory: resolveCwd(ctx) },
+      ...(modelRef === null ? {} : { model: modelRef }),
+    });
+    const id = createdSessionID(created);
+    if (id === null) throw new Error("session.create returned no session id");
+    const sentinelRecord: TeamworkSessionRecord = buildTeamworkSessionRecord({
+      sessionID: id,
+      role: "sentinel",
+      depth: 1,
+      generation: 1,
+      workspace: started.request.projectWorkspace,
+      ownedPaths: [],
+      readOnly: true,
+      scratchDir: teamworkScratchDir(started.runDir, `sentinel-${sentinelCount}`),
+      milestoneId: null,
+    });
+    registerTeamworkSessionCache(setupState, started.runDir, id, sentinelRecord);
+    const promptFn = requireHostSessionFn(ctx, "prompt");
+    await promptFn({ sessionID: id, text: promptText });
+    return { sessionID: id };
+  } catch (error) {
+    const message = detailText(error);
+    loudSignal(ctx, "warn", `[teamwork] WARN: /teamwork Sentinel dispatch degraded: ${message}`);
+    return { sessionID: null, error: message };
   }
 }
 
@@ -21425,83 +21632,75 @@ async function executeTeamworkSlashCommand(
     rawRequest: parsed.rawRequest,
     skipInterview: parsed.skipInterview,
   });
-  const { request, plan: maybePlan, progress } = {
-    request: started.request,
-    plan: loadTeamworkPlan(started.runDir),
-    progress: started.progress,
-  };
-  void maybePlan;
-  let sentinelSessionID: string | null = null;
-  let sentinelError: string | undefined;
-  try {
-    const sentinelCount = teamworkSessionCountForRole(setupState, started.runDir, "sentinel") + 1;
-    const promptTextForSentinel = [
-      "[teamwork sentinel]",
-      `runId=${started.runId}`,
-      `phase=${progress.phase}`,
-      `integrityMode=${request.integrityMode}`,
-      `workspace=${request.projectWorkspace}`,
-      `rawRequest preserved: ${request.rawRequest}`,
-      "Do not perform task work in the entry/root role. Drive Phase 1 scoping with the interviewer, obtain a single explicit approval recorded in request.json (or honor [skip-interview]), then write the route-correct project plan and dispatch flat sessions.",
-      "",
-      "## Request artifact",
-      JSON.stringify(request, null, 2),
-    ].join("\n");
-    const depth = 1;
-    const createFn = requireHostSessionFn(ctx, "create");
-    const modelRef = await defaultModelRef(ctx);
-    const created = await createFn({
-      agent: TEAMWORK_ROLE_AGENTS.sentinel,
-      location: { directory: resolveCwd(ctx) },
-      ...(modelRef === null ? {} : { model: modelRef }),
-    });
-    const id = createdSessionID(created);
-    if (id === null) throw new Error("session.create returned no session id");
-    const scratchDir = teamworkScratchDir(started.runDir, `sentinel-${sentinelCount}`);
-    const sentinelRecord: TeamworkSessionRecord = {
-      sessionID: id,
-      role: "sentinel",
-      agentId: TEAMWORK_ROLE_AGENTS.sentinel,
-      depth,
-      generation: 1,
-      workspace: request.projectWorkspace,
-      ownedPaths: [],
-      readOnly: true,
-      scratchDir,
-      milestoneId: null,
-      createdAt: new Date().toISOString(),
-      retired: false,
-    };
-    registerTeamworkSessionCache(setupState, started.runDir, id, sentinelRecord);
-    const promptFn = requireHostSessionFn(ctx, "prompt");
-    await promptFn({ sessionID: id, text: promptTextForSentinel });
-    sentinelSessionID = id;
-  } catch (error) {
-    sentinelError = detailText(error);
-    loudSignal(ctx, "warn", `[teamwork] WARN: /teamwork Sentinel dispatch degraded: ${sentinelError}`);
-  }
+  const sentinel = await dispatchTeamworkSentinel(setupState, ctx, started);
   return {
-    ok: sentinelError === undefined,
+    ok: sentinel.error === undefined,
     runId: started.runId,
     runDir: started.runDir,
-    workspace: request.projectWorkspace,
-    phase: request.approved ? progress.phase : progress.phase,
-    approved: request.approved,
-    integrityMode: request.integrityMode,
-    route: request.route,
-    sentinelSessionID,
-    ...(sentinelError === undefined ? {} : { sentinelError }),
+    workspace: started.request.projectWorkspace,
+    phase: started.progress.phase,
+    approved: started.request.approved,
+    integrityMode: started.request.integrityMode,
+    route: started.request.route,
+    sentinelSessionID: sentinel.sessionID,
+    ...(sentinel.error === undefined ? {} : { sentinelError: sentinel.error }),
     callerSessionID: sessionID,
   };
+}
+
+interface TeamworkCommandLifecycle {
+  cleanupCalled: () => boolean;
+  retainDispose: (label: string, dispose: () => unknown) => void;
+}
+
+function makeTeamworkCommandExecutor(
+  setupState: PluginSetupState,
+  hostCtx: unknown,
+  lifecycle: TeamworkCommandLifecycle,
+): (input: unknown) => Promise<Record<string, unknown> | undefined> {
+  return async (input: unknown): Promise<Record<string, unknown> | undefined> => {
+    if (lifecycle.cleanupCalled()) return undefined;
+    try {
+      return await executeTeamworkSlashCommand(setupState, hostCtx, input);
+    } catch (error) {
+      loudSignal(hostCtx, "warn", `[teamwork] WARN: /teamwork command failed: ${detailText(error)}`);
+      return undefined;
+    }
+  };
+}
+
+function registerTeamworkCommandEditor(
+  editor: unknown,
+  execute: (input: unknown) => Promise<Record<string, unknown> | undefined>,
+  lifecycle: TeamworkCommandLifecycle,
+  reportDegraded: (message: string) => void,
+): void {
+  if (lifecycle.cleanupCalled()) return;
+  try {
+    const add = safeGet(editor, "add");
+    if (typeof add !== "function") {
+      reportDegraded("command editor.add unavailable");
+      return;
+    }
+    const addResult = (add as (def: Record<string, unknown>) => unknown).call(editor, {
+      name: "teamwork",
+      description: TEAMWORK_COMMAND_DESCRIPTION,
+      execute,
+    });
+    if (isThenableValue(addResult)) {
+      Promise.resolve(addResult).catch((error: unknown) => {
+        if (!lifecycle.cleanupCalled()) reportDegraded(`command add failed: ${errorMessage(error)}`);
+      });
+    }
+  } catch (error) {
+    reportDegraded(errorMessage(error));
+  }
 }
 
 function registerTeamworkCommand(
   hostCtx: unknown,
   notes: string[],
-  lifecycle: {
-    cleanupCalled: () => boolean;
-    retainDispose: (label: string, dispose: () => unknown) => void;
-  },
+  lifecycle: TeamworkCommandLifecycle,
   setupState: PluginSetupState,
 ): void {
   const commandObj = safeGet(hostCtx, "command");
@@ -21526,37 +21725,10 @@ function registerTeamworkCommand(
       lifecycle.retainDispose("command registration", () => (dispose as () => unknown).call(registration));
     }
   };
+  const execute = makeTeamworkCommandExecutor(setupState, hostCtx, lifecycle);
   try {
     const result = (transform as (cb: (editor: unknown) => void) => unknown).call(commandObj, (editor: unknown) => {
-      if (lifecycle.cleanupCalled()) return;
-      try {
-        const add = safeGet(editor, "add");
-        if (typeof add !== "function") {
-          reportDegraded("command editor.add unavailable");
-          return;
-        }
-        const execute = async (input: unknown): Promise<Record<string, unknown> | undefined> => {
-          if (lifecycle.cleanupCalled()) return undefined;
-          try {
-            return await executeTeamworkSlashCommand(setupState, hostCtx, input);
-          } catch (error) {
-            loudSignal(hostCtx, "warn", `[teamwork] WARN: /teamwork command failed: ${detailText(error)}`);
-            return undefined;
-          }
-        };
-        const addResult = (add as (def: Record<string, unknown>) => unknown).call(editor, {
-          name: "teamwork",
-          description: TEAMWORK_COMMAND_DESCRIPTION,
-          execute,
-        });
-        if (isThenableValue(addResult)) {
-          Promise.resolve(addResult).catch((error: unknown) => {
-            if (!lifecycle.cleanupCalled()) reportDegraded(`command add failed: ${errorMessage(error)}`);
-          });
-        }
-      } catch (error) {
-        reportDegraded(errorMessage(error));
-      }
+      registerTeamworkCommandEditor(editor, execute, lifecycle, reportDegraded);
     });
     if (isThenableValue(result)) {
       Promise.resolve(result).then(
@@ -21570,6 +21742,26 @@ function registerTeamworkCommand(
     }
   } catch (error) {
     reportDegraded(errorMessage(error));
+  }
+}
+
+function tryRegisterTeamworkCommandSection(
+  hostCtx: unknown,
+  notes: string[],
+  cleanupCalled: () => boolean,
+  retainDispose: (label: string, dispose: () => unknown) => void,
+  setupState: PluginSetupState,
+): void {
+  try {
+    registerTeamworkCommand(
+      hostCtx,
+      notes,
+      { cleanupCalled, retainDispose },
+      setupState,
+    );
+  } catch (error) {
+    notes.push(`command registration failed: ${errorMessage(error)}`);
+    loudSignal(hostCtx, "warn", `[teamwork] WARN: command registration failed: ${errorMessage(error)}`);
   }
 }
 
@@ -21687,7 +21879,7 @@ const plugin = {
         const result = dispose();
         // #1313: throwing `then` getters route through Promise.resolve too.
         if (isThenableValue(result)) {
-          void Promise.resolve(result).catch((error: unknown) => {
+          Promise.resolve(result).catch((error: unknown) => {
             reportRegistrationDisposeFailure(label, error, silent);
           });
         }
@@ -22030,20 +22222,13 @@ const plugin = {
       loudSignal(hostCtx, "warn", `[teamwork] WARN: hook registration failed: ${errorMessage(error)}`);
     }
     // /teamwork slash command (H13: ctx.command.transform -> editor.add).
-    try {
-      registerTeamworkCommand(
-        hostCtx,
-        notes,
-        {
-          cleanupCalled: () => cleanupCalled,
-          retainDispose: (label, dispose) => retainRegistrationDispose(label, dispose),
-        },
-        setupState,
-      );
-    } catch (error) {
-      notes.push(`command registration failed: ${errorMessage(error)}`);
-      loudSignal(hostCtx, "warn", `[teamwork] WARN: command registration failed: ${errorMessage(error)}`);
-    }
+    tryRegisterTeamworkCommandSection(
+      hostCtx,
+      notes,
+      () => cleanupCalled,
+      (label, dispose) => retainRegistrationDispose(label, dispose),
+      setupState,
+    );
     // #657 P3: retry durable pending session removals queued by direct
     // swarm_add discards before this process loaded. Fire-and-forget
     // (setup is synchronous); failures stay queued and surface loudly.
