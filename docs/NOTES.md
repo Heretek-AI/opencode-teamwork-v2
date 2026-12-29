@@ -904,3 +904,69 @@ publish `@heretek-ai/opencode-teamwork-v2@1.3.2` with `--tag latest`.
 - **PR #1342 CI/review remediation:** fixed the CodeQL unused import, all 21 CodeRabbit review findings (inline agent definitions into `src/plugin/index.ts` to keep the 21-file pack, fullmatch identifier validators, process-group timeout kill, seq-boundary log slicing, per-tool success/workspace-removal assertions, scenario-filter validation, runtime-bridge nonzero FAIL, CLI last-command stdout assertion, CRLF markdown normalization, Python 3.9-compatible file writes, `platform: linux/amd64`, sticky `1777` image-local runtime dirs `/sandbox/{run,bin,template}`, proxy error-text redaction), and reduced SonarCloud from 57 open issues to **0** (Quality Gate OK; new-code duplication 0.5% after excluding the two byte-identical vendored agy-sandbox modules from CPD). Six Sonar findings were triaged false-positive with rationale: `S6350`/`S8705` on `run_command()` (argv-list `Popen(shell=False)`, trusted local scenario catalog, opencode prompt after `--`), `S5131` on the JSON-only mock response writer (escaped JSON + `application/json` + `nosniff`), `S5332` on the two 127.0.0.1-only sandbox HTTP servers (same loopback precedent as agy-sandbox), and `S2612` on the intentional `chmod 1777 /sandbox/{run,bin,template}` (container-local staging dirs with host UID mapping, single-UID container; bind mounts keep host ownership).
 - **PR #1342 second CodeRabbit review remediation:** fixed all six follow-up findings — request-log seq counters resume from the existing JSONL maximum on both mock gateway and alias proxy (`request_log.py`), alias proxy writes a `phase:"pending"` record before waiting on upstream and appends `phase:"completed"` after, timeout `communicate()` replaces partial buffers instead of duplicating output, `ordered_tools` advances a cursor so repeated occurrences (`a,b,a`) match in order, `--scenario` filters validate before execution and apply to built-in Tier 0 ids (e.g. `--tier 0 --scenario t0-plugin-load` runs only that check), and deferred `agent.transform` callbacks flush degraded warnings in a cleanup-guarded `finally`. Regression tests added for each. The unverified permission-ordering note was settled live on pinned OpenCode v2.6.7: plugin-only vs Markdown-loaded agents behave identically and rules evaluate **last-match** (worker `subagent` / narrator `shell` unavailable and denied, worker `.env` read asks and is auto-rejected in non-interactive runs, ordinary worker read succeeds), so appending shipped deny/ask rules after inherited defaults is correct.
 - **Agent-install wording caveat:** the host's existing `~/.cache/opencode/npm/@heretek-ai/opencode-teamwork-v2@latest` cache still holds legacy `v1.0.5` whose `/teamwork` slash-command switches to `team/sentinel`; that agent is not part of current `main` (five agents only) and will disappear for the user once the OpenCode plugin cache refreshes to a release containing this change (or the stale cache is removed and the plugin re-fetched). Current source plugin-only verification (`opencode debug agents --standalone` with no `.opencode/agents`) passes.
+
+## 2026-12-28 Spike (#1345/#1347/#1349)
+
+Live OpenCode v2.6.7 probe (host `opencode v2.6.7`, Bun 1.4.4, throwaway `.scratch/spike-1345-1347-1349/` project plugin + local mock OpenAI-compatible provider + local stdio MCP server; removed after logging).
+
+Commands (repo-relative; HOME/XDG pointed at throwaway dirs so host config/data were untouched):
+
+```sh
+SPIKE_OUT=$PWD/../probe-out.json opencode debug agents --standalone --log-level debug --print-logs
+SPIKE_OUT=$PWD/../probe-create-out.json SPIKE_PROBE_CREATE=1 opencode debug agents --standalone --log-level debug --print-logs
+SPIKE_OUT=$PWD/../mcp/probe3-events.json opencode run --standalone --auto --format json --model sandbox/spike-model "Use the MCP echo tool."
+```
+
+Verbatim probe JSON (summarized with jq: keys only for the large model roster; full probe asserts no quota key matches):
+
+```json
+{
+  "ctxKeys": [
+    "app", "location", "options", "agent", "aisdk", "command", "credential",
+    "event", "experimental", "generate", "model", "provider", "integration",
+    "mcp", "permission", "plugin", "reference", "rpc", "skill", "storage",
+    "tool", "vcs", "websearch", "worktree", "session", "shell"
+  ],
+  "sessionKeys": [
+    "hook", "list", "create", "get", "remove", "switchAgent", "switchModel",
+    "prompt", "generate", "command", "compact", "synthetic", "interrupt",
+    "update", "move", "wait", "context", "form", "instructions"
+  ],
+  "modelKeys": ["list", "default", "transform", "reload"],
+  "providerKeys": ["list", "get", "transform", "reload"],
+  "modelListTopKeys": ["location", "data"],
+  "modelItemKeys": ["capabilities", "compatibility", "cost", "enabled", "family", "id", "limit", "modelID", "name", "package", "providerID", "settings", "status", "time", "type", "variants"],
+  "modelLimit": {"context": 200000, "output": 32000},
+  "modelQuotaKeyMatches": [],
+  "providerListTopKeys": ["location", "data"],
+  "providerItemKeys": ["activation", "id", "integrationID", "name", "package", "settings"],
+  "providerQuotaKeyMatches": [],
+  "providerGet": null,
+  "providerGetError": "SchemaError(Expected object)",
+  "createAttempts": {
+    "base": {"ok": true, "resultKeys": ["cost", "id", "location", "projectID", "subpath", "time", "title", "tokens"], "parentID": null, "error": null},
+    "forkFrom": {"ok": true, "resultKeys": ["cost", "id", "location", "projectID", "subpath", "time", "title", "tokens"], "parentID": null, "error": null},
+    "parentSessionID": {"ok": true, "resultKeys": ["cost", "id", "location", "projectID", "subpath", "time", "title", "tokens"], "parentID": null, "error": null},
+    "parentID": {"ok": true, "resultKeys": ["cost", "id", "location", "parentID", "projectID", "subpath", "time", "title", "tokens"], "parentID": "ses_d406f5468ffeIn3UXzwVr7Yr2n", "error": null},
+    "isolation-plugins-mcp": {"ok": true, "resultKeys": ["cost", "id", "location", "projectID", "subpath", "time", "title", "tokens"], "parentID": null, "error": null}
+  },
+  "permissionEvents": [
+    {
+      "sessionID": "ses_d406b6c1fffeOqg7nP3s6CPSIp",
+      "agent": "build",
+      "action": "spike_echo",
+      "resources": ["*"],
+      "metadata": {"input": {"text": "probe"}},
+      "source": {"type": "tool", "messageID": "msg_2bf9495e8001sP0V4iAevkubyc", "id": "call_2"},
+      "effect": "allow"
+    }
+  ]
+}
+```
+
+Discoveries:
+
+- `ctx.session` has exactly the 19 keys above; no `fork`. `session.create({forkFrom})` and `session.create({parentSessionID})` returned ordinary sessions with no parent/fork field (accepted keys silently ignored). `session.create({parentID})` returned a session carrying `parentID: <source>` — a parent link, not a context-copy fork; not used as a native fork. `session.create({plugins: [], mcp: false, tools: []})` returned an ordinary session with none of those keys echoed and no observable isolation contract; v2.6.7 offers no native plugin/MCP stripping at session creation.
+- `model.list()` items carry `limit: {context, output}` (model capability limits, NOT quota) and `cost`; zero `quota`/`reset`/`rate`/`credit`/`balance` keys anywhere. `provider.list()` items are `{id,integrationID,name,activation,package,settings}` with zero quota keys. `provider.get("opencode")` threw `SchemaError(Expected object)` (likely expects an object argument), no quota surface observed.
+- MCP tools are Code Mode tools: they are NOT top-level model tools; the model calls `execute` and inside it `tools.<server>.<tool>(args)` (server `spike`, tool `echo` → MCP result `MCP_ECHO_OK`). The MCP call fired `permission.evaluate` with `action: "spike_echo"` (`<server>_<tool>`), `resources: ["*"]`, `metadata.input`, `source.type: "tool"`, `effect: "allow"` — there is no `mcp` marker in the event, so a name-prefix `mcp*` rule only catches MCP servers whose server name begins with `mcp`.
+- `ctx` itself exposes 26 keys on v2.6.7 (including `mcp`, `integration`, `event`, `credential`, `shell`, `storage`, `websearch`, `worktree`).
