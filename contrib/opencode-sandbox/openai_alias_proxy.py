@@ -101,9 +101,8 @@ class ProxyState:
 
     def append_log(self, entry: dict[str, Any]) -> None:
         line = json.dumps(entry, ensure_ascii=False) + "\n"
-        with self.lock:
-            with open(self.log_path, "a", encoding="utf-8") as handle:
-                handle.write(line)
+        with self.lock, open(self.log_path, "a", encoding="utf-8") as handle:
+            handle.write(line)
 
 
 class ProxyHandler(BaseHTTPRequestHandler):
@@ -127,34 +126,45 @@ class ProxyHandler(BaseHTTPRequestHandler):
             for key, value in self.headers.items()
         }
 
+    def _chunk_size(self) -> int:
+        line = self.rfile.readline(8192)
+        if not line or not line.endswith(b"\n"):
+            raise ValueError("bad chunk size line")
+        token = line.strip().split(b";", 1)[0].strip()
+        try:
+            size = int(token, 16)
+        except ValueError as error:
+            raise ValueError(f"bad chunk size: {token!r}") from error
+        if size < 0:
+            raise ValueError("negative chunk size")
+        return size
+
+    def _chunk_trailers(self) -> None:
+        while True:
+            trailer = self.rfile.readline(8192)
+            if trailer in {b"\r\n", b"\n"}:
+                return
+            if not trailer or not trailer.endswith(b"\n"):
+                raise ValueError("bad chunk trailer")
+
+    def _chunk_data(self, size: int) -> bytes:
+        data = self.rfile.read(size)
+        if len(data) != size or self.rfile.read(2) != b"\r\n":
+            raise ValueError("truncated chunk")
+        return data
+
     def _chunked_body(self) -> bytes:
         chunks: list[bytes] = []
         total = 0
         while True:
-            line = self.rfile.readline(8192)
-            if not line or not line.endswith(b"\n"):
-                raise ValueError("bad chunk size line")
-            token = line.strip().split(b";", 1)[0].strip()
-            try:
-                size = int(token, 16)
-            except ValueError as error:
-                raise ValueError(f"bad chunk size: {token!r}") from error
-            if size < 0:
-                raise ValueError("negative chunk size")
+            size = self._chunk_size()
             if size == 0:
-                while True:
-                    trailer = self.rfile.readline(8192)
-                    if trailer in {b"\r\n", b"\n"}:
-                        return b"".join(chunks)
-                    if not trailer or not trailer.endswith(b"\n"):
-                        raise ValueError("bad chunk trailer")
+                self._chunk_trailers()
+                return b"".join(chunks)
             total += size
             if total > MAX_BODY_BYTES:
                 raise ValueError("request body too large")
-            data = self.rfile.read(size)
-            if len(data) != size or self.rfile.read(2) != b"\r\n":
-                raise ValueError("truncated chunk")
-            chunks.append(data)
+            chunks.append(self._chunk_data(size))
 
     def _read_request_body(self) -> bytes:
         encoding = self.headers.get("Transfer-Encoding")

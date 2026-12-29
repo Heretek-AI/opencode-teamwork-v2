@@ -635,8 +635,11 @@ def evaluate_assertions(
 
 
 def clear_directory(directory: Path) -> None:
-    directory.mkdir(parents=True, exist_ok=True)
-    for entry in directory.iterdir():
+    if directory == directory.parent:
+        raise ValueError(f"refusing to clear filesystem root: {directory}")
+    resolved = Path(resolve_within(str(directory), str(directory.parent), "clear directory"))
+    resolved.mkdir(parents=True, exist_ok=True)
+    for entry in resolved.iterdir():
         if entry.is_symlink() or entry.is_file():
             entry.unlink()
         elif entry.is_dir():
@@ -777,20 +780,24 @@ def command_env_summary(env: dict[str, str]) -> dict[str, str]:
     return {key: env[key] for key in keys if key in env}
 
 
+def xdg_tree_line(path: Path, xdg_root: Path) -> str | None:
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        rel = path.relative_to(xdg_root).as_posix()
+        return f"{rel}\t{path.stat().st_size}\n"
+    except OSError:
+        return None
+
+
 def write_xdg_artifacts(bundle_dir: Path, xdg_root: Path) -> None:
     tree_lines: list[str] = []
-    if xdg_root.is_dir():
-        for dirpath, dirnames, filenames in os.walk(xdg_root, followlinks=False):
-            dirnames.sort()
-            for name in sorted(filenames):
-                path = Path(dirpath) / name
-                try:
-                    if path.is_symlink() or not path.is_file():
-                        continue
-                    rel = path.relative_to(xdg_root).as_posix()
-                    tree_lines.append(f"{rel}\t{path.stat().st_size}\n")
-                except OSError:
-                    continue
+    for dirpath, dirnames, filenames in os.walk(xdg_root, followlinks=False):
+        dirnames.sort()
+        for name in sorted(filenames):
+            line = xdg_tree_line(Path(dirpath) / name, xdg_root)
+            if line is not None:
+                tree_lines.append(line)
     bundle.write_text(bundle_dir / "xdg-tree.txt", "".join(tree_lines))
     teamwork_root = xdg_root / "data" / "opencode" / "teamwork"
     if teamwork_root.is_dir():
@@ -912,6 +919,38 @@ def expand_cli_command(command: list[str], run_id: str | None) -> list[str]:
     return [arg.replace("{runId}", run_id) for arg in command]
 
 
+def skipped_cli_result(command: list[str]) -> dict[str, Any]:
+    return {
+        "argv": command,
+        "exit_code": None,
+        "timed_out": False,
+        "duration_ms": 0,
+        "skipped": True,
+        "error": "runId unavailable",
+    }
+
+
+def executed_cli_result(result: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "argv": result["argv"],
+        "exit_code": result["exit_code"],
+        "timed_out": result["timed_out"],
+        "duration_ms": result["duration_ms"],
+    }
+
+
+def earlier_cli_failures(command_results: list[dict[str, Any]]) -> list[str]:
+    executed_positions = [
+        pos for pos, item in enumerate(command_results) if not item.get("skipped")
+    ]
+    last_position = executed_positions[-1] if executed_positions else None
+    failures: list[str] = []
+    for position, item in enumerate(command_results):
+        if position != last_position and item.get("exit_code") not in {0, None}:
+            failures.append(f"command[{position}] exited {item['exit_code']!r}")
+    return failures
+
+
 def run_cli_commands(
     commands: list[list[str]],
     *,
@@ -930,54 +969,25 @@ def run_cli_commands(
     final_exit: int | None = 0
     started_utc = utc_now()
     for index, command in enumerate(commands):
-        depends_on_run = any("{runId}" in arg for arg in command)
-        if depends_on_run and run_id is None:
-            command_results.append(
-                {
-                    "argv": command,
-                    "exit_code": None,
-                    "timed_out": False,
-                    "duration_ms": 0,
-                    "skipped": True,
-                    "error": "runId unavailable",
-                }
-            )
+        needs_run = any("{runId}" in arg for arg in command)
+        if needs_run and run_id is None:
+            command_results.append(skipped_cli_result(command))
             failures.append(f"command[{index}] skipped: runId unavailable")
             continue
         result = run_command(
-            expand_cli_command(command, run_id),
-            cwd=workspace,
-            env=env,
-            timeout=timeout,
+            expand_cli_command(command, run_id), cwd=workspace, env=env, timeout=timeout
         )
-        command_results.append(
-            {
-                "argv": result["argv"],
-                "exit_code": result["exit_code"],
-                "timed_out": result["timed_out"],
-                "duration_ms": result["duration_ms"],
-            }
-        )
+        command_results.append(executed_cli_result(result))
         stdout_parts.append(result["stdout"])
         stderr_parts.append(result["stderr"])
         total_duration += result["duration_ms"]
         final_exit = result["exit_code"]
-        if result["timed_out"]:
-            timed_out = True
-        if result["launch_error"]:
-            launch_error = result["launch_error"]
+        timed_out = timed_out or result["timed_out"]
+        launch_error = launch_error or result["launch_error"]
         if run_id is None:
             run_id = extract_run_id(result["stdout"])
-    last_position: int | None = None
-    executed_positions = [
-        pos for pos, item in enumerate(command_results) if not item.get("skipped")
-    ]
-    if executed_positions:
-        last_position = executed_positions[-1]
-    for position, item in enumerate(command_results):
-        if position != last_position and item.get("exit_code") not in {0, None}:
-            failures.append(f"command[{position}] exited {item['exit_code']!r}")
-    result = {
+    failures.extend(earlier_cli_failures(command_results))
+    return {
         "argv": commands[0],
         "commands": commands,
         "cwd": str(workspace),
@@ -993,7 +1003,6 @@ def run_cli_commands(
         "command_results": command_results,
         "cli_failures": failures,
     }
-    return result
 
 
 def normalize_cli_commands(
@@ -1141,6 +1150,7 @@ def opencode_argv(scenario: dict[str, Any], scenario_id: str) -> list[str]:
         "json",
         "--title",
         scenario_id,
+        "--",
         prompt,
     ]
 
@@ -1242,9 +1252,14 @@ def copy_repo_inputs(repo: Path, mirror: Path, notes: list[str]) -> None:
 
 
 def link_repo_node_modules(repo: Path, mirror: Path, notes: list[str]) -> None:
-    node_modules = repo / "node_modules"
+    node_modules = Path(
+        resolve_within(str(repo / "node_modules"), str(repo), "repo node_modules")
+    )
     if node_modules.is_dir():
-        os.symlink(node_modules, mirror / "node_modules")
+        link_path = Path(
+            resolve_within(str(mirror / "node_modules"), str(mirror), "mirror node_modules")
+        )
+        os.symlink(node_modules, link_path)
     else:
         notes.append(
             "repo node_modules missing; `bun run build` inside runtime.test.ts may fail"

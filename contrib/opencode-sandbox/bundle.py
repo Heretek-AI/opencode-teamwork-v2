@@ -93,7 +93,6 @@ def create_run_directory(
     """Create `<audit-traces>/<team-id>/<run-id>/` atomically, owner-only."""
     validate_team_id(team_id)
     root = Path(os.path.realpath(audit_traces))
-    root.mkdir(parents=True, exist_ok=True)
     team_dir = Path(resolve_within(str(root / team_id), str(root), "team directory"))
     team_dir.mkdir(parents=True, exist_ok=True)
     try:

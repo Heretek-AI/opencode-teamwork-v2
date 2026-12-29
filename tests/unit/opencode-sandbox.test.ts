@@ -948,7 +948,9 @@ describe("Dockerfile, compose, entrypoint and launcher contract", () => {
       "entrypoint.sh",
       "COPY scenarios /opt/opencode-sandbox/scenarios",
       "USER sandbox",
-      "chmod 1777 /sandbox/run /sandbox/bin /sandbox/template",
+      "ln -s /sandbox/home/.run /sandbox/run",
+      "ln -s /sandbox/home/.bin /sandbox/bin",
+      "ln -s /sandbox/home/.template /sandbox/template",
       'ENTRYPOINT ["/opt/opencode-sandbox/entrypoint.sh"]',
     ]) {
       expect(dockerfile, `Dockerfile missing ${fragment}`).toContain(fragment);
@@ -1713,7 +1715,9 @@ with tempfile.TemporaryDirectory() as td:
 
   test("static contract pins writable runtime dirs, amd64 platform, Sonar vendored exclusions and scenario-specific assertions", () => {
     const dockerfile = readFileSync(DOCKERFILE, "utf8");
-    expect(dockerfile).toContain("chmod 1777 /sandbox/run /sandbox/bin /sandbox/template");
+    expect(dockerfile).toContain("ln -s /sandbox/home/.bin /sandbox/bin");
+    expect(dockerfile).toContain("ln -s /sandbox/home/.template /sandbox/template");
+    expect(dockerfile).toContain("ln -s /sandbox/home/.run /sandbox/run");
     const compose = readFileSync(COMPOSE_YAML, "utf8");
     expect(compose).toContain("platform: linux/amd64");
     const sonar = readFileSync(join(REPO_ROOT, ".sonarcloud.properties"), "utf8");
