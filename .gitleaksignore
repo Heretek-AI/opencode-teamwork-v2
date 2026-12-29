@@ -1,0 +1,9 @@
+# Findings by gitleaks that are not secrets. Never add a credential that was ever real: revoke it instead.
+
+# A log line about a token that shows its expiry date, not the token.
+ac4e81df9a4b4b3e60c0428deecde8a79d9c6cd6:docs/re/antigravity-teamwork/live/2026-11-24-swarm-repeats/probe-new.cli.txt:generic-api-key:73
+ac4e81df9a4b4b3e60c0428deecde8a79d9c6cd6:docs/re/antigravity-teamwork/live/2026-11-24-swarm-repeats/probe-old.cli.txt:generic-api-key:73
+
+# Made-up addresses that the tests expect to be refused.
+69363f59638ba5a5f53affea11b0ed24176c90bf:scripts/test-engine.mjs:generic-api-key:7657
+69363f59638ba5a5f53affea11b0ed24176c90bf:scripts/test-engine.mjs:generic-api-key:7661
