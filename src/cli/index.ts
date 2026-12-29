@@ -76,15 +76,19 @@ import {
   WORKFLOW_TIER_PATTERN,
   boundedEcho,
   channelsFromText,
+  enqueueControlRequest,
   isAllChannelMember, isReservedMemberName,
   isValidRunId,
   mentionsFromText,
   messagesFor,
   persistedJsonStringBytes,
+  readLiveControlHeartbeat,
   resolveTrustedExecutable,
   wakesMember,
   storeRootPath,
+  waitForControlResponse,
   VERSION,
+  type ControlOp,
 } from "../core/index.js";
 
 /** Package version for `--version` (core VERSION; kept in sync with package.json by test). */
@@ -125,7 +129,7 @@ function safeBoundedEcho(value: unknown): string {
 
 /** Single line on purpose: every usage line must start with "Usage:" (legacy test contract). */
 export const USAGE =
-  "Usage: opencode-teamwork <doctor|status [--project <dir>]|run create <goal...> [--project <dir>]|board <runId> [--since N] [--member name] [--channel <name>] [--project <dir>]|post <runId> <from> <text...> [--project <dir>]|wake <runId> <member> [--text <text>] [--project <dir>]|add <runId> <name> [--brief <text>] [--role <r>] [--workspace <mode>] [--model <provider/model[#variant]>] [--project <dir>]|monitor <runId> [--project <dir>]|kill <runId> <member> [--force] [--project <dir>]|land <runId> <member> [--project <dir>]|tiers <runId> [--list|<tier> <provider/model[#variant]>|--clear <tier>] [--project <dir>]>";
+  "Usage: opencode-teamwork <doctor|status [--project <dir>]|run create <goal...> [--project <dir>]|board <runId> [--since N] [--member name] [--channel <name>] [--project <dir>]|post <runId> <from> <text...> [--project <dir>] [--offline]|wake <runId> <member> [--text <text>] [--project <dir>] [--offline]|add <runId> <name> [--brief <text>] [--role <r>] [--workspace <mode>] [--model <provider/model[#variant]>] [--project <dir>] [--offline]|monitor <runId> [--project <dir>]|kill <runId> <member> [--force] [--project <dir>] [--offline]|land <runId> <member> [--project <dir>]|tiers <runId> [--list|<tier> <provider/model[#variant]>|--clear <tier>] [--project <dir>]|workflow <runId> (--script <js>|--script-path <file>) [--description <text>] [--timeout <ms>] [--project <dir>]>";
 
 /** Multi-line `--help` output (stdout, exit 0). First line stays the USAGE contract line. */
 export const HELP_LINES: readonly string[] = [
@@ -136,12 +140,13 @@ export const HELP_LINES: readonly string[] = [
   "  run create <goal...> [--project <dir>]  create a run and print its runId/path",
   "  board <runId> [--since N] [--member name] [--channel <name|*>] [--project <dir>]   print board messages as #seq from: text (home-channel filtered with --channel)",
   "  monitor <runId> [--project <dir>]       one-shot stall check: prints 'stall: none' (exit 0) or 'stall: <cause> waitingOn=<csv> cite=<#seqs> since=<seq>' plus summary (exit 3); flag errors exit 2, runtime errors exit 1",
-  "  post <runId> <from> <text...> [--project <dir>]   append a board message as <from> and print it (#350: the CLI doorbell — reaching a parked board_wait; a stopped/busy session still needs in-session teamwork_swarm_prompt)",
-  "  wake <runId> <member> [--text <text>] [--project <dir>]   post `@<member> wake` (or --text) as coordinator (#350: wakes only a member parked in board_wait)",
-  "  add <runId> <name> [--brief <text>] [--role <r>] [--workspace inherit|share|branch] [--model <provider/model[#variant]>] [--project <dir>]   register an UNBOUND member (+ optional @name brief post) (#350: bare CLI has no live plugin session, so NO host session is created; exit 4; bind it in-session via teamwork_swarm_add)",
-  "  kill <runId> <member> [--force] [--project <dir>]   cooperative-flag kill only: sets the killed flag a parked board_wait polls; the host interrupt requires a live plugin session (run void unless the member is parked in board_wait); exit 4 = flag set but NOT confirmed dead (#350; already-killed exits 0); land guard refuses unlanded work unless --force",
+  "  post <runId> <from> <text...> [--project <dir>] [--offline]   append a board message as <from> and print it (#350: the CLI doorbell — reaching a parked board_wait; a stopped/busy session still needs in-session teamwork_swarm_prompt; dispatches to a live plugin control queue unless --offline)",
+  "  wake <runId> <member> [--text <text>] [--project <dir>] [--offline]   post `@<member> wake` (or --text) as coordinator (#350: wakes only a member parked in board_wait; live plugin control queue unless --offline)",
+  "  add <runId> <name> [--brief <text>] [--role <r>] [--workspace inherit|share|branch] [--model <provider/model[#variant]>] [--project <dir>] [--offline]   register an UNBOUND member (+ optional @name brief post) (#350: bare CLI has no live plugin session, so NO host session is created; exit 4; bind it in-session via teamwork_swarm_add; live plugin control queue unless --offline)",
+  "  kill <runId> <member> [--force] [--project <dir>] [--offline]   cooperative-flag kill only: sets the killed flag a parked board_wait polls; the host interrupt requires a live plugin session (run void unless the member is parked in board_wait); exit 4 = flag set but NOT confirmed dead (#350; already-killed exits 0); land guard refuses unlanded work unless --force; live plugin control queue unless --offline",
   "  land <runId> <member> [--project <dir>]   mark a member workspace landed (after cherry-pick/unmerged commit; merged branches auto-land on refresh; dirty work still vetoes kill) and exit 0",
   "  tiers <runId> [--list|<tier> <provider/model[#variant]>|--clear <tier>] [--project <dir>]   list/set/clear workflow model tiers declared in run.json (default --list; tier name must match [a-z][a-z0-9_-]{0,31} (max 32 chars, lowercase-led); \"inherit\" is reserved and rejected exit 2; spec splits variant at the last '#' and provider at the first '/')",
+  "  workflow <runId> (--script <js>|--script-path <file>) [--description <text>] [--timeout <ms>] [--project <dir>]   dispatch a declarative workflow_run to the live plugin control queue (requires a live plugin heartbeat; no live heartbeat exits 1)",
   "  --help, -h                              show this help (exit 0)",
   "  --version                               print the package version (exit 0)",
   "Flags: --since takes a non-negative decimal integer (e.g. 0, 12); --member takes a non-blank name; --channel takes a channel name or * (board only); duplicate single-value flags are rejected; `--` stops --project extraction (takeProjectFlag) across commands, and on free-text commands (run create, post) ends option parsing so remaining tokens are literal free text (wake/add/board/monitor/kill/land/tiers parsers still apply to their remaining tokens).",
@@ -3805,10 +3810,96 @@ async function appendAndPrint(
   await updateAuthorReceipt(core, runDir, from, message.seq, projectDir, env, io);
 }
 
+const CONTROL_WAIT_DEFAULT_MS = 10_000;
+
+function extractOfflineFlag(args: string[]): { offline: boolean; rest: string[] } {
+  let offline = false;
+  let sawTerminator = false;
+  const rest: string[] = [];
+  for (const arg of args) {
+    if (sawTerminator) {
+      rest.push(arg);
+      continue;
+    }
+    if (arg === "--") {
+      sawTerminator = true;
+      rest.push(arg);
+      continue;
+    }
+    if (arg === "--offline") {
+      offline = true;
+      continue;
+    }
+    rest.push(arg);
+  }
+  return { offline, rest };
+}
+
+function controlDirectoryExistsCli(runDir: string): boolean {
+  try {
+    lstatSync(join(runDir, "control"));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function emitControlFallbackNote(io: ResolvedIO, runDir: string, timedOut: boolean): void {
+  if (!timedOut && !controlDirectoryExistsCli(runDir)) return;
+  try {
+    io.stderr("note: no live plugin session; fell back to cooperative mode");
+  } catch {
+    return;
+  }
+}
+
+function tryReadLiveControlCli(runDir: string, env: EnvMap): boolean {
+  try {
+    return readLiveControlHeartbeat(runDir, storeOptsForEnv(env)) !== null;
+  } catch {
+    return false;
+  }
+}
+
+interface ControlDispatchResult {
+  handled: boolean;
+  code: number;
+  timedOut: boolean;
+}
+
+async function maybeDispatchControlRequest(
+  op: ControlOp,
+  args: Record<string, unknown>,
+  runDir: string,
+  io: ResolvedIO,
+  offline: boolean,
+): Promise<ControlDispatchResult> {
+  if (offline) return { handled: false, code: 0, timedOut: false };
+  if (!tryReadLiveControlCli(runDir, io.env)) return { handled: false, code: 0, timedOut: false };
+  const opts = storeOptsForEnv(io.env);
+  let requestId: string;
+  try {
+    requestId = enqueueControlRequest(runDir, { op, args }, opts).id;
+  } catch (error) {
+    io.stderr(`ERROR: ${errorMessageOf(error)}`);
+    return { handled: true, code: 1, timedOut: false };
+  }
+  const response = await waitForControlResponse(runDir, requestId, CONTROL_WAIT_DEFAULT_MS, opts);
+  if (response === null) return { handled: false, code: 0, timedOut: true };
+  if (response.ok) {
+    if (response.output !== "") io.stdout(response.output);
+    return { handled: true, code: response.exitCode, timedOut: false };
+  }
+  const detail = response.error ?? (response.output !== "" ? response.output : "control request failed");
+  io.stderr(detail.startsWith("ERROR:") ? detail : `ERROR: ${detail}`);
+  return { handled: true, code: response.exitCode === 0 ? 1 : response.exitCode, timedOut: false };
+}
+
 async function runPost(args: string[], io: ResolvedIO): Promise<number> {
   const runId = args[0];
   if (!isRunIdToken(runId)) return usageExit(io);
-  const { projectDir: flagProject, rest, error: projectError } = takeProjectFlag(args.slice(1));
+  const offlineParsed = extractOfflineFlag(args.slice(1));
+  const { projectDir: flagProject, rest, error: projectError } = takeProjectFlag(offlineParsed.rest);
   if (projectError !== undefined) return flagErrorExit(io, projectError);
   const from = rest[0];
   const text = rest.slice(1).join(" ");
@@ -3829,6 +3920,15 @@ async function runPost(args: string[], io: ResolvedIO): Promise<number> {
   if (projectDir === undefined) return 1;
   const core = await loadCore(io.raw);
   const runDir = await seamResolveRunDir(core, runId, projectDir, io.env);
+  const dispatched = await maybeDispatchControlRequest(
+    "post",
+    { runId, from: normalizedFrom, text },
+    runDir,
+    io,
+    offlineParsed.offline,
+  );
+  if (dispatched.handled) return dispatched.code;
+  if (!offlineParsed.offline) emitControlFallbackNote(io, runDir, dispatched.timedOut);
   await appendAndPrint(core, runDir, from, text, projectDir, io.env, io);
   return 0;
 }
@@ -3893,7 +3993,8 @@ async function runWake(args: string[], io: ResolvedIO): Promise<number> {
   }
   const memberError = memberArgShapeError(member);
   if (memberError !== undefined) return flagErrorExit(io, memberError);
-  const { projectDir: flagProject, rest, error: projectError } = takeProjectFlag(args.slice(2), WAKE_VALUE_FLAGS);
+  const offlineParsed = extractOfflineFlag(args.slice(2));
+  const { projectDir: flagProject, rest, error: projectError } = takeProjectFlag(offlineParsed.rest, WAKE_VALUE_FLAGS);
   if (projectError !== undefined) return flagErrorExit(io, projectError);
   const parsedText = parseWakeText(rest);
   if (!parsedText.ok) return flagErrorExit(io, parsedText.error);
@@ -3918,6 +4019,17 @@ async function runWake(args: string[], io: ResolvedIO): Promise<number> {
   if (memberRecord?.["state"] === "killed") {
     throw new Error(`cannot wake killed member: ${canonical}`);
   }
+  const wakeArgs: Record<string, unknown> = { runId, member: canonical };
+  if (text !== undefined) wakeArgs["text"] = text;
+  const dispatched = await maybeDispatchControlRequest(
+    "wake",
+    wakeArgs,
+    runDir,
+    io,
+    offlineParsed.offline,
+  );
+  if (dispatched.handled) return dispatched.code;
+  if (!offlineParsed.offline) emitControlFallbackNote(io, runDir, dispatched.timedOut);
   const doorbell = wakeDoorbellText(canonical, text);
   await appendAndPrint(core, runDir, "coordinator", doorbell, projectDir, io.env, io);
   return 0;
@@ -4167,7 +4279,8 @@ async function runAdd(args: string[], io: ResolvedIO): Promise<number> {
   ) {
     return usageExit(io);
   }
-  const { projectDir: flagProject, rest, error: projectError } = takeProjectFlag(args.slice(2), ADD_VALUE_FLAGS);
+  const offlineParsed = extractOfflineFlag(args.slice(2));
+  const { projectDir: flagProject, rest, error: projectError } = takeProjectFlag(offlineParsed.rest, ADD_VALUE_FLAGS);
   if (projectError !== undefined) return flagErrorExit(io, projectError);
   if (!MEMBER_PATTERN.test(name)) {
     return flagErrorExit(io, `member name is not a valid member name: ${safeBoundedEcho(name)}`);
@@ -4193,6 +4306,22 @@ async function runAdd(args: string[], io: ResolvedIO): Promise<number> {
   // status/board/monitor/post/kill/tiers: missing/corrupt board.jsonl refuses
   // mutation before any member or brief write.
   await core.readBoard(runId, { projectDir, env: io.env });
+  const addArgs: Record<string, unknown> = {
+    runId,
+    name,
+    brief: brief ?? `CLI add ${name}`,
+    role: role ?? "worker",
+    workspace: workspaceMode ?? "inherit",
+  };
+  if (model !== undefined) addArgs["model"] = model;
+  const dispatched = await maybeDispatchControlRequest(
+    "add",
+    addArgs,
+    runDir,
+    io,
+    offlineParsed.offline,
+  );
+  if (dispatched.handled) return dispatched.code;
   const briefText = prepareAddBrief(runDir, name, brief);
   const addFn = seamRequired(core.addMember, "addMember");
   const createdMember = await addFn(
@@ -4211,7 +4340,7 @@ async function runAdd(args: string[], io: ResolvedIO): Promise<number> {
     briefSeq = await appendAddBrief(core, runDir, createdMember, briefText, projectDir, io.env);
   }
   io.stdout(
-    `added-unbound ${name} (registered waiting; no host session created — bare CLI has no live plugin session; use teamwork_swarm_add in-session to bind a session)`,
+    `added-unbound ${name} (registered waiting; no host session created — bare CLI has no live plugin session; fell back to cooperative mode; use teamwork_swarm_add in-session to bind a session)`,
   );
   if (briefSeq !== undefined) {
     await updateAuthorReceipt(core, runDir, "coordinator", briefSeq, projectDir, io.env, io);
@@ -4288,7 +4417,8 @@ async function runKill(args: string[], io: ResolvedIO): Promise<number> {
   }
   const memberError = memberArgShapeError(member);
   if (memberError !== undefined) return flagErrorExit(io, memberError);
-  const { projectDir: flagProject, rest, error: projectError } = takeProjectFlag(args.slice(2));
+  const offlineParsed = extractOfflineFlag(args.slice(2));
+  const { projectDir: flagProject, rest, error: projectError } = takeProjectFlag(offlineParsed.rest);
   if (projectError !== undefined) return flagErrorExit(io, projectError);
   const parsedFlags = parseKillFlags(rest);
   if (!parsedFlags.ok) return flagErrorExit(io, parsedFlags.error);
@@ -4324,6 +4454,14 @@ async function runKill(args: string[], io: ResolvedIO): Promise<number> {
     io.stdout(`already killed ${canonical}`);
     return 0;
   }
+  const dispatched = await maybeDispatchControlRequest(
+    "kill",
+    { runId, name: canonical, force },
+    runDir,
+    io,
+    offlineParsed.offline,
+  );
+  if (dispatched.handled) return dispatched.code;
   if (!force) {
     await assertLandableForKill(getMemberFn, landFn, runDir, canonical, projectDir, io.env);
   }
@@ -4334,6 +4472,7 @@ async function runKill(args: string[], io: ResolvedIO): Promise<number> {
   io.stdout(
     `flagged ${canonical} killed (cooperative flag set; NOT confirmed dead — host interrupt requires a live plugin session, use teamwork_swarm_kill in-session; run void unless the member is parked in board_wait)`,
   );
+  if (!offlineParsed.offline) emitControlFallbackNote(io, runDir, dispatched.timedOut);
   return 4;
 }
 
@@ -4530,6 +4669,132 @@ async function runTiers(args: string[], io: ResolvedIO): Promise<number> {
   return 0;
 }
 
+const WORKFLOW_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  "--script",
+  "--script-path",
+  "--description",
+  "--timeout",
+]);
+
+interface ParsedWorkflowArgs {
+  runId: string;
+  projectDir: string | undefined;
+  script?: string;
+  scriptPath?: string;
+  description?: string;
+  timeoutMs?: number;
+}
+
+type WorkflowArgsParse = { ok: true; parsed: ParsedWorkflowArgs } | { ok: false; message: string; usage: boolean };
+
+function parseWorkflowArgs(args: string[]): WorkflowArgsParse {
+  const runId = args[0];
+  if (!isRunIdToken(runId)) return { ok: false, message: "usage", usage: true };
+  const { projectDir, rest, error: projectError } = takeProjectFlag(args.slice(1), WORKFLOW_VALUE_FLAGS);
+  if (projectError !== undefined) return { ok: false, message: projectError, usage: false };
+  let script: string | undefined;
+  let scriptPath: string | undefined;
+  let description: string | undefined;
+  let timeoutMs: number | undefined;
+  for (let i = 0; i < rest.length; i += 1) {
+    const token = rest[i] as string;
+    let flag: string | undefined;
+    for (const candidate of ["--script", "--script-path", "--description", "--timeout"]) {
+      if (isFlagPresent(token, candidate)) {
+        flag = candidate;
+        break;
+      }
+    }
+    if (flag === undefined) {
+      if (token.startsWith("-")) return { ok: false, message: `unknown workflow flag: ${boundedEcho(token)}`, usage: false };
+      return { ok: false, message: `unexpected workflow argument: ${boundedEcho(token)}`, usage: false };
+    }
+    const taken = takeAddFlagValue(token, flag, rest[i + 1]);
+    if (!taken.ok) return { ok: false, message: taken.error, usage: false };
+    if (taken.consumedNext) i += 1;
+    if (flag === "--script") {
+      if (script !== undefined) return { ok: false, message: "--script given more than once", usage: false };
+      script = taken.value;
+    } else if (flag === "--script-path") {
+      if (scriptPath !== undefined) return { ok: false, message: "--script-path given more than once", usage: false };
+      scriptPath = taken.value;
+    } else if (flag === "--description") {
+      if (description !== undefined) return { ok: false, message: "--description given more than once", usage: false };
+      description = taken.value;
+    } else {
+      if (timeoutMs !== undefined) return { ok: false, message: "--timeout given more than once", usage: false };
+      if (!/^\d+$/.test(taken.value)) {
+        return { ok: false, message: `--timeout must be a positive integer in ms: ${safeBoundedEcho(taken.value)}`, usage: false };
+      }
+      const parsedTimeout = Number(taken.value);
+      if (!Number.isSafeInteger(parsedTimeout) || parsedTimeout < 1) {
+        return { ok: false, message: `--timeout must be a positive integer in ms: ${safeBoundedEcho(taken.value)}`, usage: false };
+      }
+      timeoutMs = parsedTimeout;
+    }
+  }
+  if ((script === undefined) === (scriptPath === undefined)) {
+    return { ok: false, message: "workflow requires exactly one of --script or --script-path", usage: false };
+  }
+  const parsed: ParsedWorkflowArgs = { runId, projectDir };
+  if (script !== undefined) parsed.script = script;
+  if (scriptPath !== undefined) parsed.scriptPath = scriptPath;
+  if (description !== undefined) parsed.description = description;
+  if (timeoutMs !== undefined) parsed.timeoutMs = timeoutMs;
+  return { ok: true, parsed };
+}
+
+async function runWorkflow(args: string[], io: ResolvedIO): Promise<number> {
+  const parsedResult = parseWorkflowArgs(args);
+  if (!parsedResult.ok) {
+    return parsedResult.usage ? usageExit(io) : flagErrorExit(io, parsedResult.message);
+  }
+  const { runId, projectDir: flagProject, script, scriptPath, description, timeoutMs } = parsedResult.parsed;
+  const projectDir = effectiveProjectDir(io, flagProject);
+  if (projectDir === undefined) return 1;
+  const core = await loadCore(io.raw);
+  const runDir = await seamResolveRunDir(core, runId, projectDir, io.env);
+  const opts = storeOptsForEnv(io.env);
+  let live = false;
+  try {
+    live = readLiveControlHeartbeat(runDir, opts) !== null;
+  } catch {
+    live = false;
+  }
+  if (!live) {
+    io.stderr(
+      `ERROR: workflow requires a live plugin session (no active plugin heartbeat in ${join(runDir, "control", "plugin.lock")})`,
+    );
+    return 1;
+  }
+  const workflowArgs: Record<string, unknown> = {
+    runId,
+    description: description ?? "CLI workflow",
+  };
+  if (script !== undefined) workflowArgs["script"] = script;
+  if (scriptPath !== undefined) workflowArgs["scriptPath"] = scriptPath;
+  let requestId: string;
+  try {
+    requestId = enqueueControlRequest(runDir, { op: "workflow", args: workflowArgs }, opts).id;
+  } catch (error) {
+    io.stderr(`ERROR: ${errorMessageOf(error)}`);
+    return 1;
+  }
+  const waitMs = timeoutMs ?? CONTROL_WAIT_DEFAULT_MS;
+  const response = await waitForControlResponse(runDir, requestId, waitMs, opts);
+  if (response === null) {
+    io.stderr(`ERROR: workflow request timed out after ${waitMs}ms waiting for a live plugin response`);
+    return 1;
+  }
+  if (response.ok) {
+    if (response.output !== "") io.stdout(response.output);
+    return response.exitCode;
+  }
+  const detail = response.error ?? (response.output !== "" ? response.output : "control request failed");
+  io.stderr(detail.startsWith("ERROR:") ? detail : `ERROR: ${detail}`);
+  return response.exitCode === 0 ? 1 : response.exitCode;
+}
+
 function isHelpToken(token: string | undefined): boolean {
   return token === "--help" || token === "-h";
 }
@@ -4546,9 +4811,10 @@ const HELP_VERBS = new Set([
   "kill",
   "land",
   "tiers",
+  "workflow",
 ]);
 /** Verbs whose first positional is `<runId>` (`<verb> <runId> --help`). */
-const HELP_ONE_POSITIONAL_VERBS = new Set(["board", "monitor", "tiers", "kill", "land"]);
+const HELP_ONE_POSITIONAL_VERBS = new Set(["board", "monitor", "tiers", "kill", "land", "workflow"]);
 /** Verbs with `<runId> <member>` positionals (`<verb> <runId> <member> --help`). */
 const HELP_TWO_POSITIONAL_VERBS = new Set(["wake", "add", "kill", "land"]);
 
@@ -4647,6 +4913,7 @@ const CLI_COMMAND_HANDLERS: ReadonlyMap<string, CommandHandler> = new Map([
   ["kill", runKill],
   ["land", runLand],
   ["tiers", runTiers],
+  ["workflow", runWorkflow],
 ]);
 
 async function dispatchCommand(

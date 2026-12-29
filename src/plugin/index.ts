@@ -163,6 +163,8 @@ import {
   bindMemberSession,
   boundedEcho,
   channelsFromText,
+  claimControlRequest,
+  clearControlHeartbeat,
   clearPendingSessionRemoval,
   createChannel,
   createMemberWorkspace,
@@ -174,6 +176,7 @@ import {
   isReservedMemberName,
   isValidRunId,
   listMembers,
+  listPendingControlRequests,
   listPendingSessionRemovals,
   listRunsDetailed,
   loadMembers,
@@ -199,10 +202,14 @@ import {
   unsubscribeMember,
   updateMember,
   wakesMember,
+  writeControlHeartbeat,
+  writeControlResponse,
   writePlan,
   writeView,
   type BoardMessage,
   type ChannelRecord,
+  type ControlRequest,
+  type ControlResponseInput,
   type MemberModelRef,
   type MemberRecord,
   type MemberWorkspace,
@@ -969,6 +976,17 @@ interface PluginSetupState {
   monitorRunStates: Map<string, MonitorRunState>;
   completedSwarmAddKeys: Set<string>;
   allWakeBreakerStates: Map<string, AllWakeBreakerState>;
+  /** Per-run control queue pollers owned by this setup (#1344). */
+  controlPollers: Map<string, ControlPollerRecord>;
+  /** Starts (or reuses) the control poller for a run dir (#1344); set in setup(). */
+  controlEnsureRun?: (runDir: string) => void;
+}
+
+interface ControlPollerRecord {
+  timer: ReturnType<typeof setInterval>;
+  running: boolean;
+  stopped: boolean;
+  lastHeartbeatAt: number;
 }
 
 const liveSetupStates = new Set<PluginSetupState>();
@@ -984,6 +1002,7 @@ function createSetupState(): PluginSetupState {
     monitorRunStates: new Map(),
     completedSwarmAddKeys: new Set(),
     allWakeBreakerStates: new Map(),
+    controlPollers: new Map(),
   };
   liveSetupStates.add(state);
   return state;
@@ -11254,9 +11273,15 @@ function registerTools(
   // `add()` returns normally gives no signal on the void API, so that path
   // remains undetectable here (binary log only) — not claimed fixed. Re-fired transforms overwrite the same entries (idempotent, R7).
   const addAndRegister = (def: ToolDefinition): void => {
+    const executeOriginal = def.execute;
+    const trackedExecute: ToolDefinition["execute"] = async (input, callCtx) => {
+      maybeEnsureControlPollerForToolInput(setupState, ctx, input);
+      return executeOriginal(input, callCtx);
+    };
+    const trackedDef: ToolDefinition = { ...def, execute: trackedExecute };
     let accepted: unknown;
     try {
-      accepted = (editor.add as (tool: ToolDefinition) => unknown)(def);
+      accepted = (editor.add as (tool: ToolDefinition) => unknown)(trackedDef);
     } catch {
       if (!alreadyRegistered.has(def.name)) toolExecuteRegistry.delete(def.name);
       return;
@@ -11265,7 +11290,7 @@ function registerTools(
       if (!alreadyRegistered.has(def.name)) toolExecuteRegistry.delete(def.name);
       return;
     }
-    toolExecuteRegistry.set(def.name, def.execute);
+    toolExecuteRegistry.set(def.name, trackedExecute);
     alreadyRegistered.add(def.name);
   };
 
@@ -11323,6 +11348,7 @@ function registerTools(
         assertNotBoundMemberSession(setupState, "run_create", callCtx, resolveCwd(ctx));
         const goal = optionalString(record, "goal");
         const handle = createRun(resolveCwd(ctx), goal === undefined ? {} : { goal });
+        setupState.controlEnsureRun?.(handle.runDir);
         return jsonResult({ runId: handle.runId, path: handle.runDir });
       }),
   });
@@ -19226,6 +19252,235 @@ function registerEmbeddedAgents(
   }
 }
 
+interface ControlPollerDeps {
+  hostCtx: unknown;
+  ctx: unknown;
+  setupState: PluginSetupState;
+  toolExecuteRegistry: ToolExecuteRegistry;
+  token: string;
+  sessionId: string;
+  cleanupCalled: () => boolean;
+  retainDispose: (label: string, dispose: () => unknown) => void;
+}
+
+function maybeEnsureControlPollerForToolInput(
+  setupState: PluginSetupState,
+  ctx: unknown,
+  input: unknown,
+): void {
+  const ensure = setupState.controlEnsureRun;
+  if (ensure === undefined || !isRecord(input)) return;
+  const runId = input["runId"];
+  if (typeof runId !== "string" || !isValidRunId(runId)) return;
+  try {
+    ensure(runDirFor(ctx, runId));
+  } catch {
+    return;
+  }
+}
+
+function tryWriteControlHeartbeatPoller(
+  runDir: string,
+  deps: ControlPollerDeps,
+  record: ControlPollerRecord,
+): void {
+  try {
+    writeControlHeartbeat(runDir, { sessionId: deps.sessionId, token: deps.token });
+    record.lastHeartbeatAt = Date.now();
+  } catch {
+    return;
+  }
+}
+
+function tryClearControlHeartbeatPoller(runDir: string, token: string): void {
+  try {
+    clearControlHeartbeat(runDir, token);
+  } catch {
+    return;
+  }
+}
+
+function tryWriteControlResponsePoller(runDir: string, response: ControlResponseInput): void {
+  try {
+    writeControlResponse(runDir, response);
+  } catch {
+    return;
+  }
+}
+
+function controlRequestTools(req: ControlRequest): string[] {
+  switch (req.op) {
+    case "kill":
+      return ["swarm_kill"];
+    case "add":
+      return ["swarm_add"];
+    case "post":
+      return ["board_post"];
+    case "wake":
+      return ["board_post", "swarm_prompt"];
+    case "workflow":
+      return ["workflow_run"];
+  }
+}
+
+function controlDoorbellText(canonical: string, text: string | undefined): string {
+  if (text === undefined) return `@${canonical} wake`;
+  if (
+    text === `@${canonical}` ||
+    text.startsWith(`@${canonical} `) ||
+    text.startsWith(`@${canonical}\t`)
+  ) {
+    return text;
+  }
+  return `@${canonical} ${text}`;
+}
+
+async function invokeControlRegisteredTool(
+  deps: ControlPollerDeps,
+  toolName: string,
+  input: Record<string, unknown>,
+  callCtx: ToolCallContext,
+): Promise<ToolResult> {
+  const execute = deps.toolExecuteRegistry.get(toolName);
+  if (execute === undefined) {
+    throw new InputError(`control dispatch tool ${toolName} not registered yet`);
+  }
+  return await execute(input, callCtx);
+}
+
+async function executeControlRequest(
+  deps: ControlPollerDeps,
+  runDir: string,
+  req: ControlRequest,
+  callCtx: ToolCallContext,
+): Promise<ToolResult> {
+  if (req.op === "kill") return invokeControlRegisteredTool(deps, "swarm_kill", req.args, callCtx);
+  if (req.op === "add") return invokeControlRegisteredTool(deps, "swarm_add", req.args, callCtx);
+  if (req.op === "post") return invokeControlRegisteredTool(deps, "board_post", req.args, callCtx);
+  if (req.op === "workflow") return invokeControlRegisteredTool(deps, "workflow_run", req.args, callCtx);
+  const runId = req.args["runId"];
+  if (typeof runId !== "string") throw new InputError("wake control request requires runId");
+  const memberRaw = req.args["member"];
+  if (typeof memberRaw !== "string" || memberRaw.trim() === "") {
+    throw new InputError("wake control request requires member");
+  }
+  const target = getMember(runDir, memberRaw);
+  if (target.state === "killed") throw new InputError(`cannot wake killed member: ${target.name}`);
+  const textRaw = req.args["text"];
+  const text = typeof textRaw === "string" && textRaw.trim() !== "" ? textRaw : undefined;
+  const doorbell = controlDoorbellText(target.name, text);
+  const shouldPrompt =
+    target.sessionID !== null && (target.state === "stopped" || target.state === "working");
+  if (shouldPrompt) {
+    return invokeControlRegisteredTool(
+      deps,
+      "swarm_prompt",
+      { runId, name: target.name, text: doorbell },
+      callCtx,
+    );
+  }
+  return invokeControlRegisteredTool(
+    deps,
+    "board_post",
+    { runId, from: "coordinator", text: doorbell },
+    callCtx,
+  );
+}
+
+function toolResultOutputText(result: ToolResult): string {
+  return result.content.map((item) => item.text).join("\n");
+}
+
+async function dispatchControlRequest(
+  deps: ControlPollerDeps,
+  runDir: string,
+  req: ControlRequest,
+  callCtx: ToolCallContext,
+): Promise<ControlResponseInput> {
+  try {
+    const result = await executeControlRequest(deps, runDir, req, callCtx);
+    const text = toolResultOutputText(result);
+    const ok = !text.startsWith("ERROR:");
+    const response: ControlResponseInput = {
+      id: req.id,
+      ok,
+      exitCode: ok ? 0 : 1,
+      output: text,
+      completedAt: Date.now(),
+    };
+    if (!ok) response.error = text;
+    return response;
+  } catch (error) {
+    const message = errorMessage(error);
+    const detail = message.startsWith("ERROR:") ? message : `ERROR: ${message}`;
+    return {
+      id: req.id,
+      ok: false,
+      exitCode: 1,
+      output: "",
+      error: detail,
+      completedAt: Date.now(),
+    };
+  }
+}
+
+async function runControlQueueTick(deps: ControlPollerDeps, runDir: string): Promise<void> {
+  try {
+    if (deps.cleanupCalled()) return;
+    const pending = listPendingControlRequests(runDir);
+    if (pending.length === 0) return;
+    const callCtx: ToolCallContext = { agent: "coordinator" };
+    for (const req of pending) {
+      if (deps.cleanupCalled()) return;
+      const requiredTools = controlRequestTools(req);
+      if (requiredTools.some((name) => !deps.toolExecuteRegistry.has(name))) continue;
+      const claimed = claimControlRequest(runDir, req.id);
+      if (claimed === null) continue;
+      const response = await dispatchControlRequest(deps, runDir, claimed, callCtx);
+      tryWriteControlResponsePoller(runDir, response);
+    }
+  } catch {
+    return;
+  }
+}
+
+function ensureControlPoller(deps: ControlPollerDeps, runDir: string): void {
+  if (deps.cleanupCalled()) return;
+  if (deps.setupState.controlPollers.has(runDir)) return;
+  const record: ControlPollerRecord = {
+    timer: setInterval(() => undefined, 1),
+    running: false,
+    stopped: false,
+    lastHeartbeatAt: 0,
+  };
+  clearInterval(record.timer);
+  tryWriteControlHeartbeatPoller(runDir, deps, record);
+  const tick = (): void => {
+    if (record.stopped || deps.cleanupCalled()) return;
+    if (Date.now() - record.lastHeartbeatAt >= 5_000) {
+      tryWriteControlHeartbeatPoller(runDir, deps, record);
+    }
+    if (record.running) return;
+    record.running = true;
+    void runControlQueueTick(deps, runDir).finally(() => {
+      record.running = false;
+    });
+  };
+  record.timer = setInterval(tick, 250);
+  const timerObj = record.timer as unknown as { unref?: unknown };
+  if (typeof timerObj?.unref === "function") {
+    (timerObj.unref as () => unknown).call(timerObj);
+  }
+  deps.setupState.controlPollers.set(runDir, record);
+  deps.retainDispose(`control poller (${runDir})`, () => {
+    record.stopped = true;
+    clearInterval(record.timer);
+    tryClearControlHeartbeatPoller(runDir, deps.token);
+    deps.setupState.controlPollers.delete(runDir);
+  });
+  tick();
+}
+
 const plugin = {
   id: "opencode-teamwork",
   // No `version` field (#290): the v2.6.6 loader schema accepts only
@@ -19379,6 +19634,31 @@ const plugin = {
         );
       }
     };
+    // Control queue (#1344): start a per-run poller + heartbeat for existing
+    // project runs; run_create and any tool touching a runId start theirs too.
+    const controlToken = randomUUID();
+    const controlDeps: ControlPollerDeps = {
+      hostCtx,
+      ctx,
+      setupState,
+      toolExecuteRegistry,
+      token: controlToken,
+      sessionId: `plugin-${process.pid}`,
+      cleanupCalled: () => cleanupCalled,
+      retainDispose: (label, dispose) => retainRegistrationDispose(label, dispose),
+    };
+    setupState.controlEnsureRun = (runDir: string) => ensureControlPoller(controlDeps, runDir);
+    let existingControlRuns: ReturnType<typeof listRunsDetailed> | null = null;
+    try {
+      existingControlRuns = listRunsDetailed(resolveCwd(hostCtx));
+    } catch {
+      existingControlRuns = null;
+    }
+    if (existingControlRuns !== null) {
+      for (const run of existingControlRuns.runs) {
+        ensureControlPoller(controlDeps, run.runDir);
+      }
+    }
     try {
       const toolObj = safeGet(hostCtx, "tool");
       const transform = safeGet(toolObj, "transform");

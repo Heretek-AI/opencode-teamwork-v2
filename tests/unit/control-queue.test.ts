@@ -12,21 +12,35 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   RunError,
+  addMember,
+  bindMemberSession,
   claimControlRequest,
   clearControlHeartbeat,
   createRun,
   enqueueControlRequest,
+  getMember,
   listPendingControlRequests,
+  readBoard,
   readLiveControlHeartbeat,
+  updateMember,
   waitForControlResponse,
   writeControlHeartbeat,
   writeControlResponse,
 } from "../../src/core/index.ts";
+import { main, type CliIO } from "../../src/cli/index.ts";
+import plugin from "../../src/plugin/index.ts";
+import type { PluginContext, ToolDefinition } from "../../src/plugin/index.ts";
 
 const tempRoots: string[] = [];
 afterEach(() => {
   for (const root of tempRoots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
+
+function makeTemp(label: string): string {
+  const root = mkdtempSync(join(tmpdir(), `teamwork-control-${label}-`));
+  tempRoots.push(root);
+  return root;
+}
 
 function makeRun(label: string): {
   root: string;
@@ -224,5 +238,235 @@ describe("control queue core primitives (#1344)", () => {
     }
     expect(thrown).toBeInstanceOf(RunError);
     expect((thrown as RunError).code).toBe("invalid_input");
+  });
+});
+
+
+function captureIO(extra: CliIO = {}): { io: CliIO; out: string[]; err: string[] } {
+  const out: string[] = [];
+  const err: string[] = [];
+  return { io: { stdout: (line) => out.push(line), stderr: (line) => err.push(line), ...extra }, out, err };
+}
+
+function makeLiveFixture(label: string): {
+  root: string;
+  xdg: string;
+  cfg: string;
+  project: string;
+  runId: string;
+  runDir: string;
+  options: { xdgDataHome: string };
+  env: Record<string, string | undefined>;
+} {
+  const root = makeTemp(label);
+  const xdg = join(root, "xdg");
+  const cfg = join(root, "cfg");
+  const home = join(root, "home");
+  const project = join(root, "project");
+  mkdirSync(xdg, { recursive: true });
+  mkdirSync(cfg, { recursive: true });
+  mkdirSync(home, { recursive: true });
+  mkdirSync(project, { recursive: true });
+  const options = { xdgDataHome: xdg };
+  const handle = createRun(project, { goal: `goal ${label}`, xdgDataHome: xdg });
+  const env: Record<string, string | undefined> = {
+    ...process.env,
+    HOME: home,
+    XDG_DATA_HOME: xdg,
+    XDG_CONFIG_HOME: cfg,
+  };
+  return { root, xdg, cfg, project, runId: handle.runId, runDir: handle.runDir, options, env };
+}
+
+function withPluginStoreEnv<T>(fx: { xdg: string; cfg: string }, body: () => T): T {
+  const savedData = process.env["XDG_DATA_HOME"];
+  const savedConfig = process.env["XDG_CONFIG_HOME"];
+  process.env["XDG_DATA_HOME"] = fx.xdg;
+  process.env["XDG_CONFIG_HOME"] = fx.cfg;
+  try {
+    return body();
+  } finally {
+    if (savedData === undefined) delete process.env["XDG_DATA_HOME"];
+    else process.env["XDG_DATA_HOME"] = savedData;
+    if (savedConfig === undefined) delete process.env["XDG_CONFIG_HOME"];
+    else process.env["XDG_CONFIG_HOME"] = savedConfig;
+  }
+}
+
+function setupLivePlugin(project: string): {
+  tools: ToolDefinition[];
+  prompts: Array<Record<string, unknown>>;
+  created: string[];
+  cleanup: () => string[];
+} {
+  const tools: ToolDefinition[] = [];
+  const prompts: Array<Record<string, unknown>> = [];
+  const created: string[] = [];
+  let sequence = 0;
+  const session = {
+    create: async () => {
+      sequence += 1;
+      const id = `ses_live_${sequence}`;
+      created.push(id);
+      return { id };
+    },
+    prompt: async (arg?: unknown) => {
+      prompts.push((arg ?? {}) as Record<string, unknown>);
+      return { id: "msg_live" };
+    },
+    get: async (arg?: unknown) => ({
+      id: String((arg as Record<string, unknown> | undefined)?.["sessionID"] ?? ""),
+      agent: "worker",
+      model: { id: "m", providerID: "p" },
+      tokens: { input: 1, output: 1, reasoning: 0 },
+      outcome: "succeeded",
+      time: { idle: 1 },
+    }),
+    context: async () => [],
+    wait: async () => ({}),
+    interrupt: async () => ({ interrupted: true }),
+    remove: async () => ({}),
+    switchModel: async () => ({}),
+  };
+  const model = {
+    list: async () => ({ data: [{ id: "m", providerID: "p", variants: [] }] }),
+    default: async () => ({ data: { id: "m", providerID: "p" } }),
+  };
+  const ctx: PluginContext = {
+    location: { directory: project },
+    tool: {
+      transform: (fn) => {
+        fn({
+          namespace: () => undefined,
+          add: (tool) => {
+            tools.push(tool);
+          },
+        });
+      },
+      hook: () => ({ dispose: () => undefined }),
+    },
+    permission: { hook: () => ({ dispose: () => undefined }) },
+    session,
+    model,
+  };
+  const cleanup = plugin.setup(ctx);
+  return { tools, prompts, created, cleanup };
+}
+
+async function waitForHeartbeat(runDir: string, options: { xdgDataHome: string }): Promise<void> {
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline) {
+    if (readLiveControlHeartbeat(runDir, options) !== null) return;
+    await new Promise<void>((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error("plugin heartbeat did not appear");
+}
+
+describe("control queue live plugin dispatch and CLI fallback (#1344 part 2)", () => {
+  test("live plugin handles CLI post, add, wake, kill, and workflow with exit 0", async () => {
+    const fx = makeLiveFixture("live");
+    addMember(fx.runDir, { name: "delta", role: "worker" }, fx.options);
+    addMember(fx.runDir, { name: "alpha", role: "worker" }, fx.options);
+    addMember(fx.runDir, { name: "gamma", role: "worker" }, fx.options);
+    bindMemberSession(fx.runDir, "gamma", "ses_gamma", "worker", { ...fx.options, role: "worker" });
+    updateMember(fx.runDir, "gamma", { state: "stopped" }, fx.options);
+
+    const savedData = process.env["XDG_DATA_HOME"];
+    const savedConfig = process.env["XDG_CONFIG_HOME"];
+    process.env["XDG_DATA_HOME"] = fx.xdg;
+    process.env["XDG_CONFIG_HOME"] = fx.cfg;
+    let cleanup: (() => string[]) | undefined;
+    try {
+      const live = setupLivePlugin(fx.project);
+      cleanup = live.cleanup;
+      await waitForHeartbeat(fx.runDir, fx.options);
+
+      // post
+      const post = captureIO({ env: fx.env, projectDir: fx.project });
+      expect(await main(["post", fx.runId, "coordinator", "hello live", "--project", fx.project], post.io)).toBe(0);
+      expect(post.out.join("\n")).toContain("hello live");
+      expect(readBoard(fx.runDir, 0, fx.options).at(-1)?.text).toBe("hello live");
+
+      // add (creates a bound host session + posts brief)
+      const add = captureIO({ env: fx.env, projectDir: fx.project });
+      expect(
+        await main(["add", fx.runId, "beta", "--brief", "work beta", "--project", fx.project], add.io),
+      ).toBe(0);
+      const beta = getMember(fx.runDir, "beta", fx.options);
+      expect(beta.sessionID).not.toBeNull();
+      expect(readBoard(fx.runDir, 0, fx.options).some((m) => m.text === "@beta work beta")).toBe(true);
+
+      // wake waiting/unbound alpha -> board_post doorbell
+      const wakeAlpha = captureIO({ env: fx.env, projectDir: fx.project });
+      expect(await main(["wake", fx.runId, "alpha", "--project", fx.project], wakeAlpha.io)).toBe(0);
+      expect(readBoard(fx.runDir, 0, fx.options).some((m) => m.text === "@alpha wake")).toBe(true);
+
+      // wake stopped/bound gamma -> swarm_prompt path, state becomes working
+      const wakeGamma = captureIO({ env: fx.env, projectDir: fx.project });
+      expect(
+        await main(["wake", fx.runId, "gamma", "--text", "resume", "--project", fx.project], wakeGamma.io),
+      ).toBe(0);
+      expect(getMember(fx.runDir, "gamma", fx.options).state).toBe("working");
+
+      // kill delta
+      const kill = captureIO({ env: fx.env, projectDir: fx.project });
+      expect(await main(["kill", fx.runId, "delta", "--project", fx.project], kill.io)).toBe(0);
+      expect(getMember(fx.runDir, "delta", fx.options).state).toBe("killed");
+      expect(readBoard(fx.runDir, 0, fx.options).some((m) => m.text.includes("[killed] delta"))).toBe(true);
+
+      // workflow
+      const workflow = captureIO({ env: fx.env, projectDir: fx.project });
+      const script = JSON.stringify({ steps: [{ log: "hi" }], result: "ok" });
+      expect(
+        await main(
+          ["workflow", fx.runId, "--script", script, "--description", "live workflow", "--project", fx.project],
+          workflow.io,
+        ),
+      ).toBe(0);
+      const workflowPayload = JSON.parse(workflow.out.join("\n")) as Record<string, unknown>;
+      expect(typeof workflowPayload["workflowId"]).toBe("string");
+    } finally {
+      cleanup?.();
+      expect(readLiveControlHeartbeat(fx.runDir, fx.options)).toBeNull();
+      if (savedData === undefined) delete process.env["XDG_DATA_HOME"];
+      else process.env["XDG_DATA_HOME"] = savedData;
+      if (savedConfig === undefined) delete process.env["XDG_CONFIG_HOME"];
+      else process.env["XDG_CONFIG_HOME"] = savedConfig;
+    }
+  });
+
+  test("without a live plugin: kill/add keep exit-4 cooperative contracts and workflow exits 1", async () => {
+    const fx = makeLiveFixture("fallback");
+    addMember(fx.runDir, { name: "alpha", role: "worker" }, fx.options);
+
+    const kill = captureIO({ env: fx.env, projectDir: fx.project });
+    expect(await main(["kill", fx.runId, "alpha", "--project", fx.project], kill.io)).toBe(4);
+    expect(kill.out[0]).toContain("flagged alpha killed");
+    expect(getMember(fx.runDir, "alpha", fx.options).state).toBe("killed");
+
+    const add = captureIO({ env: fx.env, projectDir: fx.project });
+    expect(
+      await main(["add", fx.runId, "beta", "--brief", "b", "--project", fx.project], add.io),
+    ).toBe(4);
+    expect(add.out[0]).toContain("added-unbound beta");
+    expect(getMember(fx.runDir, "beta", fx.options).sessionID).toBeNull();
+    expect(add.out[0]).toContain("no live plugin session; fell back to cooperative mode");
+
+    const workflow = captureIO({ env: fx.env, projectDir: fx.project });
+    const workflowCode = await main(
+      [
+        "workflow",
+        fx.runId,
+        "--script",
+        JSON.stringify({ steps: [{ log: "x" }], result: "x" }),
+        "--project",
+        fx.project,
+      ],
+      workflow.io,
+    );
+    expect(workflowCode).toBe(1);
+    expect(workflow.err[0]).toBe(
+      `ERROR: workflow requires a live plugin session (no active plugin heartbeat in ${join(fx.runDir, "control", "plugin.lock")})`,
+    );
   });
 });
