@@ -56,7 +56,7 @@ Verified against **OpenCode v2.6.7** (host runtime contract in
 |---|---|
 | `src/core/index.ts` | XDG run store, board (seq + wake rules + token-owned cross-process lock), member registry (`members.json`) + channels/receipts, git workspaces, `view.json`/`plan.json` validators, containment (lstat/realpath, fail-closed) |
 | `src/plugin/index.ts` | OpenCode v2 plugin `{id, setup}`; teamwork tools under namespace `teamwork` (see Tools) |
-| `src/cli/index.ts` | `doctor` / `status` (incl. member sublines + advisory `incomplete=`) / `run create` / `board` / `post` / `wake` / `add` / `monitor` / `kill` / `land` / `tiers` |
+| `src/cli/index.ts` | `doctor` / `status` (incl. member sublines + advisory `incomplete=`) / `run create` / `board` / `post` / `wake` / `add` / `monitor` / `kill` / `land` / `tiers` / `workflow` (live-plugin control queue; `--offline` on cooperative verbs) |
 | `agents/` | `coordinator` (primary), `worker`, `narrator`, `monitor`, `verifier` |
 | `tests/unit/` | Unit tests (core/plugin/cli, bun:test) |
 | `tests/e2e/` | E2E: real-runtime tests (`runtime.test.ts` — bundled plugin in a throwaway project, driven by the installed `opencode` binary, no mocked loader) plus a direct-import scaffold smoke (`e2e.test.ts`, not host coverage) |
@@ -136,28 +136,55 @@ containerized sandbox (`contrib/opencode-sandbox/`).
 
 ### Honest limits (degraded / blocked)
 
-- **Host quota numbers: blocked.** No OpenCode surface exposes
-  `quota_remaining`/`quota_resets`; `swarm_models` renders them
-  `unknown` and declared allowances/`[quota]` posts are operator
-  numbers, not measured host quota.
-- **CLI `kill` is cooperative-only:** it sets the killed flag a parked
-  `board_wait` polls; the host interrupt requires a live plugin session
-  (`swarm_kill` in-session does the real interrupt). The first flag set
-  exits 4 because death is not confirmed; an already-killed member
-  exits 0. CLI `add` likewise registers an unbound member only (exit 4)
-  — bind it in-session with `teamwork_swarm_add`. `post` and `wake`
-  reach only members parked in `board_wait`; a stopped/busy session
-  still needs `teamwork_swarm_prompt`. `board` can filter by member or
-  channel (`--channel <name|*>`).
-- **Workflow from the bare CLI: blocked** (needs a live plugin session;
-  drive it via a coordinator session, e.g. `opencode run --session`).
-  Workflow background records are process-local.
+- **Host quota numbers: feature-detected, degraded on v2.6.7.** When
+  `ctx.model.list()`/`ctx.provider.list()` expose `quota_remaining`/
+  `quota_resets` (or a nested `quota` object), `swarm_models` renders the
+  real values. OpenCode v2.6.7 exposes no quota/rate fields (live probe,
+  `docs/GROUND_TRUTH.md` §9), so there it keeps rendering
+  `quota_remaining=unknown(degraded:no-host-quota-surface)
+  quota_resets=unknown(degraded:no-host-quota-surface)`; declared
+  allowances/`[quota]` posts remain operator numbers, never host quota.
+- **CLI control queue + cooperative fallback:** `kill`/`add`/`post`/`wake`
+  dispatch to a live plugin through the file-backed XDG
+  `<runDir>/control/` queue (short-lived `--offline` skips the queue) when a
+  fresh `plugin.lock` heartbeat exists; the live plugin poller executes the
+  real `swarm_kill`/`swarm_add`/`board_post`/`swarm_prompt` handlers. Without
+  a live plugin they fall back to cooperative mode: `kill` only sets the
+  killed flag (exit 4; host interrupt needs in-session `swarm_kill`;
+  already-killed exits 0), `add` registers an unbound member only (exit 4 —
+  bind with `teamwork_swarm_add`), and `post`/`wake` only append board
+  doorbells for parked members. `board` can filter by member or channel
+  (`--channel <name|*>`).
+- **Workflow from the bare CLI requires a live plugin heartbeat.** The CLI
+  `workflow <runId> (--script <js>|--script-path <file>) [--description
+  <text>] [--timeout <ms>]` verb queues `workflow_run` through the control
+  queue and exits 1 with guidance when no live plugin heartbeat exists.
+  Workflow background records remain process-local.
 - **`mode`/`sandbox` config: no host equivalent** in the proven API
-  (agent frontmatter permissions + `--auto` govern; no fake flags).
-  `effort` maps to a runtime-listed model `variant`; named workflow
-  tiers are operator-declared (`tiers` CLI), never hardcoded.
-- **Fork is a fallback:** `swarm_add` fork injects the source session's
-  recent context into a fresh session — there is no true in-plugin fork.
+  (agent frontmatter permissions + `--auto` govern; no fake flags). `doctor`
+  warns on unsupported `mode`/`sandbox` config keys (including `teamwork`
+  blocks); CLI rejects `--mode`/`--sandbox` with exit 2 and actionable
+  guidance; plugin `run_create`/`swarm_add` keep strict schema rejection with
+  the same mapping hint. `effort` maps to a runtime-listed model `variant`;
+  named workflow tiers are operator-declared (`tiers` CLI), never hardcoded.
+- **Fork is feature-detected:** `swarm_add` uses native `ctx.session.fork`
+  when the host exposes it (`forkMode=native`) and otherwise injects the
+  source session's recent context (`forkMode=context-injection`). OpenCode
+  v2.6.7 has no `session.fork`/`session.create` fork parameter (live probe,
+  §9), so v2.6.7 takes the context-injection fallback.
+- **Auto-resume is opt-in (default off):** `swarm_add` accepts
+  `autoResume`/`maxAutoResumes` (default 3) and `board_post` accepts
+  `resumeStopped`; only direct `@<name>` mentions of bound `stopped` workers
+  prompt their session (`[auto-resume] …`), with a 5000ms cooldown,
+  `autoResumeCount` cap, and skipped diagnostics. `@all`/`@#channel`/
+  broadcasts never trigger it, and killed members are never resumed.
+- **Worker isolation is best-effort:** OpenCode v2.6.7 does not strip
+  plugins/MCP at `session.create`; `isolateWorkers: true` on `run_create` or
+  `isolated: true` on `swarm_add` denies `mcp*` permission events in
+  `permission.evaluate` for bound workers (enforced for tools that assert
+  permission; custom tools are not blocked by the hook, and MCP action names
+  may be `<server>_<tool>`). For untrusted repositories use isolated OpenCode
+  profiles or `contrib/opencode-sandbox/`.
 
 ### Setup
 
@@ -199,10 +226,19 @@ precedence; copy them by name, never `*.md` glob — `agents/README.md`
 is not an agent definition). Verify the catalog with
 `opencode debug agents --standalone`. Verify the bin resolves before
 use: `which opencode-teamwork` and `opencode-teamwork doctor` (doctor
-always exits 0; problems are `WARN:` lines). This step is required: the
-coordinator agent invokes the bin bare (`opencode-teamwork
-status|monitor|kill|land|post|wake|add|tiers`), and copying the
-plugin alone does not install it.
+always exits 0; problems are `WARN:` lines — it now also warns when
+`opencode-teamwork` is missing from `PATH`, when the OpenCode agent catalog
+lacks any of the five shipped agents, when the legacy
+`~/.config/opencode/teamwork.json` is stale, and when `opencode.json` uses
+unsupported `mode`/`sandbox` keys). This step is required for CLI-only
+verbs (`land`/`tiers` and the `workflow` control-queue verb): the
+coordinator prefers in-session `teamwork_*` tools and checks
+`command -v opencode-teamwork` before falling back to
+`bunx @heretek-ai/opencode-teamwork-v2 <verb>` for CLI-only verbs. The
+live plugin runs a per-run control poller so CLI `kill`/`add`/`post`/`wake`
+(and `workflow` with a live heartbeat) execute through the plugin; without
+a live plugin they fall back to cooperative behavior (`--offline` forces
+the cooperative path).
 
 Then, in the target project, ask the coordinator agent to create a run
 and brief workers.

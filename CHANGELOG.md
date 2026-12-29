@@ -4,6 +4,57 @@ All notable changes documented here (Keep a Changelog, Semver).
 
 ## [Unreleased]
 
+- **Install & CLI ergonomics (#1343):** `doctor` now warns when the
+  `opencode-teamwork` CLI is missing from `PATH`, when the live OpenCode agent
+  catalog (`opencode debug agents --standalone`, bounded 5s) lacks any of the
+  five shipped teamwork agents, and when a stale legacy
+  `~/.config/opencode/teamwork.json` exists. `teamwork_ping` result metadata
+  exposes `cliPath` (`not-on-path` when unreachable); coordinator guidance now
+  prefers in-session `teamwork_*` tools and falls back to
+  `bunx @heretek-ai/opencode-teamwork-v2 <verb>` for CLI-only `land`/`tiers`.
+- **File-backed XDG control queue (#1344):** new `<runDir>/control/` queue
+  (`plugin.lock` heartbeat, atomic `requests/<id>.json`, atomic
+  `responses/<id>.json`; `O_NOFOLLOW` containment, symlink refusal, 65,536-byte
+  payload cap, owner-only modes). A per-run plugin poller (250ms interval,
+  `unref()`ed, 5s heartbeat refresh, cleared on unload) atomically claims and
+  executes `kill`/`add`/`post`/`wake`/`workflow` through the real in-session
+  handlers. CLI `kill`/`add`/`post`/`wake` dispatch through the queue when a
+  live heartbeat exists (`--offline` skips) and otherwise preserve cooperative
+  fallback (exit 4 for `kill`/`add`); new CLI verb
+  `workflow <runId> (--script <js>|--script-path <file>) [--description <text>]
+  [--timeout <ms>] [--project <dir>]` dispatches `workflow_run` through the
+  live queue and exits 1 without a live plugin heartbeat.
+- **Opt-in auto-resume (#1348):** `MemberRecord`/`AddMemberInput` gain
+  `autoResume` (default false), `autoResumeCount` (default 0), `maxAutoResumes`
+  (1..20, default 3) and `lastAutoResumeAt`; `swarm_add` accepts
+  `autoResume`/`maxAutoResumes`, and `board_post` accepts `resumeStopped`.
+  Direct `@name` mentions on bound stopped members prompt their bound session
+  with `[auto-resume] Direct board mention #<seq> from <from>: <text>`, flip
+  state to `working`, and increment the count with a 5000ms cooldown; `@all`,
+  `@#channel`, broadcasts and killed members never auto-resume, and loop guards
+  report `autoResumeSkipped` diagnostics.
+- **Explicit `mode`/`sandbox` diagnostics (#1346):** `doctor` warns on
+  unsupported `mode`/`sandbox` keys in global/project `opencode.json` (and
+  `teamwork` config blocks); CLI rejects `--mode`/`--sandbox` with exit 2 and
+  actionable guidance; `run_create`/`swarm_add` keep strict
+  `additionalProperties: false` rejection and include the mapping hint.
+- **Feature-detected native fork & host quota (#1345/#1347):** `swarm_add`
+  feature-detects `ctx.session.fork` (native fork, `forkMode=native`) and falls
+  back cleanly to context injection with `forkMode=context-injection` on
+  OpenCode v2.6.7 (probe confirmed no `session.fork`/create fork parameter);
+  `swarm_models` feature-detects optional `quota_remaining`/`quota_resets`
+  (and nested `quota`) on `ctx.model.list()`/`ctx.provider.list()` records,
+  rendering real values when present and keeping the exact
+  `unknown(degraded:no-host-quota-surface)` fallback on v2.6.7.
+- **Worker MCP/plugin isolation & trust boundary (#1349):** opt-in
+  `run_create` `isolateWorkers` (persisted on `run.json`) and per-member
+  `swarm_add` `isolated` (persisted on `members.json`); `permission.evaluate`
+  denies `mcp*` actions for isolated bound workers with
+  `worker session is isolated: MCP tool calls denied (#1349)` while preserving
+  read/write/shell. `doctor` emits a trust-boundary INFO line when config
+  declares external MCP servers or extra plugins; SECURITY/README document that
+  v2.6.7 does not strip plugins/MCP at `session.create` and recommend isolated
+  profiles/sandboxes for untrusted repos.
 - **Plugin agent registration:** `setup(ctx)` now registers the five shipped
   agents (`coordinator`, `worker`, `narrator`, `monitor`, `verifier`) through
   OpenCode's `agent.transform` API using embedded copies of `agents/*.md`

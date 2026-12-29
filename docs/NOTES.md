@@ -970,3 +970,60 @@ Discoveries:
 - `model.list()` items carry `limit: {context, output}` (model capability limits, NOT quota) and `cost`; zero `quota`/`reset`/`rate`/`credit`/`balance` keys anywhere. `provider.list()` items are `{id,integrationID,name,activation,package,settings}` with zero quota keys. `provider.get("opencode")` threw `SchemaError(Expected object)` (likely expects an object argument), no quota surface observed.
 - MCP tools are Code Mode tools: they are NOT top-level model tools; the model calls `execute` and inside it `tools.<server>.<tool>(args)` (server `spike`, tool `echo` → MCP result `MCP_ECHO_OK`). The MCP call fired `permission.evaluate` with `action: "spike_echo"` (`<server>_<tool>`), `resources: ["*"]`, `metadata.input`, `source.type: "tool"`, `effect: "allow"` — there is no `mcp` marker in the event, so a name-prefix `mcp*` rule only catches MCP servers whose server name begins with `mcp`.
 - `ctx` itself exposes 26 keys on v2.6.7 (including `mcp`, `integration`, `event`, `credential`, `shell`, `storage`, `websearch`, `worktree`).
+
+## 2026-12-28 Implementation (#1343–#1349)
+
+- **M1 spike:** OpenCode v2.6.7 live probe results recorded above and in
+  `docs/GROUND_TRUTH.md` §9: `ctx.session` has 19 keys and no `fork`;
+  `session.create({forkFrom})`/`{parentSessionID}` were silently ignored,
+  `{parentID}` is a parent link (not a context fork), and
+  `{plugins:[], mcp:false, tools:[]}` returned an ordinary session with no
+  observable isolation contract; `model.list()`/`provider.list()` expose no
+  quota/reset fields (model `limit` is context/output capability only); MCP
+  tools run through Code Mode `execute` and fire `permission.evaluate` with
+  `action: "<server>_<tool>"` (probe server `spike`, tool `echo` →
+  `spike_echo`).
+- **M2 (#1343):** CLI doctor adds PATH (`opencode-teamwork`), shipped-agent
+  catalog (`opencode debug agents --standalone`, 5s bound), and stale
+  `~/.config/opencode/teamwork.json` warnings; plugin `teamwork_ping` returns
+  `cliPath` metadata (`resolveBundledCliPath()` + PATH fallback, else
+  `not-on-path`); coordinator prompt prefers in-session tools with
+  `command -v opencode-teamwork` / `bunx @heretek-ai/opencode-teamwork-v2`
+  fallback for `land`/`tiers`.
+- **M3–M4 (#1344):** core control queue (`<runDir>/control/`,
+  `plugin.lock` heartbeat, atomic `requests/`/`responses/` JSON, O_NOFOLLOW
+  and containment, 65,536-byte payload cap, `claimControlRequest` rename-aside
+  claim); per-run plugin poller (250ms, unref'ed, 5s heartbeat, dispose clears
+  timers/heartbeat) dispatches `kill`/`add`/`post`/`wake`/`workflow` to the
+  real registered tool handlers; CLI `kill`/`add`/`post`/`wake` use the queue
+  with `--offline` and preserve cooperative fallback (exit 4 kill/add); CLI
+  `workflow` verb requires a live heartbeat (exit 1 otherwise). `doctor` and
+  plugin settle heartbeats across all project runs; tests cover live dispatch
+  and no-plugin fallback.
+- **M5 (#1348):** `MemberRecord`/`AddMemberInput`/`UpdateMemberPatch` add
+  `autoResume`, `autoResumeCount`, `maxAutoResumes` (1..20), `lastAutoResumeAt`;
+  `swarm_add` accepts `autoResume`/`maxAutoResumes`; `board_post` accepts
+  `resumeStopped`, allows stopped-mention writes for auto-resume via an
+  internal `allowInactiveMentions` hook on `BoardMessageInput` (core default
+  still refuses inactive mentions), and resumes direct `@name` stopped bound
+  workers with `[auto-resume] Direct board mention #<seq> from <from>: <text>`
+  under max-3/default + 5000ms cooldown; `@all`, broadcasts and killed
+  members never resume.
+- **M6 (#1346):** doctor warns on global/project `mode`/`sandbox` keys
+  (`teamwork.` nested included) with the exact guidance; CLI rejects
+  `--mode`/`--sandbox` exit 2; plugin `run_create`/`swarm_add` keep
+  `additionalProperties: false` with the explicit hint.
+- **M7 (#1345/#1347):** `tryNativeSessionFork` feature-detects
+  `ctx.session.fork`, reports per-member/top-level `forkMode` (`native` vs
+  `context-injection`); `extractHostQuota` reads direct/nested quota fields
+  from model/provider records and `swarm_models` renders real values when
+  present, preserving the exact degraded fallback absent on v2.6.7.
+- **M8 (#1349):** core `RunRecord.isolateWorkers` / `MemberRecord.isolated`;
+  plugin `run_create.isolateWorkers` / `swarm_add.isolated`;
+  `permission.evaluate` denies `mcp*` actions for isolated bound workers while
+  preserving read/write/shell; doctor INFO trust-boundary line for external
+  MCP/plugins; SECURITY/README document the v2.6.7 no-session-create-strip
+  boundary and sandbox recommendation.
+- **M9:** docs synced (README, CHANGELOG `[Unreleased]`, GROUND_TRUTH §11,
+  SECURITY); package file whitelist remains the exact 21 files and the tool
+  surface remains 19 tools.
