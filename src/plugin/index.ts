@@ -21329,7 +21329,7 @@ function resolveSpawnMilestoneId(
 ): string | null {
   const requested = optionalString(record, "milestoneId");
   if (requested !== undefined) {
-    if (plan === undefined || !plan.milestones.some((milestone) => milestone.id === requested)) {
+    if (!plan?.milestones.some((milestone) => milestone.id === requested)) {
       throw new InputError(`unknown milestoneId ${boundedEcho(requested)}`);
     }
     return requested;

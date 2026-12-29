@@ -16790,7 +16790,7 @@ function lastGateVerdictIndex(
 ): number {
   for (let index = progress.gateVerdicts.length - 1; index >= 0; index -= 1) {
     const record = progress.gateVerdicts[index];
-    if (record === undefined || record.milestoneId !== milestoneId) continue;
+    if (record?.milestoneId !== milestoneId) continue;
     if (gate === undefined || record.gate === gate) return index;
   }
   return -1;
@@ -16806,7 +16806,7 @@ function milestonePassedByGates(
   const lastFailureIndex = (() => {
     for (let index = progress.gateVerdicts.length - 1; index >= 0; index -= 1) {
       const record = progress.gateVerdicts[index];
-      if (record === undefined || record.milestoneId !== milestoneId) continue;
+      if (record?.milestoneId !== milestoneId) continue;
       if (isFailingGateVerdict(record.verdict)) return index;
     }
     return -1;
