@@ -1,0 +1,34 @@
+# OPT-IN caller template -- scripts/sync-fleet.sh does NOT copy this file.
+# Install by copying to .github/workflows/factory.yml in an opted-in repo,
+# after the heretek-factory GitHub App installation is scoped to that repo and
+# FACTORY_APP_ID/FACTORY_APP_PRIVATE_KEY org secrets are selected for it.
+# Stage 2.4a pilot: use the stateless wrapper in Heretek-AI/factory-control
+# (factory-run.yml + scripts/factory_wrapper.py) on the evileye-pve runner.
+# Do not auto-merge factory PRs.
+
+name: Factory
+
+on:
+  issues:
+    types: [labeled]
+  issue_comment: # zizmor: ignore[dangerous-triggers] manual opt-in trigger; execution gated on MEMBER/OWNER/COLLABORATOR association plus an explicit /factory repair command prefix, least-privilege permissions, no PR-code execution.
+    types: [created]
+
+permissions: {}
+
+jobs:
+  dispatch:
+    name: Factory dispatch
+    if: >-
+      (github.event.action == 'labeled' && github.event.label.name == 'agent:ready') ||
+      (github.event.action == 'created' && startsWith(github.event.comment.body, '/factory repair'))
+    permissions:
+      issues: read
+      contents: read
+    # Pinned to merged main SHA fa152c3 (#94) — sha_pinning_required=true compliant;
+    # no @main. Bump to the next main SHA via sync-fleet.sh or follow-up commit
+    # when main changes.
+    uses: Heretek-AI/.github/.github/workflows/factory-dispatch.yml@fa152c3a6fe2ae916ada64c1f8e447ecef504ff0
+    with:
+      action: ${{ github.event.action == 'created' && 'repair' || 'run' }}
+    secrets: inherit # zizmor: ignore[secrets-inherit] required to pass the selected org FACTORY_APP_ID/FACTORY_APP_PRIVATE_KEY into the reusable dispatch guard; the guard fails closed when credentials are absent.
