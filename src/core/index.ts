@@ -16072,6 +16072,28 @@ function validateMilestoneWorkerTracks(
   }
 }
 
+function validateOwnershipTrack(
+  code: RunErrorCode,
+  trackId: string,
+  rawPaths: unknown,
+  trackIds: ReadonlySet<string>,
+): string[] {
+  if (!trackIds.has(trackId)) fail(code, `teamwork plan.ownership contains unknown trackId ${boundedEcho(trackId)}`);
+  if (!Array.isArray(rawPaths)) fail(code, `teamwork plan.ownership.${trackId} must be an array`);
+  if (rawPaths.length > TEAMWORK_MAX_OWNED_PATHS) {
+    fail(code, `teamwork plan.ownership.${trackId} exceeds ${TEAMWORK_MAX_OWNED_PATHS} paths`);
+  }
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const rawPath of rawPaths) {
+    const path = normalizeTeamworkOwnedPath(rawPath, code, `teamwork plan.ownership.${trackId}`);
+    if (seen.has(path)) fail(code, `teamwork plan.ownership.${trackId} lists duplicate path ${path}`);
+    seen.add(path);
+    normalized.push(path);
+  }
+  return normalized;
+}
+
 function validateOwnershipMap(
   code: RunErrorCode,
   raw: unknown,
@@ -16081,20 +16103,7 @@ function validateOwnershipMap(
   if (!isRecord(raw)) fail(code, "teamwork plan.ownership must be an object mapping trackId -> ownedPaths[]");
   const ownership: Record<string, string[]> = {};
   for (const [trackId, rawPaths] of Object.entries(raw)) {
-    if (!trackIds.has(trackId)) fail(code, `teamwork plan.ownership contains unknown trackId ${boundedEcho(trackId)}`);
-    if (!Array.isArray(rawPaths)) fail(code, `teamwork plan.ownership.${trackId} must be an array`);
-    if (rawPaths.length > TEAMWORK_MAX_OWNED_PATHS) {
-      fail(code, `teamwork plan.ownership.${trackId} exceeds ${TEAMWORK_MAX_OWNED_PATHS} paths`);
-    }
-    const seen = new Set<string>();
-    const normalized: string[] = [];
-    for (const rawPath of rawPaths) {
-      const path = normalizeTeamworkOwnedPath(rawPath, code, `teamwork plan.ownership.${trackId}`);
-      if (seen.has(path)) fail(code, `teamwork plan.ownership.${trackId} lists duplicate path ${path}`);
-      seen.add(path);
-      normalized.push(path);
-    }
-    ownership[trackId] = normalized;
+    ownership[trackId] = validateOwnershipTrack(code, trackId, rawPaths, trackIds);
   }
   for (const ws of workstreams) {
     if (!Object.hasOwn(ownership, ws.trackId)) {

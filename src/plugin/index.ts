@@ -11760,7 +11760,7 @@ function registerTools(
     },
     options: { namespace: "teamwork", codemode: false },
     execute: (input, callCtx) =>
-      guard(async () => {
+      guard(() => {
         const record = requireInputObject(input);
         assertAllowedKeys(record, ["message"]);
         assertNotDeniedByFrontmatter("ping", callCtx, SWARM_SUBAGENT_ROLES);
@@ -11794,7 +11794,7 @@ function registerTools(
     },
     options: { namespace: "teamwork", codemode: false },
     execute: (input, callCtx) =>
-      guard(async () => {
+      guard(() => {
         const record = requireInputObject(input);
         rejectUnsupportedModeSandboxFields(record);
         assertAllowedKeys(record, ["goal", "isolateWorkers"]);
@@ -11822,7 +11822,7 @@ function registerTools(
     },
     options: { namespace: "teamwork", codemode: false },
     execute: (input, callCtx) =>
-      guard(async () => {
+      guard(() => {
         const record = requireInputObject(input);
         assertAllowedKeys(record, []);
         assertNotDeniedByFrontmatter("run_list", callCtx, SWARM_SUBAGENT_ROLES);
@@ -12015,7 +12015,7 @@ function registerTools(
     },
     options: { namespace: "teamwork", codemode: false },
     execute: (input, callCtx) =>
-      guard(async () => {
+      guard(() => {
         const record = requireInputObject(input);
         assertAllowedKeys(record, ["runId", "view"]);
         const runId = requireRunId(record);
@@ -12050,7 +12050,7 @@ function registerTools(
     },
     options: { namespace: "teamwork", codemode: false },
     execute: (input, callCtx) =>
-      guard(async () => {
+      guard(() => {
         const record = requireInputObject(input);
         assertAllowedKeys(record, ["runId", "plan"]);
         const runId = requireRunId(record);
@@ -12333,7 +12333,7 @@ function registerTools(
     },
     options: { namespace: "teamwork", codemode: false },
     execute: (input, callCtx) =>
-      guard(async () => {
+      guard(() => {
         const record = requireInputObject(input);
         assertAllowedKeys(record, ["runId", "title"]);
         const runId = requireRunId(record);
