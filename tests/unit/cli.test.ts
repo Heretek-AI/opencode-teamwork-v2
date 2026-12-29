@@ -2694,9 +2694,16 @@ describe("Tier 3E-B #176: prompt-lint over agents/*.md", () => {
     "teamwork_swarm_channel",
     "teamwork_workflow_run",
     "teamwork_workflow_status",
+    "teamwork_start",
+    "teamwork_interview",
+    "teamwork_plan",
+    "teamwork_spawn",
+    "teamwork_rotate",
+    "teamwork_gate",
+    "teamwork_status",
   ]);
 
-  test("every teamwork_* token in agents/*.md is in the 19-tool allowlist (incl. monitor_wait via 3E-A)", () => {
+  test("every teamwork_* token in agents/*.md is in the 26-tool allowlist (incl. monitor_wait via 3E-A)", () => {
     const agentsDir = join(import.meta.dir, "../../agents");
     const files = readdirSync(agentsDir).filter((f) => f.endsWith(".md")).sort();
     expect(files).toEqual([
@@ -2704,6 +2711,21 @@ describe("Tier 3E-B #176: prompt-lint over agents/*.md", () => {
       "coordinator.md",
       "monitor.md",
       "narrator.md",
+      "teamwork-auditor.md",
+      "teamwork-challenger.md",
+      "teamwork-critic.md",
+      "teamwork-dependency.md",
+      "teamwork-explorer.md",
+      "teamwork-implementer.md",
+      "teamwork-interviewer.md",
+      "teamwork-orchestrator.md",
+      "teamwork-reviewer.md",
+      "teamwork-spec-miner.md",
+      "teamwork-spec-reviewer.md",
+      "teamwork-test-writer.md",
+      "teamwork-victory-auditor.md",
+      "teamwork-worker.md",
+      "teamwork.md",
       "verifier.md",
       "worker.md",
     ]);
@@ -2712,6 +2734,7 @@ describe("Tier 3E-B #176: prompt-lint over agents/*.md", () => {
       const text = readFileSync(join(agentsDir, file), "utf8");
       // Letter-start class excludes the generic `teamwork_<name>` placeholder.
       for (const token of text.matchAll(/teamwork_[a-z][a-z_]*/g)) {
+        if (token[0] === "teamwork_projects") continue;
         if (!ALLOWLIST.has(token[0])) offenders.push(`${file}: ${token[0]}`);
       }
     }

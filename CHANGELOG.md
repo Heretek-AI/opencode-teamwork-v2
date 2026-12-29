@@ -2,7 +2,66 @@
 
 All notable changes documented here (Keep a Changelog, Semver).
 
-## [1.4.0] - 2026-12-28 — Control queue + worker isolation release
+## [1.5.0] - 2026-12-29 — `/teamwork` Sentinel pipeline port
+
+Closes the Wave-2 verified `/teamwork` port audit (`audit-cycle:2026-12-29-teamwork-port`,
+
+## 1353, P0 #1376, P1 #1360–#1362/#1366/#1367/#1372–#1375/#1377–#1379
+
+P2 #1363–#1365/#1368–#1370/#1380–#1381, P3 #1371) on top of `/swarm` and
+`run_workflow` with no `/swarm` regressions.
+
+- **Core `/teamwork` state (new `src/core/index.ts` exports):** provided
+  project-workspace default `~/teamwork_projects/<sanitized-project-name>`,
+  validated XDG run-store artifacts under `<runDir>/teamwork/` with
+  symlink-refusing containment, `O_NOFOLLOW` reads, owner-only atomic writes
+  and per-agent `<runDir>/scratch/<agentId>/` directories. Added validated
+  `request.json`/`ORIGINAL_REQUEST.md`/`REQUEST.md`/`prompt_draft.md`
+  (immutable after explicit approval; leading `[skip-interview]` parameter
+  parsing), `project-plan.json`/`PROJECT_PLAN.md`/`PEERS.md` (disjoint
+  exclusive ownership map: overlapping or parent/child worker paths rejected),
+  `progress.json`/`progress.md`/`PROGRESS.md`/`BRIEFING.md`/`DEAD_ENDS.md`
+  (phase state machine, 32-iteration cap, oscillation dead-ends, integrity
+  veto rollback flag, generation rotation + `handoff.md`, final audit PASS
+  required before `completed`), and `sessions.json` session registry.
+- **Verified routing and integrity modes:** six verified routes (`document`,
+  `lean`, `proof-large`, `proof`, `optimizer`, `general`) plus legacy
+  `swe-light`/`swe-project` only when explicitly named; no invented
+  Iterative/Distributed route. Deterministic off-limits shortcut mapping
+  (none → `development`, some → `demo`, all → `benchmark`; "from scratch" ≥
+  `demo`; forbidding delegation → `benchmark`) with mode-specific forbidden
+  lists.
+- **Plugin `/teamwork` surface:** TUI `/teamwork <goal>` via
+  `ctx.command.transform` (H13), with documented headless entry via the new
+  `teamwork_start` tool (`opencode run` does not expand slash commands);
+  Phase 1 approval hard gate and skip-interview bypass; 7 new tools
+  (`teamwork_start`, `teamwork_interview`, `teamwork_plan`, `teamwork_spawn`,
+  `teamwork_rotate`, `teamwork_gate`, `teamwork_status`; 26 total). Flat
+  `ctx.session.create` spawning with an explicit depth budget of 3 (root →
+  Sentinel → Orchestrator → Workers/Gates), clean-context generation rotation
+  (retire generation N, successor receives only Request/Project Plan/Progress
+  artifacts), route-correct gate recording and completion guard. 15 `/teamwork`
+  agents added (20 total embedded/registered via `agent.transform`):
+  Sentinel `teamwork`, interviewer, orchestrator, spec_miner/spec_reviewer/
+  test_writer/implementer/reviewer/challenger/critic/auditor/victory_auditor/
+  dependency, legacy explorer/worker.
+- **Runtime ownership enforcement:** sessionID → role/workspace/ownedPaths map
+  enforced in `permission.evaluate`: worker `edit`/`write` confined to plan
+  ownedPaths (+ scratch), read-only gate roles denied edit and shell, and
+  `test_writer` shell mutations denied via the existing mutation analyzer.
+  Shell escape limits, prompt/gate-level integrity modes, and lack of
+  `/teamwork` git-worktree isolation are documented honestly.
+- **CLI, sandbox, docs:** `status` prints active `/teamwork` phase/milestone/
+  generation/integrity/gates/final audit/workspace sublines (corrupt artifacts
+  WARN + exit 1); `doctor` checks all 20 agents and reports `/teamwork` command
+  health; new Tier-1 `t1-teamwork-pipeline` sandbox scenario covers the seven
+  new tools; README, SECURITY, AGENTS.md, agents/README, GROUND_TRUTH §4.3/§11,
+  and NOTES updated. Pack whitelist now includes all shipped agent Markdown
+  (35 `files` entries, 36 packed files). Honest `HOST-BLOCKED` limits:
+  `/detach`, `Alt+J`, `Ctrl+K`, `/agents`, `/artifact`, `/resume` keyboard/TUI
+  chrome and headless slash expansion are unavailable on OpenCode v2.6.7.
+
+### [1.4.0] - 2026-12-28 — Control queue + worker isolation release
 
 Adds the #1343–#1349 feature set and includes the `contrib/opencode-sandbox/`
 suite and embedded plugin agent registration merged after `v1.3.2`.
@@ -78,7 +137,7 @@ suite and embedded plugin agent registration merged after `v1.3.2`.
   anonymous pipe fd re-exec, and `compose.yaml` never declares the Magpie
   key. `npm pack --dry-run --json` remains the exact 21-file set.
 
-## [1.3.2] - 2026-12-28 — SonarCloud remediation release
+### [1.3.2] - 2026-12-28 — SonarCloud remediation release
 
 Clears all 647 open SonarCloud issues on `Heretek-AI_opencode-teamwork-v2`
 and makes the main Quality Gate green, with no API/CLI behavior or
@@ -100,7 +159,7 @@ packaging-set changes:
   plus final iterable-spread (S7747) cleanups. Complexity queue #650 paid
   down; local 1976-test suite, build and CI stayed green.
 
-## [1.3.1] - 2026-12-28 — npm OIDC trusted-publishing release
+### [1.3.1] - 2026-12-28 — npm OIDC trusted-publishing release
 
 First npm release from the greenfield tree (the registry's previous
 `latest`, `1.0.5`, was the legacy layout). Adds the tag-triggered
@@ -114,7 +173,7 @@ exact file set before `npm publish`, with automatic provenance. Adds
 1.3.1 (description, README, SECURITY and packaging-test version pins
 synced). Code is otherwise identical to `v1.3.0`.
 
-## [1.3.0] - 2026-12-28 — Gateway sandbox + audit remediation cycles 2026-12-27, 2026-12-27-r2, 2026-12-27-r3 + re, 2026-12-28
+### [1.3.0] - 2026-12-28 — Gateway sandbox + audit remediation cycles 2026-12-27, 2026-12-27-r2, 2026-12-27-r3 + re, 2026-12-28
 
 Supersedes `v1.2.0` (GitHub release; npm publish intentionally not run
 for this cut). Contains everything on `main` since `v1.2.0`: the
@@ -180,7 +239,7 @@ audit, and CI timing hardening. Details per cycle below (the
   fixes, narrator files-only refusal, GT/NOTES/README sync). See
   `docs/NOTES.md` cycle summary and Phase-5 sabotage proofs.
 
-## [1.2.0] - 2026-12-26 — Audit remediation cycles 2026-12-25 + 2026-12-26
+### [1.2.0] - 2026-12-26 — Audit remediation cycles 2026-12-25 + 2026-12-26
 
 - **Audit remediation cycle 2026-12-26 (#802 → #887)**: all 69 Wave-2
   verified findings for the teams that ran (Teams 01–06; Wave-1 batches 3–5
@@ -218,7 +277,7 @@ audit, and CI timing hardening. Details per cycle below (the
   [\`docs/NOTES.md\`](https://github.com/Heretek-AI/opencode-teamwork-v2/blob/main/docs/NOTES.md)
   cycle/seam entries and Phase-5 sabotage proofs.
 
-## [1.1.0] - 2026-12-24 — Tier 3 completion + 2026-12-23 audit remediation
+### [1.1.0] - 2026-12-24 — Tier 3 completion + 2026-12-23 audit remediation
 
 - **Audit remediation cycle 2026-12-23 (#652 → #668)**: all 49 Wave-2 verified
   findings fixed (P1 2, P2 11, P3 36 in strict severity waves; P0 vacuous):
@@ -278,7 +337,7 @@ audit, and CI timing hardening. Details per cycle below (the
   exact `coordinator` (fail-closed); CLI wake mirror conforms to core
   mention normalization. 82 unit tests.
 
-## [0.1.0] - 2026-12-21 — Greenfield clean-room rebuild
+### [0.1.0] - 2026-12-21 — Greenfield clean-room rebuild
 
 Complete rewrite on branch `greenfield/clean-rebuild` (Epic #105); the 1.x
 line was quarantined in M0 and deleted in M5. Ground truth derived via

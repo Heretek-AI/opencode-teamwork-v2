@@ -1057,3 +1057,50 @@ agent registration (PR #1342) already on main.
 Pushing tag `v1.4.0` on the release merge commit triggers
 `.github/workflows/publish.yml` (npm Trusted Publishing OIDC) to publish
 `@heretek-ai/opencode-teamwork-v2@1.4.0` with `--tag latest`.
+
+## `/teamwork` port implementation (2026-12-29, cycle `2026-12-29-teamwork-port`)
+
+Implemented the Wave-2 verified `/teamwork` Sentinel pipeline (#1353/#1376 and
+all verified children) on branch `feat/teamwork-slash-command` from `main`
+`537511f` (v1.4.0 baseline; package bumped to `1.5.0`).
+
+- **Core:** added validated XDG run-store artifacts under `<runDir>/teamwork/`
+  (`request.json`, `ORIGINAL_REQUEST.md`, `REQUEST.md`, `prompt_draft.md`,
+  `project-plan.json`, `PROJECT_PLAN.md`, `PEERS.md`, `progress.json`,
+  `progress.md`, `PROGRESS.md`, `BRIEFING.md`, `GATE_RESULT.md`,
+  `DEAD_ENDS.md`, `handoff.md`, `sessions.json`) plus per-agent
+  `<runDir>/scratch/<agentId>/`; lstat/O_NOFOLLOW containment and symlink
+  refusal tested in `tests/unit/teamwork-core.test.ts`. Added request
+  immutability after approval, disjoint file-ownership validation, phase
+  state-machine invariants, 32-iteration cap, oscillation dead-ends, integrity
+  veto rollback flag, rotation generation counter/handoff, final-audit PASS
+  completion guard, route table (6 current + 2 explicit legacy), integrity
+  mode mapping (development/demo/benchmark) and session registry.
+- **Plugin:** `/teamwork` TUI command via `ctx.command.transform` with
+  degraded fallback; headless `teamwork_start` tool; 7 new tools (26 total);
+  Phase 1 interview/approval/skip flow; flat `ctx.session.create` depth budget
+  3; clean-context generation rotation; route-correct gate verdicts and
+  completion guard; sessionID-keyed `permission.evaluate` worker edit
+  confinement and read-only role edit/shell denial; 15 new agents (20 total)
+  embedded via `scripts/sync-agent-prompts.ts`.
+- **Tests:** `tests/unit/teamwork-core.test.ts`,
+  `tests/unit/teamwork-interview.test.ts`,
+  `tests/unit/teamwork-orchestration.test.ts`,
+  `tests/unit/teamwork-gates.test.ts` added; existing hardcoded 19-tool /
+  5-agent / 21-pack-file contracts updated deliberately to 26 tools / 20
+  agents / 36 packed files; Tier-1 sandbox scenario
+  `contrib/opencode-sandbox/scenarios/t1-teamwork-pipeline.json` added.
+- **Honest limits:** H08 route-correct gates (no `teamwork_success_auditor`
+  TypeName; Victory Auditor on non-General routes, Gate1+Gate2 on General);
+  H10 no Iterative/Distributed route; H12 TUI chrome/keybindings
+  `/detach`/`Alt+J`/`Ctrl+K`/`/agents`/`/artifact`/`/resume` are HOST-BLOCKED;
+  H13 headless `opencode run` slash expansion unavailable (use
+  `teamwork_start`); H04 integrity modes are prompt/gate conventions;
+  H11 project directory is `~/teamwork_projects/<name>` convention, not a
+  sandbox/worktree; worker shell escape limits documented; H15
+  `permission.evaluate` action is `edit` for write+edit and ownership is keyed
+  by sessionID because event `agent` stays host `build`.
+- **Verification:** `bun scripts/sync-agent-prompts.ts --check`, `bun run check`,
+  `npm pack --dry-run --json`, `bun scripts/check-release.mjs`, plus Phase 6
+  independent verification and 6-regression sabotage spot-check recorded in
+  the closeout PR.

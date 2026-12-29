@@ -367,7 +367,7 @@ describe("#1313 throwing then/dispose getters fail closed", () => {
     let notes: string[] = [];
     try {
       await sleep(30);
-      expect(recorder.logs.some((l) => l.includes("registered 19 tools"))).toBe(false);
+      expect(recorder.logs.some((l) => l.includes("registered 26 tools"))).toBe(false);
       expect(
         recorder.logs.some(
           (l) => l.startsWith("WARN:") && l.includes("tool registration degraded") && l.includes("editor.add(ping) failed"),
@@ -377,7 +377,7 @@ describe("#1313 throwing then/dispose getters fail closed", () => {
     } finally {
       notes = cleanup();
     }
-    expect(notes.filter((n) => n.includes("tool registration degraded: editor.add("))).toHaveLength(19);
+    expect(notes.filter((n) => n.includes("tool registration degraded: editor.add("))).toHaveLength(26);
   });
 
   test("throwing dispose getter on hook registration surfaces a loud dispose failure", async () => {
@@ -489,7 +489,7 @@ describe("#1311 async editor.add cross-fire rollback race", () => {
       add: () => true,
     });
     await sleep(20);
-    expect(recorder.logs.some((l) => l.includes("registered 19 tools"))).toBe(true);
+    expect(recorder.logs.some((l) => l.includes("registered 26 tools"))).toBe(true);
 
     for (const rej of rejecters) rej(new Error("fire1-add-reject"));
     await sleep(40);
@@ -528,7 +528,7 @@ describe("#1311 async editor.add cross-fire rollback race", () => {
     await sleep(20);
     for (const rej of rejecters) rej(new Error("both-fires-reject"));
     await sleep(40);
-    expect(recorder.logs.some((l) => l.startsWith("INFO:") && l.includes("registered 19 tools"))).toBe(false);
+    expect(recorder.logs.some((l) => l.startsWith("INFO:") && l.includes("registered 26 tools"))).toBe(false);
     expect(recorder.logs.some((l) => l.includes("tool registration degraded"))).toBe(true);
     expect(recorder.logs.some((l) => l.includes("(registered 0 tools)"))).toBe(true);
     const notes = cleanup();
@@ -591,11 +591,11 @@ describe("#1311 async editor.add cross-fire rollback race", () => {
     let notes: string[] = [];
     try {
       await sleep(40);
-      expect(recorder.logs.some((l) => l.includes("registered 19 tools"))).toBe(false);
+      expect(recorder.logs.some((l) => l.includes("registered 26 tools"))).toBe(false);
       expect(recorder.logs.some((l) => l.includes("tool registration degraded"))).toBe(true);
     } finally {
       notes = cleanup();
     }
-    expect(notes.filter((n) => n.includes("tool registration degraded: editor.add("))).toHaveLength(19);
+    expect(notes.filter((n) => n.includes("tool registration degraded: editor.add("))).toHaveLength(26);
   });
 });

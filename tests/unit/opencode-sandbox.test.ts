@@ -56,6 +56,13 @@ const EXPECTED_TOOLS = [
   "teamwork_swarm_channel",
   "teamwork_workflow_run",
   "teamwork_workflow_status",
+  "teamwork_start",
+  "teamwork_interview",
+  "teamwork_plan",
+  "teamwork_spawn",
+  "teamwork_rotate",
+  "teamwork_gate",
+  "teamwork_status",
 ];
 const REQUIRED_ASSERTION_KEYS = [
   "exit_code",
@@ -1145,7 +1152,7 @@ describe("Dockerfile, compose, entrypoint and launcher contract", () => {
     }
   });
 
-  test("Tier 1 and Tier 2 scenarios cover all 19 tools and satisfy the scenario/assertion schema", () => {
+  test("Tier 1 and Tier 2 scenarios cover all 26 tools and satisfy the scenario/assertion schema", () => {
     const files = readdirSync(SCENARIOS_DIR).filter((name) => name.endsWith(".json")).sort();
     const t1Files = files.filter((name) => name.startsWith("t1-"));
     const t2Files = files.filter((name) => name.startsWith("t2-"));

@@ -411,6 +411,13 @@ const EXPECTED_TOOLS = [
   "monitor_wait",
   "workflow_run",
   "workflow_status",
+  "start",
+  "interview",
+  "plan",
+  "spawn",
+  "rotate",
+  "gate",
+  "status",
 ] as const;
 
 describe("plugin scaffold (GROUND_TRUTH §9 shape)", () => {
@@ -430,7 +437,7 @@ describe("plugin scaffold (GROUND_TRUTH §9 shape)", () => {
     expect("__workflowRecordCount" in plugin).toBe(false);
   });
 
-  test("setup registers the teamwork namespace and all 19 tools with strict schemas", () => {
+  test("setup registers the teamwork namespace and all 26 tools with strict schemas", () => {
     const { ctx, tools, namespaces } = fakeContext();
     const cleanup = plugin.setup(ctx);
     expect(typeof cleanup).toBe("function");
@@ -1224,7 +1231,7 @@ describe("never-throw setup + degraded visibility (#149/#150/#163/#196/#199/#201
     const lines = captureWarn(() => {
       plugin.setup(ctx);
     });
-    expect(lines.join("\n")).toContain("[teamwork] registered 19 tools");
+    expect(lines.join("\n")).toContain("[teamwork] registered 26 tools");
   });
 
   // #292: a multi-shape ctx (every alias present) must register each
@@ -1296,7 +1303,7 @@ describe("never-throw setup + degraded visibility (#149/#150/#163/#196/#199/#201
       },
     };
     const lines = captureWarn(() => { plugin.setup(asCtx(twiceCtx)); });
-    expect(lines.join("\n")).toContain("[teamwork] registered 19 tools");
+    expect(lines.join("\n")).toContain("[teamwork] registered 26 tools");
     expect(lines.join("\n")).not.toContain("[teamwork] WARN: tool registration degraded");
   });
 
@@ -1431,7 +1438,7 @@ describe("never-throw setup + degraded visibility (#149/#150/#163/#196/#199/#201
       } finally {
         console.warn = original;
       }
-      expect(lines.join("\n")).toContain("[teamwork] registered 19 tools");
+      expect(lines.join("\n")).toContain("[teamwork] registered 26 tools");
       expect(lines.join("\n")).not.toContain("never fired");
       if (!cleanup) throw new Error("setup returned no cleanup");
       expect(cleanup().join("\n")).not.toContain("never fired");
@@ -1466,13 +1473,13 @@ describe("never-throw setup + degraded visibility (#149/#150/#163/#196/#199/#201
         // (#653 P3) legitimately appear here; the deferred surface under
         // test is the tools signal alone.)
         expect(captured.tools).toHaveLength(0);
-        expect(lines.join("\n")).not.toContain("[teamwork] registered 19 tools");
+        expect(lines.join("\n")).not.toContain("[teamwork] registered 26 tools");
         expect(lines.join("\n")).not.toContain("degraded");
-        await waitUntil(() => captured.tools.length === 19, "deferred transform to register 19 tools");
+        await waitUntil(() => captured.tools.length === 26, "deferred transform to register 26 tools");
       } finally {
         console.warn = original;
       }
-      expect(lines.join("\n")).toContain("[teamwork] registered 19 tools");
+      expect(lines.join("\n")).toContain("[teamwork] registered 26 tools");
       expect(lines.join("\n")).not.toContain("degraded");
       expect(lines.join("\n")).not.toContain("never fired");
       // Tool USE after deferred registration (the sync-fake blind spot):
@@ -1511,16 +1518,16 @@ describe("never-throw setup + degraded visibility (#149/#150/#163/#196/#199/#201
         expect(captured.tools).toHaveLength(0);
         if (captured.fireHeldTransform === null) throw new Error("held transform missing (test harness bug)");
         captured.fireHeldTransform();
-        await waitUntil(() => captured.tools.length === 19, "late deferred transform to register 19 tools");
+        await waitUntil(() => captured.tools.length === 26, "late deferred transform to register 26 tools");
       } finally {
         console.warn = original;
       }
       const joined = lines.join("\n");
       expect(joined).toContain("[teamwork] WARN: tool registration degraded");
-      expect(joined).toContain("[teamwork] registered 19 tools");
+      expect(joined).toContain("[teamwork] registered 26 tools");
       // Ordering is the contract: degraded WARN strictly before the
       // eventual success signal, never the reverse, never silent.
-      expect(joined.indexOf("never fired within")).toBeLessThan(joined.indexOf("[teamwork] registered 19 tools"));
+      expect(joined.indexOf("never fired within")).toBeLessThan(joined.indexOf("[teamwork] registered 26 tools"));
       const ping = await toolByName(captured.tools, "ping").execute({ message: "late" });
       expect(resultText(ping)).toBe("pong:late");
       if (!cleanup) throw new Error("setup returned no cleanup");
@@ -2532,7 +2539,28 @@ describe("Tier 2C #221: agents/*.md frontmatter host contract", () => {
     const files = readdirSync(join(import.meta.dir, "../../agents"))
       .filter((f) => f.endsWith(".md") && f !== "README.md")
       .sort();
-    expect(files).toEqual(["coordinator.md", "monitor.md", "narrator.md", "verifier.md", "worker.md"]);
+    expect(files).toEqual([
+      "coordinator.md",
+      "monitor.md",
+      "narrator.md",
+      "teamwork-auditor.md",
+      "teamwork-challenger.md",
+      "teamwork-critic.md",
+      "teamwork-dependency.md",
+      "teamwork-explorer.md",
+      "teamwork-implementer.md",
+      "teamwork-interviewer.md",
+      "teamwork-orchestrator.md",
+      "teamwork-reviewer.md",
+      "teamwork-spec-miner.md",
+      "teamwork-spec-reviewer.md",
+      "teamwork-test-writer.md",
+      "teamwork-victory-auditor.md",
+      "teamwork-worker.md",
+      "teamwork.md",
+      "verifier.md",
+      "worker.md",
+    ]);
     const expectedMode: Record<string, string> = {
       "coordinator.md": "primary",
       "monitor.md": "subagent",
@@ -2543,7 +2571,7 @@ describe("Tier 2C #221: agents/*.md frontmatter host contract", () => {
     for (const file of files) {
       const parsed = parseAgentFrontmatter(file);
       expect(parsed.name, `${file} name`).toBe(file.replace(/\.md$/, ""));
-      expect(parsed.mode, `${file} mode`).toBe(expectedMode[file]);
+      expect(parsed.mode, `${file} mode`).toBe(expectedMode[file] ?? "subagent");
     }
   });
 
@@ -2592,7 +2620,6 @@ describe("#478: agents/*.md required-field transcriptions match registered schem
       "board_post",
       "board_read",
       "board_wait",
-      "monitor_wait",
       "view_write",
       "plan_write",
       "swarm_add",
@@ -2603,6 +2630,7 @@ describe("#478: agents/*.md required-field transcriptions match registered schem
       "swarm_models",
       "swarm_title",
       "swarm_channel",
+      "monitor_wait",
       "workflow_run",
       "workflow_status",
     ],
@@ -2621,7 +2649,7 @@ describe("#478: agents/*.md required-field transcriptions match registered schem
   test("every transcribed required set matches the registered schema for that tool", () => {
     const { ctx, tools } = fakeContext();
     plugin.setup(ctx);
-    expect([...(TRANSCRIBED["coordinator.md"] ?? [])].sort()).toEqual([...EXPECTED_TOOLS].sort());
+    expect([...(TRANSCRIBED["coordinator.md"] ?? [])].sort()).toEqual([...EXPECTED_TOOLS].filter((name) => !["start", "interview", "plan", "spawn", "rotate", "gate", "status"].includes(name)).sort());
     const agentsDir = join(import.meta.dir, "../../agents");
     // CR #488: parse the COMPLETE documented list from the prompt and compare
     // exact sets both ways. A bare `includes(expectedPhrase)` accepts an

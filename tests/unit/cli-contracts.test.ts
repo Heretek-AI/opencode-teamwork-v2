@@ -1033,7 +1033,7 @@ describe("#542 line-oriented CLI outputs escape CR/LF/control bytes", () => {
       ],
     };
 
-    const cap = captureIO({ core });
+    const cap = captureIO({ core, env: fx.env });
     expect(await main(["status"], cap.io)).toBe(0);
     expectNoRawControlLines(cap.out, "status");
     const runLine = cap.out.find(

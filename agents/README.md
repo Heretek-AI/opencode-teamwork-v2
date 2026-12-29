@@ -29,19 +29,24 @@ OpenCode `mode`/`permissions` are accepted but silently ignored, leaving the
 default six tools — see `docs/GROUND_TRUTH.md` §3. Do not copy these files
 there expecting OpenCode semantics.
 
-Files here use YAML frontmatter plus body = system prompt. All five carry
-`name`/`description`/`mode`; worker, narrator, monitor, and verifier also
-carry a `permissions:` block (layer 2 of 2 role enforcement) listing
-`action`/`resource`/`effect` rules whose effect is `allow`, `deny`, or
-`ask`; coordinator has no permissions block (only those three keys).
+Files here use YAML frontmatter plus body = system prompt. All twenty carry
+`name`/`description`/`mode`; every agent except coordinator carries a
+`permissions:` block (layer 2 of 2 role enforcement) listing
+`action`/`resource`/`effect` rules whose effect is `allow`, `deny`, or `ask`.
+The twenty shipped files are the five swarm roles (`coordinator`, `worker`,
+`narrator`, `monitor`, `verifier`) plus the fifteen `/teamwork` roles
+(`teamwork` Sentinel, `teamwork-interviewer`, `teamwork-orchestrator`,
+`teamwork-spec-miner`, `teamwork-spec-reviewer`, `teamwork-test-writer`,
+`teamwork-implementer`, `teamwork-reviewer`, `teamwork-challenger`,
+`teamwork-critic`, `teamwork-auditor`, `teamwork-victory-auditor`,
+`teamwork-dependency`, `teamwork-explorer`, `teamwork-worker`).
 All-channel roles are only `coordinator`, `narrator` (incl. `narrator-N`
 shards), and `monitor` (incl. `monitor-N` shards); `verifier` is not
 all-channel — its default view is `main`+subscriptions unless
-`channel:"*"`. Install **only the five agent files** — `coordinator.md`,
-`worker.md`, `narrator.md`, `monitor.md`, `verifier.md` — into
-`.opencode/agents/` (copy them by name, never a `*.md` glob: this
-`README.md` is not an agent definition and installing it registers a
-bogus agent). The agent id is the `name` field (fallback: filename).
+`channel:"*"`. Install **only the shipped agent files by name** into `.opencode/agents/`
+(prefer plugin registration, which embeds all twenty; never copy a `*.md`
+glob: this `README.md` is not an agent definition and installing it registers
+a bogus agent). The agent id is the `name` field (fallback: filename).
 
 ## Index
 
@@ -51,6 +56,7 @@ bogus agent). The agent id is the `name` field (fallback: filename).
 | `narrator.md` | Maintains `view.json` only (schema/enums §8); never posts, never edits code. | §4.1, §8 |
 | `monitor.md` | Parks in `teamwork_monitor_wait` (deterministic registry+board stall check per slice): stall = every live member except monitor-role members and `monitor`/`monitor-N` names (any role), coordinator included, `waiting\|stopped\|error` — or `working` with stale registry receipts older than 600000ms (10 minutes), classed `hung` — with the job unfinished; dormant on coordinator `[done]` as newest non-monitor board post (trailing monitor posts ignored; any later non-monitor post breaks it), 5 quiet ticks only when nobody is `working` (a working member keeps it ticking, #603), or every non-monitor member killed incl. coordinator (`no-live-members` — needs the coordinator record killed too, but both `swarm_kill` and CLI `kill` refuse the coordinator record — unreachable in normal operation, legacy coordinator-less runs only, see monitor.md). | §4.1 |
 | `verifier.md` | Runs tests only (1 per 2–4 workers), never edits product files, reports PASS/FAIL by board post. | §4.1 |
+| `/teamwork` roles | 15 role prompts: Sentinel `teamwork`, interviewer, orchestrator, spec miner/reviewer, test writer, implementer, reviewer, challenger, critic, auditor, victory auditor, dependency, legacy explorer/worker. | §4.3 |
 | `worker.md` | Executes one `@name` brief; board-only teamwork channel variant (no subagent spawn, no peer-messaging tool offered; plugins/MCP are host-config governed, not stripped by `swarm_add`); wakes only on `@own-name\|@prefix\|@all\|@#channel` (`@#channel` wakes from any home channel for subscribed channels; `main` implicit; `@#main` refused; only coordinator/narrator/monitor are all-channel (incl. `narrator-N`/`monitor-N` shards), `verifier` is not); posts structured `kind:"done"` `[done] brief=#<N>`. | §4.1, §8 |
 
 ## Tool ids (plugin contract, `codemode:false`)
@@ -63,7 +69,9 @@ dotted form at `codemode:false`): `teamwork_ping`, `teamwork_run_create`,
 `teamwork_plan_write`, `teamwork_swarm_add`, `teamwork_swarm_status`,
 `teamwork_swarm_kill`, `teamwork_swarm_prompt`, `teamwork_swarm_model`,
 `teamwork_swarm_models`, `teamwork_swarm_title`, `teamwork_swarm_channel`,
-`teamwork_workflow_run`, `teamwork_workflow_status` (19 tools). The prompt-lint in
+`teamwork_workflow_run`, `teamwork_workflow_status`, `teamwork_start`,
+`teamwork_interview`, `teamwork_plan`, `teamwork_spawn`, `teamwork_rotate`,
+`teamwork_gate`, `teamwork_status` (26 tools). The prompt-lint in
 `tests/unit/cli.test.ts` asserts every `teamwork_…` token in these files
 is in that allowlist, and the parity harness in `tests/unit/plugin.test.ts`
 asserts each transcribed `required` set matches the registered plugin

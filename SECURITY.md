@@ -1,4 +1,4 @@
-# Security policy (greenfield 1.4.0)
+# Security policy (greenfield 1.5.0)
 
 ## Reporting
 
@@ -42,6 +42,25 @@ with exploit details.
   custom-tool execution, so custom-tool gates still rest on frontmatter
   plus the deterministic tool-body checks above — do not rely on the
   `tool.execute.before` hook alone as a security boundary.
+- **`/teamwork` workspace, artifacts and ownership (v1.5.0).** Run state stays
+  under the contained XDG run store (`<runDir>/teamwork/`), never in project
+  CWD `.agents/teamwork/`; artifacts use symlink-refusing component checks,
+  `O_NOFOLLOW` reads, owner-only modes and atomic tmp+rename writes. Per-agent
+  scratch lives under `<runDir>/scratch/<agentId>/` with containment checks.
+  Default new-project directories live under `~/teamwork_projects/<name>`
+  (created/validated without symlinked components); this is a working-directory
+  convention, not a sandbox. Flat `/teamwork` sessions are tracked in
+  `sessions.json` by sessionID with role/depth/workspace/ownedPaths/readOnly;
+  `permission.evaluate` denies edit outside a worker's disjoint plan-owned
+  paths (and scratch dir), rejects overlapping/parent-child plan ownership,
+  denies edit and shell for read-only gate roles, and denies obvious shell
+  mutations for `test_writer`. Shell confinement for writable workers is not
+  airtight (documented escape limit) and unmapped non-teamwork sessions keep
+  existing behavior. Integrity modes (`development`/`demo`/`benchmark`) are
+  recorded in the request and injected into gate prompts/verdicts as
+  prompt-level policy, not a host runtime policy. The `/teamwork` slash command
+  is TUI-only via `ctx.command.transform`; headless usage goes through the
+  `teamwork_start` tool.
 - **Worker plugin/MCP trust boundary (#1349).** OpenCode v2.6.7 has no
   `session.create` plugin/MCP stripping surface (live probe, `docs/GROUND_TRUTH.md` §9):
   every swarm worker session inherits host/project plugins and MCP servers.

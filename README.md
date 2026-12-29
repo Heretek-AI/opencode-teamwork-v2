@@ -6,7 +6,7 @@ Antigravity-style swarm orchestration for OpenCode: a coordinator plans a run, b
 [![CI](https://github.com/Heretek-AI/opencode-teamwork-v2/actions/workflows/ci.yml/badge.svg)](https://github.com/Heretek-AI/opencode-teamwork-v2/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Current release: [`v1.4.0`](https://github.com/Heretek-AI/opencode-teamwork-v2/releases/tag/v1.4.0) (2026-12-28) · [Changelog](CHANGELOG.md) · [Security policy](SECURITY.md)
+Current release: [`v1.5.0`](https://github.com/Heretek-AI/opencode-teamwork-v2/releases/tag/v1.5.0) (2026-12-29) · [Changelog](CHANGELOG.md) · [Security policy](SECURITY.md)
 
 Verified against **OpenCode v2.6.7** (host runtime contract in [`docs/GROUND_TRUTH.md`](docs/GROUND_TRUTH.md) §9). Zero runtime dependencies.
 
@@ -60,7 +60,7 @@ Or install and register it globally:
 opencode plugin add @heretek-ai/opencode-teamwork-v2
 ```
 
-The plugin registers the five shipped agents (`coordinator`, `worker`, `narrator`, `monitor`, `verifier`) itself at load through OpenCode's `agent.transform` API, using embedded copies of `agents/*.md` (kept in sync by `bun scripts/sync-agent-prompts.ts --check`). Installing the plugin alone exposes the agents — no separate copy step is required.
+The plugin registers the twenty shipped agents itself at load through OpenCode's `agent.transform` API, using embedded copies of `agents/*.md` (kept in sync by `bun scripts/sync-agent-prompts.ts --check`): the five swarm roles (`coordinator`, `worker`, `narrator`, `monitor`, `verifier`) plus the `/teamwork` roles (`teamwork` Sentinel, `teamwork-interviewer`, `teamwork-orchestrator`, `teamwork-spec-miner`, `teamwork-spec-reviewer`, `teamwork-test-writer`, `teamwork-implementer`, `teamwork-reviewer`, `teamwork-challenger`, `teamwork-critic`, `teamwork-auditor`, `teamwork-victory-auditor`, `teamwork-dependency`, `teamwork-explorer`, `teamwork-worker`). Installing the plugin alone exposes the agents — no separate copy step is required. It also registers the TUI `/teamwork` slash command via `ctx.command.transform` (headless entry: `teamwork_start` tool).
 
 #### Install from source (alternative)
 
@@ -78,12 +78,12 @@ Use an absolute `$TARGET` — relative paths would install into this repository 
 
 #### Agent overrides (optional)
 
-Project or global agent definitions take precedence over the plugin-registered agents. To override explicitly, copy `agents/coordinator.md`, `agents/worker.md`, `agents/narrator.md`, `agents/monitor.md`, and `agents/verifier.md` into `$TARGET/.opencode/agents/` by name — never copy a `*.md` glob (`agents/README.md` is not an agent definition).
+Project or global agent definitions take precedence over the plugin-registered agents. To override explicitly, copy the desired agent files (for example `agents/coordinator.md`, `agents/teamwork.md`) into `$TARGET/.opencode/agents/` by name — never copy a `*.md` glob (`agents/README.md` is not an agent definition).
 
 ### 2. Install the CLI (recommended)
 
 ```sh
-bun add -g @heretek-ai/opencode-teamwork-v2@1.4.0
+bun add -g @heretek-ai/opencode-teamwork-v2@1.5.0
 ```
 
 Or link the local build from this checkout (`~/.bun/bin/opencode-teamwork` → `dist/cli/index.js`):
@@ -95,7 +95,7 @@ bun link
 Without a global install, run the CLI through `bunx`:
 
 ```sh
-bunx @heretek-ai/opencode-teamwork-v2@1.4.0 doctor
+bunx @heretek-ai/opencode-teamwork-v2@1.5.0 doctor
 ```
 
 The CLI is required for the CLI-only verbs (`land`, `tiers`, and `workflow`) and recommended for `doctor`, `status`, and the control-queue verbs (`kill`/`add`/`post`/`wake`). The coordinator prefers in-session `teamwork_*` tools and falls back to `bunx @heretek-ai/opencode-teamwork-v2 <verb>` when `opencode-teamwork` is not on `PATH`.
@@ -103,13 +103,13 @@ The CLI is required for the CLI-only verbs (`land`, `tiers`, and `workflow`) and
 ### 3. Verify the installation
 
 ```sh
-opencode plugin list                 # opencode-teamwork 1.4.0  @heretek-ai/opencode-teamwork-v2
+opencode plugin list                 # opencode-teamwork 1.5.0  @heretek-ai/opencode-teamwork-v2
 opencode debug agents --standalone   # lists coordinator, worker, narrator, monitor, verifier
 which opencode-teamwork
 opencode-teamwork doctor             # always exits 0; problems are WARN: lines
 ```
 
-`opencode-teamwork doctor` checks OpenCode and Bun versions, a missing `opencode-teamwork` on `PATH`, missing shipped agents in the OpenCode agent catalog, a stale legacy `~/.config/opencode/teamwork.json` (from the pre-rebuild plugin; not read by 1.4.0 and safe to remove), unsupported `mode`/`sandbox` keys in `opencode.json` (global, project, or `teamwork` blocks), and emits an INFO trust-boundary line when config declares external MCP servers or extra plugins.
+`opencode-teamwork doctor` checks OpenCode and Bun versions, a missing `opencode-teamwork` on `PATH`, missing shipped agents in the OpenCode agent catalog (all 20 swarm + `/teamwork` roles, including the Sentinel), `/teamwork` Sentinel agent presence (the headless `teamwork_start` entry is documented; TUI command registration via plugin `ctx.command.transform` is not probed by doctor and is reported as unverified), a stale legacy `~/.config/opencode/teamwork.json` (from the pre-rebuild plugin; not read by 1.5.0 and safe to remove), unsupported `mode`/`sandbox` keys in `opencode.json` (global, project, or `teamwork` blocks), and emits an INFO trust-boundary line when config declares external MCP servers or extra plugins. `status` adds a `/teamwork` subline with phase, milestone, orchestrator generation, integrity mode, gate verdicts, final audit and workspace path.
 
 Then, in the target project, start OpenCode with the coordinator agent and ask it to create a run and brief workers.
 
@@ -131,13 +131,21 @@ The coordinator drives the lifecycle through in-session `teamwork_*` tools:
 4. Accept work only after the board shows its bound structured `[done] brief=#<N>` post and the cited artifact exists on disk.
 5. Land workspaces and post the coordinator's own `kind:"done"` completion last.
 
-Run state lives at `<XDG_DATA_HOME>/opencode/teamwork/<projectKey>/<runId>/` (`run.json`, `board.jsonl`, `members.json`, `view.json`, `plan.json`). The full coordinator protocol lives in [`agents/coordinator.md`](agents/coordinator.md).
+Run state lives at `<XDG_DATA_HOME>/opencode/teamwork/<projectKey>/<runId>/` (`run.json`, `board.jsonl`, `members.json`, `view.json`, `plan.json`, and for `/teamwork` runs `teamwork/` with `request.json`, `prompt_draft.md`, `project-plan.json`, `progress.json`, `BRIEFING.md`, `GATE_RESULT.md`, `handoff.md`, `sessions.json`). Per-agent scratch directories live beside `teamwork/` at `<runDir>/scratch/<agentId>/`. The full coordinator protocol lives in [`agents/coordinator.md`](agents/coordinator.md).
+
+### `/teamwork` Sentinel pipeline
+
+- **TUI command:** `/teamwork <goal>` starts Phase 1 scoping; the interviewer collects objectives, off-limits shortcut answers (deterministic integrity mode: none → `development`, some → `demo`, all → `benchmark`; "from scratch" ≥ `demo`; forbidding delegation → `benchmark`), acceptance criteria and a project workspace (default lowercase `~/teamwork_projects/<project_name>`), then writes a reviewable `prompt_draft.md`/`request.json`. Phase 2 is hard-blocked until explicit single approval is recorded (or `[skip-interview]` is supplied as the leading request parameter).
+- **Headless entry:** `opencode run` does **not** expand slash commands on OpenCode v2.6.7. Use the `teamwork_start` tool (or the equivalent `teamwork_*` tools) for CI/headless: `teamwork_start` creates the run, preserves the raw request, and returns `runId`/phase/request artifacts; then `teamwork_interview`, `teamwork_plan`, `teamwork_spawn`, `teamwork_rotate`, `teamwork_gate`, `teamwork_status` drive the pipeline.
+- **Routes:** verified six routes (`document`, `lean`, `proof-large`, `proof`, `optimizer`, `general`) plus legacy `swe-light`/`swe-project` only when explicitly named (`teamwork_swe`/`teamwork_legacy_orchestrator`). There is no Iterative/Distributed coding route.
+- **Execution and gates:** the plan records strictly disjoint exclusive worker ownership; `teamwork_spawn` creates flat host sessions within an explicit depth budget of 3 (root → Sentinel → Orchestrator → Workers/Gates), and `teamwork_rotate` retires generation N and starts a clean-context successor with only Request/Project Plan/Progress artifacts. Default General gates are Gate 1 `test_writer` + Gate 2 `reviewer` (plus orthogonal `challenger`); non-General routes use a Victory Auditor final audit (`VICTORY CONFIRMED`/`VICTORY REJECTED`). Completion requires all milestones passed and a route-correct final audit PASS with verbatim evidence; failures retry up to 32 iterations with oscillation dead-ends and integrity-violation rollback.
+- **Enforcement and limits:** `permission.evaluate` confines worker edits to their plan-owned paths (and scratch dir) and denies edit/shell for read-only gate roles; shell confinement is not airtight, integrity modes are prompt/gate conventions, and exact agy TUI chrome (`/detach`, `Alt+J`, `Ctrl+K`, `/agents`, `/artifact`, `/resume`) is `HOST-BLOCKED` on OpenCode v2.6.7. See [`docs/GROUND_TRUTH.md`](docs/GROUND_TRUTH.md) §4.3/§11.
 
 ## Usage
 
 ### Tools (`teamwork_*`)
 
-All 19 tools are exposed under the `teamwork` namespace as flat effective ids (`teamwork_<name>`, `codemode: false`). Every schema is strict (`additionalProperties: false`) and re-validated in `execute`.
+All 26 tools are exposed under the `teamwork` namespace as flat effective ids (`teamwork_<name>`, `codemode: false`). Every schema is strict (`additionalProperties: false`) and re-validated in `execute`.
 
 | Area | Tools |
 |---|---|
@@ -145,6 +153,7 @@ All 19 tools are exposed under the `teamwork` namespace as flat effective ids (`
 | Swarm lifecycle | `teamwork_swarm_add`, `teamwork_swarm_status`, `teamwork_swarm_kill`, `teamwork_swarm_prompt`, `teamwork_swarm_model`, `teamwork_swarm_models`, `teamwork_swarm_title`, `teamwork_swarm_channel` |
 | Monitoring | `teamwork_monitor_wait` |
 | Workflows | `teamwork_workflow_run`, `teamwork_workflow_status` |
+| `/teamwork` pipeline | `teamwork_start`, `teamwork_interview`, `teamwork_plan`, `teamwork_spawn`, `teamwork_rotate`, `teamwork_gate`, `teamwork_status` |
 
 Identity gates (fail-closed): `view_write` accepts exact `narrator`/`coordinator` plus `narrator-N` fan-out shards (digits only; non-digit lookalikes like `narrator-x` are denied); `plan_write` requires exact `coordinator`; standing-role sessions (`coordinator`/`narrator`/`monitor`/`verifier`) must post as themselves, while worker sessions post under their instance member name. Narrator posts are denied in the tool body (and in the core/CLI paths). `swarm_kill` is coordinator/parent-only behind the land guard, `swarm_model` refuses busy members, and `swarm_title` is coordinator-only. A `permission.evaluate` hook denies `shell` for narrator/monitor.
 
@@ -157,7 +166,7 @@ On the live host, `permission.evaluate` denials are enforced for the surfaces th
 | Command | Description |
 |---|---|
 | `doctor` | Versions, config and plugin diagnostics; always exits 0 (problems are `WARN:` lines) |
-| `status [--project <dir>]` | List runs with member sublines and advisory `incomplete=` hints; exit 1 if any run is corrupt or unreadable |
+| `status [--project <dir>]` | List runs with member sublines, advisory `incomplete=` hints, and `/teamwork` phase/milestone/generation/integrity/gates/workspace sublines; exit 1 if any run or teamwork artifact is corrupt or unreadable |
 | `run create <goal...> [--project <dir>]` | Create a run and print its runId/path |
 | `board <runId> [--since N] [--member name] [--channel <name\|*>] [--project <dir>]` | Print board messages from `#seq` with optional filters |
 | `post <runId> <from> <text...> [--project <dir>] [--offline]` | Append a board message; reaches parked waits (dispatches to the live plugin control queue unless `--offline`) |
@@ -218,15 +227,16 @@ For untrusted repositories, run workers in isolated OpenCode profiles or the con
 - **Worker plugin/MCP isolation is best-effort.** Workers are not stripped of plugins/MCP at `session.create`; `isolateWorkers`/`isolated` only adds `permission.evaluate` denial for MCP tool calls that assert permission. See [Worker isolation and trust boundary](#worker-isolation-and-trust-boundary).
 - **CLI control queue requires a live plugin heartbeat** for dispatch and `workflow`; otherwise cooperative fallback applies. Workflow background records are process-local.
 - **Monitor is a park loop, not a cron service.** `teamwork_monitor_wait` runs deterministic stall detection per slice; the agent re-calls it on timeout or alert.
+- **`/teamwork` host limits (H12/H13):** exact agy TUI controls (`/detach`, `Alt+J`, `Ctrl+K`, `/agents`, `/artifact`, `/resume`) are `HOST-BLOCKED` on OpenCode v2.6.7 (no keybind/command API for them); use session persistence, agent picker, CLI `status`/`monitor`, and artifacts. Headless `opencode run` does not expand slash commands — use the `teamwork_start` tool. Integrity modes are prompt/gate conventions; `permission.evaluate` confines worker edits and read-only gate roles, but shell escape is not airtight and the dedicated `~/teamwork_projects/<name>` workspace is a convention, not a sandbox. There is no `teamwork_success_auditor` TypeName; the route-correct final gate is Gate 1+2 on General or the Victory Auditor on non-General routes.
 
 ## Project layout
 
 | Path | What |
 |---|---|
 | `src/core/index.ts` | XDG run store, board (seq + wake rules + token-owned cross-process lock), member registry (`members.json`) + channels/receipts, git workspaces, `view.json`/`plan.json` validators, containment (lstat/realpath, fail-closed) |
-| `src/plugin/index.ts` | OpenCode v2 plugin `{id, setup}`; teamwork tools under namespace `teamwork` and the five embedded agent registrations |
+| `src/plugin/index.ts` | OpenCode v2 plugin `{id, setup}`; 26 teamwork tools under namespace `teamwork`, 20 embedded agent registrations, `/teamwork` command, `/teamwork` permission confinement |
 | `src/cli/index.ts` | `doctor` / `status` (incl. member sublines + advisory `incomplete=`) / `run create` / `board` / `post` / `wake` / `add` / `monitor` / `kill` / `land` / `tiers` / `workflow` (live-plugin control queue; `--offline` on cooperative verbs) |
-| `agents/` | `coordinator` (primary), `worker`, `narrator`, `monitor`, `verifier` agent definitions |
+| `agents/` | `coordinator` (primary), `worker`, `narrator`, `monitor`, `verifier`, and 15 `/teamwork` role definitions (`teamwork` Sentinel, interviewer, orchestrator, specialists, gates, legacy opt-ins) |
 | `tests/unit/` | Unit tests (core/plugin/cli, `bun:test`) |
 | `tests/e2e/` | Real-runtime E2E tests (`runtime.test.ts` — bundled plugin in a throwaway project, driven by the installed `opencode` binary, no mocked loader) plus a direct-import scaffold smoke (`e2e.test.ts`, not host coverage) |
 | `contrib/opencode-sandbox/` | Repeatable Docker test and capability-mapping suite: pinned OpenCode v2.6.7 + Bun 1.4.4, offline OpenAI mock (Tiers 0/1), host Magpie alias proxy (Tier 2), per-scenario trace bundles and `report.json`/`report.md` scorecards |

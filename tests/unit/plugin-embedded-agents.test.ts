@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import plugin, { EMBEDDED_AGENT_DEFINITIONS } from "../../src/plugin/index.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..", "..");
-const AGENT_FILES = ["coordinator.md", "worker.md", "narrator.md", "monitor.md", "verifier.md"];
+const AGENT_FILES = ["coordinator.md", "worker.md", "narrator.md", "monitor.md", "verifier.md", "teamwork.md", "teamwork-interviewer.md", "teamwork-orchestrator.md", "teamwork-spec-miner.md", "teamwork-spec-reviewer.md", "teamwork-test-writer.md", "teamwork-implementer.md", "teamwork-reviewer.md", "teamwork-challenger.md", "teamwork-critic.md", "teamwork-auditor.md", "teamwork-victory-auditor.md", "teamwork-dependency.md", "teamwork-explorer.md", "teamwork-worker.md"];
 
 interface AgentDraft {
   id?: string;
@@ -130,13 +130,13 @@ describe("embedded agent definitions stay in sync with agents/*.md", () => {
   });
 });
 
-describe("plugin registers the five shipped agents through agent.transform", () => {
-  test("registers all five with markdown body, mode and appended frontmatter permissions", () => {
+describe("plugin registers the shipped agents through agent.transform", () => {
+  test("registers all shipped agents with markdown body, mode and appended frontmatter permissions", () => {
     const { ctx, drafts, tools, disposeCalled } = makeAgentContext();
     const cleanup = plugin.setup(ctx);
-    expect(tools).toHaveLength(19);
+    expect(tools).toHaveLength(26);
     expect(new Set(drafts.keys())).toEqual(
-      new Set(["coordinator", "worker", "narrator", "monitor", "verifier"]),
+      new Set(AGENT_FILES.map((file) => file.replace(/\.md$/, ""))),
     );
     const coordinator = drafts.get("coordinator") as AgentDraft;
     expect(coordinator).toMatchObject({
@@ -173,13 +173,15 @@ describe("plugin registers the five shipped agents through agent.transform", () 
   test("does not overwrite agents already present from host config or Markdown files", () => {
     const { ctx, drafts, tools } = makeAgentContext({ existing: ["coordinator", "narrator"] });
     plugin.setup(ctx);
-    expect(tools).toHaveLength(19);
+    expect(tools).toHaveLength(26);
     expect(drafts.has("coordinator")).toBe(false);
     expect(drafts.has("narrator")).toBe(false);
-    expect(new Set(drafts.keys())).toEqual(new Set(["worker", "monitor", "verifier"]));
+    expect(new Set(drafts.keys())).toEqual(
+      new Set(AGENT_FILES.map((file) => file.replace(/\.md$/, "")).filter((id) => id !== "coordinator" && id !== "narrator")),
+    );
   });
 
-  test("agent registration failure degrades loudly but keeps all 19 tools", () => {
+  test("agent registration failure degrades loudly but keeps all 26 tools", () => {
     const { ctx, drafts, tools } = makeAgentContext({ throwOnUpdate: true });
     const warnings: string[] = [];
     const originalWarn = console.warn;
@@ -190,7 +192,7 @@ describe("plugin registers the five shipped agents through agent.transform", () 
     } finally {
       console.warn = originalWarn;
     }
-    expect(tools).toHaveLength(19);
+    expect(tools).toHaveLength(26);
     expect(drafts.size).toBe(0);
     expect(warnings.some((line) => line.includes("agent registration degraded"))).toBe(true);
     const notes = cleanup?.() ?? [];
@@ -235,7 +237,7 @@ describe("plugin registers the five shipped agents through agent.transform", () 
     } finally {
       console.warn = originalWarn;
     }
-    expect(tools).toHaveLength(19);
+    expect(tools).toHaveLength(26);
     expect(warnings.some((line) => line.includes("agent.transform failed"))).toBe(true);
     expect(cleanup?.()).toContain("cleanup: plugin unloaded");
   });

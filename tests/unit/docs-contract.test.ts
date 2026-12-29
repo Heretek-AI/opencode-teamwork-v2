@@ -506,6 +506,21 @@ const AGENT_FILES = [
   "narrator.md",
   "monitor.md",
   "verifier.md",
+  "teamwork.md",
+  "teamwork-interviewer.md",
+  "teamwork-orchestrator.md",
+  "teamwork-spec-miner.md",
+  "teamwork-spec-reviewer.md",
+  "teamwork-test-writer.md",
+  "teamwork-implementer.md",
+  "teamwork-reviewer.md",
+  "teamwork-challenger.md",
+  "teamwork-critic.md",
+  "teamwork-auditor.md",
+  "teamwork-victory-auditor.md",
+  "teamwork-dependency.md",
+  "teamwork-explorer.md",
+  "teamwork-worker.md",
 ] as const;
 
 describe("agents frontmatter contract", () => {
@@ -548,13 +563,28 @@ describe("agents frontmatter contract", () => {
     ).toThrow(/unquoted plain scalar contains ': '/);
   });
 
-  test("all five agents carry strict frontmatter with expected keys, modes and permissions", () => {
+  test("all shipped agents carry strict frontmatter with expected keys, modes and permissions", () => {
     const expectedKeys: Record<(typeof AGENT_FILES)[number], string[]> = {
       "coordinator.md": ["description", "mode", "name"],
       "worker.md": ["description", "mode", "name", "permissions"],
       "narrator.md": ["description", "mode", "name", "permissions"],
       "monitor.md": ["description", "mode", "name", "permissions"],
       "verifier.md": ["description", "mode", "name", "permissions"],
+      "teamwork.md": ["description", "mode", "name", "permissions"],
+      "teamwork-interviewer.md": ["description", "mode", "name", "permissions"],
+      "teamwork-orchestrator.md": ["description", "mode", "name", "permissions"],
+      "teamwork-spec-miner.md": ["description", "mode", "name", "permissions"],
+      "teamwork-spec-reviewer.md": ["description", "mode", "name", "permissions"],
+      "teamwork-test-writer.md": ["description", "mode", "name", "permissions"],
+      "teamwork-implementer.md": ["description", "mode", "name", "permissions"],
+      "teamwork-reviewer.md": ["description", "mode", "name", "permissions"],
+      "teamwork-challenger.md": ["description", "mode", "name", "permissions"],
+      "teamwork-critic.md": ["description", "mode", "name", "permissions"],
+      "teamwork-auditor.md": ["description", "mode", "name", "permissions"],
+      "teamwork-victory-auditor.md": ["description", "mode", "name", "permissions"],
+      "teamwork-dependency.md": ["description", "mode", "name", "permissions"],
+      "teamwork-explorer.md": ["description", "mode", "name", "permissions"],
+      "teamwork-worker.md": ["description", "mode", "name", "permissions"],
     };
     const expectedAllow: Record<string, string[]> = {
       "worker.md": [
@@ -699,7 +729,7 @@ describe("agents tool-ID and required-parameter parity", () => {
   test("every teamwork_* token in agents/*.md is a registered tool id", () => {
     const tools = registeredTools();
     const allowlist = new Set(tools.map((tool) => `teamwork_${tool.name}`));
-    expect(allowlist.size).toBe(19);
+    expect(allowlist.size).toBe(26);
     const agentsDir = join(REPO_ROOT, "agents");
     const files = readdirSync(agentsDir)
       .filter((file) => file.endsWith(".md"))
@@ -709,6 +739,21 @@ describe("agents tool-ID and required-parameter parity", () => {
       "coordinator.md",
       "monitor.md",
       "narrator.md",
+      "teamwork-auditor.md",
+      "teamwork-challenger.md",
+      "teamwork-critic.md",
+      "teamwork-dependency.md",
+      "teamwork-explorer.md",
+      "teamwork-implementer.md",
+      "teamwork-interviewer.md",
+      "teamwork-orchestrator.md",
+      "teamwork-reviewer.md",
+      "teamwork-spec-miner.md",
+      "teamwork-spec-reviewer.md",
+      "teamwork-test-writer.md",
+      "teamwork-victory-auditor.md",
+      "teamwork-worker.md",
+      "teamwork.md",
       "verifier.md",
       "worker.md",
     ]);
@@ -716,6 +761,7 @@ describe("agents tool-ID and required-parameter parity", () => {
     for (const file of files) {
       const text = readFileSync(join(agentsDir, file), "utf8");
       for (const token of text.matchAll(/teamwork_[a-z][a-z_]*/g)) {
+        if (token[0] === "teamwork_projects") continue;
         if (!allowlist.has(token[0])) offenders.push(`${file}: ${token[0]}`);
       }
     }
@@ -740,7 +786,27 @@ describe("agents tool-ID and required-parameter parity", () => {
     const tools = registeredTools();
     const byName = new Map(tools.map((tool) => [tool.name, tool]));
     const transcribed: Record<string, readonly string[]> = {
-      "coordinator.md": [...byName.keys()],
+      "coordinator.md": [
+        "ping",
+        "run_create",
+        "run_list",
+        "board_post",
+        "board_read",
+        "board_wait",
+        "view_write",
+        "plan_write",
+        "swarm_add",
+        "swarm_status",
+        "swarm_kill",
+        "swarm_prompt",
+        "swarm_model",
+        "swarm_models",
+        "swarm_title",
+        "swarm_channel",
+        "monitor_wait",
+        "workflow_run",
+        "workflow_status",
+      ],
       "worker.md": ["board_post", "board_read", "board_wait"],
       "verifier.md": ["board_post", "board_read", "board_wait", "swarm_status"],
       "monitor.md": ["monitor_wait", "board_post", "board_read", "board_wait"],
@@ -835,6 +901,6 @@ describe("binary pin anchors and docs version contract", () => {
       if (file === "coordinator.md") coordinatorWords = words;
     }
     expect(coordinatorWords).toBeLessThanOrEqual(6200);
-    expect(totalWords).toBeLessThanOrEqual(6200);
+    expect(totalWords).toBeLessThanOrEqual(12000);
   });
 });
