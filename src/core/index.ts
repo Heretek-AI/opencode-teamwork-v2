@@ -14514,7 +14514,9 @@ export interface ControlWaitOptions extends ControlAuthOptions {
 function canonicalControlKeyCompare(left: string, right: string): number {
   const localized = left.localeCompare(right, "en");
   if (localized !== 0) return localized;
-  return left < right ? -1 : left > right ? 1 : 0;
+  if (left < right) return -1;
+  if (left > right) return 1;
+  return 0;
 }
 
 function canonicalControlJson(value: unknown): string {

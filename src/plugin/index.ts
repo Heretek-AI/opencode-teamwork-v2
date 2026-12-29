@@ -18193,23 +18193,29 @@ function verifierCopyTargetDirectory(args: readonly string[]): string | null {
   return (args[inline] ?? "").slice("--target-directory=".length);
 }
 
-function verifierCopyMutation(command: string, args: readonly string[]): string | null {
-  const targetDirectory = verifierCopyTargetDirectory(args);
-  if (targetDirectory !== null) {
-    return verifierAllowedShellTarget(targetDirectory) ? null : `${command} into a file`;
-  }
+function verifierRsyncDestinationMutation(operands: readonly string[]): string | null {
+  // Last operand is the destination; options with attached values are skipped as options.
+  const destination = operands.at(-1) ?? null;
+  if (destination === null || verifierAllowedShellTarget(destination)) return null;
+  return "rsync into a file";
+}
+
+function verifierCopyDestinationMutation(command: string, args: readonly string[]): string | null {
   const operands = verifierCommandOperands(args);
-  if (command === "rsync") {
-    // Last operand is the destination; options with attached values are skipped as options.
-    const destination = operands.at(-1) ?? null;
-    if (destination === null || verifierAllowedShellTarget(destination)) return null;
-    return "rsync into a file";
-  }
+  if (command === "rsync") return verifierRsyncDestinationMutation(operands);
   if (operands.length <= 1) {
     return operands.length === 1 && verifierAllowedShellTarget(operands[0] ?? "") ? null : `${command} into a file`;
   }
   const destination = operands.at(-1) ?? "";
   return verifierAllowedShellTarget(destination) ? null : `${command} into a file`;
+}
+
+function verifierCopyMutation(command: string, args: readonly string[]): string | null {
+  const targetDirectory = verifierCopyTargetDirectory(args);
+  if (targetDirectory !== null) {
+    return verifierAllowedShellTarget(targetDirectory) ? null : `${command} into a file`;
+  }
+  return verifierCopyDestinationMutation(command, args);
 }
 
 function verifierGitMutation(args: readonly string[]): string | null {
