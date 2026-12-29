@@ -14,6 +14,8 @@ import os
 from pathlib import Path
 from typing import Any
 
+from sandbox_paths import resolve_within
+
 TIER_LABELS = {
     0: "Tier 0 Boot",
     1: "Tier 1 Contract/Tools",
@@ -273,8 +275,14 @@ def render_markdown(report: dict[str, Any]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
+def safe_path(path: str | Path, label: str = "scorecard path") -> Path:
+    candidate = Path(path)
+    parent = Path(os.path.realpath(candidate.parent))
+    return Path(resolve_within(str(parent / candidate.name), str(parent), label))
+
+
 def write_text_file(path: str | Path, text: str) -> None:
-    target = Path(path)
+    target = safe_path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     with open(target, "w", encoding="utf-8", newline="\n") as handle:
         handle.write(text)
@@ -298,7 +306,7 @@ def write_scorecard(
 
 
 def read_json_file(path: str | Path) -> Any:
-    with open(Path(os.path.realpath(path)), encoding="utf-8") as handle:
+    with open(safe_path(path, "input file"), encoding="utf-8") as handle:
         return json.load(handle)
 
 
