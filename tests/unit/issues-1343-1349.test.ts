@@ -4,6 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { collectDoctorInfo, main, type CliIO } from "../../src/cli/index.ts";
 import type { PluginContext, ToolDefinition, ToolResult } from "../../src/plugin/index.ts";
+import {
+  addMember,
+  bindMemberSession,
+  createRun,
+  getMember,
+  markMemberKilled,
+  updateMember,
+} from "../../src/core/index.ts";
 
 const previousXdgData = process.env["XDG_DATA_HOME"];
 const previousXdgConfig = process.env["XDG_CONFIG_HOME"];
@@ -219,5 +227,222 @@ describe("#1343 teamwork_ping cliPath diagnostic", () => {
     const resolved = resolveBundledCliPath();
     if (resolved !== null) expect(resolved.endsWith(join("cli", "index.js"))).toBe(true);
     else expect(resolved).toBeNull();
+  });
+});
+
+
+function setupAutoResumeFixture(label: string): {
+  runId: string;
+  runDir: string;
+  tools: ToolDefinition[];
+  prompts: Array<Record<string, unknown>>;
+  cleanup: () => string[];
+} {
+  const projectDir = makeTemp(`auto-${label}`);
+  const run = createRun(projectDir, { goal: `auto resume ${label}` });
+  const tools: ToolDefinition[] = [];
+  const prompts: Array<Record<string, unknown>> = [];
+  let seq = 0;
+  const ctx: PluginContext = {
+    location: { directory: projectDir },
+    tool: {
+      transform: (fn) => {
+        fn({
+          namespace: () => undefined,
+          add: (tool) => {
+            tools.push(tool);
+          },
+        });
+      },
+      hook: () => ({ dispose: () => undefined }),
+    },
+    permission: { hook: () => ({ dispose: () => undefined }) },
+    session: {
+      create: async () => {
+        seq += 1;
+        return { id: `ses_auto_${seq}` };
+      },
+      prompt: async (arg?: unknown) => {
+        prompts.push((arg ?? {}) as Record<string, unknown>);
+        return { id: "msg_auto" };
+      },
+      get: async (arg?: unknown) => ({
+        id: String((arg as Record<string, unknown> | undefined)?.["sessionID"] ?? ""),
+        model: { id: "m", providerID: "p" },
+        time: { idle: 1 },
+      }),
+      wait: async () => ({}),
+      interrupt: async () => ({ interrupted: true }),
+      remove: async () => ({}),
+      context: async () => [],
+      switchModel: async () => ({}),
+    },
+    model: {
+      list: async () => ({ data: [{ id: "m", providerID: "p", variants: [] }] }),
+      default: async () => ({ data: { id: "m", providerID: "p" } }),
+    },
+  };
+  const cleanup = plugin.setup(ctx);
+  return { runId: run.runId, runDir: run.runDir, tools, prompts, cleanup };
+}
+
+function bindStoppedMember(
+  runDir: string,
+  name: string,
+  extra: Record<string, unknown> = {},
+): void {
+  addMember(runDir, { name, role: "worker", ...extra });
+  bindMemberSession(runDir, name, `ses_${name}`, "worker", { role: "worker" });
+  updateMember(runDir, name, { state: "stopped" });
+}
+
+function boardPostResult(result: ToolResult): Record<string, unknown> {
+  const text = resultText(result);
+  expect(text.startsWith("ERROR:")).toBe(false);
+  return JSON.parse(text) as Record<string, unknown>;
+}
+
+describe("#1348 opt-in auto-resume for stopped bound members", () => {
+  test("default autoResume false does not resume a stopped bound member", async () => {
+    const fx = setupAutoResumeFixture("default");
+    try {
+      bindStoppedMember(fx.runDir, "alpha");
+      const result = await toolByName(fx.tools, "board_post").execute(
+        { runId: fx.runId, from: "coordinator", text: "@alpha wake up" },
+        { agent: "coordinator", sessionID: "ses_coord_auto" },
+      );
+      const parsed = boardPostResult(result);
+      expect(parsed["resumed"]).toEqual([]);
+      expect(fx.prompts).toHaveLength(0);
+      expect(getMember(fx.runDir, "alpha").state).toBe("stopped");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("opt-in autoResume true resumes on a direct @name mention only", async () => {
+    const fx = setupAutoResumeFixture("direct");
+    try {
+      bindStoppedMember(fx.runDir, "alpha", { autoResume: true });
+      const result = await toolByName(fx.tools, "board_post").execute(
+        { runId: fx.runId, from: "coordinator", text: "@alpha please continue" },
+        { agent: "coordinator", sessionID: "ses_coord_auto" },
+      );
+      const parsed = boardPostResult(result);
+      expect(parsed["resumed"]).toEqual(["alpha"]);
+      expect(fx.prompts).toHaveLength(1);
+      expect(fx.prompts[0]).toEqual({
+        sessionID: "ses_alpha",
+        text: "[auto-resume] Direct board mention #1 from coordinator: @alpha please continue",
+      });
+      const member = getMember(fx.runDir, "alpha");
+      expect(member.state).toBe("working");
+      expect(member.autoResumeCount).toBe(1);
+      expect(typeof member.lastAutoResumeAt).toBe("number");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("@all and @prefix non-exact mentions do not auto-resume", async () => {
+    const fx = setupAutoResumeFixture("all");
+    try {
+      bindStoppedMember(fx.runDir, "alpha", { autoResume: true });
+      addMember(fx.runDir, { name: "beta", role: "worker" });
+      const all = await toolByName(fx.tools, "board_post").execute(
+        { runId: fx.runId, from: "coordinator", text: "@all everyone check in" },
+        { agent: "coordinator", sessionID: "ses_coord_auto" },
+      );
+      expect(boardPostResult(all)["resumed"]).toEqual([]);
+      const other = await toolByName(fx.tools, "board_post").execute(
+        { runId: fx.runId, from: "coordinator", text: "@beta hello" },
+        { agent: "coordinator", sessionID: "ses_coord_auto" },
+      );
+      expect(boardPostResult(other)["resumed"]).toEqual([]);
+      expect(fx.prompts).toHaveLength(0);
+      expect(getMember(fx.runDir, "alpha").state).toBe("stopped");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("killed members are never auto-resumed", async () => {
+    const fx = setupAutoResumeFixture("killed");
+    try {
+      bindStoppedMember(fx.runDir, "alpha", { autoResume: true });
+      markMemberKilled(fx.runDir, "alpha");
+      const result = await toolByName(fx.tools, "board_post").execute(
+        { runId: fx.runId, from: "coordinator", text: "@alpha are you there" },
+        { agent: "coordinator", sessionID: "ses_coord_auto" },
+      );
+      // Core #1113 refuses killed mentions on write; either way never resumed.
+      const text = resultText(result);
+      if (!text.startsWith("ERROR:")) expect(JSON.parse(text)["resumed"]).toEqual([]);
+      else expect(text).toContain("killed member");
+      expect(fx.prompts).toHaveLength(0);
+      expect(getMember(fx.runDir, "alpha").state).toBe("killed");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("maxAutoResumes cap and 5000ms cooldown block runaway loops with diagnostics", async () => {
+    const fx = setupAutoResumeFixture("cap");
+    try {
+      bindStoppedMember(fx.runDir, "alpha", {
+        autoResume: true,
+        maxAutoResumes: 1,
+        autoResumeCount: 1,
+      });
+      bindStoppedMember(fx.runDir, "beta", {
+        autoResume: true,
+        lastAutoResumeAt: Date.now(),
+      });
+      const result = await toolByName(fx.tools, "board_post").execute(
+        { runId: fx.runId, from: "coordinator", text: "@alpha @beta status" },
+        { agent: "coordinator", sessionID: "ses_coord_auto" },
+      );
+      const parsed = boardPostResult(result);
+      expect(parsed["resumed"]).toEqual([]);
+      const skipped = parsed["autoResumeSkipped"] as string[];
+      expect(skipped.some((line) => line.includes("alpha") && line.includes("maxAutoResumes"))).toBe(true);
+      expect(skipped.some((line) => line.includes("beta") && line.includes("cooldown"))).toBe(true);
+      expect(fx.prompts).toHaveLength(0);
+      expect(getMember(fx.runDir, "alpha").state).toBe("stopped");
+      expect(getMember(fx.runDir, "beta").state).toBe("stopped");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("resumeStopped true on board_post resumes a member without autoResume; swarm_add accepts the opt-in fields", async () => {
+    const fx = setupAutoResumeFixture("resume-stopped");
+    try {
+      bindStoppedMember(fx.runDir, "alpha");
+      const manual = await toolByName(fx.tools, "board_post").execute(
+        { runId: fx.runId, from: "coordinator", text: "@alpha manual resume", resumeStopped: true },
+        { agent: "coordinator", sessionID: "ses_coord_auto" },
+      );
+      expect(boardPostResult(manual)["resumed"]).toEqual(["alpha"]);
+      expect(getMember(fx.runDir, "alpha").state).toBe("working");
+
+      const added = await toolByName(fx.tools, "swarm_add").execute(
+        {
+          runId: fx.runId,
+          name: "beta",
+          brief: "work beta",
+          autoResume: true,
+          maxAutoResumes: 2,
+        },
+        { agent: "coordinator" },
+      );
+      expect(resultText(added).startsWith("ERROR:")).toBe(false);
+      const beta = getMember(fx.runDir, "beta");
+      expect(beta.autoResume).toBe(true);
+      expect(beta.maxAutoResumes).toBe(2);
+      expect(beta.sessionID).not.toBeNull();
+    } finally {
+      fx.cleanup();
+    }
   });
 });

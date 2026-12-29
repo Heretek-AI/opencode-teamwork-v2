@@ -207,6 +207,7 @@ import {
   writePlan,
   writeView,
   type BoardMessage,
+  type BoardMessageInput,
   type ChannelRecord,
   type ControlRequest,
   type ControlResponseInput,
@@ -8213,6 +8214,8 @@ interface SwarmAddFields {
   workspaceMode: WorkspaceMode;
   channels: string[] | undefined;
   quotaRemaining: number | undefined;
+  autoResume: boolean | undefined;
+  maxAutoResumes: number | undefined;
   memberPlans: Array<{ name: string; brief: string }>;
 }
 
@@ -8230,6 +8233,8 @@ interface SwarmAddState {
   roleOpt: string | undefined;
   channels: string[] | undefined;
   quotaRemaining: number | undefined;
+  autoResume: boolean | undefined;
+  maxAutoResumes: number | undefined;
   callerSpawnDepth: number;
 }
 
@@ -8302,6 +8307,15 @@ async function parseSwarmAddFields(
   const workspaceMode = parseWorkspaceMode(workspaceRaw);
   const channels = optionalChannels(record);
   const quotaRemaining = parseSwarmAddQuotaRemaining(record);
+  const autoResume = optionalBooleanField(record, "autoResume");
+  let maxAutoResumes: number | undefined;
+  if (Object.hasOwn(record, "maxAutoResumes") && record["maxAutoResumes"] !== undefined) {
+    const rawMax = record["maxAutoResumes"];
+    if (typeof rawMax !== "number" || !Number.isSafeInteger(rawMax) || rawMax < 1 || rawMax > 20) {
+      throw new InputError(`maxAutoResumes must be an integer in 1..20: ${boundedEcho(rawMax)}`);
+    }
+    maxAutoResumes = rawMax;
+  }
   // #337 quota gate: caller-supplied remaining allowance only,
   // refused BEFORE fork resolution or any member/session creation.
   assertQuotaGate(optionalQuotaGate(record), "swarm_add");
@@ -8325,6 +8339,8 @@ async function parseSwarmAddFields(
     workspaceMode,
     channels,
     quotaRemaining,
+    autoResume,
+    maxAutoResumes,
     memberPlans,
   };
 }
@@ -8659,6 +8675,8 @@ function addSwarmMemberRecord(
       ...(plan.effectiveModelRef !== undefined ? { model: plan.effectiveModelRef } : {}),
       ...(state.channels !== undefined ? { channels: state.channels } : {}),
       ...(state.quotaRemaining !== undefined ? { quotaRemaining: state.quotaRemaining } : {}),
+      ...(state.autoResume !== undefined ? { autoResume: state.autoResume } : {}),
+      ...(state.maxAutoResumes !== undefined ? { maxAutoResumes: state.maxAutoResumes } : {}),
     });
   } catch (error) {
     throw new InputError(`swarm_add addMember step failed for member ${memberName}: ${detailText(error)}`);
@@ -8723,6 +8741,18 @@ function prepareUnboundSwarmMember(
   // Resume declaring an allowance: set it on the unbound record
   // before bind (#383), mirroring the model re-declare.
   updateUnboundMemberQuota(state, existing, memberName);
+  if (existing !== null && (state.autoResume !== undefined || state.maxAutoResumes !== undefined)) {
+    try {
+      updateMember(state.runDir, memberName, {
+        ...(state.autoResume !== undefined ? { autoResume: state.autoResume } : {}),
+        ...(state.maxAutoResumes !== undefined ? { maxAutoResumes: state.maxAutoResumes } : {}),
+      });
+    } catch (error) {
+      throw new InputError(
+        `swarm_add autoResume update failed for member ${memberName}: ${detailText(error)}`,
+      );
+    }
+  }
   // Resume with a resolved model (effort #235 or inherited #330):
   // re-declare it only when the stored record has no pin yet, or
   // when effort actually changed the model (#772 — never overwrite
@@ -8966,7 +8996,7 @@ async function swarmAddTool(
   callCtx: ToolCallContext | undefined,
 ): Promise<ToolResult> {
   const record = requireInputObject(input);
-  assertAllowedKeys(record, ["runId", "name", "brief", "role", "model", "effort", "workspace", "channels", "quotaRemaining", "tasks", "n", "fork", "useCredits", "creditsAvailable"]);
+  assertAllowedKeys(record, ["runId", "name", "brief", "role", "model", "effort", "workspace", "channels", "quotaRemaining", "autoResume", "maxAutoResumes", "tasks", "n", "fork", "useCredits", "creditsAvailable"]);
   const runId = requireRunId(record);
   const runDir = runDirFor(ctx, runId);
   // #322 spawn gate (before fork/effort host reads and any creation):
@@ -9027,6 +9057,8 @@ async function swarmAddTool(
     roleOpt: fields.roleOpt,
     channels: fields.channels,
     quotaRemaining: fields.quotaRemaining,
+    autoResume: fields.autoResume,
+    maxAutoResumes: fields.maxAutoResumes,
     callerSpawnDepth,
   };
   const membersOut: Array<Record<string, unknown>> = [];
@@ -11397,6 +11429,10 @@ function registerTools(
         channel: homeChannelNameSchema(
           'Optional home channel for this post (#318/#588). When omitted, defaults to the author member\'s first/home channel (first subscribed channel), else "main". The channel must exist in the registry and not be archived (#634). @#channel text addresses wake subscribers to that channel from any home channel; mentionsOnly:false members wake on any post homed in a visible channel.',
         ),
+        resumeStopped: {
+          type: "boolean",
+          description: "Resume directly @mentioned stopped bound members for this post (default false; #1348).",
+        },
       },
       required: ["runId", "from", "text"],
       additionalProperties: false,
@@ -11405,7 +11441,8 @@ function registerTools(
     execute: (input, callCtx) =>
       guard(async () => {
         const record = requireInputObject(input);
-        assertAllowedKeys(record, ["runId", "from", "text", "kind", "channel"]);
+        assertAllowedKeys(record, ["runId", "from", "text", "kind", "channel", "resumeStopped"]);
+        const resumeStopped = optionalBooleanField(record, "resumeStopped") ?? false;
         const runId = requireRunId(record);
         const from = requireValidMemberName(requireNonEmptyString(record, "from"), "from");
         const text = requireNonEmptyString(record, "text");
@@ -11455,7 +11492,18 @@ function registerTools(
         // end-to-end (author rules above apply unchanged — identity and
         // first-touch binding preflight run before either append). Both
         // message and done forms carry the resolved home channel.
-        const boardInput = kind === "done" ? doneMessage(text, from, resolvedHomeChannel) : { from, text, channel: resolvedHomeChannel };
+        const mentionedNames = mentionsFromText(persistedText);
+        const allowInactiveMentions: string[] = [];
+        for (const member of listMembers(runDir)) {
+          if (member.state === "stopped" && mentionedNames.includes(member.name)) {
+            allowInactiveMentions.push(member.name);
+          }
+        }
+        const baseBoardInput = kind === "done" ? doneMessage(text, from, resolvedHomeChannel) : { from, text, channel: resolvedHomeChannel };
+        const boardInput: BoardMessageInput = {
+          ...baseBoardInput,
+          ...(allowInactiveMentions.length > 0 ? { allowInactiveMentions } : {}),
+        };
         let message: BoardMessage;
         if (bindingPlan.action === "bind" || bindingPlan.action === "refresh") {
           const atomic = appendBoardMessageWithFirstTouchBinding(runDir, boardInput, { member: from, sessionID: bindingPlan.sessionID ?? "", agent: bindingPlan.agent });
@@ -11476,7 +11524,12 @@ function registerTools(
           postReceiptFailures.push(errorMessage(error));
         }
         reportBestEffortFailures(ctx, "board_post receipt", postReceiptFailures);
-        return jsonResult(message);
+        const autoResume = await applyBoardPostAutoResume(ctx, runDir, message, resumeStopped);
+        return jsonResult({
+          ...message,
+          resumed: autoResume.resumed,
+          ...(autoResume.skipped.length > 0 ? { autoResumeSkipped: autoResume.skipped } : {}),
+        });
       }),
   });
 
@@ -11655,6 +11708,8 @@ function registerTools(
         },
         effort: { type: "string", minLength: 1, description: "Effort level resolved to a verified model variant for the resolved model (explicit model, else caller/coordinator model, else ctx.model.default()); requires a resolvable model and a live model list (#235)." },
         quotaRemaining: { type: "number", minimum: 0, description: "Caller-supplied allowance number (#337 degraded gate + #383 declared total): as a gate input it is the caller-REPORTED remaining allowance (0 refuses unless useCredits/creditsAvailable); the same value is stored on the member as its operator-declared TOTAL token allowance (monitor_wait posts `@member [quota]` when cumulative spend reaches it; not host quota — no host surface exists, and no number is fabricated). Omit when unknown." },
+        autoResume: { type: "boolean", description: "Opt-in auto-resume of a stopped bound member when directly mentioned via @<name> on the board (default false; #1348)." },
+        maxAutoResumes: { type: "integer", minimum: 1, maximum: 20, description: "Maximum auto-resume prompts for this member (integer 1..20, default 3; #1348)." },
         useCredits: { type: "boolean", description: "Permit proceeding on credits when quotaRemaining is exhausted (#337)." },
         creditsAvailable: { type: "boolean", description: "Alias permit: credits are available when quotaRemaining is exhausted (#337)." },
         workspace: workspaceModeSchema(),
@@ -19250,6 +19305,84 @@ function registerEmbeddedAgents(
     reportDegraded(`agent.transform failed: ${errorMessage(error)}`);
     if (!cleanupCalled()) reportFailureOnce();
   }
+}
+
+
+const AUTO_RESUME_DEFAULT_MAX = 3;
+const AUTO_RESUME_COOLDOWN_MS = 5_000;
+
+interface AutoResumeOutcome {
+  resumed: string[];
+  skipped: string[];
+}
+
+function directBoardMentionedNames(message: BoardMessage): string[] {
+  const names: string[] = [];
+  for (const mention of message.mentions) {
+    const name = mention.trim().toLowerCase();
+    if (name === "" || name === "all" || !MEMBER_PATTERN.test(name)) continue;
+    if (!names.includes(name)) names.push(name);
+  }
+  return names;
+}
+
+async function applyBoardPostAutoResume(
+  ctx: unknown,
+  runDir: string,
+  message: BoardMessage,
+  resumeStopped: boolean,
+): Promise<AutoResumeOutcome> {
+  const mentioned = new Set(directBoardMentionedNames(message));
+  if (mentioned.size === 0) return { resumed: [], skipped: [] };
+  const promptFn = hostFn(ctx, "session", "prompt");
+  if (promptFn === undefined) return { resumed: [], skipped: [] };
+  const now = Date.now();
+  const resumed: string[] = [];
+  const skipped: string[] = [];
+  let members: MemberRecord[];
+  try {
+    members = listMembers(runDir);
+  } catch {
+    return { resumed, skipped };
+  }
+  for (const member of members) {
+    if (!mentioned.has(member.name)) continue;
+    // Killed members are terminal (#831) and never match the stopped filter.
+    if (member.state !== "stopped") continue;
+    if (member.sessionID === null) continue;
+    if (!(member.autoResume === true || resumeStopped)) continue;
+    const count = member.autoResumeCount ?? 0;
+    const max = member.maxAutoResumes ?? AUTO_RESUME_DEFAULT_MAX;
+    if (count >= max) {
+      skipped.push(`${member.name}: maxAutoResumes reached (${count}/${max})`);
+      continue;
+    }
+    if (now - (member.lastAutoResumeAt ?? 0) < AUTO_RESUME_COOLDOWN_MS) {
+      skipped.push(`${member.name}: cooldown active (${AUTO_RESUME_COOLDOWN_MS}ms)`);
+      continue;
+    }
+    try {
+      await promptFn({
+        sessionID: member.sessionID,
+        text: `[auto-resume] Direct board mention #${message.seq} from ${message.from}: ${message.text}`,
+      });
+    } catch (error) {
+      skipped.push(`${member.name}: prompt failed (${errorMessage(error)})`);
+      continue;
+    }
+    try {
+      updateMember(runDir, member.name, {
+        state: "working",
+        autoResumeCount: count + 1,
+        lastAutoResumeAt: now,
+      });
+    } catch (error) {
+      skipped.push(`${member.name}: state update failed (${errorMessage(error)})`);
+      continue;
+    }
+    resumed.push(member.name);
+  }
+  return { resumed, skipped };
 }
 
 interface ControlPollerDeps {

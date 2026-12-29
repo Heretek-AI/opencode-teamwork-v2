@@ -3767,6 +3767,12 @@ export interface BoardMessageInput {
   /** Home channel for this post (default `"main"`); validated as a channel name on write. */
   channel?: string;
   kind?: BoardMessageKind;
+  /**
+   * Internal/plugin use (#1348): stopped member names whose direct mentions
+   * are permitted on this write (for auto-resume). Stopped members only;
+   * unknown/killed/error mentions still fail closed. Never persisted.
+   */
+  allowInactiveMentions?: readonly string[];
 }
 
 /**
@@ -4107,6 +4113,7 @@ interface ValidatedBoardInput {
   mentions: string[];
   channel?: string;
   channels: string[];
+  allowInactiveMentions: string[];
 }
 
 /**
@@ -4227,6 +4234,17 @@ function collectMentionsAndChannels(input: BoardMessageInput): { mentions: strin
   return { mentions, channels };
 }
 
+function collectAllowInactiveMentions(raw: unknown): string[] {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) fail("invalid_board_message", "allowInactiveMentions must be an array");
+  const out: string[] = [];
+  for (const entry of raw) {
+    const name = requireMemberName(entry, "allowInactiveMentions");
+    if (!out.includes(name)) out.push(name);
+  }
+  return out;
+}
+
 function validateBoardInput(input: BoardMessageInput): ValidatedBoardInput {
   if (typeof input !== "object" || input === null) {
     fail("invalid_board_message", "board message input must be an object");
@@ -4256,6 +4274,7 @@ function validateBoardInput(input: BoardMessageInput): ValidatedBoardInput {
   const channel =
     rawChannel === undefined ? undefined : requireChannelName(rawChannel, "message channel");
   const { mentions, channels } = collectMentionsAndChannels(input);
+  const allowInactiveMentions = collectAllowInactiveMentions(ownField(input, "allowInactiveMentions"));
   // #312: kind "done" is a structured completion signal, not a free-form
   // label — core refuses shapeless done posts so direct core callers
   // cannot forge the [done] completion shape stall/monitor logic trusts.
@@ -4277,6 +4296,7 @@ function validateBoardInput(input: BoardMessageInput): ValidatedBoardInput {
     mentions,
     ...(channel !== undefined ? { channel } : {}),
     channels,
+    allowInactiveMentions,
   }) as ValidatedBoardInput;
 }
 
@@ -5589,7 +5609,7 @@ function appendUnderLock(
   const effectiveChannel =
     validated.channel ??
     (authorRecord !== undefined && authorRecord.channels.length > 0 ? authorRecord.channels[0]! : "main");
-  resolveRegistryTrailingHyphenMentions(registry, validated.mentions); assertOpenBoardChannel(registry, effectiveChannel); assertAddressedBoardChannels(registry, validated.channels); assertAddressedBoardMentions(registry, validated.mentions);
+  resolveRegistryTrailingHyphenMentions(registry, validated.mentions); assertOpenBoardChannel(registry, effectiveChannel); assertAddressedBoardChannels(registry, validated.channels); assertAddressedBoardMentions(registry, validated.mentions, validated.allowInactiveMentions);
   // #306 + #572: appendable must imply readable, but the whole-board
   // validation (same parser/fail-closed semantics as readBoard; torn
   // unterminated tail after valid lines still heals below, garbage-only
@@ -6317,6 +6337,14 @@ export interface MemberRecord {
    * *remaining* number (see its doc).
    */
   quotaRemaining?: number;
+  /** Opt-in auto-resume of a stopped bound member on a direct board mention (#1348). */
+  autoResume?: boolean;
+  /** Number of auto-resume prompts performed so far (#1348, default 0). */
+  autoResumeCount?: number;
+  /** Maximum auto-resume prompts allowed (#1348, integer 1..20, default 3). */
+  maxAutoResumes?: number;
+  /** Epoch ms of the last auto-resume prompt for the 5000ms cooldown (#1348). */
+  lastAutoResumeAt?: number;
   createdAt: string;
   updatedAt: string;
   killedAt?: string;
@@ -6358,6 +6386,10 @@ export interface AddMemberInput {
   sessionID?: string | null;
   agent?: string | null;
   quotaRemaining?: number;
+  autoResume?: boolean;
+  autoResumeCount?: number;
+  maxAutoResumes?: number;
+  lastAutoResumeAt?: number;
 }
 
 export type UpdateMemberPatch = Partial<
@@ -6372,6 +6404,10 @@ export type UpdateMemberPatch = Partial<
     | "parkedSinceSeq"
     | "workspace"
     | "quotaRemaining"
+    | "autoResume"
+    | "autoResumeCount"
+    | "maxAutoResumes"
+    | "lastAutoResumeAt"
   >
 >;
 
@@ -6426,6 +6462,10 @@ const UPDATE_MEMBER_FIELDS: ReadonlySet<string> = new Set([
   "parkedSinceSeq",
   "workspace",
   "quotaRemaining",
+  "autoResume",
+  "autoResumeCount",
+  "maxAutoResumes",
+  "lastAutoResumeAt",
 ]);
 
 function failInvalidMember(message: string): never {
@@ -6716,6 +6756,13 @@ function parseQuotaRemaining(raw: unknown, what: string): number {
   return raw;
 }
 
+function parseMaxAutoResumes(raw: unknown, what: string): number {
+  if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < 1 || raw > 20) {
+    return failInvalidMember(`${what} must be an integer in 1..20: ${boundedEcho(raw)}`);
+  }
+  return raw;
+}
+
 function cloneMember(member: MemberRecord): MemberRecord {
   return Object.assign(Object.create(null) as object, {
     ...member,
@@ -6775,6 +6822,20 @@ function parseStoredMember(raw: unknown, index: number, path: string): MemberRec
   };
   if (ownField(raw, "quotaRemaining") !== undefined) {
     member.quotaRemaining = parseQuotaRemaining(ownField(raw, "quotaRemaining"), `${what}.quotaRemaining`);
+  }
+  if (ownField(raw, "autoResume") !== undefined) {
+    const autoResume = ownField(raw, "autoResume");
+    if (typeof autoResume !== "boolean") return failInvalidMember(`${what}.autoResume must be a boolean`);
+    member.autoResume = autoResume;
+  }
+  if (ownField(raw, "autoResumeCount") !== undefined) {
+    member.autoResumeCount = requireNonNegativeInt(ownField(raw, "autoResumeCount"), `${what}.autoResumeCount`);
+  }
+  if (ownField(raw, "maxAutoResumes") !== undefined) {
+    member.maxAutoResumes = parseMaxAutoResumes(ownField(raw, "maxAutoResumes"), `${what}.maxAutoResumes`);
+  }
+  if (ownField(raw, "lastAutoResumeAt") !== undefined) {
+    member.lastAutoResumeAt = requireNonNegativeInt(ownField(raw, "lastAutoResumeAt"), `${what}.lastAutoResumeAt`);
   }
   if (ownField(raw, "killedAt") !== undefined) {
     member.killedAt = requireRegistryString(ownField(raw, "killedAt"), `${what}.killedAt`);
@@ -7096,6 +7157,10 @@ interface ValidatedAddMemberInput {
   sessionID: string | null;
   agent: string | null;
   quotaRemaining?: number;
+  autoResume?: boolean;
+  autoResumeCount?: number;
+  maxAutoResumes?: number;
+  lastAutoResumeAt?: number;
 }
 
 function validateAddMemberInput(input: AddMemberInput): ValidatedAddMemberInput {
@@ -7141,6 +7206,19 @@ function validateAddMemberInput(input: AddMemberInput): ValidatedAddMemberInput 
   };
   if (ownField(input, "quotaRemaining") !== undefined) {
     validated.quotaRemaining = parseQuotaRemaining(ownField(input, "quotaRemaining"), "quotaRemaining");
+  }
+  if (ownField(input, "autoResume") !== undefined) {
+    if (typeof ownField(input, "autoResume") !== "boolean") return failInvalidMember("autoResume must be a boolean");
+    validated.autoResume = ownField(input, "autoResume") as boolean;
+  }
+  if (ownField(input, "autoResumeCount") !== undefined) {
+    validated.autoResumeCount = requireNonNegativeInt(ownField(input, "autoResumeCount"), "autoResumeCount");
+  }
+  if (ownField(input, "maxAutoResumes") !== undefined) {
+    validated.maxAutoResumes = parseMaxAutoResumes(ownField(input, "maxAutoResumes"), "maxAutoResumes");
+  }
+  if (ownField(input, "lastAutoResumeAt") !== undefined) {
+    validated.lastAutoResumeAt = requireNonNegativeInt(ownField(input, "lastAutoResumeAt"), "lastAutoResumeAt");
   }
   return Object.assign(Object.create(null) as object, validated) as ValidatedAddMemberInput;
 }
@@ -7202,6 +7280,10 @@ export function addMember(
       updatedAt: now,
     };
     if (validated.quotaRemaining !== undefined) record.quotaRemaining = validated.quotaRemaining;
+    if (validated.autoResume !== undefined) record.autoResume = validated.autoResume;
+    if (validated.autoResumeCount !== undefined) record.autoResumeCount = validated.autoResumeCount;
+    if (validated.maxAutoResumes !== undefined) record.maxAutoResumes = validated.maxAutoResumes;
+    if (validated.lastAutoResumeAt !== undefined) record.lastAutoResumeAt = validated.lastAutoResumeAt;
     registry.members.push(record);
     return { value: cloneMember(record), changed: true };
   }, options);
@@ -7369,6 +7451,10 @@ interface ValidatedMemberPatch {
   workspace?: Partial<MemberWorkspace>;
   quotaRemaining?: number;
   clearQuota?: boolean;
+  autoResume?: boolean;
+  autoResumeCount?: number;
+  maxAutoResumes?: number;
+  lastAutoResumeAt?: number;
 }
 
 function validateMemberPatchKeys(patch: UpdateMemberPatch): void {
@@ -7414,6 +7500,22 @@ function assignWorkspaceQuotaPatchFields(patch: UpdateMemberPatch, out: Validate
   }
 }
 
+function assignAutoResumePatchFields(patch: UpdateMemberPatch, out: ValidatedMemberPatch): void {
+  if (ownField(patch, "autoResume") !== undefined) {
+    if (typeof patch.autoResume !== "boolean") failInvalidMember("autoResume must be a boolean");
+    out.autoResume = patch.autoResume;
+  }
+  if (ownField(patch, "autoResumeCount") !== undefined) {
+    out.autoResumeCount = requireNonNegativeInt(patch.autoResumeCount, "autoResumeCount");
+  }
+  if (ownField(patch, "maxAutoResumes") !== undefined) {
+    out.maxAutoResumes = parseMaxAutoResumes(patch.maxAutoResumes, "maxAutoResumes");
+  }
+  if (ownField(patch, "lastAutoResumeAt") !== undefined) {
+    out.lastAutoResumeAt = requireNonNegativeInt(patch.lastAutoResumeAt, "lastAutoResumeAt");
+  }
+}
+
 function validateMemberPatch(patch: UpdateMemberPatch): ValidatedMemberPatch {
   if (typeof patch !== "object" || patch === null || Array.isArray(patch)) {
     return failInvalidMember("member patch must be an object");
@@ -7423,6 +7525,7 @@ function validateMemberPatch(patch: UpdateMemberPatch): ValidatedMemberPatch {
   assignBasicMemberPatchFields(patch, out);
   assignSeqMemberPatchFields(patch, out);
   assignWorkspaceQuotaPatchFields(patch, out);
+  assignAutoResumePatchFields(patch, out);
   return out;
 }
 
@@ -7443,7 +7546,11 @@ function memberPatchHasChanges(validated: ValidatedMemberPatch): boolean {
     validated.parkedSinceSeq !== undefined ||
     (validated.workspace !== undefined && Object.keys(validated.workspace).length > 0) ||
     validated.quotaRemaining !== undefined ||
-    validated.clearQuota === true
+    validated.clearQuota === true ||
+    validated.autoResume !== undefined ||
+    validated.autoResumeCount !== undefined ||
+    validated.maxAutoResumes !== undefined ||
+    validated.lastAutoResumeAt !== undefined
   );
 }
 
@@ -7455,6 +7562,10 @@ function applyValidatedMemberFields(member: MemberRecord, validated: ValidatedMe
   if (validated.lastReadSeq !== undefined) member.lastReadSeq = Math.max(member.lastReadSeq, validated.lastReadSeq); // #656: monotonic cursor, clamp under lock
   if (validated.lastPostSeq !== undefined) member.lastPostSeq = validated.lastPostSeq;
   if (validated.parkedSinceSeq !== undefined) member.parkedSinceSeq = validated.parkedSinceSeq;
+  if (validated.autoResume !== undefined) member.autoResume = validated.autoResume;
+  if (validated.autoResumeCount !== undefined) member.autoResumeCount = validated.autoResumeCount;
+  if (validated.maxAutoResumes !== undefined) member.maxAutoResumes = validated.maxAutoResumes;
+  if (validated.lastAutoResumeAt !== undefined) member.lastAutoResumeAt = validated.lastAutoResumeAt;
   return member.state;
 }
 
@@ -13322,7 +13433,11 @@ function isShardMemberFor(mention: string, memberName: string): boolean {
  * the universal address and sharded `name-N` members accept their `@name`
  * prefix, matching wake semantics. Inactive covers stopped/error states.
  */
-function assertAddressedBoardMentions(registry: MembersFile, mentions: readonly string[]): void {
+function assertAddressedBoardMentions(
+  registry: MembersFile,
+  mentions: readonly string[],
+  allowInactiveMentions: readonly string[] = [],
+): void {
   for (const mention of mentions) {
     if (mention === "all") continue;
     const matching = registry.members.filter(
@@ -13342,6 +13457,12 @@ function assertAddressedBoardMentions(registry: MembersFile, mentions: readonly 
       (member) => member.state !== "killed" && member.state !== "stopped" && member.state !== "error",
     );
     if (active) continue;
+    if (
+      allowInactiveMentions.includes(mention) &&
+      matching.every((member) => member.state === "stopped")
+    ) {
+      continue;
+    }
     const reason = matching.some((member) => member.state === "killed") ? "killed" : "inactive";
     fail(
       "invalid_board_message",
