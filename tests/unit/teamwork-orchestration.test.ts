@@ -1,12 +1,12 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HookHandler, ToolDefinition } from "../../src/plugin/index.ts";
 import { loadTeamworkSessionMap } from "../../src/core/index.ts";
 
 const previousXdg = process.env["XDG_DATA_HOME"];
-const root = mkdtempSync(join(tmpdir(), "teamwork-orchestration-new-"));
+const root = realpathSync.native(mkdtempSync(join(tmpdir(), "teamwork-orchestration-new-")));
 const xdg = join(root, "xdg");
 const projectDir = join(root, "project");
 const workspace = join(root, "workspace");
@@ -31,9 +31,18 @@ interface SessionInfo {
   prompts: string[];
   removed: boolean;
   interrupted: boolean;
+  waited: boolean;
 }
 
-function makeHost(transcriptMarker = "OLD_TRANSCRIPT_SECRET") {
+interface HostOptions {
+  createGate?: Promise<void>;
+  promptFailure?: (sessionID: string) => Error | null;
+  getResponse?: (sessionID: string) => unknown;
+  interruptFailure?: boolean;
+  waitFailure?: boolean;
+}
+
+function makeHost(transcriptMarker = "OLD_TRANSCRIPT_SECRET", options: HostOptions = {}) {
   let counter = 0;
   const sessions = new Map<string, SessionInfo>();
   const calls: string[] = [];
@@ -72,6 +81,7 @@ function makeHost(transcriptMarker = "OLD_TRANSCRIPT_SECRET") {
     session: {
       create: async (args: unknown) => {
         calls.push("create");
+        if (options.createGate !== undefined) await options.createGate;
         const record = args as { agent?: string; location?: { directory?: string } };
         counter += 1;
         const id = `ses_tw_${counter}`;
@@ -82,6 +92,7 @@ function makeHost(transcriptMarker = "OLD_TRANSCRIPT_SECRET") {
           prompts: [],
           removed: false,
           interrupted: false,
+          waited: false,
         });
         return { id };
       },
@@ -90,15 +101,28 @@ function makeHost(transcriptMarker = "OLD_TRANSCRIPT_SECRET") {
         const record = args as { sessionID?: string; text?: string };
         const session = record.sessionID === undefined ? undefined : sessions.get(record.sessionID);
         if (!session) throw new Error("prompt unknown session");
+        if (record.sessionID !== undefined) {
+          const failure = options.promptFailure?.(record.sessionID) ?? null;
+          if (failure !== null) throw failure;
+        }
         session.prompts.push(String(record.text ?? ""));
         return { id: "msg" };
       },
       interrupt: async (args: unknown) => {
         calls.push("interrupt");
+        if (options.interruptFailure === true) throw new Error("interrupt failed");
         const record = args as { sessionID?: string };
         const session = record.sessionID === undefined ? undefined : sessions.get(record.sessionID);
         if (session) session.interrupted = true;
         return { interrupted: true };
+      },
+      wait: async (args: unknown) => {
+        calls.push("wait");
+        if (options.waitFailure === true) throw new Error("wait failed");
+        const record = args as { sessionID?: string };
+        const session = record.sessionID === undefined ? undefined : sessions.get(record.sessionID);
+        if (session) session.waited = true;
+        return { id: record.sessionID };
       },
       remove: async (args: unknown) => {
         calls.push("remove");
@@ -115,7 +139,13 @@ function makeHost(transcriptMarker = "OLD_TRANSCRIPT_SECRET") {
           { role: "user", content: `transcript for ${String(record.sessionID)}` },
         ];
       },
-      get: async () => ({ outcome: "succeeded", tokens: { input: 1, output: 1, reasoning: 0 } }),
+      get: async (args: unknown) => {
+        const record = args as { sessionID?: string };
+        if (options.getResponse !== undefined && record.sessionID !== undefined) {
+          return options.getResponse(record.sessionID);
+        }
+        return { outcome: "succeeded", tokens: { input: 1, output: 1, reasoning: 0 } };
+      },
     },
     log: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} },
   };
@@ -409,5 +439,259 @@ describe("/teamwork flat session orchestration, depth budget, rotation and owner
     expect((planned["plan"] as Record<string, unknown>)["executionPath"]).toBe("teamwork_document");
     expect((planned["plan"] as Record<string, unknown>)["route"]).toBe("document");
     cleanup();
+  });
+
+  test("interviewer spawns before approval/plan and orchestrator spawns before the initial plan", async () => {
+    const host = makeHost();
+    const cleanup = plugin.setup(host.ctx as never);
+    const start = host.tools.get("start");
+    const interview = host.tools.get("interview");
+    const plan = host.tools.get("plan");
+    const spawn = host.tools.get("spawn");
+    if (!start || !interview || !plan || !spawn) throw new Error("missing teamwork tools");
+    const started = parseJson(
+      await start.execute(
+        {
+          goal: "phase eligibility goal",
+          projectWorkspace: workspace,
+          acceptanceCriteria: ["phase gates hold"],
+        },
+        { agent: "build" },
+      ),
+    );
+    const runId = String(started["runId"]);
+    const interviewer = parseJson(await spawn.execute({ runId, role: "interviewer" }, { agent: "build" }));
+    expect(interviewer["agentId"]).toBe("teamwork-interviewer");
+    const interviewerPrompt = host.sessions.get(String(interviewer["sessionID"]))?.prompts.at(-1) ?? "";
+    expect(interviewerPrompt).toContain("## Request artifact");
+    expect(interviewerPrompt).toContain("(not created yet)");
+
+    const blockedOrchestrator = textOf(
+      await spawn.execute({ runId, role: "orchestrator" }, { agent: "build" }),
+    );
+    expect(blockedOrchestrator).toStartWith("ERROR:");
+    expect(blockedOrchestrator).toContain("not approved");
+
+    parseJson(await interview.execute({ runId, op: "approve" }, { agent: "build" }));
+    const orchestrator = parseJson(await spawn.execute({ runId, role: "orchestrator", depth: 1 }, { agent: "build" }));
+    expect(orchestrator["agentId"]).toBe("teamwork-orchestrator");
+    const orchestratorPrompt = host.sessions.get(String(orchestrator["sessionID"]))?.prompts.at(-1) ?? "";
+    expect(orchestratorPrompt).toContain("(not created yet)");
+
+    const blockedWorker = textOf(
+      await spawn.execute({ runId, role: "implementer", trackId: "t1" }, { agent: "build" }),
+    );
+    expect(blockedWorker).toStartWith("ERROR:");
+    expect(blockedWorker).toContain("no project-plan.json");
+
+    parseJson(await plan.execute({ runId, plan: planFor({ runId, goal: "phase eligibility goal" }) }, { agent: "build" }));
+    const worker = parseJson(
+      await spawn.execute(
+        { runId, role: "implementer", trackId: "t1", milestoneId: "m1" },
+        { agent: "build" },
+      ),
+    );
+    expect(worker["ownedPaths"]).toEqual(["src/a.ts"]);
+    cleanup();
+  });
+
+  test("explicit depth cannot undercut the tracked caller depth floor", async () => {
+    const host = makeHost();
+    const { cleanup, runId } = await setupApprovedRun(host, "depth floor goal");
+    const spawn = host.tools.get("spawn");
+    if (!spawn) throw new Error("missing spawn tool");
+    const sentinel = parseJson(await spawn.execute({ runId, role: "sentinel" }, { agent: "build" }));
+    const sentinelID = String(sentinel["sessionID"]);
+    const undercut = textOf(
+      await spawn.execute({ runId, role: "orchestrator", depth: 1 }, { agent: "build", sessionID: sentinelID }),
+    );
+    expect(undercut).toStartWith("ERROR:");
+    expect(undercut).toContain("below the caller-derived minimum 2");
+    const orchestrator = parseJson(
+      await spawn.execute({ runId, role: "orchestrator", depth: 2 }, { agent: "build", sessionID: sentinelID }),
+    );
+    expect(orchestrator["depth"]).toBe(2);
+    const worker = parseJson(
+      await spawn.execute(
+        { runId, role: "implementer", trackId: "t1", milestoneId: "m1" },
+        { agent: "build", sessionID: String(orchestrator["sessionID"]) },
+      ),
+    );
+    expect(worker["depth"]).toBe(3);
+    const tooShallow = textOf(
+      await spawn.execute(
+        { runId, role: "reviewer", depth: 1 },
+        { agent: "build", sessionID: String(worker["sessionID"]) },
+      ),
+    );
+    expect(tooShallow).toStartWith("ERROR:");
+    expect(tooShallow).toContain("below the caller-derived minimum 4");
+    cleanup();
+  });
+
+  test("concurrent same-track spawns reserve ownership before session.create resolves", async () => {
+    let releaseCreate: (() => void) | undefined;
+    const createGate = new Promise<void>((resolve) => {
+      releaseCreate = resolve;
+    });
+    const host = makeHost("TRANSCRIPT", { createGate });
+    const { cleanup, runId } = await setupApprovedRun(host, "concurrent spawn goal");
+    const spawn = host.tools.get("spawn");
+    if (!spawn) throw new Error("missing spawn tool");
+    const firstPromise = spawn.execute(
+      { runId, role: "implementer", trackId: "t1", milestoneId: "m1" },
+      { agent: "build" },
+    );
+    const second = await spawn.execute(
+      { runId, role: "implementer", trackId: "t1", milestoneId: "m1" },
+      { agent: "build" },
+    );
+    const secondText = textOf(second);
+    expect(secondText).toStartWith("ERROR:");
+    expect(secondText).toContain("exclusive ownership conflict with pending worker spawn");
+    releaseCreate?.();
+    const first = parseJson(await firstPromise);
+    expect(first["role"]).toBe("implementer");
+    expect([...host.sessions.values()].filter((session) => session.agent === "teamwork-implementer")).toHaveLength(1);
+    cleanup();
+  });
+
+  test("prompt failure interrupts, waits and removes before releasing ownership; shutdown failure retains reservation", async () => {
+    let failedOnce = false;
+    const failingHost = makeHost("TRANSCRIPT", {
+      promptFailure: () => {
+        if (failedOnce) return null;
+        failedOnce = true;
+        return new Error("prompt timed out");
+      },
+    });
+    const firstRun = await setupApprovedRun(failingHost, "prompt failure goal");
+    const firstSpawn = failingHost.tools.get("spawn");
+    if (!firstSpawn) throw new Error("missing spawn tool");
+    const failedText = textOf(
+      await firstSpawn.execute(
+        { runId: firstRun.runId, role: "implementer", trackId: "t1", milestoneId: "m1" },
+        { agent: "build" },
+      ),
+    );
+    expect(failedText).toStartWith("ERROR:");
+    expect(failedText).toContain("prompt failed");
+    expect(failedText).not.toContain("ownership retained");
+    const oldSession = [...failingHost.sessions.values()].find(
+      (session) => session.agent === "teamwork-implementer",
+    );
+    if (!oldSession) throw new Error("missing failed worker session");
+    expect(oldSession.interrupted).toBe(true);
+    expect(oldSession.waited).toBe(true);
+    expect(oldSession.removed).toBe(true);
+    expect(failingHost.calls.filter((call) => call === "interrupt")).toHaveLength(1);
+    expect(loadTeamworkSessionMap(firstRun.runDir)?.sessions[oldSession.id]?.retired).toBe(true);
+    const retried = parseJson(
+      await firstSpawn.execute(
+        { runId: firstRun.runId, role: "implementer", trackId: "t1", milestoneId: "m1" },
+        { agent: "build" },
+      ),
+    );
+    expect(retried["sessionID"]).not.toBe(oldSession.id);
+    firstRun.cleanup();
+
+    const stuckHost = makeHost("TRANSCRIPT", {
+      promptFailure: () => new Error("prompt timed out"),
+      interruptFailure: true,
+    });
+    const stuckRun = await setupApprovedRun(stuckHost, "prompt cleanup failure goal");
+    const stuckSpawn = stuckHost.tools.get("spawn");
+    if (!stuckSpawn) throw new Error("missing spawn tool");
+    const stuckText = textOf(
+      await stuckSpawn.execute(
+        { runId: stuckRun.runId, role: "implementer", trackId: "t1", milestoneId: "m1" },
+        { agent: "build" },
+      ),
+    );
+    expect(stuckText).toContain("cleanup failed");
+    expect(stuckText).toContain("ownership retained");
+    const stuckSession = [...stuckHost.sessions.values()].find(
+      (session) => session.agent === "teamwork-implementer",
+    );
+    if (!stuckSession) throw new Error("missing stuck worker session");
+    expect(stuckSession.interrupted).toBe(false);
+    expect(loadTeamworkSessionMap(stuckRun.runDir)?.sessions[stuckSession.id]?.retired).toBe(false);
+    const retryBlocked = textOf(
+      await stuckSpawn.execute(
+        { runId: stuckRun.runId, role: "implementer", trackId: "t1", milestoneId: "m1" },
+        { agent: "build" },
+      ),
+    );
+    expect(retryBlocked).toStartWith("ERROR:");
+    expect(retryBlocked).toContain("exclusive ownership conflict with pending worker spawn");
+    stuckRun.cleanup();
+  });
+
+  test("idle completed worker is retired before same-track replacement and retired sessions stay denied", async () => {
+    const host = makeHost("TRANSCRIPT", {
+      getResponse: () => ({ time: { idle: 123 }, outcome: "succeeded" }),
+    });
+    const { cleanup, runId, runDir } = await setupApprovedRun(host, "idle replacement goal");
+    const spawn = host.tools.get("spawn");
+    if (!spawn) throw new Error("missing spawn tool");
+    const first = parseJson(
+      await spawn.execute(
+        { runId, role: "implementer", trackId: "t1", milestoneId: "m1" },
+        { agent: "build" },
+      ),
+    );
+    const firstID = String(first["sessionID"]);
+    const second = parseJson(
+      await spawn.execute(
+        { runId, role: "implementer", trackId: "t1", milestoneId: "m1" },
+        { agent: "build" },
+      ),
+    );
+    const secondID = String(second["sessionID"]);
+    expect(secondID).not.toBe(firstID);
+    const firstSession = host.sessions.get(firstID);
+    expect(firstSession?.interrupted).toBe(true);
+    expect(firstSession?.waited).toBe(true);
+    expect(firstSession?.removed).toBe(true);
+    const map = loadTeamworkSessionMap(runDir);
+    expect(map?.sessions[firstID]?.retired).toBe(true);
+    expect(map?.sessions[secondID]?.retired).toBe(false);
+    const hook = host.hooks.permission;
+    if (!hook) throw new Error("permission hook not registered");
+    const retiredEdit: Record<string, unknown> = {
+      sessionID: firstID,
+      agent: "build",
+      action: "edit",
+      resources: ["src/a.ts"],
+      effect: "allow",
+    };
+    hook(retiredEdit);
+    expect(retiredEdit["effect"]).toBe("deny");
+    expect(retiredEdit["denied"]).toBe(true);
+    cleanup();
+
+    const busyHost = makeHost("TRANSCRIPT", {
+      getResponse: () => ({ time: { busy: 123 } }),
+    });
+    const busyRun = await setupApprovedRun(busyHost, "busy worker goal");
+    const busySpawn = busyHost.tools.get("spawn");
+    if (!busySpawn) throw new Error("missing spawn tool");
+    const busyFirst = parseJson(
+      await busySpawn.execute(
+        { runId: busyRun.runId, role: "implementer", trackId: "t1", milestoneId: "m1" },
+        { agent: "build" },
+      ),
+    );
+    const busyConflict = textOf(
+      await busySpawn.execute(
+        { runId: busyRun.runId, role: "implementer", trackId: "t1", milestoneId: "m1" },
+        { agent: "build" },
+      ),
+    );
+    expect(busyConflict).toStartWith("ERROR:");
+    expect(busyConflict).toContain("exclusive ownership conflict");
+    expect(busyConflict).toContain("busy or not confirmed idle");
+    expect(busyHost.sessions.get(String(busyFirst["sessionID"]))?.interrupted).toBe(false);
+    busyRun.cleanup();
   });
 });

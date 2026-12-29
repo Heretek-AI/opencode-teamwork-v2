@@ -15975,6 +15975,9 @@ export function approveTeamworkRequest(
     options?.approvalToken !== undefined && options.approvalToken.trim() !== ""
       ? options.approvalToken
       : `tw-${randomBytes(12).toString("hex")}`;
+  if (token.startsWith("skip-interview-") && existing.skipInterview !== true) {
+    fail("invalid_request", "skip approval token requires the verified leading [skip-interview] request parameter");
+  }
   const approved: TeamworkRequestArtifact = {
     ...existing,
     approved: true,
@@ -16230,6 +16233,47 @@ export function loadTeamworkPlan(runDir: string, options?: StoreOptions): Teamwo
   return validateTeamworkPlan(raw);
 }
 
+function reconcileTeamworkProgressForPlan(
+  runDir: string,
+  existingProgress: TeamworkProgressArtifact,
+  plan: TeamworkProjectPlan,
+  options?: StoreOptions,
+): TeamworkProgressArtifact {
+  if (isTerminalTeamworkPhase(existingProgress.phase)) {
+    fail("invalid_plan", `plan replacement refused: run is terminal (${existingProgress.phase})`);
+  }
+  const milestoneIds = new Set(plan.milestones.map((milestone) => milestone.id));
+  const milestones: Record<string, TeamworkMilestoneProgress> = {};
+  let changed = Object.keys(existingProgress.milestones).some((id) => !milestoneIds.has(id));
+  for (const milestone of plan.milestones) {
+    const existing = existingProgress.milestones[milestone.id];
+    if (existing !== undefined) milestones[milestone.id] = existing;
+    else {
+      milestones[milestone.id] = { state: "pending", attempts: 0 };
+      changed = true;
+    }
+  }
+  const currentActive =
+    existingProgress.activeMilestone !== null && milestoneIds.has(existingProgress.activeMilestone)
+      ? existingProgress.activeMilestone
+      : (plan.milestones[0]?.id ?? null);
+  if (currentActive !== existingProgress.activeMilestone) changed = true;
+  const nextPhase =
+    changed && existingProgress.phase === "final_audit" ? "verifying" : existingProgress.phase;
+  if (nextPhase !== existingProgress.phase) changed = true;
+  const reconciled: TeamworkProgressArtifact = {
+    ...existingProgress,
+    phase: nextPhase,
+    milestones,
+    activeMilestone: currentActive,
+    finalAudit: changed ? null : existingProgress.finalAudit,
+    updatedAt: changed ? plan.updatedAt : existingProgress.updatedAt,
+  };
+  validateTeamworkProgress(reconciled);
+  validateTeamworkProgressInvariants(runDir, reconciled, options, plan);
+  return reconciled;
+}
+
 export function writeTeamworkPlan(
   runDir: string,
   plan: unknown,
@@ -16251,6 +16295,11 @@ export function writeTeamworkPlan(
   if (validated.workspace !== request.projectWorkspace) {
     fail("invalid_plan", "plan workspace does not match approved request projectWorkspace");
   }
+  const existingProgress = loadTeamworkProgress(runDir, options);
+  const reconciledProgress =
+    existingProgress === undefined
+      ? undefined
+      : reconcileTeamworkProgressForPlan(runDir, existingProgress, validated, options);
   const tdir = teamworkArtifactDir(runDir, options, true) as string;
   if (byteLength(`${JSON.stringify(validated, null, 2)}\n`) > TEAMWORK_MAX_PLAN_BYTES) {
     fail("invalid_plan", `teamwork plan exceeds the ${TEAMWORK_MAX_PLAN_BYTES}-byte cap`);
@@ -16258,24 +16307,8 @@ export function writeTeamworkPlan(
   teamworkWriteJson(join(tdir, "project-plan.json"), validated);
   teamworkWriteText(join(tdir, "PROJECT_PLAN.md"), renderProjectPlanMarkdown(validated));
   teamworkWriteText(join(tdir, "PEERS.md"), renderPeersMarkdown(validated));
-  const progress = loadTeamworkProgress(runDir, options);
-  if (progress !== undefined) {
-    const milestones = { ...progress.milestones };
-    let changed = false;
-    for (const milestone of validated.milestones) {
-      if (!Object.hasOwn(milestones, milestone.id)) {
-        milestones[milestone.id] = { state: milestone.state, attempts: 0 };
-        changed = true;
-      }
-    }
-    const activeMilestone = progress.activeMilestone ?? validated.milestones[0]?.id ?? null;
-    if (changed || activeMilestone !== progress.activeMilestone) {
-      writeTeamworkProgress(
-        runDir,
-        { ...progress, milestones, activeMilestone, updatedAt: validated.updatedAt },
-        options,
-      );
-    }
+  if (reconciledProgress !== undefined) {
+    writeTeamworkProgress(runDir, reconciledProgress, options);
   }
   return validated;
 }
@@ -16513,8 +16546,10 @@ function validateCompletedProgress(
   plan: TeamworkProjectPlan,
   request: TeamworkRequestArtifact | undefined,
 ): void {
-  if (!allMilestonesPassed(plan, progress)) {
-    fail("invalid_progress", "completed requires every milestone in state passed");
+  for (const milestone of plan.milestones) {
+    if (progress.milestones[milestone.id]?.state !== "passed" || !milestonePassedByGates(plan.route, progress, milestone.id)) {
+      fail("invalid_progress", `completed requires milestone ${milestone.id} in state passed with passing route gate records`);
+    }
   }
   const finalAudit = progress.finalAudit;
   if (finalAudit?.verdict !== "PASS") {
@@ -16539,23 +16574,38 @@ function validateTeamworkProgressInvariants(
   runDir: string,
   progress: TeamworkProgressArtifact,
   options?: StoreOptions,
+  planOverride?: TeamworkProjectPlan,
 ): void {
   const handle = loadRun(runDir, options);
   if (progress.runId !== handle.runId) {
     fail("invalid_progress", `progress.runId ${progress.runId} does not match run ${handle.runId}`);
   }
   const request = loadTeamworkRequest(runDir, options);
-  const plan = loadTeamworkPlan(runDir, options);
+  const plan = planOverride ?? loadTeamworkPlan(runDir, options);
   if (plan !== undefined) assertMilestoneStates(plan, progress);
   validateProgressApproval(request, progress);
   const planRequired =
     progress.phase === "verifying" || progress.phase === "final_audit" || progress.phase === "completed";
   if (planRequired && plan === undefined) fail("invalid_progress", `phase ${progress.phase} requires a project plan`);
-  if (progress.phase === "final_audit" && !allMilestonesPassed(plan, progress)) {
-    fail("invalid_progress", "final_audit requires all milestones passed");
-  }
+  validateProgressFinalAuditState(progress, plan);
   if (progress.phase === "completed" && plan !== undefined) {
     validateCompletedProgress(progress, plan, request);
+  }
+}
+
+function validateProgressFinalAuditState(
+  progress: TeamworkProgressArtifact,
+  plan: TeamworkProjectPlan | undefined,
+): void {
+  if (progress.phase === "final_audit" && plan !== undefined && !allMilestonesVerified(plan, progress)) {
+    fail("invalid_progress", "final_audit requires all milestones passed with passing route gate records");
+  }
+  const hasStalePass =
+    progress.finalAudit?.verdict === "PASS" &&
+    progress.phase !== "final_audit" &&
+    progress.phase !== "completed";
+  if (hasStalePass) {
+    fail("invalid_progress", "final audit PASS requires final_audit or completed phase (stale audit evidence refused)");
   }
 }
 
@@ -16590,6 +16640,18 @@ export function loadTeamworkProgress(runDir: string, options?: StoreOptions): Te
   return validateTeamworkProgress(raw);
 }
 
+function assertTeamworkProgressPhaseWritable(
+  runDir: string,
+  validated: TeamworkProgressArtifact,
+  options?: StoreOptions,
+): void {
+  const existing = loadTeamworkProgress(runDir, options);
+  if (existing === undefined || !isTerminalTeamworkPhase(existing.phase)) return;
+  if (validated.phase !== existing.phase) {
+    fail("invalid_progress", `terminal phase ${existing.phase} cannot transition to ${validated.phase}`);
+  }
+}
+
 export function writeTeamworkProgress(
   runDir: string,
   progress: unknown,
@@ -16597,6 +16659,7 @@ export function writeTeamworkProgress(
 ): TeamworkProgressArtifact {
   const validated = validateTeamworkProgress(progress);
   validateTeamworkProgressInvariants(runDir, validated, options);
+  assertTeamworkProgressPhaseWritable(runDir, validated, options);
   const tdir = teamworkArtifactDir(runDir, options, true) as string;
   writeProgressArtifacts(runDir, tdir, validated, options);
   return validated;
@@ -16612,7 +16675,7 @@ export interface CreateTeamworkProgressInput {
 function initialMilestoneProgress(plan: TeamworkProjectPlan): Record<string, TeamworkMilestoneProgress> {
   const out: Record<string, TeamworkMilestoneProgress> = {};
   for (const milestone of plan.milestones) {
-    out[milestone.id] = { state: milestone.state, attempts: 0 };
+    out[milestone.id] = { state: "pending", attempts: 0 };
   }
   return out;
 }
@@ -16641,6 +16704,10 @@ export function createTeamworkProgress(input: CreateTeamworkProgressInput): Team
   return validateTeamworkProgress(progress);
 }
 
+function isTerminalTeamworkPhase(phase: TeamworkPhase): boolean {
+  return phase === "completed" || phase === "failed" || phase === "aborted";
+}
+
 const TEAMWORK_PHASE_TRANSITIONS: Record<TeamworkPhase, readonly TeamworkPhase[]> = {
   scoping: ["awaiting_approval", "executing", "failed", "aborted"],
   awaiting_approval: ["executing", "failed", "aborted"],
@@ -16667,6 +16734,7 @@ export function transitionTeamworkPhase(
   const next: TeamworkProgressArtifact = {
     ...current,
     phase: nextPhase,
+    finalAudit: nextPhase === "final_audit" || nextPhase === "completed" ? current.finalAudit : null,
     updatedAt: options?.now ?? new Date().toISOString(),
   };
   const request = loadTeamworkRequest(runDir, options);
@@ -16675,7 +16743,9 @@ export function transitionTeamworkPhase(
   }
   if (nextPhase === "final_audit") {
     const plan = loadTeamworkPlan(runDir, options);
-    if (!allMilestonesPassed(plan, next)) fail("invalid_progress", "final_audit requires all milestones passed");
+    if (plan === undefined || !allMilestonesVerified(plan, next)) {
+      fail("invalid_progress", "final_audit requires all milestones passed with passing route gate records");
+    }
   }
   return writeTeamworkProgress(runDir, next, options);
 }
@@ -16709,22 +16779,64 @@ function latestVerdictsForMilestone(
   return latest;
 }
 
+function isFailingGateVerdict(verdict: TeamworkGateVerdict): boolean {
+  return verdict === "FAIL" || verdict === "INTEGRITY VIOLATION" || verdict === "VICTORY REJECTED";
+}
+
+function lastGateVerdictIndex(
+  progress: TeamworkProgressArtifact,
+  milestoneId: string,
+  gate?: TeamworkGateName,
+): number {
+  for (let index = progress.gateVerdicts.length - 1; index >= 0; index -= 1) {
+    const record = progress.gateVerdicts[index];
+    if (record === undefined || record.milestoneId !== milestoneId) continue;
+    if (gate === undefined || record.gate === gate) return index;
+  }
+  return -1;
+}
+
 function milestonePassedByGates(
   routeId: TeamworkRouteId,
   progress: TeamworkProgressArtifact,
   milestoneId: string,
 ): boolean {
   const latest = latestVerdictsForMilestone(progress, milestoneId);
-  for (const gate of teamworkRequiredGatesForRoute(routeId)) {
+  const required = teamworkRequiredGatesForRoute(routeId);
+  const lastFailureIndex = (() => {
+    for (let index = progress.gateVerdicts.length - 1; index >= 0; index -= 1) {
+      const record = progress.gateVerdicts[index];
+      if (record === undefined || record.milestoneId !== milestoneId) continue;
+      if (isFailingGateVerdict(record.verdict)) return index;
+    }
+    return -1;
+  })();
+  const treeHashes = new Set<string>();
+  let hasTreeHash = false;
+  let missingTreeHash = false;
+  for (const gate of required) {
     const record = latest.get(gate);
     if (record?.verdict !== "PASS") return false;
-  }
-  for (const record of latest.values()) {
-    if (record.verdict === "FAIL" || record.verdict === "INTEGRITY VIOLATION" || record.verdict === "VICTORY REJECTED") {
-      return false;
+    if (lastGateVerdictIndex(progress, milestoneId, gate) <= lastFailureIndex) return false;
+    if (record.treeHash === undefined) missingTreeHash = true;
+    else {
+      hasTreeHash = true;
+      treeHashes.add(record.treeHash);
     }
   }
+  if (treeHashes.size > 1 || (hasTreeHash && missingTreeHash)) return false;
+  for (const record of latest.values()) {
+    if (isFailingGateVerdict(record.verdict)) return false;
+  }
   return true;
+}
+
+function allMilestonesVerified(plan: TeamworkProjectPlan, progress: TeamworkProgressArtifact): boolean {
+  return plan.milestones.every(
+    (milestone) =>
+      progress.milestones[milestone.id]?.state === "passed" &&
+      milestonePassedByGates(plan.route, progress, milestone.id),
+  );
 }
 
 function sameAsPreviousVerdict(
@@ -16767,13 +16879,13 @@ function finalizeGatePhase(
   repairCapReached: boolean,
   milestoneEntry: TeamworkMilestoneProgress,
 ): void {
-  const allPassed = plan.milestones.every((milestone) => progress.milestones[milestone.id]?.state === "passed");
+  const allPassed = allMilestonesVerified(plan, progress);
   if (isFail && repairCapReached) {
     milestoneEntry.state = "blocked";
     progress.phase = "failed";
     return;
   }
-  if (progress.phase === "failed" || progress.phase === "completed") return;
+  if (progress.phase === "failed" || progress.phase === "completed" || progress.phase === "aborted") return;
   progress.phase = allPassed ? "final_audit" : "verifying";
 }
 
@@ -16796,6 +16908,7 @@ function applyGateVerdictToProgress(
   const updated: TeamworkProgressArtifact = {
     ...previousProgress,
     gateVerdicts: [...previousProgress.gateVerdicts, verdictRecord],
+    finalAudit: null,
     updatedAt: at,
   };
   const milestoneEntry = updated.milestones[milestoneId] as TeamworkMilestoneProgress;
@@ -16841,6 +16954,9 @@ export function recordTeamworkGateVerdict(
   if (progress === undefined) fail("not_found", "teamwork progress.json does not exist");
   const plan = loadTeamworkPlan(runDir, options);
   if (plan === undefined) fail("invalid_progress", "gate verdict requires a project plan");
+  if (progress.phase === "completed" || progress.phase === "failed" || progress.phase === "aborted") {
+    fail("invalid_progress", `gate verdict refused: run is terminal (${progress.phase})`);
+  }
   const request = loadTeamworkRequest(runDir, options);
   if (request?.approved !== true) {
     fail("invalid_progress", "gate verdict refused: Phase 1 request is not approved");
@@ -16891,12 +17007,15 @@ export function recordTeamworkFinalAudit(
 ): TeamworkProgressArtifact {
   const progress = loadTeamworkProgress(runDir, options);
   if (progress === undefined) fail("not_found", "teamwork progress.json does not exist");
+  if (progress.phase === "completed" || progress.phase === "failed" || progress.phase === "aborted") {
+    fail("invalid_progress", `final audit refused: run is terminal (${progress.phase})`);
+  }
   const plan = loadTeamworkPlan(runDir, options);
   if (plan === undefined) fail("invalid_progress", "final audit requires a project plan");
   const request = loadTeamworkRequest(runDir, options);
   if (request?.approved !== true) fail("invalid_progress", "final audit refused: request is not approved");
-  if (!allMilestonesPassed(plan, progress)) {
-    fail("invalid_progress", "final audit requires all milestones passed");
+  if (!allMilestonesVerified(plan, progress)) {
+    fail("invalid_progress", "final audit requires all milestones passed with passing route gate records");
   }
   const route = teamworkRouteById(plan.route);
   if (route === undefined) fail("invalid_progress", `unknown plan route ${plan.route}`);
@@ -16937,6 +17056,9 @@ export function completeTeamworkRun(
 ): TeamworkProgressArtifact {
   const progress = loadTeamworkProgress(runDir, options);
   if (progress === undefined) fail("not_found", "teamwork progress.json does not exist");
+  if (progress.phase === "failed" || progress.phase === "aborted") {
+    fail("invalid_progress", `cannot complete teamwork run in terminal phase ${progress.phase}`);
+  }
   if (progress.finalAudit?.verdict !== "PASS") {
     fail("invalid_progress", "cannot mark teamwork run completed without a recorded final audit PASS verdict");
   }
@@ -16984,6 +17106,7 @@ export function rotateTeamworkOrchestrator(
     ...progress,
     generation: nextGeneration,
     phase: "rotating",
+    finalAudit: null,
     updatedAt: now,
   };
   const writtenProgress = writeTeamworkProgress(runDir, updatedProgress, options);
@@ -17135,13 +17258,16 @@ export function registerTeamworkSession(
   options?: StoreOptions & { now?: string },
 ): TeamworkSessionMap {
   const validated = validateTeamworkSessionRecord(record, "teamwork session");
-  const map = ensureTeamworkSessionMap(runDir, options);
-  const updated: TeamworkSessionMap = {
-    ...map,
-    sessions: { ...map.sessions, [validated.sessionID]: validated },
-    updatedAt: options?.now ?? new Date().toISOString(),
-  };
-  return writeTeamworkSessionMap(runDir, updated, options);
+  const dir = assertContainedRunDir(runDir, options);
+  return withBoardLock(dir, () => {
+    const map = ensureTeamworkSessionMap(dir, options);
+    const updated: TeamworkSessionMap = {
+      ...map,
+      sessions: { ...map.sessions, [validated.sessionID]: validated },
+      updatedAt: options?.now ?? new Date().toISOString(),
+    };
+    return writeTeamworkSessionMap(dir, updated, options);
+  });
 }
 
 export function retireTeamworkSession(
@@ -17150,15 +17276,18 @@ export function retireTeamworkSession(
   options?: StoreOptions & { now?: string },
 ): TeamworkSessionMap {
   if (typeof sessionID !== "string" || sessionID.trim() === "") fail("invalid_input", "sessionID must be non-empty");
-  const map = ensureTeamworkSessionMap(runDir, options);
-  const existing = map.sessions[sessionID];
-  if (existing === undefined) fail("not_found", `teamwork session not found: ${boundedEcho(sessionID)}`);
-  const updated: TeamworkSessionMap = {
-    ...map,
-    sessions: { ...map.sessions, [sessionID]: { ...existing, retired: true } },
-    updatedAt: options?.now ?? new Date().toISOString(),
-  };
-  return writeTeamworkSessionMap(runDir, updated, options);
+  const dir = assertContainedRunDir(runDir, options);
+  return withBoardLock(dir, () => {
+    const map = ensureTeamworkSessionMap(dir, options);
+    const existing = map.sessions[sessionID];
+    if (existing === undefined) fail("not_found", `teamwork session not found: ${boundedEcho(sessionID)}`);
+    const updated: TeamworkSessionMap = {
+      ...map,
+      sessions: { ...map.sessions, [sessionID]: { ...existing, retired: true } },
+      updatedAt: options?.now ?? new Date().toISOString(),
+    };
+    return writeTeamworkSessionMap(dir, updated, options);
+  });
 }
 
 /** Per-agent scratch directories live under the XDG run dir, never the project root. */
@@ -17204,8 +17333,10 @@ export function writeTeamworkScratchFile(
   const target = teamworkScratchPath(runDir, agentId, relativeFile, options);
   const parent = dirname(target);
   const agentDir = teamworkScratchDir(runDir, agentId, options);
-  assertInside(agentDir, parent, "teamwork scratch parent");
-  ensureDirectoryWithin(agentDir, parent);
+  if (parent !== agentDir) {
+    assertInside(agentDir, parent, "teamwork scratch parent");
+    ensureDirectoryWithin(agentDir, parent);
+  }
   teamworkWriteText(target, content);
   return target;
 }

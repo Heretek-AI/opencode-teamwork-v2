@@ -1,5 +1,5 @@
 {
   "ignorePatterns": [".scratch/**", "node_modules/**"],
-  "entry": ["src/cli/index.ts"],
+  "entry": ["src/cli/index.ts", "scripts/sync-agent-prompts.ts"],
   "supportEntry": ["src/plugin/index.ts", "src/core/index.ts", "tests/unit/core.test.ts", "tests/unit/plugin.test.ts", "tests/unit/cli.test.ts", "tests/e2e/e2e.test.ts", "tests/e2e/runtime.test.ts"]
 }

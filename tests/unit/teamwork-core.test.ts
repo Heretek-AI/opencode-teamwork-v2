@@ -1,5 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -32,12 +33,14 @@ import {
   writeTeamworkRequest,
   writeTeamworkScratchFile,
   readTeamworkScratchFile,
+  registerTeamworkSession,
+  loadTeamworkSessionMap,
   type RunErrorCode,
   type TeamworkProjectPlan,
 } from "../../src/core/index.ts";
 
 const previousXdg = process.env["XDG_DATA_HOME"];
-const root = mkdtempSync(join(tmpdir(), "teamwork-core-new-"));
+const root = realpathSync.native(mkdtempSync(join(tmpdir(), "teamwork-core-new-")));
 const xdg = join(root, "xdg");
 const projectDir = join(root, "project");
 const workspace = join(root, "workspace");
@@ -211,6 +214,23 @@ describe("teamwork core request, approval gate, plan ownership and artifacts", (
     expect(loadTeamworkRequest(handle.runDir)?.goal).toBe("immutable request");
   });
 
+  test("skip approval token requires the verified leading [skip-interview] request parameter", () => {
+    const handle = createRun(projectDir, { goal: "skip guard" });
+    const draft = buildTeamworkRequestDraft({
+      runId: handle.runId,
+      goal: "skip guard",
+      rawRequest: "skip guard",
+      acceptanceCriteria: ["criterion"],
+      projectWorkspace: workspace,
+    });
+    writeTeamworkRequest(handle.runDir, draft);
+    rejectsWithCode(
+      () => approveTeamworkRequest(handle.runDir, { approvalToken: "skip-interview-test" }),
+      "invalid_request",
+    );
+    expect(loadTeamworkRequest(handle.runDir)?.approved).toBe(false);
+  });
+
   test("plan write rejects overlapping and parent/child worker ownership", () => {
     const { runId, runDir } = makeApprovedRun();
     const conflictExact = makePlan(runId, {
@@ -248,6 +268,27 @@ describe("teamwork core request, approval gate, plan ownership and artifacts", (
         }),
       "invalid_progress",
     );
+    rejectsWithCode(
+      () => recordTeamworkFinalAudit(runDir, { verdict: "PASS", evidence: "premature" }),
+      "invalid_progress",
+    );
+    rejectsWithCode(
+      () => writeTeamworkProgress(runDir, { ...progress, phase: "final_audit", milestones: { m1: { state: "passed", attempts: 0 } } }),
+      "invalid_progress",
+    );
+    recordTeamworkGateVerdict(runDir, {
+      milestoneId: "m1",
+      gate: "test_writer",
+      verdict: "PASS",
+      evidence: "bun test -> 10 pass 0 fail",
+    });
+    const gated = recordTeamworkGateVerdict(runDir, {
+      milestoneId: "m1",
+      gate: "reviewer",
+      verdict: "PASS",
+      evidence: "reviewer PASS on diff",
+    });
+    expect(gated.milestonePassed).toBe(true);
     const finalAudit = recordTeamworkFinalAudit(runDir, {
       verdict: "PASS",
       evidence: "command: bun test -> 10 pass 0 fail",
@@ -374,5 +415,194 @@ describe("teamwork core request, approval gate, plan ownership and artifacts", (
         }),
       "invalid_session",
     );
+  });
+
+  test("plan replacement reconciles removed milestones and plan states never verify gates", () => {
+    const { runId, runDir } = makeApprovedRun("plan reconcile");
+    const initial = writeTeamworkPlan(runDir, makePlan(runId, {
+      milestones: [
+        { id: "m1", title: "Milestone1", description: "first", state: "passed", workerTracks: ["t1", "t2"], dependsOn: [] },
+      ],
+    }));
+    expect(initial.milestones[0]?.state).toBe("passed");
+    expect(loadTeamworkProgress(runDir)?.milestones["m1"]?.state).toBe("pending");
+    rejectsWithCode(
+      () => recordTeamworkFinalAudit(runDir, { verdict: "PASS", evidence: "no gate records" }),
+      "invalid_progress",
+    );
+    const replacement = makePlan(runId, {
+      goal: "plan reconcile",
+      milestones: [
+        { id: "m2", title: "Milestone2", description: "second", state: "pending", workerTracks: ["t1", "t2"], dependsOn: [] },
+      ],
+      workstreams: [
+        { trackId: "t1", role: "implementer", title: "Track one", milestoneId: "m2", active: true },
+        { trackId: "t2", role: "implementer", title: "Track two", milestoneId: "m2", active: true },
+      ],
+      dependencyGraph: { m2: [] },
+    });
+    const written = writeTeamworkPlan(runDir, replacement);
+    expect(written.milestones.map((milestone) => milestone.id)).toEqual(["m2"]);
+    const progress = loadTeamworkProgress(runDir);
+    expect(Object.keys(progress?.milestones ?? {})).toEqual(["m2"]);
+    expect(progress?.milestones["m2"]?.state).toBe("pending");
+    expect(progress?.activeMilestone).toBe("m2");
+  });
+
+  test("gate passes require a shared tree hash and are invalidated by later failures", () => {
+    const { runId, runDir } = makeApprovedRun("gate freshness");
+    writeTeamworkPlan(runDir, makePlan(runId, { goal: "gate freshness" }));
+    const first = recordTeamworkGateVerdict(runDir, {
+      milestoneId: "m1",
+      gate: "test_writer",
+      verdict: "PASS",
+      evidence: "tests pass on old tree",
+      treeHash: "tree-old",
+    });
+    expect(first.milestonePassed).toBe(false);
+    const mismatched = recordTeamworkGateVerdict(runDir, {
+      milestoneId: "m1",
+      gate: "reviewer",
+      verdict: "PASS",
+      evidence: "review pass on new tree",
+      treeHash: "tree-new",
+    });
+    expect(mismatched.milestonePassed).toBe(false);
+    recordTeamworkGateVerdict(runDir, {
+      milestoneId: "m1",
+      gate: "reviewer",
+      verdict: "FAIL",
+      evidence: "review fail on old tree",
+      treeHash: "tree-old",
+    });
+    const afterFailure = recordTeamworkGateVerdict(runDir, {
+      milestoneId: "m1",
+      gate: "reviewer",
+      verdict: "PASS",
+      evidence: "review pass on new tree",
+      treeHash: "tree-new",
+    });
+    expect(afterFailure.milestonePassed).toBe(false);
+    expect(afterFailure.progress.phase).toBe("verifying");
+    const passed = recordTeamworkGateVerdict(runDir, {
+      milestoneId: "m1",
+      gate: "test_writer",
+      verdict: "PASS",
+      evidence: "tests pass on new tree",
+      treeHash: "tree-new",
+    });
+    expect(passed.milestonePassed).toBe(true);
+    expect(passed.progress.phase).toBe("final_audit");
+  });
+
+  test("gate verdicts clear final audit and terminal runs reject gate and audit updates", () => {
+    const { runId, runDir } = makeApprovedRun("final audit invalidation");
+    writeTeamworkPlan(runDir, makePlan(runId, { goal: "final audit invalidation" }));
+    recordTeamworkGateVerdict(runDir, { milestoneId: "m1", gate: "test_writer", verdict: "PASS", evidence: "tests pass" });
+    recordTeamworkGateVerdict(runDir, { milestoneId: "m1", gate: "reviewer", verdict: "PASS", evidence: "review pass" });
+    const audited = recordTeamworkFinalAudit(runDir, { verdict: "PASS", evidence: "audit PASS" });
+    expect(audited.finalAudit?.verdict).toBe("PASS");
+    rejectsWithCode(
+      () => writeTeamworkProgress(runDir, { ...audited, phase: "verifying" }),
+      "invalid_progress",
+    );
+    const reopened = recordTeamworkGateVerdict(runDir, {
+      milestoneId: "m1",
+      gate: "test_writer",
+      verdict: "FAIL",
+      evidence: "new failure after audit",
+    });
+    expect(reopened.progress.finalAudit).toBeNull();
+    rejectsWithCode(() => completeTeamworkRun(runDir), "invalid_progress");
+    const rerotated = rotateTeamworkOrchestrator(runDir);
+    expect(rerotated.progress.finalAudit).toBeNull();
+
+    const rotationRun = makeApprovedRun("rotation clears final audit");
+    writeTeamworkPlan(rotationRun.runDir, makePlan(rotationRun.runId, { goal: "rotation clears final audit" }));
+    recordTeamworkGateVerdict(rotationRun.runDir, { milestoneId: "m1", gate: "test_writer", verdict: "PASS", evidence: "tests pass" });
+    recordTeamworkGateVerdict(rotationRun.runDir, { milestoneId: "m1", gate: "reviewer", verdict: "PASS", evidence: "review pass" });
+    recordTeamworkFinalAudit(rotationRun.runDir, { verdict: "PASS", evidence: "audit PASS" });
+    const rotatedAfterAudit = rotateTeamworkOrchestrator(rotationRun.runDir);
+    expect(rotatedAfterAudit.progress.phase).toBe("rotating");
+    expect(rotatedAfterAudit.progress.finalAudit).toBeNull();
+
+    const failedRun = makeApprovedRun("terminal failed");
+    writeTeamworkPlan(failedRun.runDir, makePlan(failedRun.runId, { goal: "terminal failed" }));
+    let failResult = recordTeamworkGateVerdict(failedRun.runDir, {
+      milestoneId: "m1",
+      gate: "test_writer",
+      verdict: "FAIL",
+      evidence: "iteration 0",
+    });
+    while (!failResult.repairCapReached) {
+      failResult = recordTeamworkGateVerdict(failedRun.runDir, {
+        milestoneId: "m1",
+        gate: "test_writer",
+        verdict: "FAIL",
+        evidence: `iteration ${failResult.progress.repairIterations}`,
+      });
+    }
+    expect(failResult.progress.phase).toBe("failed");
+    rejectsWithCode(
+      () => recordTeamworkGateVerdict(failedRun.runDir, { milestoneId: "m1", gate: "test_writer", verdict: "PASS", evidence: "late pass" }),
+      "invalid_progress",
+    );
+    rejectsWithCode(
+      () => recordTeamworkFinalAudit(failedRun.runDir, { verdict: "PASS", evidence: "late audit" }),
+      "invalid_progress",
+    );
+    rejectsWithCode(() => completeTeamworkRun(failedRun.runDir), "invalid_progress");
+    rejectsWithCode(
+      () => writeTeamworkProgress(failedRun.runDir, { ...failResult.progress, phase: "verifying" }),
+      "invalid_progress",
+    );
+
+    const abortedRun = makeApprovedRun("terminal aborted");
+    writeTeamworkPlan(abortedRun.runDir, makePlan(abortedRun.runId, { goal: "terminal aborted" }));
+    const aborted = transitionTeamworkPhase(abortedRun.runDir, "aborted");
+    expect(aborted.phase).toBe("aborted");
+    rejectsWithCode(
+      () => recordTeamworkGateVerdict(abortedRun.runDir, { milestoneId: "m1", gate: "test_writer", verdict: "PASS", evidence: "late pass" }),
+      "invalid_progress",
+    );
+  });
+
+  test("scratch file directly inside the agent directory is allowed", () => {
+    const handle = createRun(projectDir, { goal: "scratch direct parent" });
+    writeTeamworkScratchFile(handle.runDir, "agent-direct", "a.txt", "top-level evidence");
+    expect(readTeamworkScratchFile(handle.runDir, "agent-direct", "a.txt")).toBe("top-level evidence");
+  });
+
+  test("session registration serializes behind the run board lock", async () => {
+    const handle = createRun(projectDir, { goal: "session lock serialization" });
+    const lockPath = join(handle.runDir, "board.jsonl.lock");
+    const childCode = `const fs=require("node:fs");const lock=${JSON.stringify(lockPath)};fs.writeFileSync(lock, process.pid+":abcdef");setTimeout(()=>{try{fs.unlinkSync(lock);}catch{}},400);`;
+    const child = spawn(process.execPath, ["-e", childCode], { stdio: "ignore" });
+    try {
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        if (existsSync(lockPath)) break;
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      expect(existsSync(lockPath)).toBe(true);
+      const started = Date.now();
+      registerTeamworkSession(handle.runDir, {
+        sessionID: "ses_lock_test",
+        role: "implementer",
+        agentId: "teamwork-implementer",
+        depth: 3,
+        generation: 1,
+        workspace,
+        ownedPaths: ["src/a.ts"],
+        readOnly: false,
+        scratchDir: join(handle.runDir, "scratch", "agent-lock"),
+        milestoneId: "m1",
+        createdAt: "2026-12-29T00:00:00.000Z",
+        retired: false,
+      });
+      expect(Date.now() - started).toBeGreaterThanOrEqual(250);
+      expect(loadTeamworkSessionMap(handle.runDir)?.sessions["ses_lock_test"]?.role).toBe("implementer");
+    } finally {
+      child.kill();
+    }
   });
 });

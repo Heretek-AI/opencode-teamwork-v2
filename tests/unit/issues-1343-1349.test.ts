@@ -170,7 +170,8 @@ describe("#1343 doctor install ergonomics warnings", () => {
     const cap = captureIO(doctorIO(fixture));
     expect(await main(["doctor"], cap.io)).toBe(0);
     expect(cap.out.some((line) => line.includes("missing teamwork agents in OpenCode catalog"))).toBe(false);
-    expect(cap.out.some((line) => line.includes("/teamwork command health"))).toBe(true);
+    expect(cap.out.some((line) => line.includes("/teamwork agent health"))).toBe(true);
+    expect(cap.out.some((line) => line.includes("command registration itself is not probed here"))).toBe(true);
   });
 
   test("reports an unavailable catalog as unverified instead of all shipped agents missing", async () => {

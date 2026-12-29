@@ -776,7 +776,7 @@ function doctorInstallWarnLines(info: DoctorInfo): string[] {
       );
     } else if (present.includes("teamwork")) {
       lines.push(
-        "INFO: /teamwork command health: Sentinel agent `teamwork` is present; plugin setup registers /teamwork via ctx.command.transform for TUI use (headless opencode run uses the teamwork_start tool, not slash expansion).",
+        "INFO: /teamwork agent health: Sentinel agent `teamwork` is present in the OpenCode catalog; plugin setup attempts /teamwork TUI registration via ctx.command.transform, but command registration itself is not probed here (headless opencode run uses the teamwork_start tool, not slash expansion).",
       );
     }
   }
@@ -3502,7 +3502,9 @@ function printTeamworkStatus(
   io: ResolvedIO,
 ): boolean {
   if (s.runDir === undefined) return false;
-  if (!existsSync(join(s.runDir, "teamwork"))) return false;
+  // Real XDG runs carry run.json; legacy/fake status seams do not. Never precheck
+  // the teamwork directory itself: dangling symlinks must reach the fail-closed loaders.
+  if (!existsSync(join(s.runDir, "run.json"))) return false;
   let request: ReturnType<typeof loadTeamworkRequest>;
   let plan: ReturnType<typeof loadTeamworkPlan>;
   let progress: ReturnType<typeof loadTeamworkProgress>;

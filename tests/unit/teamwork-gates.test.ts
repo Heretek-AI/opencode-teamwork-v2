@@ -1,11 +1,11 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ToolDefinition } from "../../src/plugin/index.ts";
 
 const previousXdg = process.env["XDG_DATA_HOME"];
-const root = mkdtempSync(join(tmpdir(), "teamwork-gates-new-"));
+const root = realpathSync.native(mkdtempSync(join(tmpdir(), "teamwork-gates-new-")));
 const xdg = join(root, "xdg");
 const projectDir = join(root, "project");
 const workspace = join(root, "workspace");

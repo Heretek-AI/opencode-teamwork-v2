@@ -109,7 +109,7 @@ which opencode-teamwork
 opencode-teamwork doctor             # always exits 0; problems are WARN: lines
 ```
 
-`opencode-teamwork doctor` checks OpenCode and Bun versions, a missing `opencode-teamwork` on `PATH`, missing shipped agents in the OpenCode agent catalog (all 20 swarm + `/teamwork` roles, including the Sentinel), `/teamwork` command registration health (Sentinel present; plugin `ctx.command.transform` TUI registration; headless `teamwork_start` entry), a stale legacy `~/.config/opencode/teamwork.json` (from the pre-rebuild plugin; not read by 1.5.0 and safe to remove), unsupported `mode`/`sandbox` keys in `opencode.json` (global, project, or `teamwork` blocks), and emits an INFO trust-boundary line when config declares external MCP servers or extra plugins. `status` adds a `/teamwork` subline with phase, milestone, orchestrator generation, integrity mode, gate verdicts, final audit and workspace path.
+`opencode-teamwork doctor` checks OpenCode and Bun versions, a missing `opencode-teamwork` on `PATH`, missing shipped agents in the OpenCode agent catalog (all 20 swarm + `/teamwork` roles, including the Sentinel), `/teamwork` Sentinel agent presence (the headless `teamwork_start` entry is documented; TUI command registration via plugin `ctx.command.transform` is not probed by doctor and is reported as unverified), a stale legacy `~/.config/opencode/teamwork.json` (from the pre-rebuild plugin; not read by 1.5.0 and safe to remove), unsupported `mode`/`sandbox` keys in `opencode.json` (global, project, or `teamwork` blocks), and emits an INFO trust-boundary line when config declares external MCP servers or extra plugins. `status` adds a `/teamwork` subline with phase, milestone, orchestrator generation, integrity mode, gate verdicts, final audit and workspace path.
 
 Then, in the target project, start OpenCode with the coordinator agent and ask it to create a run and brief workers.
 
@@ -131,7 +131,7 @@ The coordinator drives the lifecycle through in-session `teamwork_*` tools:
 4. Accept work only after the board shows its bound structured `[done] brief=#<N>` post and the cited artifact exists on disk.
 5. Land workspaces and post the coordinator's own `kind:"done"` completion last.
 
-Run state lives at `<XDG_DATA_HOME>/opencode/teamwork/<projectKey>/<runId>/` (`run.json`, `board.jsonl`, `members.json`, `view.json`, `plan.json`, and for `/teamwork` runs `teamwork/` with `request.json`, `prompt_draft.md`, `project-plan.json`, `progress.json`, `BRIEFING.md`, `GATE_RESULT.md`, `handoff.md`, `sessions.json` and per-agent `scratch/<agentId>/`). The full coordinator protocol lives in [`agents/coordinator.md`](agents/coordinator.md).
+Run state lives at `<XDG_DATA_HOME>/opencode/teamwork/<projectKey>/<runId>/` (`run.json`, `board.jsonl`, `members.json`, `view.json`, `plan.json`, and for `/teamwork` runs `teamwork/` with `request.json`, `prompt_draft.md`, `project-plan.json`, `progress.json`, `BRIEFING.md`, `GATE_RESULT.md`, `handoff.md`, `sessions.json`). Per-agent scratch directories live beside `teamwork/` at `<runDir>/scratch/<agentId>/`. The full coordinator protocol lives in [`agents/coordinator.md`](agents/coordinator.md).
 
 ### `/teamwork` Sentinel pipeline
 

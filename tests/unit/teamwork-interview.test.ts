@@ -1,10 +1,10 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const previousXdg = process.env["XDG_DATA_HOME"];
-const root = mkdtempSync(join(tmpdir(), "teamwork-interview-new-"));
+const root = realpathSync.native(mkdtempSync(join(tmpdir(), "teamwork-interview-new-")));
 const xdg = join(root, "xdg");
 const projectDir = join(root, "project");
 const workspace = join(root, "workspace");
@@ -294,7 +294,7 @@ describe("/teamwork headless entry and Phase 1 approval gate", () => {
     cleanup();
   });
 
-  test("interview op skip approves a minimal request from the request's own words", async () => {
+  test("interview op skip rejects an untagged, unconfirmed request instead of bypassing approval", async () => {
     const fake = makeContext();
     const cleanup = plugin.setup(fake.ctx as never);
     const start = fake.tools.get("start");
@@ -304,10 +304,12 @@ describe("/teamwork headless entry and Phase 1 approval gate", () => {
       await start.execute({ goal: "make a tiny calculator", projectWorkspace: workspace }, {}),
     );
     const runId = String(started["runId"]);
-    const skipped = parseJsonResult(await interview.execute({ runId, op: "skip" }, {}));
-    expect((skipped["request"] as Record<string, unknown>)["approved"]).toBe(true);
-    expect((skipped["request"] as Record<string, unknown>)["skipInterview"]).toBe(true);
-    expect((skipped["request"] as Record<string, unknown>)["promptDraft"]).toContain("make a tiny calculator");
+    const runDir = String(started["runDir"]);
+    const skippedText = textOf(await interview.execute({ runId, op: "skip" }, {}));
+    expect(skippedText).toStartWith("ERROR:");
+    expect(skippedText).toContain("not tagged with the verified leading [skip-interview] parameter");
+    expect(loadTeamworkRequest(runDir)?.approved).toBe(false);
+    expect(loadTeamworkRequest(runDir)?.skipInterview).toBe(false);
     cleanup();
   });
 });
@@ -345,6 +347,32 @@ describe("/teamwork CLI status visibility", () => {
     expect(teamworkLine).toContain("integrity=development");
     expect(teamworkLine).toContain("gates=none");
     expect(teamworkLine).toContain(`workspace=${workspace}`);
+    cleanup();
+  });
+
+  test("status warns on a dangling teamwork symlink instead of treating it as absent", async () => {
+    const fake = makeContext();
+    const cleanup = plugin.setup(fake.ctx as never);
+    const start = fake.tools.get("start");
+    if (!start) throw new Error("missing start tool");
+    const started = parseJsonResult(
+      await start.execute({ goal: "dangling symlink status", projectWorkspace: workspace }, {}),
+    );
+    const runDir = String(started["runDir"]);
+    const runId = String(started["runId"]);
+    rmSync(join(runDir, "teamwork"), { recursive: true, force: true });
+    symlinkSync(join(runDir, "outside-dangling-target"), join(runDir, "teamwork"));
+    const out: string[] = [];
+    const err: string[] = [];
+    const code = await cliMain(["status"], {
+      env: { ...process.env, XDG_DATA_HOME: xdg, HOME: root },
+      projectDir,
+      stdout: (line) => out.push(line),
+      stderr: (line) => err.push(line),
+    });
+    expect(code, err.join("\n")).toBe(1);
+    expect(out.join("\n")).toContain(runId);
+    expect(err.join("\n")).toContain("WARN: teamwork artifacts corrupt or unreadable");
     cleanup();
   });
 });
