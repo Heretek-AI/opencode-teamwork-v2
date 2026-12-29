@@ -39,8 +39,7 @@ MODEL_LOG_DIR="$HOME/model"
 BACKEND_PID=""
 STAGE_DIR="/sandbox/run/stage"
 
-mkdir -p "$HOME" "$HOME/.run/stage" "$HOME/.bin" "$HOME/.template/workspace" \
-  "$MODEL_LOG_DIR" "$WORKSPACE" "$STAGE_DIR" \
+mkdir -p "$HOME" "$MODEL_LOG_DIR" "$WORKSPACE" "$STAGE_DIR" \
   "$HOME/.config" "$HOME/.local/share" "$HOME/.local/state" "$HOME/.cache"
 git config --global --add safe.directory "$WORKSPACE" 2>/dev/null || true
 git config --global --add safe.directory /repo 2>/dev/null || true

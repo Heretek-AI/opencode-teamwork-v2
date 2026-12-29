@@ -62,12 +62,10 @@ RUN (id -u ubuntu >/dev/null 2>&1 && userdel -r ubuntu || true) \
         /opt/opencode-sandbox/suite_runner.py \
         /opt/opencode-sandbox/bundle.py \
         /opt/opencode-sandbox/scorecard.py \
-    && mkdir -p /workspace /sandbox/home /audit/.audit-traces \
-        /sandbox/home/.run /sandbox/home/.bin /sandbox/home/.template \
-    && ln -s /sandbox/home/.run /sandbox/run \
-    && ln -s /sandbox/home/.bin /sandbox/bin \
-    && ln -s /sandbox/home/.template /sandbox/template \
-    && chown -R sandbox:sandbox /workspace /sandbox /audit
+    && mkdir -p /workspace /sandbox/home /sandbox/run /sandbox/bin \
+        /sandbox/template /audit/.audit-traces \
+    && chown -R sandbox:sandbox /workspace /sandbox /audit \
+    && chmod 1777 /sandbox/run /sandbox/bin /sandbox/template
 
 USER sandbox
 ENV HOME=/sandbox/home
