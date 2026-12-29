@@ -1104,3 +1104,92 @@ all verified children) on branch `feat/teamwork-slash-command` from `main`
   `npm pack --dry-run --json`, `bun scripts/check-release.mjs`, plus Phase 6
   independent verification and 6-regression sabotage spot-check recorded in
   the closeout PR.
+
+## Audit remediation cycle `2026-12-29-r1` (Audit Epic #1385, Remediation Epic #1428)
+
+Branch `feat/remediate-2026-12-29-r1` from `main` `d74998f`; code/test/docs
+commit `4b67de3`. Baseline was `bun run check` 2099 pass / 0 fail (36 files).
+All 24 Wave-2 verified findings were remediated with fail-closed code or
+explicitly labelled repo-native deviations; #1404 was refuted (Wave Q
+quarantine=0) and required no code change. Untracked external `REPORT.md` was
+amended in place (#1425) and deliberately not staged; `teamwork.docx` (also
+untracked baseline) was not available after an external repo-directory wipe
+during the cycle and is not part of git.
+
+- **P1:** #1392 worker/implementer/test_writer shell-mutation classifier
+  hardening; #1393 canonical realpath/lstat ownedPaths confinement with
+  exact-owned symlink, directory, alias and dangling symlink denial plus
+  missing-owned-tail allow control; #1406 cache-inclusive `total_tokens`/
+  `max_tokens` accounting with real `cache_read_tokens`; #1423 route-aligned
+  gate waves plus distinct `teamwork-optimizer-victory-auditor` and
+  `teamwork-document-victory-auditor` agents and completion rules.
+- **P2:** #1394 HMAC-SHA256 control-queue requests keyed by live heartbeat
+  token; #1395 cross-process session re-scan on lookup misses; #1396 route
+  aliases and `teamwork_dependency` preflight labels; #1397/#1405 declarative
+  JSON workflow engine + last-assistant JSON finish-gate PORT_DECISION labels;
+  #1400 e2e scaffold repaired and `test:e2e:scaffold` run in `bun run check`;
+  #1401 all-agent frontmatter/permission pins; #1402 trace-harness
+  `INCOMPLETE.txt`, TERM/INT traps and `--timeout >= 120` preflight budget;
+  #1407 `ToolError(tool,message,denied,kind)` shape; #1408 narrator files-only
+  and #1409 verifier standing role re-declared OpenCode-host expansions;
+  #1410 local-files-only board / no `/swarm join` or backend parity declared;
+  #1419 sandbox Tier0 26-tool expectation; #1422 per-milestone rotation
+  labelled OpenCode-native deviation; #1424 XDG + `~/teamwork_projects`
+  workspace inversion labelled deviation; #1427 mid-cycle agy 1.6.5 drift
+  decision (retain audited 1.6.4 pin, record drift and
+  `AGY_CLI_DISABLE_AUTO_UPDATE=true` guidance).
+- **P3:** #1398 generated embedded agents split into
+  `src/plugin/embedded-agents.ts` (pretty-printed, packaged, bundled);
+  #1399 `/teamwork` slash executor structured `{ok:false,error}` and loud
+  missing-transform warning; #1403 stale/count anchor cross-checks (22 agents,
+  sandbox tool list, runtime prose); #1425 external `REPORT.md` Success Auditor
+  -> Victory Auditor, four a-d behaviours, single `[skip-interview]` and
+  per-route auditor corrections.
+- **Wave 4 docs sync:** README, AGENTS.md, SECURITY.md, GROUND_TRUTH §1/
+  §4.1-4.3/§8/§11, agents/README.md, contrib sandbox READMEs, CHANGELOG
+  `[Unreleased]` and this NOTES section. Packed files 39 (22 agents +
+  generated embedded-agents module; zero runtime dependencies).
+
+### Phase 5 blind fresh-context verification
+
+Fresh subagent context on `4b67de3` (no shared chat history, read-only; no repo
+files modified) ran all four gates:
+
+- `bun scripts/sync-agent-prompts.ts --check` (exit 0):
+  `sync-agent-prompts: ok`
+- `bun run check` (exit 0):
+  `lint: ok (no legacy refs, no skipped/focused tests, no empty catch in src/, no explicit any/@ts-ignore/@ts-nocheck/@ts-expect-error in src/, no machine-local paths in shipped files)`
+  `2116 pass / 0 fail / 44017 expect() calls across 37 files`; e2e scaffold
+  `3 pass / 0 fail / 43 expect() calls across 1 file`;
+  `build: ok (dist/core/index.js via tsc; dist/plugin/index.js + dist/cli/index.js bundled standalone; bin chmod 0755)`
+- `npm pack --dry-run --json` (exit 0): **39 files** (`totalSize=1126752`);
+  leak check empty (no `legacy_quarantine/`, `tests/`, `.scratch/`);
+  `package.json` `"dependencies": {}`
+- `bun scripts/check-release.mjs` (exit 0):
+  `release checks ok: @heretek-ai/opencode-teamwork-v2@1.5.0`
+
+### Phase 5 dynamic sabotage proof table (10 points)
+
+All mutations ran in a disposable detached sibling worktree
+(`../opencode-teamwork-v2-wt/sabotage-2026-12-29-r1`) at the remediation code
+commit, were reverted after each run, and the worktree was removed.
+
+| # | Invariant / issue | Sabotage mutation | Result | Exact failing test (first) |
+|---|---|---|---|---|
+| 1 | #1393 canonical ownedPaths | Replace `realpathSync.native` with lexical `resolvePath` in `canonicalizeTeamworkPath` (`src/plugin/index.ts`) | CAUGHT (1 fail) | `#1393 permission.evaluate canonicalizes ownedPaths and denies symlink escapes` |
+| 2 | #1392 shell confinement | Narrow `TEAMWORK_SHELL_MUTATION_CONFINED_ROLES` to `test_writer` only | CAUGHT (1 fail) | `#1392 worker/implementer shell mutations are denied and read/test commands stay allowed` |
+| 3 | #1406 cache-inclusive tokens | Hard-zero `cacheRead` and exclude cache from `total` in workflow token snapshot | CAUGHT | `agent happy path: schema parse+validate, inherit model, tokens include cache_read, cleanup removes session` |
+| 4 | #1423 gate model parity | Reduce General gate model to `test_writer`+`reviewer` only | CAUGHT | `gate failure blocks milestone advance; General project wave requires reviewer+challenger+auditor and evidence is recorded` |
+| 5 | #1394 control-queue auth | Replace HMAC `timingSafeEqual` with `return true` | CAUGHT | `#1394 unsigned or tampered control requests are ignored by list/claim` |
+| 6 | #1395 stale session scan | Short-circuit missing sessions when cache is non-empty (`get ?? null`) | CAUGHT | `#1395 cross-process permission lookup re-scans and denies sessions persisted after first scan` |
+| 7 | #1402 trace INCOMPLETE marker | Point `INCOMPLETE_MARKER` to `/dev/null` | CAUGHT | `#1402 externally killed harness leaves INCOMPLETE.txt and no MANIFEST; successful run removes marker` |
+| 8 | #1401 permission semantic pin | Flip `teamwork-reviewer` shell permission `deny` -> `allow`, then run `sync-agent-prompts` to launder generated data | CAUGHT | `all shipped agents carry strict frontmatter with expected keys, modes and permissions` |
+| 9 | Standing Phase-1 approval gate | Force `loadTeamworkRequest` to return `approved: true` | CAUGHT (0 pass / 3 fail in gate suite pattern) | `teamwork_start creates draft artifacts; Phase 2 plan/spawn are refused before approval` |
+| 10 | Standing git filter neutralization | Change `configOverrides.length === 0` guard to `>= 0` so filter overrides are skipped | CAUGHT | `share createMemberWorkspace and refreshMemberWorkspace do not execute filter.a=b.clean/smudge` |
+
+Sabotage rehearsal also exposed that the original #1393 test only checked
+non-owned symlink paths and stayed green when `realpathSync.native` was
+replaced by a lexical resolve; it was strengthened to make the exact owned
+path `src/a.ts` a symlink to `outside/secret.ts` (plus a missing-owned-file
+allow control) and then failed under the same mutation. All 10 final
+sabotage points were caught; no tests were skipped or weakened.
