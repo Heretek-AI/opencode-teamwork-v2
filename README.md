@@ -1,10 +1,13 @@
 # @heretek-ai/opencode-teamwork-v2
 
 Antigravity-style swarm orchestration for OpenCode, rebuilt clean-room.
-Current release: [`v1.3.2`](https://github.com/Heretek-AI/opencode-teamwork-v2/releases/tag/v1.3.2)
-(2026-12-28) — the SonarCloud remediation release: all 647 open project
-issues cleared and the security Quality Gate green, on the first
-npm-published greenfield tree (`v1.3.1`; npm Trusted Publishing via GitHub
+Current release: [`v1.4.0`](https://github.com/Heretek-AI/opencode-teamwork-v2/releases/tag/v1.4.0)
+(2026-12-28) — feature release closing #1343–#1349: install/CLI doctor
+ergonomics, file-backed XDG control queue and CLI `workflow` verb, opt-in
+auto-resume, explicit `mode`/`sandbox` diagnostics, feature-detected native
+fork and host quota, and best-effort MCP isolation/trust-boundary
+diagnostics, plus the `contrib/opencode-sandbox/` suite and embedded plugin
+agent registration added since `v1.3.2` (npm Trusted Publishing via GitHub
 Actions OIDC, no token). Contains the full greenfield system (Tier 3 swarm completion plus the
 2026-12-23, 2026-12-25, 2026-12-26, 2026-12-27, 2026-12-27-r2,
 2026-12-27-r3 + re, and 2026-12-28 audit remediation cycles:
@@ -17,6 +20,8 @@ Epic #1093, Epic #1282, and
 [PR #1325](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/1325),
 Epic #1324) plus the `contrib/agy-sandbox/` gateway sandbox for live
 `/teamwork` analysis without a Google account. Previous releases:
+[`v1.3.2`](https://github.com/Heretek-AI/opencode-teamwork-v2/releases/tag/v1.3.2)
+(2026-12-28, SonarCloud remediation),
 [`v1.3.1`](https://github.com/Heretek-AI/opencode-teamwork-v2/releases/tag/v1.3.1)
 (2026-12-28, first npm-published greenfield cut, code identical to `v1.3.0`),
 [`v1.2.0`](https://github.com/Heretek-AI/opencode-teamwork-v2/releases/tag/v1.2.0)
@@ -294,4 +299,9 @@ trusted-publishing workflow; the 2026-12-28 SonarCloud remediation
 `v1.3.2` (security gate green; cognitive-complexity follow-up
 [#650](https://github.com/Heretek-AI/opencode-teamwork-v2/issues/650)
 paid down; 21 fleet-synced hook findings accepted pending
-Heretek-AI/.github#93).
+Heretek-AI/.github#93); `v1.4.0` adds the file-backed control queue,
+opt-in auto-resume, worker MCP isolation, doctor/CLI ergonomics, explicit
+`mode`/`sandbox` diagnostics, and native-fork/quota feature detection
+([PR #1350](https://github.com/Heretek-AI/opencode-teamwork-v2/pull/1350),
+issues #1343–#1349), plus the `contrib/opencode-sandbox/` suite and
+embedded plugin agent registration (PR #1342).
