@@ -16525,11 +16525,6 @@ function assertMilestoneStates(plan: TeamworkProjectPlan, progress: TeamworkProg
   }
 }
 
-function allMilestonesPassed(plan: TeamworkProjectPlan | undefined, progress: TeamworkProgressArtifact): boolean {
-  if (plan === undefined) return false;
-  return plan.milestones.every((milestone) => progress.milestones[milestone.id]?.state === "passed");
-}
-
 function validateProgressApproval(request: TeamworkRequestArtifact | undefined, progress: TeamworkProgressArtifact): void {
   const phaseNeedsApproval =
     progress.phase !== "scoping" &&
