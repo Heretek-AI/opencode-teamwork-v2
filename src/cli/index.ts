@@ -303,6 +303,8 @@ export interface DoctorInfo {
   agentsCatalog?: string | null;
   /** Present legacy `~/.config/opencode/teamwork.json` path (#1343). */
   legacyTeamworkConfigPath?: string;
+  /** Unsupported `mode`/`sandbox` config keys found in opencode.json (#1346). */
+  unsupportedConfigKeys?: readonly string[];
 }
 
 /**
@@ -730,6 +732,14 @@ function doctorPluginWarnLines(info: DoctorInfo): string[] {
   return [];
 }
 
+function doctorUnsupportedConfigWarnLines(info: DoctorInfo): string[] {
+  if (info.unsupportedConfigKeys === undefined) return [];
+  return info.unsupportedConfigKeys.map(
+    (key) =>
+      `WARN: unsupported config key "${key}" — OpenCode v2.6.7 has no host mode/sandbox API; use agent frontmatter permissions, --auto, and workspace:"share"|"branch" isolation instead.`,
+  );
+}
+
 function doctorInstallWarnLines(info: DoctorInfo): string[] {
   const lines: string[] = [];
   if (info.cliPath === null) {
@@ -776,6 +786,7 @@ export function doctorLines(info: DoctorInfo): string[] {
     ...doctorConfigWarnLines(info),
     ...doctorPluginWarnLines(info),
     ...doctorInstallWarnLines(info),
+    ...doctorUnsupportedConfigWarnLines(info),
   ];
   return lines.map((line) => escapeControlChars(line));
 }
@@ -1578,6 +1589,25 @@ interface ConfigRead {
   experimental: ExperimentalConfig;
   /** Explicitly supplied fields ({} on any error/not-found), for overlay merging. */
   present: ExperimentalPresent;
+  /** Unsupported top-level/teamwork `mode`/`sandbox` keys (#1346). */
+  unsupportedKeys: string[];
+}
+
+function collectUnsupportedModeKeys(raw: unknown): string[] {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return [];
+  const rec = raw as Record<string, unknown>;
+  const keys: string[] = [];
+  for (const key of ["mode", "sandbox"]) {
+    if (Object.hasOwn(rec, key) && rec[key] !== undefined) keys.push(key);
+  }
+  const teamwork = Object.hasOwn(rec, "teamwork") ? rec["teamwork"] : undefined;
+  if (typeof teamwork === "object" && teamwork !== null && !Array.isArray(teamwork)) {
+    const block = teamwork as Record<string, unknown>;
+    for (const key of ["mode", "sandbox"]) {
+      if (Object.hasOwn(block, key) && block[key] !== undefined) keys.push(`teamwork.${key}`);
+    }
+  }
+  return keys;
 }
 
 /**
@@ -1602,11 +1632,11 @@ function unknownExperimental(): ExperimentalConfig {
 }
 
 function absentConfigRead(): ConfigRead {
-  return { found: false, error: null, experimental: unknownExperimental(), present: {} };
+  return { found: false, error: null, experimental: unknownExperimental(), present: {}, unsupportedKeys: [] };
 }
 
 function configErrorRead(message: string): ConfigRead {
-  return { found: true, error: message, experimental: unknownExperimental(), present: {} };
+  return { found: true, error: message, experimental: unknownExperimental(), present: {}, unsupportedKeys: [] };
 }
 
 function configExceptionRead(error: unknown): ConfigRead {
@@ -1629,6 +1659,7 @@ function classifyParsedConfig(parsed: unknown): ConfigRead {
           : "unknown",
     },
     present,
+    unsupportedKeys: collectUnsupportedModeKeys(parsed),
   };
 }
 
@@ -2106,7 +2137,7 @@ export function collectDoctorInfo(io: CliIO = {}): DoctorInfo {
 
   const globalConfig: ConfigRead =
     configPathError !== null
-      ? { found: false, error: configPathError, experimental: unknownExperimental(), present: {} }
+      ? { found: false, error: configPathError, experimental: unknownExperimental(), present: {}, unsupportedKeys: [] }
       : readConfigFile(configPath);
   const projectConfigPath =
     io.projectConfigPath ?? (projectDir !== undefined ? join(projectDir, "opencode.json") : undefined);
@@ -2129,6 +2160,10 @@ export function collectDoctorInfo(io: CliIO = {}): DoctorInfo {
     agentsCatalog = opencodeBinary === null ? null : probeOpencodeAgentsCatalog(opencodeBinary);
   }
   const legacyTeamworkConfigPath = legacyTeamworkConfigPathFor(configPath, configPathError);
+  const unsupportedConfigKeys: string[] = [];
+  for (const key of [...globalConfig.unsupportedKeys, ...projectConfig.unsupportedKeys]) {
+    if (!unsupportedConfigKeys.includes(key)) unsupportedConfigKeys.push(key);
+  }
 
   const pluginLocations = doctorPluginLocations(io, projectDir, configPath, configPathError);
   const scan = scanPluginLocations(pluginLocations);
@@ -2166,6 +2201,7 @@ export function collectDoctorInfo(io: CliIO = {}): DoctorInfo {
     cliPath,
     ...(agentsCatalog !== undefined ? { agentsCatalog } : {}),
     ...(legacyTeamworkConfigPath !== undefined ? { legacyTeamworkConfigPath } : {}),
+    ...(unsupportedConfigKeys.length > 0 ? { unsupportedConfigKeys } : {}),
   };
 }
 
@@ -4934,6 +4970,19 @@ async function dispatchCommand(
   return handler(rest, io);
 }
 
+function unsupportedModeSandboxFlagError(argv: readonly string[]): string | undefined {
+  for (const token of argv) {
+    if (token === "--") break;
+    if (token === "--mode" || token.startsWith("--mode=")) {
+      return 'unsupported flag --mode — OpenCode v2.6.7 has no host mode/sandbox API; use agent frontmatter permissions, --auto, and workspace:"share"|"branch" isolation instead.';
+    }
+    if (token === "--sandbox" || token.startsWith("--sandbox=")) {
+      return 'unsupported flag --sandbox — OpenCode v2.6.7 has no host mode/sandbox API; use agent frontmatter permissions, --auto, and workspace:"share"|"branch" isolation instead.';
+    }
+  }
+  return undefined;
+}
+
 function handleMainError(error: unknown, command: string | undefined, io: ResolvedIO): number {
   // Doctor failures degrade to WARN + exit 0, never a stack trace (#145);
   // the WARN write itself is sink-guarded (#443) — never write it raw.
@@ -4964,6 +5013,8 @@ export async function main(
   // meaning (unknown flag / goal text).
   const normalizedArgv = argv[0] === "--" ? argv.slice(1) : argv;
   const [command, ...rest] = normalizedArgv;
+  const unsupportedFlagError = unsupportedModeSandboxFlagError(normalizedArgv);
+  if (unsupportedFlagError !== undefined) return flagErrorExit(io, unsupportedFlagError);
   const helpIndex = helpTokenIndex(normalizedArgv);
   try {
     if (helpIndex >= 0) return handleHelpRequest(command, normalizedArgv, helpIndex, io);

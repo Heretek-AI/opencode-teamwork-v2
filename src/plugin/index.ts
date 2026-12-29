@@ -534,6 +534,15 @@ function assertAllowedKeys(input: Record<string, unknown>, allowed: readonly str
   }
 }
 
+/** #1346: explicit mapping hint for unsupported host `mode`/`sandbox` keys. */
+function rejectUnsupportedModeSandboxFields(record: Record<string, unknown>): void {
+  const found = ["mode", "sandbox"].filter((key) => Object.hasOwn(record, key));
+  if (found.length === 0) return;
+  throw new InputError(
+    `unexpected input field: ${found.join(", ")} — "mode"/"sandbox" has no OpenCode host API; configure agent permissions or workspace:"share"|"branch"`,
+  );
+}
+
 function requireRunId(input: Record<string, unknown>): string {
   const runId = Object.hasOwn(input, "runId") ? input["runId"] : undefined;
   if (!isValidRunId(runId)) throw new InputError(`invalid runId: ${boundedEcho(runId)}`);
@@ -8996,6 +9005,7 @@ async function swarmAddTool(
   callCtx: ToolCallContext | undefined,
 ): Promise<ToolResult> {
   const record = requireInputObject(input);
+  rejectUnsupportedModeSandboxFields(record);
   assertAllowedKeys(record, ["runId", "name", "brief", "role", "model", "effort", "workspace", "channels", "quotaRemaining", "autoResume", "maxAutoResumes", "tasks", "n", "fork", "useCredits", "creditsAvailable"]);
   const runId = requireRunId(record);
   const runDir = runDirFor(ctx, runId);
@@ -11375,6 +11385,7 @@ function registerTools(
     execute: (input, callCtx) =>
       guard(async () => {
         const record = requireInputObject(input);
+        rejectUnsupportedModeSandboxFields(record);
         assertAllowedKeys(record, ["goal"]);
         assertNotDeniedByFrontmatter("run_create", callCtx, SWARM_SUBAGENT_ROLES);
         assertNotBoundMemberSession(setupState, "run_create", callCtx, resolveCwd(ctx));

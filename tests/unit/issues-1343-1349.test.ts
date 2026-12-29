@@ -446,3 +446,81 @@ describe("#1348 opt-in auto-resume for stopped bound members", () => {
     }
   });
 });
+
+describe("#1346 explicit mode/sandbox diagnostics", () => {
+  test("doctor warns for unsupported mode/sandbox config keys in global and project config", async () => {
+    const fixture = doctorFixture("mode-config", "/nonexistent-bin");
+    writeFileSync(
+      fixture.configPath,
+      JSON.stringify({
+        experimental: { todo: true, subagent_depth: 2 },
+        mode: "auto",
+        sandbox: true,
+      }),
+    );
+    writeFileSync(
+      join(fixture.root, "project", "opencode.json"),
+      JSON.stringify({ teamwork: { mode: "plan", sandbox: false } }),
+    );
+    const cap = captureIO(doctorIO(fixture));
+    expect(await main(["doctor"], cap.io)).toBe(0);
+    const guidance =
+      '— OpenCode v2.6.7 has no host mode/sandbox API; use agent frontmatter permissions, --auto, and workspace:"share"|"branch" isolation instead.';
+    expect(cap.out).toContain(`WARN: unsupported config key "mode" ${guidance}`);
+    expect(cap.out).toContain(`WARN: unsupported config key "sandbox" ${guidance}`);
+    expect(cap.out).toContain(`WARN: unsupported config key "teamwork.mode" ${guidance}`);
+    expect(cap.out).toContain(`WARN: unsupported config key "teamwork.sandbox" ${guidance}`);
+  });
+
+  test("CLI --mode / --sandbox flags are rejected as usage errors with the mapping guidance", async () => {
+    for (const argv of [
+      ["status", "--mode", "auto"],
+      ["run", "create", "goal", "--sandbox"],
+      ["post", "run-1", "coordinator", "hi", "--mode=plan"],
+    ]) {
+      const cap = captureIO({ env: { ...process.env } });
+      expect(await main(argv, cap.io)).toBe(2);
+      expect(cap.out).toEqual([]);
+      expect(cap.err[0]).toStartWith("ERROR:");
+      expect(cap.err[0]).toContain("OpenCode v2.6.7 has no host mode/sandbox API");
+      expect(cap.err[0]).toContain('workspace:"share"|"branch"');
+      expect(cap.err.some((line) => line.startsWith("Usage:"))).toBe(true);
+    }
+  });
+
+  test("plugin run_create/swarm_add keep additionalProperties false and reject mode/sandbox with the explicit hint", async () => {
+    const fx = setupAutoResumeFixture("mode-hint");
+    try {
+      const runCreate = toolByName(fx.tools, "run_create");
+      const swarmAdd = toolByName(fx.tools, "swarm_add");
+      expect(runCreate.input.additionalProperties).toBe(false);
+      expect(swarmAdd.input.additionalProperties).toBe(false);
+      expect(runCreate.input.properties["mode"]).toBeUndefined();
+      expect(runCreate.input.properties["sandbox"]).toBeUndefined();
+      expect(swarmAdd.input.properties["mode"]).toBeUndefined();
+      expect(swarmAdd.input.properties["sandbox"]).toBeUndefined();
+
+      const createErr = resultText(
+        await runCreate.execute(
+          { goal: "x", mode: "auto" },
+          { agent: "coordinator", sessionID: "ses_mode_hint" },
+        ),
+      );
+      expect(createErr).toStartWith("ERROR:");
+      expect(createErr).toContain('"mode"/"sandbox" has no OpenCode host API');
+      expect(createErr).toContain('workspace:"share"|"branch"');
+
+      const addErr = resultText(
+        await swarmAdd.execute(
+          { runId: fx.runId, name: "beta", brief: "b", sandbox: true },
+          { agent: "coordinator" },
+        ),
+      );
+      expect(addErr).toStartWith("ERROR:");
+      expect(addErr).toContain('"mode"/"sandbox" has no OpenCode host API');
+      expect(addErr).toContain('workspace:"share"|"branch"');
+    } finally {
+      fx.cleanup();
+    }
+  });
+});
