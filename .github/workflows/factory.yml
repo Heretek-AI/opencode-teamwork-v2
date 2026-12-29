@@ -25,10 +25,10 @@ jobs:
     permissions:
       issues: read
       contents: read
-    # Pinned to merged main SHA 691763c (#96) — sha_pinning_required=true compliant;
+    # Pinned to merged main SHA bb554f0 (#98) — sha_pinning_required=true compliant;
     # no @main. Bump to the next main SHA via sync-fleet.sh or follow-up commit
     # when main changes.
-    uses: Heretek-AI/.github/.github/workflows/factory-dispatch.yml@691763c5650aa07b0e195c80ad61a965c285ddb7
+    uses: Heretek-AI/.github/.github/workflows/factory-dispatch.yml@bb554f0dd8aefbda523581ce522d542406b08373
     with:
       action: ${{ github.event.action == 'created' && 'repair' || 'run' }}
     secrets: inherit # zizmor: ignore[secrets-inherit] required to pass the selected org FACTORY_APP_ID/FACTORY_APP_PRIVATE_KEY into the reusable dispatch guard; the guard fails closed when credentials are absent.
