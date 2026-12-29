@@ -14250,3 +14250,535 @@ export function appendBoardMessageWithFirstTouchBinding(
     return { message, member };
   });
 }
+
+// ---------------------------------------------------------------------------
+// File-backed XDG control queue (CLI ↔ live plugin, #1344)
+// ---------------------------------------------------------------------------
+
+/** Request id shape accepted for control queue filenames (#1344). */
+export const CONTROL_REQUEST_ID_PATTERN = /^[a-z0-9_-]{8,64}$/;
+/** Heartbeat age after which a plugin lock is stale (#1344). */
+export const CONTROL_HEARTBEAT_STALE_MS = 15_000;
+/** Payload ceiling for control requests/heartbeats/responses (#1344). */
+export const CONTROL_PAYLOAD_MAX_BYTES = 65_536;
+
+export const CONTROL_OPS = ["kill", "add", "post", "wake", "workflow"] as const;
+export type ControlOp = (typeof CONTROL_OPS)[number];
+
+export interface ControlHeartbeat {
+  version: 1;
+  pid: number;
+  sessionId: string;
+  token: string;
+  updatedAt: number;
+}
+
+export interface ControlHeartbeatInput {
+  pid?: number;
+  sessionId: string;
+  token: string;
+  updatedAt?: number;
+}
+
+export interface ControlRequest {
+  version: 1;
+  id: string;
+  op: ControlOp;
+  args: Record<string, unknown>;
+  createdAt: number;
+}
+
+export interface ControlRequestInput {
+  id?: string;
+  op: ControlOp;
+  args?: Record<string, unknown>;
+  createdAt?: number;
+}
+
+export interface ControlResponse {
+  version: 1;
+  id: string;
+  ok: boolean;
+  exitCode: number;
+  output: string;
+  error?: string;
+  completedAt: number;
+}
+
+export interface ControlResponseInput {
+  version?: 1;
+  id: string;
+  ok: boolean;
+  exitCode: number;
+  output: string;
+  error?: string;
+  completedAt?: number;
+}
+
+export interface ControlWaitOptions extends StoreOptions {
+  maxAgeMs?: number;
+}
+
+function requireControlRequestId(raw: unknown, what = "control request id"): string {
+  if (typeof raw !== "string" || !CONTROL_REQUEST_ID_PATTERN.test(raw)) {
+    return fail("invalid_input", `${what} must match ${CONTROL_REQUEST_ID_PATTERN.source}: ${boundedEcho(raw)}`);
+  }
+  return raw;
+}
+
+function requireControlString(raw: unknown, what: string): string {
+  if (typeof raw !== "string" || raw.trim() === "" || hasControlChars(raw) || raw.length > 256) {
+    return fail("invalid_input", `${what} must be a non-empty control-free string (max 256 chars)`);
+  }
+  return raw;
+}
+
+function requireControlTimestamp(raw: unknown, what: string): number {
+  if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < 0) {
+    return fail("invalid_input", `${what} must be a non-negative safe integer`);
+  }
+  return raw;
+}
+
+function requireControlOp(raw: unknown): ControlOp {
+  if (typeof raw !== "string" || !(CONTROL_OPS as readonly string[]).includes(raw)) {
+    return fail("invalid_input", `control op must be one of ${CONTROL_OPS.join("|")}: ${boundedEcho(raw)}`);
+  }
+  return raw as ControlOp;
+}
+
+function normalizeControlArgs(raw: unknown): Record<string, unknown> {
+  if (raw === undefined) return {};
+  if (!isRecord(raw)) return fail("invalid_input", "control request args must be an object");
+  return raw;
+}
+
+function validateControlHeartbeat(raw: unknown): ControlHeartbeat | null {
+  if (!isRecord(raw) || raw["version"] !== 1) return null;
+  const pid = raw["pid"];
+  const sessionId = raw["sessionId"];
+  const token = raw["token"];
+  const updatedAt = raw["updatedAt"];
+  if (
+    typeof pid !== "number" ||
+    !Number.isSafeInteger(pid) ||
+    pid <= 0 ||
+    typeof sessionId !== "string" ||
+    sessionId.trim() === "" ||
+    typeof token !== "string" ||
+    token.trim() === "" ||
+    typeof updatedAt !== "number" ||
+    !Number.isSafeInteger(updatedAt) ||
+    updatedAt < 0
+  ) {
+    return null;
+  }
+  return { version: 1, pid, sessionId, token, updatedAt };
+}
+
+function validateStoredControlRequest(raw: unknown, expectedId: string): ControlRequest {
+  if (!isRecord(raw) || raw["version"] !== 1) {
+    fail("invalid_json", `control request ${expectedId} has invalid version`);
+  }
+  const id = raw["id"];
+  if (id !== expectedId) fail("invalid_json", `control request id does not match its filename: ${expectedId}`);
+  const op = raw["op"];
+  if (typeof op !== "string" || !(CONTROL_OPS as readonly string[]).includes(op)) {
+    fail("invalid_json", `control request ${expectedId} has invalid op`);
+  }
+  const args = raw["args"];
+  if (!isRecord(args)) fail("invalid_json", `control request ${expectedId} has invalid args`);
+  const createdAt = raw["createdAt"];
+  if (typeof createdAt !== "number" || !Number.isSafeInteger(createdAt) || createdAt < 0) {
+    fail("invalid_json", `control request ${expectedId} has invalid createdAt`);
+  }
+  return { version: 1, id, op: op as ControlOp, args, createdAt };
+}
+
+function validateStoredControlResponse(raw: unknown, expectedId: string): ControlResponse {
+  if (!isRecord(raw) || raw["version"] !== 1) {
+    fail("invalid_json", `control response ${expectedId} has invalid version`);
+  }
+  if (raw["id"] !== expectedId) {
+    fail("invalid_json", `control response id does not match its filename: ${expectedId}`);
+  }
+  const ok = raw["ok"];
+  const exitCode = raw["exitCode"];
+  const output = raw["output"];
+  const error = raw["error"];
+  const completedAt = raw["completedAt"];
+  if (
+    typeof ok !== "boolean" ||
+    typeof exitCode !== "number" ||
+    !Number.isSafeInteger(exitCode) ||
+    typeof output !== "string" ||
+    (error !== undefined && typeof error !== "string") ||
+    typeof completedAt !== "number" ||
+    !Number.isSafeInteger(completedAt) ||
+    completedAt < 0
+  ) {
+    fail("invalid_json", `control response ${expectedId} has invalid fields`);
+  }
+  const response: ControlResponse = { version: 1, id: expectedId, ok, exitCode, output, completedAt };
+  if (error !== undefined) response.error = error;
+  return response;
+}
+
+function controlRootPath(runDir: string, options?: StoreOptions): { dir: string; controlDir: string } {
+  const dir = assertContainedRunDir(runDir, options);
+  return { dir, controlDir: join(dir, "control") };
+}
+
+function lstatControlDir(path: string): "missing" | "dir" {
+  let stats;
+  try {
+    stats = lstatSync(path);
+  } catch (error) {
+    const code = errorCode(error);
+    if (code === "ENOENT") return "missing";
+    if (code === "ENOTDIR") fail("containment", `control path component is not a directory: ${boundedEcho(path)}`);
+    return fail("io", `cannot inspect control path ${boundedEcho(path)}: ${errorMessage(error)}`);
+  }
+  if (stats.isSymbolicLink()) fail("symlink", `refusing symlinked control path: ${boundedEcho(path)}`);
+  if (!stats.isDirectory()) fail("containment", `control path is not a directory: ${boundedEcho(path)}`);
+  return "dir";
+}
+
+function ensureControlDirPath(path: string): void {
+  if (lstatControlDir(path) === "dir") {
+    try {
+      chmodSync(path, DIR_MODE);
+    } catch (error) {
+      fail("io", `cannot secure control directory ${boundedEcho(path)}: ${errorMessage(error)}`);
+    }
+    return;
+  }
+  try {
+    mkdirSync(path, { mode: DIR_MODE });
+  } catch (error) {
+    if (errorCode(error) !== "EEXIST") {
+      fail("io", `cannot create control directory ${boundedEcho(path)}: ${errorMessage(error)}`);
+    }
+  }
+  if (lstatControlDir(path) !== "dir") fail("containment", `control path is not a directory: ${boundedEcho(path)}`);
+  try {
+    chmodSync(path, DIR_MODE);
+  } catch (error) {
+    fail("io", `cannot secure control directory ${boundedEcho(path)}: ${errorMessage(error)}`);
+  }
+}
+
+function controlSubdir(
+  runDir: string,
+  options: StoreOptions | undefined,
+  sub: "requests" | "responses" | undefined,
+  create: boolean,
+): string | null {
+  const { controlDir } = controlRootPath(runDir, options);
+  const paths = sub === undefined ? [controlDir] : [controlDir, join(controlDir, sub)];
+  for (const path of paths) {
+    if (lstatControlDir(path) === "missing") {
+      if (!create) return null;
+      ensureControlDirPath(path);
+    }
+  }
+  return paths.at(-1) ?? controlDir;
+}
+
+function readControlJson(filePath: string): unknown | null {
+  let fd: number;
+  try {
+    fd = openRegularFileNoFollow(filePath);
+  } catch (error) {
+    if (error instanceof RunError && error.code === "not_found") return null;
+    throw error;
+  }
+  try {
+    const stats = fstatSync(fd);
+    if (stats.size > CONTROL_PAYLOAD_MAX_BYTES) {
+      fail("invalid_input", `control payload exceeds ${CONTROL_PAYLOAD_MAX_BYTES} bytes: ${boundedEcho(filePath)}`);
+    }
+    const bytes = readFileSync(fd);
+    if (bytes.byteLength > CONTROL_PAYLOAD_MAX_BYTES) {
+      fail("invalid_input", `control payload exceeds ${CONTROL_PAYLOAD_MAX_BYTES} bytes: ${boundedEcho(filePath)}`);
+    }
+    const text = decodeUtf8TextOrFail(bytes, "invalid_json", filePath);
+    try {
+      return JSON.parse(text) as unknown;
+    } catch {
+      fail("invalid_json", `invalid JSON in ${boundedEcho(filePath)}`);
+    }
+  } catch (error) {
+    if (error instanceof RunError) throw error;
+    fail("io", `cannot read ${boundedEcho(filePath)}: ${errorMessage(error)}`);
+  } finally {
+    closeSyncGuarded(fd);
+  }
+}
+
+function controlWriteJson(filePath: string, value: unknown): void {
+  assertFileSafe(filePath);
+  const content = `${JSON.stringify(value, null, 2)}\n`;
+  const encoded = Buffer.from(content, "utf8");
+  if (encoded.byteLength > CONTROL_PAYLOAD_MAX_BYTES) {
+    fail("invalid_input", `control payload exceeds ${CONTROL_PAYLOAD_MAX_BYTES} bytes`);
+  }
+  const tmpPath = `${filePath}.tmp`;
+  try {
+    const tmpStats = lstatSync(tmpPath);
+    if (tmpStats.isSymbolicLink()) fail("symlink", `refusing symlinked control temp: ${boundedEcho(tmpPath)}`);
+    if (!tmpStats.isFile()) fail("invalid_input", `control temp is not a regular file: ${boundedEcho(tmpPath)}`);
+    rmSync(tmpPath, { force: true });
+  } catch (error) {
+    if (error instanceof RunError) throw error;
+    if (errorCode(error) !== "ENOENT") {
+      fail("io", `cannot inspect control temp ${boundedEcho(tmpPath)}: ${errorMessage(error)}`);
+    }
+  }
+  let fd: number | undefined;
+  try {
+    fd = openSync(
+      tmpPath,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0),
+      FILE_MODE,
+    );
+    writeAllSync(fd, encoded);
+    fchmodSync(fd, FILE_MODE);
+    fsyncSync(fd);
+    const closingFd = fd;
+    fd = undefined;
+    const closeFailure = closeSyncGuarded(closingFd);
+    if (closeFailure !== undefined) throw new Error(`close failed: ${closeFailure}`);
+    renameSync(tmpPath, filePath);
+  } catch (error) {
+    if (fd !== undefined) closeSyncGuarded(fd);
+    let cleanupFailure: string | undefined;
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch (cleanupError) {
+      cleanupFailure = errorMessage(cleanupError);
+    }
+    if (error instanceof RunError) throw error;
+    if (cleanupFailure !== undefined) {
+      fail("io", `cannot write ${boundedEcho(filePath)} (${errorMessage(error)}); cleanup failed: ${cleanupFailure}`);
+    }
+    fail("io", `cannot write ${boundedEcho(filePath)}: ${errorMessage(error)}`);
+  }
+  fsyncDirectorySync(dirname(filePath));
+}
+
+function controlPidLiveness(pid: number): boolean | null {
+  if (pid === process.pid) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    const code = errorCode(error);
+    if (code === "ESRCH") return false;
+    if (code === "EPERM") return true;
+    return null;
+  }
+}
+
+/** Write/update the live plugin heartbeat in `<runDir>/control/plugin.lock` (#1344). */
+export function writeControlHeartbeat(
+  runDir: string,
+  info: ControlHeartbeatInput,
+  options?: StoreOptions,
+): void {
+  if (!isRecord(info)) return fail("invalid_input", "control heartbeat info must be an object");
+  const sessionId = requireControlString(info.sessionId, "heartbeat sessionId");
+  const token = requireControlString(info.token, "heartbeat token");
+  const pid = info.pid === undefined ? process.pid : info.pid;
+  if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0) {
+    fail("invalid_input", "heartbeat pid must be a positive safe integer");
+  }
+  const updatedAt = info.updatedAt === undefined ? Date.now() : requireControlTimestamp(info.updatedAt, "heartbeat updatedAt");
+  const controlDir = controlSubdir(runDir, options, undefined, true) as string;
+  const heartbeat: ControlHeartbeat = { version: 1, pid, sessionId, token, updatedAt };
+  controlWriteJson(join(controlDir, "plugin.lock"), heartbeat);
+}
+
+/** Clear the plugin heartbeat only when its token matches (#1344). */
+export function clearControlHeartbeat(runDir: string, token: string, options?: StoreOptions): void {
+  const requiredToken = requireControlString(token, "heartbeat token");
+  const controlDir = controlSubdir(runDir, options, undefined, false);
+  if (controlDir === null) return;
+  const lockPath = join(controlDir, "plugin.lock");
+  const raw = readControlJson(lockPath);
+  if (raw === null) return;
+  const heartbeat = validateControlHeartbeat(raw);
+  if (heartbeat === null || heartbeat.token !== requiredToken) return;
+  try {
+    lstatSync(lockPath);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return;
+    fail("io", `cannot inspect control heartbeat ${boundedEcho(lockPath)}: ${errorMessage(error)}`);
+  }
+  try {
+    rmSync(lockPath, { force: true });
+  } catch (error) {
+    fail("io", `cannot clear control heartbeat ${boundedEcho(lockPath)}: ${errorMessage(error)}`);
+  }
+}
+
+/** Read the live plugin heartbeat, ignoring stale/dead-PID locks (#1344). */
+export function readLiveControlHeartbeat(runDir: string, options?: ControlWaitOptions): ControlHeartbeat | null {
+  const maxAgeMs = options?.maxAgeMs ?? CONTROL_HEARTBEAT_STALE_MS;
+  if (typeof maxAgeMs !== "number" || !Number.isFinite(maxAgeMs) || maxAgeMs < 0) {
+    fail("invalid_input", "control heartbeat maxAgeMs must be a finite number >= 0");
+  }
+  const controlDir = controlSubdir(runDir, options, undefined, false);
+  if (controlDir === null) return null;
+  let raw: unknown | null;
+  try {
+    raw = readControlJson(join(controlDir, "plugin.lock"));
+  } catch (error) {
+    if (error instanceof RunError && error.code === "invalid_json") return null;
+    throw error;
+  }
+  if (raw === null) return null;
+  const heartbeat = validateControlHeartbeat(raw);
+  if (heartbeat === null) return null;
+  if (Date.now() - heartbeat.updatedAt > maxAgeMs) return null;
+  if (controlPidLiveness(heartbeat.pid) === false) return null;
+  return heartbeat;
+}
+
+/** Atomically enqueue a control request under `<runDir>/control/requests/` (#1344). */
+export function enqueueControlRequest(
+  runDir: string,
+  req: ControlRequestInput,
+  options?: StoreOptions,
+): ControlRequest {
+  if (!isRecord(req)) return fail("invalid_input", "control request must be an object");
+  const id = req.id === undefined ? `req-${randomBytes(8).toString("hex")}` : requireControlRequestId(req.id);
+  const op = requireControlOp(req.op);
+  const args = normalizeControlArgs(req.args);
+  const createdAt = req.createdAt === undefined ? Date.now() : requireControlTimestamp(req.createdAt, "request createdAt");
+  const request: ControlRequest = { version: 1, id, op, args, createdAt };
+  const requestsDir = controlSubdir(runDir, options, "requests", true) as string;
+  controlWriteJson(join(requestsDir, `${id}.json`), request);
+  return request;
+}
+
+/** List pending control requests in enqueue order (#1344); malformed tmp files ignored. */
+export function listPendingControlRequests(
+  runDir: string,
+  options?: StoreOptions,
+): ControlRequest[] {
+  const requestsDir = controlSubdir(runDir, options, "requests", false);
+  if (requestsDir === null) return [];
+  let entries;
+  try {
+    entries = readdirSync(requestsDir, { withFileTypes: true });
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return [];
+    fail("io", `cannot list control requests: ${errorMessage(error)}`);
+  }
+  const requests: ControlRequest[] = [];
+  for (const entry of entries) {
+    if (!entry.name.endsWith(".json")) continue;
+    const id = entry.name.slice(0, -".json".length);
+    if (!CONTROL_REQUEST_ID_PATTERN.test(id)) continue;
+    const raw = readControlJson(join(requestsDir, entry.name));
+    if (raw === null) continue;
+    requests.push(validateStoredControlRequest(raw, id));
+  }
+  requests.sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  return requests;
+}
+
+/**
+ * Atomically claim (rename aside + remove) one pending request before execution
+ * so two pollers cannot run it twice (#1344); null when absent/already claimed.
+ */
+export function claimControlRequest(
+  runDir: string,
+  reqId: string,
+  options?: StoreOptions,
+): ControlRequest | null {
+  const id = requireControlRequestId(reqId);
+  const requestsDir = controlSubdir(runDir, options, "requests", false);
+  if (requestsDir === null) return null;
+  const requestPath = join(requestsDir, `${id}.json`);
+  let stats;
+  try {
+    stats = lstatSync(requestPath);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return null;
+    fail("io", `cannot inspect control request ${boundedEcho(requestPath)}: ${errorMessage(error)}`);
+  }
+  if (stats.isSymbolicLink()) fail("symlink", `refusing symlinked control request: ${boundedEcho(requestPath)}`);
+  if (!stats.isFile()) fail("invalid_input", `control request is not a regular file: ${boundedEcho(requestPath)}`);
+  const claimedPath = `${requestPath}.claimed-${process.pid}-${randomBytes(4).toString("hex")}`;
+  try {
+    renameSync(requestPath, claimedPath);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return null;
+    fail("io", `cannot claim control request ${boundedEcho(requestPath)}: ${errorMessage(error)}`);
+  }
+  try {
+    const raw = readControlJson(claimedPath);
+    if (raw === null) return null;
+    return validateStoredControlRequest(raw, id);
+  } finally {
+    rmSync(claimedPath, { force: true });
+  }
+}
+
+/** Atomically write a control response under `<runDir>/control/responses/` (#1344). */
+export function writeControlResponse(
+  runDir: string,
+  resp: ControlResponseInput,
+  options?: StoreOptions,
+): void {
+  if (!isRecord(resp)) return fail("invalid_input", "control response must be an object");
+  const id = requireControlRequestId(resp.id, "control response id");
+  if (typeof resp.ok !== "boolean") fail("invalid_input", "control response ok must be a boolean");
+  if (typeof resp.exitCode !== "number" || !Number.isSafeInteger(resp.exitCode)) {
+    fail("invalid_input", "control response exitCode must be a safe integer");
+  }
+  if (typeof resp.output !== "string") fail("invalid_input", "control response output must be a string");
+  if (resp.error !== undefined && typeof resp.error !== "string") {
+    fail("invalid_input", "control response error must be a string when present");
+  }
+  const completedAt = resp.completedAt === undefined ? Date.now() : requireControlTimestamp(resp.completedAt, "response completedAt");
+  const response: ControlResponse = {
+    version: 1,
+    id,
+    ok: resp.ok,
+    exitCode: resp.exitCode,
+    output: resp.output,
+    completedAt,
+  };
+  if (resp.error !== undefined) response.error = resp.error;
+  const responsesDir = controlSubdir(runDir, options, "responses", true) as string;
+  controlWriteJson(join(responsesDir, `${id}.json`), response);
+}
+
+/** Poll for a control response until timeoutMs elapses; null on timeout (#1344). */
+export async function waitForControlResponse(
+  runDir: string,
+  reqId: string,
+  timeoutMs: number,
+  options?: StoreOptions,
+): Promise<ControlResponse | null> {
+  const id = requireControlRequestId(reqId);
+  if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs < 0) {
+    fail("invalid_input", "control wait timeoutMs must be a finite number >= 0");
+  }
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const responsesDir = controlSubdir(runDir, options, "responses", false);
+    if (responsesDir !== null) {
+      const raw = readControlJson(join(responsesDir, `${id}.json`));
+      if (raw !== null) return validateStoredControlResponse(raw, id);
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return null;
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, Math.min(50, remaining));
+    });
+  }
+}
