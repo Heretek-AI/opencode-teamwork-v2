@@ -133,6 +133,28 @@
     "expect_stderr_absent": [
       "failed to load plugin",
       "[teamwork] WARN: tool registration degraded"
-    ]
+    ],
+    "expect_successful_tools": [
+      "teamwork_run_create",
+      "teamwork_swarm_add",
+      "teamwork_board_wait",
+      "teamwork_swarm_status",
+      "teamwork_swarm_kill"
+    ],
+    "expect_tool_outputs": {
+      "teamwork_swarm_add": [
+        "\"workspaceMode\":\"share\""
+      ],
+      "teamwork_board_wait": [
+        "\"outcome\":\"wake\""
+      ],
+      "teamwork_swarm_kill": [
+        "\"outcome\":\"killed\"",
+        "\"workspaceRemoved\":true"
+      ]
+    },
+    "expect_tool_paths_absent": {
+      "teamwork_swarm_add": "members.0.workspace"
+    }
   }
 }

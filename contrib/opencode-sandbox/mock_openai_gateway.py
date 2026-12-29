@@ -53,6 +53,22 @@ REDACTED_HEADERS = {
 }
 
 
+_JSON_ESCAPES = (
+    ("&", "\\u0026"),
+    ("<", "\\u003c"),
+    (">", "\\u003e"),
+    ("\u2028", "\\u2028"),
+    ("\u2029", "\\u2029"),
+)
+
+
+def encode_json(payload: Any) -> bytes:
+    text = json.dumps(payload, ensure_ascii=False)
+    for char, escaped in _JSON_ESCAPES:
+        text = text.replace(char, escaped)
+    return text.encode("utf-8")
+
+
 def estimate_tokens(value: Any) -> int:
     if isinstance(value, str):
         return max(1, len(value) // 4)
@@ -344,7 +360,7 @@ def openai_tool_calls(
     calls = entry.get("tool_calls")
     if calls is None:
         return []
-    prefix = re.sub(r"[^a-zA-Z0-9_]", "_", route_id or "flat")
+    prefix = re.sub(r"\W", "_", route_id or "flat")
     result: list[dict[str, Any]] = []
     for part_index, call in enumerate(calls):
         if not isinstance(call, dict):
@@ -407,34 +423,37 @@ def collect_fields(value: Any, output: dict[str, Any]) -> None:
             collect_fields(item, output)
 
 
-def collect_tool_context(body: Any) -> dict[str, Any]:
-    """Collect tool outputs and prompt metadata for {{placeholder}} resolution."""
-    call_names: dict[str, str] = {}
-    by_tool: dict[str, Any] = {}
-    latest_by_field: dict[str, Any] = {}
-    messages = request_messages(body)
-    for message in messages:
-        role = message.get("role")
-        if role == "assistant":
-            calls = message.get("tool_calls")
-            if isinstance(calls, list):
-                for call in calls:
-                    if not isinstance(call, dict):
-                        continue
-                    call_id = call.get("id")
-                    function = call.get("function")
-                    name = function.get("name") if isinstance(function, dict) else None
-                    if isinstance(call_id, str) and isinstance(name, str):
-                        call_names[call_id] = name
-        elif role == "tool":
-            call_id = message.get("tool_call_id")
-            name = call_names.get(str(call_id)) if isinstance(call_id, str) else None
-            parsed = parse_json_maybe(message.get("content"))
-            if not isinstance(parsed, (dict, list)):
-                continue
-            if name is not None:
-                by_tool[name] = parsed
-            collect_fields(parsed, latest_by_field)
+def record_call_names(message: dict[str, Any], call_names: dict[str, str]) -> None:
+    calls = message.get("tool_calls")
+    if not isinstance(calls, list):
+        return
+    for call in calls:
+        if not isinstance(call, dict):
+            continue
+        call_id = call.get("id")
+        function = call.get("function")
+        name = function.get("name") if isinstance(function, dict) else None
+        if isinstance(call_id, str) and isinstance(name, str):
+            call_names[call_id] = name
+
+
+def record_tool_result(
+    message: dict[str, Any],
+    call_names: dict[str, str],
+    by_tool: dict[str, Any],
+    latest_by_field: dict[str, Any],
+) -> None:
+    call_id = message.get("tool_call_id")
+    name = call_names.get(str(call_id)) if isinstance(call_id, str) else None
+    parsed = parse_json_maybe(message.get("content"))
+    if not isinstance(parsed, (dict, list)):
+        return
+    if name is not None:
+        by_tool[name] = parsed
+    collect_fields(parsed, latest_by_field)
+
+
+def record_prompt_metadata(messages: list[dict[str, Any]], latest_by_field: dict[str, Any]) -> None:
     prompt_text = "\n".join(message_text(message.get("content")) for message in messages)
     run_match = PROMPT_RUN_ID_PATTERN.search(prompt_text)
     if run_match:
@@ -442,6 +461,20 @@ def collect_tool_context(body: Any) -> dict[str, Any]:
     member_match = PROMPT_MEMBER_PATTERN.search(prompt_text)
     if member_match:
         latest_by_field.setdefault("memberName", member_match.group(1))
+
+
+def collect_tool_context(body: Any) -> dict[str, Any]:
+    """Collect tool outputs and prompt metadata for {{placeholder}} resolution."""
+    call_names: dict[str, str] = {}
+    by_tool: dict[str, Any] = {}
+    latest_by_field: dict[str, Any] = {}
+    messages = request_messages(body)
+    for message in messages:
+        if message.get("role") == "assistant":
+            record_call_names(message, call_names)
+        elif message.get("role") == "tool":
+            record_tool_result(message, call_names, by_tool, latest_by_field)
+    record_prompt_metadata(messages, latest_by_field)
     return {"by_tool": by_tool, "latest_by_field": latest_by_field}
 
 
@@ -500,8 +533,14 @@ def resolve_tool_calls(entry: dict[str, Any], body: Any) -> list[dict[str, Any]]
     for call in calls:
         if not isinstance(call, dict):
             raise ValueError("tool_calls entries must be objects")
+        arguments = call.get("arguments", {})
+        if isinstance(arguments, str):
+            decoded = parse_json_maybe(arguments)
+            if not isinstance(decoded, dict):
+                raise ValueError("tool_calls arguments string must encode an object")
+            arguments = decoded
         copy = dict(call)
-        copy["arguments"] = resolve_value(call.get("arguments", {}), context)
+        copy["arguments"] = resolve_value(arguments, context)
         resolved.append(copy)
     return resolved
 
@@ -529,8 +568,10 @@ class MockHandler(BaseHTTPRequestHandler):
         }
 
     def append_log(self, entry: dict[str, Any]) -> None:
-        line = json.dumps(entry, ensure_ascii=False) + "\n"
         with self.append_lock:
+            self.server.log_seq += 1  # type: ignore[attr-defined]
+            entry = {"seq": self.server.log_seq, **entry}  # type: ignore[attr-defined]
+            line = json.dumps(entry, ensure_ascii=False) + "\n"
             with open(self.log_path, "a", encoding="utf-8") as handle:
                 handle.write(line)
 
@@ -552,9 +593,9 @@ class MockHandler(BaseHTTPRequestHandler):
             return {"_raw": raw.decode("utf-8", "replace")}
 
     def send_json(self, payload: Any, status: int = 200) -> None:
-        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        data = encode_json(payload)
         self.send_response(status)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -584,6 +625,7 @@ class MockHandler(BaseHTTPRequestHandler):
                     "backend": "mock",
                     "scenario_id": snapshot["scenario_id"],
                     "inference_requests": snapshot["inference_requests"],
+                    "log_seq": self.server.log_seq,  # type: ignore[attr-defined]
                 }
             )
             return
@@ -699,7 +741,7 @@ class MockHandler(BaseHTTPRequestHandler):
             else:
                 scenario = body
             scenario_id = self.state.replace(scenario)
-        except (OSError, ValueError, json.JSONDecodeError) as error:
+        except (OSError, ValueError) as error:
             self.append_log(
                 {
                     "ts": time.time(),
@@ -871,6 +913,7 @@ class MockServer(ThreadingHTTPServer):
         self.log_path = log_path
         self.scenario_root = scenario_root
         self.append_lock = threading.Lock()
+        self.log_seq = 0
 
 
 def main(argv: list[str] | None = None) -> int:

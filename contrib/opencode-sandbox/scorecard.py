@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
+import os
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +44,14 @@ SCENARIO_FIELDS = (
     "assertion_failures",
     "bundle_relpath",
 )
+SUMMARY_TABLE_HEADER = (
+    "| Tier | Pass | Degraded | Fail | Skipped | Total | Duration (ms) | "
+    "Turns | Prompt tokens | Completion tokens |"
+)
+SCENARIO_TABLE_HEADER = (
+    "| Scenario | Capability | Status | Duration (ms) | Turns | Prompt tokens | "
+    "Completion tokens | Tools | Failures |"
+)
 
 
 def normalize_status(status: Any) -> str:
@@ -61,14 +69,12 @@ def normalize_tier(tier: Any) -> int:
     return tier
 
 
-def normalize_nonnegative_int(value: Any) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            return 0
-        if value < 0:
-            return 0
-        return int(value)
-    return value
+def normalize_count(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    if value < 0:
+        return 0
+    return int(value)
 
 
 def normalize_scenario(record: dict[str, Any]) -> dict[str, Any]:
@@ -81,7 +87,6 @@ def normalize_scenario(record: dict[str, Any]) -> dict[str, Any]:
     capability = record.get("capability")
     if not isinstance(capability, str) or capability.strip() == "":
         capability = "uncategorized"
-    status = normalize_status(record.get("status"))
     tools_called = record.get("tools_called", [])
     if not isinstance(tools_called, list):
         tools_called = []
@@ -92,19 +97,18 @@ def normalize_scenario(record: dict[str, Any]) -> dict[str, Any]:
         "id": scenario_id,
         "tier": tier,
         "capability": capability,
-        "status": status,
-        "duration_ms": normalize_nonnegative_int(record.get("duration_ms", 0)),
-        "turns": normalize_nonnegative_int(record.get("turns", 0)),
-        "prompt_tokens": normalize_nonnegative_int(record.get("prompt_tokens", 0)),
-        "completion_tokens": normalize_nonnegative_int(
-            record.get("completion_tokens", 0)
-        ),
+        "status": normalize_status(record.get("status")),
+        "duration_ms": normalize_count(record.get("duration_ms", 0)),
+        "turns": normalize_count(record.get("turns", 0)),
+        "prompt_tokens": normalize_count(record.get("prompt_tokens", 0)),
+        "completion_tokens": normalize_count(record.get("completion_tokens", 0)),
         "tools_called": [str(tool) for tool in tools_called],
         "assertion_failures": [str(failure) for failure in failures],
         "bundle_relpath": str(record.get("bundle_relpath") or ""),
     }
-    if "skip_reason" in record and record["skip_reason"] is not None:
-        normalized["skip_reason"] = str(record["skip_reason"])
+    skip_reason = record.get("skip_reason")
+    if skip_reason is not None:
+        normalized["skip_reason"] = str(skip_reason)
     return normalized
 
 
@@ -172,100 +176,112 @@ def build_report(
 
 def markdown_cell(value: Any) -> str:
     text = "" if value is None else str(value)
-    return text.replace("\\", "\\\\").replace("|", "\\|").replace("\n", " ")
+    text = text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    return text.replace("\\", "\\\\").replace("|", "\\|")
+
+
+def summary_row(label: str, summary: dict[str, Any]) -> str:
+    return (
+        f"| {label} | {summary.get('pass', 0)} | {summary.get('degraded', 0)} | "
+        f"{summary.get('fail', 0)} | {summary.get('skipped', 0)} | "
+        f"{summary.get('total', 0)} | {summary.get('duration_ms', 0)} | "
+        f"{summary.get('turns', 0)} | {summary.get('prompt_tokens', 0)} | "
+        f"{summary.get('completion_tokens', 0)} |"
+    )
+
+
+def failure_text(scenario: dict[str, Any]) -> str:
+    failures = "; ".join(str(item) for item in scenario.get("assertion_failures", []))
+    skip_reason = scenario.get("skip_reason")
+    if not skip_reason:
+        return failures or "-"
+    return f"{failures}; {skip_reason}" if failures else str(skip_reason)
+
+
+def scenario_row(scenario: dict[str, Any]) -> str:
+    tools = ", ".join(str(tool) for tool in scenario.get("tools_called", []))
+    return (
+        f"| {markdown_cell(scenario.get('id'))} | "
+        f"{markdown_cell(scenario.get('capability'))} | "
+        f"{markdown_cell(scenario.get('status'))} | "
+        f"{scenario.get('duration_ms', 0)} | {scenario.get('turns', 0)} | "
+        f"{scenario.get('prompt_tokens', 0)} | "
+        f"{scenario.get('completion_tokens', 0)} | {markdown_cell(tools)} | "
+        f"{markdown_cell(failure_text(scenario))} |"
+    )
+
+
+def summary_section(summary: dict[str, Any]) -> list[str]:
+    lines = [
+        "## Summary",
+        "",
+        SUMMARY_TABLE_HEADER,
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    tiers = summary.get("tiers", {}) if isinstance(summary, dict) else {}
+    for tier in sorted(TIER_LABELS):
+        lines.append(
+            summary_row(
+                TIER_LABELS[tier], tiers.get(str(tier), empty_tier_summary(tier))
+            )
+        )
+    lines.extend(
+        [summary_row("All tiers", summary if isinstance(summary, dict) else {}), ""]
+    )
+    return lines
+
+
+def tier_section(tier: int, tier_scenarios: list[dict[str, Any]]) -> list[str]:
+    lines = [f"## {TIER_LABELS[tier]}", ""]
+    if not tier_scenarios:
+        lines.extend(["_No scenarios selected or run in this tier._", ""])
+        return lines
+    lines.extend(
+        [
+            SCENARIO_TABLE_HEADER,
+            "| --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- |",
+        ]
+    )
+    lines.extend(scenario_row(scenario) for scenario in tier_scenarios)
+    lines.append("")
+    return lines
 
 
 def render_markdown(report: dict[str, Any]) -> str:
     provenance = report.get("provenance", {})
     summary = report.get("summary", {})
     scenarios = report.get("scenarios", [])
-    lines: list[str] = ["# opencode-sandbox capability report", ""]
-    lines.append("## Provenance")
-    lines.append("")
-    lines.append("| Field | Value |")
-    lines.append("| --- | --- |")
-    for field in PROVENANCE_FIELDS:
-        lines.append(f"| `{field}` | {markdown_cell(provenance.get(field, ''))} |")
-    lines.append("")
-    lines.append("## Summary")
-    lines.append("")
-    lines.append(
-        "| Tier | Pass | Degraded | Fail | Skipped | Total | Duration (ms) | Turns | Prompt tokens | Completion tokens |"
+    lines: list[str] = [
+        "# opencode-sandbox capability report",
+        "",
+        "## Provenance",
+        "",
+        "| Field | Value |",
+        "| --- | --- |",
+    ]
+    lines.extend(
+        f"| `{field}` | {markdown_cell(provenance.get(field, ''))} |"
+        for field in PROVENANCE_FIELDS
     )
-    lines.append(
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
-    )
-    tiers = summary.get("tiers", {}) if isinstance(summary, dict) else {}
+    lines.append("")
+    lines.extend(summary_section(summary))
     for tier in sorted(TIER_LABELS):
-        tier_summary = tiers.get(str(tier), empty_tier_summary(tier))
-        lines.append(
-            "| {label} | {pass_} | {degraded} | {fail} | {skipped} | {total} | {duration} | {turns} | {prompt} | {completion} |".format(
-                label=TIER_LABELS[tier],
-                pass_=tier_summary.get("pass", 0),
-                degraded=tier_summary.get("degraded", 0),
-                fail=tier_summary.get("fail", 0),
-                skipped=tier_summary.get("skipped", 0),
-                total=tier_summary.get("total", 0),
-                duration=tier_summary.get("duration_ms", 0),
-                turns=tier_summary.get("turns", 0),
-                prompt=tier_summary.get("prompt_tokens", 0),
-                completion=tier_summary.get("completion_tokens", 0),
-            )
-        )
-    totals = summary if isinstance(summary, dict) else {}
-    lines.append(
-        "| All tiers | {pass_} | {degraded} | {fail} | {skipped} | {total} | {duration} | {turns} | {prompt} | {completion} |".format(
-            pass_=totals.get("pass", 0),
-            degraded=totals.get("degraded", 0),
-            fail=totals.get("fail", 0),
-            skipped=totals.get("skipped", 0),
-            total=totals.get("total", 0),
-            duration=totals.get("duration_ms", 0),
-            turns=totals.get("turns", 0),
-            prompt=totals.get("prompt_tokens", 0),
-            completion=totals.get("completion_tokens", 0),
-        )
-    )
-    lines.append("")
-    for tier in sorted(TIER_LABELS):
-        lines.append(f"## {TIER_LABELS[tier]}")
-        lines.append("")
         tier_scenarios = [
             scenario for scenario in scenarios if scenario.get("tier") == tier
         ]
-        if not tier_scenarios:
-            lines.append("_No scenarios selected or run in this tier._")
-            lines.append("")
-            continue
-        lines.append(
-            "| Scenario | Capability | Status | Duration (ms) | Turns | Prompt tokens | Completion tokens | Tools | Failures |"
-        )
-        lines.append("| --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- |")
-        for scenario in tier_scenarios:
-            tools = ", ".join(str(tool) for tool in scenario.get("tools_called", []))
-            failures = scenario.get("assertion_failures", [])
-            failure_text = "; ".join(str(item) for item in failures)
-            if scenario.get("skip_reason"):
-                failure_text = (
-                    f"{failure_text}; {scenario['skip_reason']}"
-                    if failure_text
-                    else str(scenario["skip_reason"])
-                )
-            lines.append(
-                "| {id} | {capability} | {status} | {duration} | {turns} | {prompt} | {completion} | {tools} | {failures} |".format(
-                    id=markdown_cell(scenario.get("id")),
-                    capability=markdown_cell(scenario.get("capability")),
-                    status=markdown_cell(scenario.get("status")),
-                    duration=scenario.get("duration_ms", 0),
-                    turns=scenario.get("turns", 0),
-                    prompt=scenario.get("prompt_tokens", 0),
-                    completion=scenario.get("completion_tokens", 0),
-                    tools=markdown_cell(tools),
-                    failures=markdown_cell(failure_text or "-"),
-                )
-            )
-        lines.append("")
+        lines.extend(tier_section(tier, tier_scenarios))
     return "\n".join(lines).rstrip() + "\n"
+
+
+def write_text_file(path: str | Path, text: str) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with open(target, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(text)
+
+
+def report_json_text(report: dict[str, Any]) -> str:
+    return json.dumps(report, indent=2, ensure_ascii=False, sort_keys=True) + "\n"
 
 
 def write_scorecard(
@@ -273,18 +289,17 @@ def write_scorecard(
     provenance: dict[str, Any],
     scenarios: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    directory = Path(output_dir)
+    directory = Path(os.path.realpath(output_dir))
     directory.mkdir(parents=True, exist_ok=True)
     report = build_report(provenance, scenarios)
-    (directory / "report.json").write_text(
-        json.dumps(report, indent=2, ensure_ascii=False, sort_keys=True) + "\n",
-        encoding="utf-8",
-        newline="\n",
-    )
-    (directory / "report.md").write_text(
-        render_markdown(report), encoding="utf-8", newline="\n"
-    )
+    write_text_file(directory / "report.json", report_json_text(report))
+    write_text_file(directory / "report.md", render_markdown(report))
     return report
+
+
+def read_json_file(path: str | Path) -> Any:
+    with open(Path(os.path.realpath(path)), encoding="utf-8") as handle:
+        return json.load(handle)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -296,19 +311,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out-json", required=True)
     parser.add_argument("--out-md", required=True)
     args = parser.parse_args(argv)
-    with open(args.provenance, encoding="utf-8") as handle:
-        provenance = json.load(handle)
-    with open(args.scenarios, encoding="utf-8") as handle:
-        scenarios = json.load(handle)
-    report = build_report(provenance, scenarios)
-    Path(args.out_json).write_text(
-        json.dumps(report, indent=2, ensure_ascii=False, sort_keys=True) + "\n",
-        encoding="utf-8",
-        newline="\n",
+    report = build_report(
+        read_json_file(args.provenance), read_json_file(args.scenarios)
     )
-    Path(args.out_md).write_text(
-        render_markdown(report), encoding="utf-8", newline="\n"
-    )
+    write_text_file(os.path.realpath(args.out_json), report_json_text(report))
+    write_text_file(os.path.realpath(args.out_md), render_markdown(report))
     return 0
 
 

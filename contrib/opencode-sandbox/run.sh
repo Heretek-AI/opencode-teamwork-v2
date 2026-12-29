@@ -14,6 +14,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel 2>/dev/null || (cd "$SCRIPT_DIR/../.." && pwd -P) )"
 
+readonly MAGPIE="magpie"
 BACKEND="mock"
 TIER=""
 TEAM_ID=""
@@ -133,24 +134,24 @@ while [[ "$#" -gt 0 ]]; do
 done
 
 case "$BACKEND" in
-mock | magpie) ;;
+mock | "$MAGPIE") ;;
 *) die "--backend must be 'mock' or 'magpie' (got '$BACKEND')" ;;
 esac
 
 if [[ -z "$TIER" ]]; then
-  if [[ "$BACKEND" = "magpie" ]]; then TIER="2"; else TIER="0,1"; fi
+  if [[ "$BACKEND" = "$MAGPIE" ]]; then TIER="2"; else TIER="0,1"; fi
 fi
 if [[ ! "$TIER" =~ ^[0-2](,[0-2])*$ ]]; then
   die "--tier must be a comma-separated list of 0, 1, 2 (got '$TIER')"
 fi
 if [[ -z "$TEAM_ID" ]]; then
-  if [[ "$BACKEND" = "magpie" ]]; then TEAM_ID="sandbox-magpie"; else TEAM_ID="sandbox"; fi
+  if [[ "$BACKEND" = "$MAGPIE" ]]; then TEAM_ID="sandbox-magpie"; else TEAM_ID="sandbox"; fi
 fi
 if [[ ! "$TEAM_ID" =~ ^[a-z0-9-]+$ ]]; then
   die "--team-id must match [a-z0-9-]+ (got '$TEAM_ID')"
 fi
 if [[ -z "$TIMEOUT" ]]; then
-  if [[ "$BACKEND" = "magpie" ]]; then TIMEOUT="120"; else TIMEOUT="90"; fi
+  if [[ "$BACKEND" = "$MAGPIE" ]]; then TIMEOUT="120"; else TIMEOUT="90"; fi
 fi
 if [[ ! "$TIMEOUT" =~ ^[0-9]+$ ]] || [[ "$TIMEOUT" -lt 1 ]]; then
   die "--timeout must be a positive integer (got '$TIMEOUT')"
@@ -197,7 +198,7 @@ export OPENCODE_SANDBOX_TIER="$TIER"
 export OPENCODE_SANDBOX_TIMEOUT="$TIMEOUT"
 export OPENCODE_SANDBOX_MODEL="$OPENCODE_SANDBOX_MODEL"
 export OPENCODE_SANDBOX_INTERACTIVE="$INTERACTIVE"
-if [[ "$BACKEND" = "magpie" ]]; then
+if [[ "$BACKEND" = "$MAGPIE" ]]; then
   export OPENCODE_SANDBOX_MAGPIE_MODEL="$MODEL"
 fi
 
@@ -208,9 +209,9 @@ if [[ "$NO_BUILD" -eq 1 ]]; then
   COMPOSE+=(-f "$SCRIPT_DIR/compose.nobuild.yaml")
   RUN_FLAGS+=(--pull never)
 fi
-if [[ "$BACKEND" = "magpie" ]]; then
+if [[ "$BACKEND" = "$MAGPIE" ]]; then
   SERVICE="sandbox-magpie"
-  COMPOSE+=(--profile magpie)
+  COMPOSE+=(--profile "$MAGPIE")
   # Forward the Magpie key only at container runtime; compose.yaml never
   # declares it, so `docker compose config` cannot embed the secret.
   if [[ -n "${OPENCODE_SANDBOX_MAGPIE_KEY+x}" ]]; then
@@ -223,7 +224,7 @@ if [[ "$NO_BUILD" -eq 0 ]]; then
 fi
 
 echo "opencode-sandbox: backend=$BACKEND tiers=$TIER model=$OPENCODE_SANDBOX_MODEL team=$TEAM_ID"
-if [[ "$BACKEND" = "magpie" ]]; then
+if [[ "$BACKEND" = "$MAGPIE" ]]; then
   echo "opencode-sandbox: upstream_model=$MODEL"
 fi
 echo "opencode-sandbox: workspace=$WORKSPACE"

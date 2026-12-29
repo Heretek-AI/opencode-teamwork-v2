@@ -224,6 +224,35 @@
     "expect_stderr_absent": [
       "failed to load plugin",
       "[teamwork] WARN: tool registration degraded"
-    ]
+    ],
+    "expect_successful_tools": [
+      "teamwork_run_create",
+      "teamwork_swarm_add",
+      "teamwork_board_wait",
+      "teamwork_swarm_title",
+      "teamwork_swarm_models",
+      "teamwork_swarm_channel",
+      "teamwork_swarm_model",
+      "teamwork_swarm_prompt",
+      "teamwork_swarm_status",
+      "teamwork_swarm_kill"
+    ],
+    "expect_tool_outputs": {
+      "teamwork_board_wait": [
+        "\"outcome\":\"wake\""
+      ],
+      "teamwork_swarm_title": [
+        "\"title\":\"Swarm Controls Smoke\""
+      ],
+      "teamwork_swarm_model": [
+        "\"switched\":\"alpha\""
+      ],
+      "teamwork_swarm_prompt": [
+        "\"outcome\":\"prompted\""
+      ],
+      "teamwork_swarm_kill": [
+        "\"outcome\":\"killed\""
+      ]
+    }
   }
 }

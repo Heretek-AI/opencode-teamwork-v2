@@ -10,6 +10,7 @@ x-sandbox-common: &sandbox-common
       BUN_VERSION: ${BUN_VERSION:-1.4.4}
       BUN_ZIP_SHA256: ${BUN_ZIP_SHA256:-bf8ccbfb2b0b80159e0f9a6d15c55317add8077534dbc6130a3edb52fccb395c}
   image: opencode-sandbox:${OPENCODE_VERSION:-2.6.7}
+  platform: linux/amd64
   user: "${OPENCODE_SANDBOX_UID:-1000}:${OPENCODE_SANDBOX_GID:-1000}"
   working_dir: /workspace
   volumes:

@@ -32,10 +32,26 @@
       "run.json",
       "board.jsonl"
     ],
-    "expect_board_contains": [],
+    "expect_board_contains": [
+      "@all live hello"
+    ],
     "expect_stderr_absent": [
       "failed to load plugin",
       "[teamwork] WARN: tool registration degraded"
-    ]
+    ],
+    "expect_successful_tools": [
+      "teamwork_ping",
+      "teamwork_run_create",
+      "teamwork_board_post",
+      "teamwork_board_read"
+    ],
+    "expect_tool_outputs": {
+      "teamwork_board_post": [
+        "@all live hello"
+      ],
+      "teamwork_board_read": [
+        "@all live hello"
+      ]
+    }
   }
 }

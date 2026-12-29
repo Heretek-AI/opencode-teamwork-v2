@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import {
-  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -949,6 +948,7 @@ describe("Dockerfile, compose, entrypoint and launcher contract", () => {
       "entrypoint.sh",
       "COPY scenarios /opt/opencode-sandbox/scenarios",
       "USER sandbox",
+      "chmod 1777 /sandbox/run /sandbox/bin /sandbox/template",
       'ENTRYPOINT ["/opt/opencode-sandbox/entrypoint.sh"]',
     ]) {
       expect(dockerfile, `Dockerfile missing ${fragment}`).toContain(fragment);
@@ -962,6 +962,7 @@ describe("Dockerfile, compose, entrypoint and launcher contract", () => {
     expect(compose).toContain("network_mode: none");
     expect(compose).toContain("profiles: [\"magpie\"]");
     expect(compose).toContain("network_mode: host");
+    expect(compose).toContain("platform: linux/amd64");
     expect(compose).toContain(":/repo:ro");
     expect(compose).toContain("OPENCODE_SANDBOX_REPO_DIR");
     expect(compose).toContain("OPENCODE_TARBALL_SHA256");
@@ -1353,5 +1354,392 @@ describe("dump.sh hardening", () => {
     );
     expect(bad.status).toBe(64);
     expect(bad.stderr).toContain("bad team-id");
+  });
+});
+
+
+describe("review regression pins (Sonar/CodeQL/CodeRabbit)", () => {
+  test("bundle validators use full-string matching and reject trailing newlines", () => {
+    const py = `
+import os, sys, tempfile
+sys.path.insert(0, os.environ["SANDBOX_DIR"])
+import bundle
+
+with tempfile.TemporaryDirectory() as td:
+    results = {}
+    for name, fn, value in [
+        ("team_newline", bundle.validate_team_id, "team\\n"),
+        ("component_newline", bundle.validate_component, "probe\\n"),
+        ("run_newline", bundle.validate_run_id, "run-1\\n"),
+    ]:
+        try:
+            fn(value)
+            results[name] = "accepted"
+        except ValueError:
+            results[name] = "rejected"
+    try:
+        bundle.create_run_directory(td, "team\\n")
+        results["create_team_newline"] = "accepted"
+    except ValueError:
+        results["create_team_newline"] = "rejected"
+    accepted_team = bundle.validate_team_id("team-a")
+    accepted_component = bundle.validate_component("t1-probe", "scenario id")
+    print(json.dumps({"results": results, "accepted_team": accepted_team, "accepted_component": accepted_component}))
+`;
+    const fixed = py.replace("import os, sys, tempfile", "import json, os, sys, tempfile");
+    const res = runPython(fixed);
+    expect(res.status, res.stderr).toBe(0);
+    const data = JSON.parse(res.stdout) as {
+      results: Record<string, string>;
+      accepted_team: string;
+      accepted_component: string;
+    };
+    expect(data.results).toEqual({
+      team_newline: "rejected",
+      component_newline: "rejected",
+      run_newline: "rejected",
+      create_team_newline: "rejected",
+    });
+    expect(data.accepted_team).toBe("team-a");
+    expect(data.accepted_component).toBe("t1-probe");
+  });
+
+  test("scorecard normalizes CRLF/CR before rendering and writes without Path.write_text(newline=)", () => {
+    const py = `
+import json, os, sys
+sys.path.insert(0, os.environ["SANDBOX_DIR"])
+import scorecard
+
+report = scorecard.build_report(
+    {"backend": "mock", "opencode_version": "v2.6.7"},
+    [{"id": "t1-a", "tier": 1, "capability": "first\\r\\nsecond\\rthird", "status": "PASS", "duration_ms": 1, "turns": 0, "prompt_tokens": 0, "completion_tokens": 0, "tools_called": [], "assertion_failures": [], "bundle_relpath": "scenarios/t1-a"}],
+)
+md = scorecard.render_markdown(report)
+print(json.dumps({"cell": scorecard.markdown_cell("first\\r\\nsecond\\rthird"), "has_cr": "\\r" in md, "joined": "first second third" in md}))
+`;
+    const res = runPython(py);
+    expect(res.status, res.stderr).toBe(0);
+    const data = JSON.parse(res.stdout) as { cell: string; has_cr: boolean; joined: boolean };
+    expect(data.cell).toBe("first second third");
+    expect(data.has_cr).toBe(false);
+    expect(data.joined).toBe(true);
+    for (const file of ["bundle.py", "scorecard.py"]) {
+      const source = readFileSync(join(SANDBOX_DIR, file), "utf8");
+      expect(source, `${file} must stay Python 3.9 compatible`).not.toMatch(/write_text\([^)]*newline/);
+    }
+  });
+
+  test("mock gateway decodes JSON-string arguments before placeholder substitution, preserving quotes and numeric types", () => {
+    const py = `
+import json, os, sys
+sys.path.insert(0, os.environ["SANDBOX_DIR"])
+import mock_openai_gateway as m
+
+body = {
+    "messages": [
+        {"role": "assistant", "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "prior", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "call_1", "content": json.dumps({"text": 'say "hi"', "count": 7})},
+    ]
+}
+entry = {"tool_calls": [{"name": "teamwork_ping", "arguments": json.dumps({"message": "{{text}}", "count": "{{count}}"})}]}
+resolved = m.resolve_tool_calls(entry, body)
+tool_calls = m.openai_tool_calls({"tool_calls": resolved}, "route", 0)
+args = json.loads(tool_calls[0]["function"]["arguments"])
+print(json.dumps({"args": args, "count_type": type(args["count"]).__name__}))
+`;
+    const res = runPython(py);
+    expect(res.status, res.stderr).toBe(0);
+    const data = JSON.parse(res.stdout) as { args: { message: string; count: number }; count_type: string };
+    expect(data.args).toEqual({ message: 'say "hi"', count: 7 });
+    expect(data.count_type).toBe("int");
+  });
+
+  test("mock gateway logs seq/log_seq and suite_runner slices proxy logs by stable sequence boundary", () => {
+    const py = `
+import http.client, json, os, sys, tempfile, threading
+sys.path.insert(0, os.environ["SANDBOX_DIR"])
+import mock_openai_gateway as m
+import suite_runner as sr
+
+with tempfile.TemporaryDirectory() as td:
+    log = os.path.join(td, "mock.jsonl")
+    st = m.ScenarioState({"id": "seq", "models": ["mock-swarm"], "responses": [{"text": "ok"}], "fallback": {"text": "fb"}})
+    srv = m.MockServer(("127.0.0.1", 0), m.MockHandler, st, log)
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+    try:
+        for _ in range(2):
+            c = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=5)
+            raw = json.dumps({"model": "mock-swarm", "messages": []}).encode()
+            c.request("POST", "/v1/chat/completions", body=raw, headers={"Content-Type": "application/json"})
+            r = c.getresponse(); r.read(); c.close()
+        h = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=5)
+        h.request("GET", "/healthz")
+        health = json.loads(h.getresponse().read().decode()); h.close()
+    finally:
+        srv.shutdown(); srv.server_close()
+    entries = [json.loads(line) for line in open(log, encoding="utf-8") if line.strip()]
+    # Simulate a prior pending proxy record rewritten longer before a later boundary.
+    proxy_log = os.path.join(td, "proxy.jsonl")
+    with open(proxy_log, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"seq": 1, "kind": "inference", "note": "short"}) + "\\n")
+        fh.write(json.dumps({"seq": 2, "kind": "inference", "note": "B-1"}) + "\\n")
+    boundary = 1
+    with open(proxy_log, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"seq": 1, "kind": "inference", "note": "rewritten longer prior record " + "x" * 200}) + "\\n")
+        fh.write(json.dumps({"seq": 2, "kind": "inference", "note": "B-1"}) + "\\n")
+        fh.write(json.dumps({"seq": 3, "kind": "inference", "note": "B-2"}) + "\\n")
+    sliced = sr.log_slice_since(__import__("pathlib").Path(proxy_log), boundary).decode()
+    sliced_entries = [json.loads(line) for line in sliced.splitlines() if line.strip()]
+    print(json.dumps({
+        "seqs": [e.get("seq") for e in entries],
+        "health_log_seq": health.get("log_seq"),
+        "sliced_seqs": [e.get("seq") for e in sliced_entries],
+        "sliced_notes": [e.get("note") for e in sliced_entries],
+    }))
+`;
+    const res = runPython(py);
+    expect(res.status, res.stderr).toBe(0);
+    const data = JSON.parse(res.stdout) as {
+      seqs: number[];
+      health_log_seq: number;
+      sliced_seqs: number[];
+      sliced_notes: string[];
+    };
+    expect(data.seqs).toEqual([1, 2]);
+    expect(data.health_log_seq).toBe(2);
+    expect(data.sliced_seqs).toEqual([2, 3]);
+    expect(data.sliced_notes).toEqual(["B-1", "B-2"]);
+  });
+
+  test("run_command kills the whole process group on timeout", () => {
+    const py = `
+import json, os, sys, tempfile, time
+sys.path.insert(0, os.environ["SANDBOX_DIR"])
+import suite_runner as sr
+
+with tempfile.TemporaryDirectory() as td:
+    marker = os.path.join(td, "late.txt")
+    child = os.path.join(td, "child.py")
+    with open(child, "w", encoding="utf-8") as handle:
+        handle.write("import pathlib, sys, time\\ntime.sleep(0.4)\\npathlib.Path(sys.argv[1]).write_text('late')\\n")
+    code = "import subprocess, sys, time\\nsubprocess.Popen([sys.executable, sys.argv[1], sys.argv[2]])\\ntime.sleep(5)\\n"
+    result = sr.run_command([sys.executable, "-c", code, child, marker], cwd=td, env=dict(os.environ), timeout=0.2)
+    time.sleep(0.8)
+    print(json.dumps({"timed_out": result["timed_out"], "late_exists": os.path.exists(marker)}))
+`;
+    const res = runPython(py, {}, 20_000);
+    expect(res.status, res.stderr).toBe(0);
+    const data = JSON.parse(res.stdout) as { timed_out: boolean; late_exists: boolean };
+    expect(data.timed_out).toBe(true);
+    expect(data.late_exists).toBe(false);
+  }, 20_000);
+
+  test("CLI scenario records a FAIL result when runId is missing instead of raising", () => {
+    const py = `
+import json, os, sys, tempfile
+from pathlib import Path
+from types import SimpleNamespace
+sys.path.insert(0, os.environ["SANDBOX_DIR"])
+import suite_runner as sr
+
+with tempfile.TemporaryDirectory() as td:
+    run_dir = Path(td, "run"); workspace = Path(td, "workspace"); xdg = Path(td, "xdg")
+    run_dir.mkdir(); workspace.mkdir(); xdg.mkdir()
+    options = SimpleNamespace(backend="mock", model="mock-swarm", upstream_model=None, timeout=10)
+    scenario = {
+        "id": "t1-cli-fail", "tier": 1, "capability": "cli",
+        "commands": [[sys.executable, "-c", "import sys; sys.exit(1)"], ["opencode-teamwork", "board", "{runId}"]],
+        "assertions": {"exit_code": 0},
+    }
+    # Replace the executable with one allowed on host/container while still failing.
+    scenario["commands"][0] = ["git", "rev-parse", "--verify", "HEAD"]
+    # Run from an empty non-git workspace so the first command fails without a runId.
+    record = sr.run_cli_scenario(options, scenario, run_dir, workspace, dict(os.environ), xdg)
+    result_path = run_dir / "scenarios" / "t1-cli-fail" / "result.json"
+    print(json.dumps({
+        "status": record["status"],
+        "result_exists": result_path.is_file(),
+        "failures": record["assertion_failures"],
+    }))
+`;
+    const res = runPython(py);
+    expect(res.status, res.stderr).toBe(0);
+    const data = JSON.parse(res.stdout) as { status: string; result_exists: boolean; failures: string[] };
+    expect(data.status).toBe("FAIL");
+    expect(data.result_exists).toBe(true);
+    expect(data.failures.join("\\n")).toContain("runId unavailable");
+  });
+
+  test("scenario filters reject unknown/out-of-tier ids, runtime bridge exits classify as FAIL, and new assertions are enforced per tool", () => {
+    const py = `
+import json, os, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, os.environ["SANDBOX_DIR"])
+import suite_runner as sr
+
+catalog = [
+    {"id": "t1-a", "tier": 1, "capability": "x"},
+    {"id": "t2-a", "tier": 2, "capability": "y"},
+]
+errors = []
+for filters, tiers in [(["nope"], [1]), (["t2-a"], [1])]:
+    try:
+        sr.validate_scenario_filters(catalog, filters, tiers)
+        errors.append("accepted")
+    except ValueError as error:
+        errors.append(str(error))
+selected = sr.select_scenarios(catalog, [2], ["t2-a"])
+skipped_reason = sr.skip_reason_for(catalog[1], "mock")
+bridge_fail = sr.runtime_bridge_status({"timed_out": False, "launch_error": None, "exit_code": 1})
+bridge_pass = sr.runtime_bridge_status({"timed_out": False, "launch_error": None, "exit_code": 0})
+
+with tempfile.TemporaryDirectory() as td:
+    workspace = Path(td, "ws"); workspace.mkdir()
+    xdg = Path(td, "xdg"); xdg.mkdir()
+    tool_path = workspace / "workspace-dir"; tool_path.mkdir()
+    parsed = {
+        "tools_called": ["teamwork_good", "teamwork_bad"],
+        "tool_events": [
+            {"tool": "teamwork_good", "status": "completed", "output": "pong:good", "error": ""},
+            {"tool": "teamwork_bad", "status": "completed", "output": "ERROR: boom", "error": ""},
+            {"tool": "teamwork_path", "status": "completed", "output": json.dumps({"members": [{"workspace": str(tool_path)}]}), "error": ""},
+        ],
+        "tool_outputs": "pong:good\\nERROR: boom",
+    }
+    scenario = {"id": "p", "tier": 1, "capability": "p", "assertions": {
+        "exit_code": 0,
+        "expect_successful_tools": ["teamwork_good", "teamwork_bad"],
+        "expect_tool_outputs": {"teamwork_good": ["pong:good"], "teamwork_bad": ["pong:good"]},
+        "expect_tool_paths_absent": {"teamwork_path": "members.0.workspace"},
+        "expect_last_command_stdout_contains": ["last-only"],
+    }}
+    run_result = {"exit_code": 0, "timed_out": False, "launch_error": None, "stdout": "combined last-only", "last_command_stdout": "other", "stderr": ""}
+    failures, hard = sr.evaluate_assertions(scenario=scenario, run_result=run_result, parsed=parsed, workspace=workspace, xdg_root=xdg)
+    tool_path.rmdir()
+    run_result["last_command_stdout"] = "last-only"
+    failures_after, _ = sr.evaluate_assertions(scenario=scenario, run_result=run_result, parsed=parsed, workspace=workspace, xdg_root=xdg)
+    print(json.dumps({
+        "errors": errors,
+        "selected": [s["id"] for s in selected],
+        "skipped_reason": skipped_reason,
+        "bridge_fail": bridge_fail[0],
+        "bridge_pass": bridge_pass[0],
+        "failures": failures,
+        "remaining_after_fix": [f for f in failures_after if "path" not in f and "last command" not in f and "toolworkflow" not in f],
+    }))
+`;
+    const res = runPython(py);
+    expect(res.status, res.stderr).toBe(0);
+    const data = JSON.parse(res.stdout) as {
+      errors: string[];
+      selected: string[];
+      skipped_reason: string | null;
+      bridge_fail: string;
+      bridge_pass: string;
+      failures: string[];
+      remaining_after_fix: string[];
+    };
+    expect(data.errors.join("\\n")).toContain("unknown id");
+    expect(data.errors.join("\\n")).toContain("not selected by --tier");
+    expect(data.selected).toEqual(["t2-a"]);
+    expect(data.skipped_reason).toContain("--backend magpie");
+    expect(data.bridge_fail).toBe("FAIL");
+    expect(data.bridge_pass).toBe("PASS");
+    expect(data.failures.join("\\n")).toContain("tool did not succeed: teamwork_bad");
+    expect(data.failures.join("\\n")).toContain("tool teamwork_bad output does not contain 'pong:good'");
+    expect(data.failures.join("\\n")).toContain("expected path removed by teamwork_path");
+    expect(data.failures.join("\\n")).toContain("last command stdout does not contain 'last-only'");
+    expect(data.remaining_after_fix.join("\\n")).toContain("tool did not succeed: teamwork_bad");
+    expect(data.remaining_after_fix.join("\\n")).toContain("tool teamwork_bad output does not contain 'pong:good'");
+  });
+
+  test("proxy redacts query credentials from sanitized upstream error text and responses", () => {
+    const py = `
+import http.client, json, os, socket, sys, tempfile, threading
+sys.path.insert(0, os.environ["SANDBOX_DIR"])
+import openai_alias_proxy as proxy
+
+probe = socket.socket(); probe.bind(("127.0.0.1", 0)); port = probe.getsockname()[1]; probe.close()
+with tempfile.TemporaryDirectory() as td:
+    log = os.path.join(td, "proxy.jsonl")
+    state = proxy.ProxyState(f"http://127.0.0.1:{port}", {"mock-swarm": "group/x"}, "k", log)
+    server = proxy.ProxyServer(("127.0.0.1", 0), proxy.ProxyHandler, state)
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+    try:
+        raw = json.dumps({"model": "mock-swarm", "messages": []}).encode()
+        request = (
+            b"POST /v1/chat/completions?token=ERR_QUERY_SECRET\\x7f HTTP/1.1\\r\\n"
+            + f"Host: 127.0.0.1:{server.server_address[1]}\\r\\n".encode()
+            + b"Content-Type: application/json\\r\\nContent-Length: "
+            + str(len(raw)).encode()
+            + b"\\r\\nConnection: close\\r\\n\\r\\n"
+            + raw
+        )
+        sock = socket.create_connection(("127.0.0.1", server.server_address[1]), timeout=5)
+        sock.sendall(request)
+        chunks = []
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        sock.close()
+        response = b"".join(chunks).decode("utf-8", "replace")
+        status_line, _, body = response.partition("\\r\\n\\r\\n")
+        try:
+            status = int(status_line.split()[1])
+        except (IndexError, ValueError):
+            status = None
+    finally:
+        server.shutdown(); server.server_close()
+    raw_log = open(log, encoding="utf-8").read()
+    print(json.dumps({"status": status, "body": body, "log_has_secret": "ERR_QUERY_SECRET" in raw_log, "body_has_secret": "ERR_QUERY_SECRET" in body, "entry": json.loads(raw_log.splitlines()[0]) if raw_log.strip() else None}))
+`;
+    const res = runPython(py);
+    expect(res.status, res.stderr).toBe(0);
+    const data = JSON.parse(res.stdout) as {
+      status: number;
+      body: string;
+      log_has_secret: boolean;
+      body_has_secret: boolean;
+      entry: Record<string, unknown> | null;
+    };
+    expect(data.log_has_secret).toBe(false);
+    expect(data.body_has_secret).toBe(false);
+    if (data.status === 502) {
+      expect(data.entry?.["error"]).toBeTruthy();
+    }
+  });
+
+  test("static contract pins writable runtime dirs, amd64 platform, Sonar vendored exclusions and scenario-specific assertions", () => {
+    const dockerfile = readFileSync(DOCKERFILE, "utf8");
+    expect(dockerfile).toContain("chmod 1777 /sandbox/run /sandbox/bin /sandbox/template");
+    const compose = readFileSync(COMPOSE_YAML, "utf8");
+    expect(compose).toContain("platform: linux/amd64");
+    const sonar = readFileSync(join(REPO_ROOT, ".sonarcloud.properties"), "utf8");
+    expect(sonar).toContain("contrib/opencode-sandbox/redaction.py");
+    expect(sonar).toContain("contrib/opencode-sandbox/sandbox_paths.py");
+    const cliScenario = JSON.parse(readFileSync(join(SCENARIOS_DIR, "t1-cli-lifecycle.json"), "utf8")) as {
+      assertions: Record<string, unknown>;
+    };
+    expect(cliScenario.assertions["expect_last_command_stdout_contains"]).toEqual(["@all cli hello"]);
+    expect(cliScenario.assertions["expect_stdout_contains"]).toBeUndefined();
+    const t2Denial = JSON.parse(readFileSync(join(SCENARIOS_DIR, "t2-denial-narrator.json"), "utf8")) as {
+      assertions: Record<string, unknown>;
+    };
+    expect(t2Denial.assertions["expect_tool_output_contains"]).toEqual(["board_post denied"]);
+    expect(t2Denial.assertions["expect_xdg_absent_files"]).toEqual(["board.jsonl"]);
+    const t2Core = JSON.parse(readFileSync(join(SCENARIOS_DIR, "t2-core-tools.json"), "utf8")) as {
+      assertions: Record<string, unknown>;
+    };
+    expect(t2Core.assertions["expect_board_contains"]).toEqual(["@all live hello"]);
+    const t1Workspaces = JSON.parse(readFileSync(join(SCENARIOS_DIR, "t1-workspaces.json"), "utf8")) as {
+      assertions: Record<string, unknown>;
+    };
+    expect(t1Workspaces.assertions["expect_tool_paths_absent"]).toEqual({
+      teamwork_swarm_add: "members.0.workspace",
+    });
+    const readme = readFileSync(join(SANDBOX_DIR, "README.md"), "utf8");
+    expect(readme).toContain("Host Python 3.9+");
   });
 });

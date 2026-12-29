@@ -1,9 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { EMBEDDED_AGENT_DEFINITIONS } from "../../src/plugin/embedded-agents.ts";
-import plugin from "../../src/plugin/index.ts";
+import { join, resolve } from "node:path";
+import plugin, { EMBEDDED_AGENT_DEFINITIONS } from "../../src/plugin/index.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..", "..");
 const AGENT_FILES = ["coordinator.md", "worker.md", "narrator.md", "monitor.md", "verifier.md"];
@@ -87,6 +86,18 @@ describe("embedded agent definitions stay in sync with agents/*.md", () => {
     });
     expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
     expect(result.stdout).toContain("sync-agent-prompts: ok");
+  });
+
+  test("embedded definitions stay inside the packaged Bun source entry (no sibling module)", () => {
+    const indexSource = readFileSync(join(REPO_ROOT, "src", "plugin", "index.ts"), "utf8");
+    expect(indexSource).toContain("// BEGIN GENERATED EMBEDDED AGENTS");
+    expect(indexSource).not.toContain("./embedded-agents");
+    const pkg = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8")) as {
+      files?: unknown;
+    };
+    expect(Array.isArray(pkg.files)).toBe(true);
+    expect(pkg.files).toContain("src/plugin/index.ts");
+    expect(pkg.files).not.toContain("src/plugin/embedded-agents.ts");
   });
 
   test("every embedded definition matches its Markdown agent file", () => {

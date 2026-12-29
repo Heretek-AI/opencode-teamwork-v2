@@ -22,7 +22,9 @@
     ],
     "ordered_tools": [
       "teamwork_run_create",
-      "teamwork_swarm_add"
+      "teamwork_swarm_add",
+      "teamwork_board_wait",
+      "teamwork_swarm_kill"
     ],
     "forbidden_tools": [],
     "expect_files": [],
@@ -31,10 +33,24 @@
       "board.jsonl",
       "members.json"
     ],
-    "expect_board_contains": [],
+    "expect_board_contains": [
+      "[done]",
+      "[killed] alpha"
+    ],
     "expect_stderr_absent": [
       "failed to load plugin",
       "[teamwork] WARN: tool registration degraded"
-    ]
+    ],
+    "expect_successful_tools": [
+      "teamwork_run_create",
+      "teamwork_swarm_add",
+      "teamwork_board_wait",
+      "teamwork_swarm_kill"
+    ],
+    "expect_tool_outputs": {
+      "teamwork_swarm_kill": [
+        "\"outcome\":\"killed\""
+      ]
+    }
   }
 }

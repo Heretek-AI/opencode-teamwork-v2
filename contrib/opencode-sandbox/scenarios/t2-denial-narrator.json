@@ -22,10 +22,20 @@
     "expect_files": [],
     "expect_xdg_files": [],
     "expect_board_contains": [],
-    "expect_tool_output_contains": [],
+    "expect_tool_output_contains": [
+      "board_post denied"
+    ],
     "expect_stderr_absent": [
       "failed to load plugin",
       "[teamwork] WARN: tool registration degraded"
+    ],
+    "expect_tool_outputs": {
+      "teamwork_board_post": [
+        "board_post denied"
+      ]
+    },
+    "expect_xdg_absent_files": [
+      "board.jsonl"
     ]
   }
 }

@@ -29,6 +29,16 @@
     "expect_stderr_absent": [
       "failed to load plugin",
       "[teamwork] WARN: tool registration degraded"
-    ]
+    ],
+    "expect_successful_tools": [
+      "teamwork_workflow_run",
+      "teamwork_workflow_status"
+    ],
+    "expect_tool_outputs": {
+      "teamwork_workflow_status": [
+        "\"status\":\"completed\"",
+        "\"result\":\"live-ok\""
+      ]
+    }
   }
 }

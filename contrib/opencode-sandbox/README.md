@@ -18,8 +18,9 @@ routing group (Tier 2) into per-scenario trace bundles plus a consolidated
   `dist/cli/index.js` and falls back to `bun build /repo/src/...` if `dist/`
   is absent). `--no-build` only skips the **Docker image** build; refresh
   `dist/` on the host after source edits.
-- Host Python 3 only for the unit tests (`tests/unit/opencode-sandbox.test.ts`);
-  Docker runs Python 3 inside the image.
+- Host Python 3.9+ for the unit tests (`tests/unit/opencode-sandbox.test.ts`)
+  and for `dump.sh` on the host after `--interactive` runs; Docker runs
+  Python 3 inside the image.
 
 ## Quick start (offline deterministic mock)
 
@@ -185,7 +186,13 @@ Scenario schema (`scenarios/*.json`):
   [[...], ...]` (argv lists only; `{runId}` substitutes the runId parsed
   from an earlier command's output). Additional optional assertions:
   `expect_xdg_absent_files`, `expect_stdout_contains`,
-  `expect_tool_output_contains`.
+  `expect_last_command_stdout_contains` (checks only the final command's
+  stdout), `expect_tool_output_contains`, `expect_successful_tools` (each
+  named tool must have a non-`ERROR:` completed result),
+  `expect_tool_outputs` (`{tool: [substrings]}` checked against that tool's
+  own latest output), and `expect_tool_paths_absent`
+  (`{tool: "dotted.path"}` asserting a path extracted from the latest JSON
+  result no longer exists).
 - OpenCode is invoked with `opencode run --standalone --auto --agent <agent>
   --format json --title <scenario-id> <prompt>`; `--title` suppresses the
   auxiliary title-generation model request so deterministic cursors stay
@@ -206,9 +213,12 @@ Stage semantics in the scorecard:
   capability assertion (required/ordered tool, expected file/XDG/board entry)
   was not met.
 - `FAIL`: process error/timeout, exit-code mismatch, forbidden tool called,
-  forbidden stderr line present (Tier 0/1 any assertion failure is `FAIL`).
-- `SKIPPED`: selected tier incompatible with the backend, or the scenario id
-  filter excluded it.
+  forbidden stderr line present (Tier 0/1 any assertion failure is `FAIL`, and
+  the runtime-test bridge classifies nonzero Bun execution exits as `FAIL`
+  rather than a capability miss).
+- `SKIPPED`: selected tier incompatible with the backend. `--scenario` filters
+  are validated up front: unknown ids or ids outside the selected `--tier`
+  values are configuration errors (exit 2).
 
 ## Magpie profile and key isolation
 

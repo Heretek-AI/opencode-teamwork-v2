@@ -45,12 +45,12 @@
     "expect_board_contains": [
       "@all cli hello"
     ],
-    "expect_stdout_contains": [
-      "@all cli hello"
-    ],
     "expect_stderr_absent": [
       "failed to load plugin",
       "[teamwork] WARN: tool registration degraded"
+    ],
+    "expect_last_command_stdout_contains": [
+      "@all cli hello"
     ]
   }
 }

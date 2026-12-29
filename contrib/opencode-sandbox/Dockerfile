@@ -54,10 +54,17 @@ COPY scenarios /opt/opencode-sandbox/scenarios
 
 RUN (id -u ubuntu >/dev/null 2>&1 && userdel -r ubuntu || true) \
     && useradd --uid 1000 --create-home --shell /bin/bash sandbox \
-    && chmod 0755 /opt/opencode-sandbox/entrypoint.sh /opt/opencode-sandbox/mock_openai_gateway.py /opt/opencode-sandbox/openai_alias_proxy.py \
-    && chmod 0755 /opt/opencode-sandbox/suite_runner.py /opt/opencode-sandbox/bundle.py /opt/opencode-sandbox/scorecard.py \
+    && chmod 0755 \
+        /opt/opencode-sandbox/entrypoint.sh \
+        /opt/opencode-sandbox/mock_openai_gateway.py \
+        /opt/opencode-sandbox/openai_alias_proxy.py \
+    && chmod 0755 \
+        /opt/opencode-sandbox/suite_runner.py \
+        /opt/opencode-sandbox/bundle.py \
+        /opt/opencode-sandbox/scorecard.py \
     && mkdir -p /workspace /sandbox/home /sandbox/run /sandbox/bin /sandbox/template /audit/.audit-traces \
-    && chown -R sandbox:sandbox /workspace /sandbox /audit
+    && chown -R sandbox:sandbox /workspace /sandbox /audit \
+    && chmod 1777 /sandbox/run /sandbox/bin /sandbox/template
 
 USER sandbox
 ENV HOME=/sandbox/home

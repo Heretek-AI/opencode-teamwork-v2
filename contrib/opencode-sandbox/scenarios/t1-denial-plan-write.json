@@ -67,6 +67,11 @@
     "expect_stderr_absent": [
       "failed to load plugin",
       "[teamwork] WARN: tool registration degraded"
-    ]
+    ],
+    "expect_tool_outputs": {
+      "teamwork_plan_write": [
+        "plan_write denied"
+      ]
+    }
   }
 }

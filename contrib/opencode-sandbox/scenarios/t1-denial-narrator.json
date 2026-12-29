@@ -50,6 +50,11 @@
     "expect_stderr_absent": [
       "failed to load plugin",
       "[teamwork] WARN: tool registration degraded"
-    ]
+    ],
+    "expect_tool_outputs": {
+      "teamwork_board_post": [
+        "board_post denied"
+      ]
+    }
   }
 }
