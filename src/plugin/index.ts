@@ -2715,16 +2715,6 @@ function resolveForkSource(
   return callSessionID(callCtx) ?? "";
 }
 
-async function resolveForkPrefix(
-  forkRaw: unknown,
-  runDir: string,
-  callCtx: unknown,
-  ctx: unknown,
-): Promise<string> {
-  const source = resolveForkSource(forkRaw, runDir, callCtx);
-  return await fetchForkPrefix(source === "" ? null : source, ctx);
-}
-
 /** #1345: feature-detect a native session.fork surface; null on absence/failure. */
 function hasNativeSessionFork(ctx: unknown): boolean {
   const session = safeGet(ctx, "session");
@@ -11692,7 +11682,7 @@ function registerTools(
   const addAndRegister = (def: ToolDefinition): void => {
     const executeOriginal = def.execute;
     const trackedExecute: ToolDefinition["execute"] = async (input, callCtx) => {
-      maybeEnsureControlPollerForToolInput(setupState, ctx, input);
+      maybeEnsureControlPollerForToolInput(setupState, ctx, def.name, input);
       return executeOriginal(input, callCtx);
     };
     const trackedDef: ToolDefinition = { ...def, execute: trackedExecute };
@@ -19805,7 +19795,7 @@ async function reserveAutoResumeMember(
       return { kind: "none" };
     }
     // Killed/working/waiting and unbound members are never reserved.
-    if (member === null || member.state !== "stopped" || member.sessionID === null) {
+    if (member?.state !== "stopped" || member.sessionID === null) {
       return { kind: "none" };
     }
     if (!(member.autoResume === true || resumeStopped)) return { kind: "none" };
@@ -19856,8 +19846,7 @@ async function rollbackAutoResumeReservation(
     // Never overwrite a newer state/count/timestamp written while the prompt
     // was in flight (for example a kill or host state update).
     if (
-      member === null ||
-      member.state !== "working" ||
+      member?.state !== "working" ||
       member.autoResumeCount !== reservation.reservedCount ||
       member.lastAutoResumeAt !== reservation.reservedAt
     ) {
@@ -19938,8 +19927,13 @@ interface ControlPollerDeps {
 function maybeEnsureControlPollerForToolInput(
   setupState: PluginSetupState,
   ctx: unknown,
+  toolName: string,
   input: unknown,
 ): void {
+  // Long-poll park tools are timing-sensitive and do not need to start a
+  // poller/heartbeat synchronously: an active coordinator or any mutating tool
+  // on the run has already established plugin presence.
+  if (toolName === "monitor_wait" || toolName === "board_wait") return;
   const ensure = setupState.controlEnsureRun;
   if (ensure === undefined || !isRecord(input)) return;
   const runId = input["runId"];
