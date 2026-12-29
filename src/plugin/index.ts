@@ -19087,6 +19087,37 @@ function applyEmbeddedAgentDefinition(
  * Existing agent ids (user config or installed Markdown files) take precedence
  * and are never overwritten. Failure degrades loudly without breaking tools.
  */
+function applyEmbeddedDefinitions(
+  editor: unknown,
+  cleanupCalled: () => boolean,
+  reportDegraded: (message: string) => void,
+): void {
+  const update = safeGet(editor, "update");
+  if (typeof update !== "function") {
+    reportDegraded("editor.update unavailable");
+    return;
+  }
+  const get = safeGet(editor, "get");
+  for (const definition of EMBEDDED_AGENT_DEFINITIONS) {
+    if (cleanupCalled()) return;
+    try {
+      if (typeof get === "function") {
+        const existing = (get as (id: string) => unknown).call(editor, definition.id);
+        if (existing !== undefined && existing !== null) continue;
+      }
+      (update as (id: string, fn: (agent: Record<string, unknown>) => void) => unknown).call(
+        editor,
+        definition.id,
+        (agent: Record<string, unknown>) => {
+          if (isRecord(agent)) applyEmbeddedAgentDefinition(agent, definition);
+        },
+      );
+    } catch (error) {
+      reportDegraded(`${definition.id}: ${errorMessage(error)}`);
+    }
+  }
+}
+
 function registerEmbeddedAgents(
   hostCtx: unknown,
   notes: string[],
@@ -19127,28 +19158,7 @@ function registerEmbeddedAgents(
           reportDegraded("editor unavailable");
           return;
         }
-        const update = safeGet(editor, "update");
-        if (typeof update !== "function") {
-          reportDegraded("editor.update unavailable");
-          return;
-        }
-        const get = safeGet(editor, "get");
-        for (const definition of EMBEDDED_AGENT_DEFINITIONS) {
-          if (cleanupCalled()) return;
-          try {
-            if (typeof get === "function") {
-              const existing = (get as (id: string) => unknown).call(editor, definition.id);
-              if (existing !== undefined && existing !== null) continue;
-            }
-            (
-              update as (id: string, fn: (agent: Record<string, unknown>) => void) => unknown
-            ).call(editor, definition.id, (agent: Record<string, unknown>) => {
-              if (isRecord(agent)) applyEmbeddedAgentDefinition(agent, definition);
-            });
-          } catch (error) {
-            reportDegraded(`${definition.id}: ${errorMessage(error)}`);
-          }
-        }
+        applyEmbeddedDefinitions(editor, cleanupCalled, reportDegraded);
       } catch (error) {
         reportDegraded(errorMessage(error));
       } finally {
