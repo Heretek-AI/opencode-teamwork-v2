@@ -115,7 +115,7 @@ const distCliPath = join(repoRoot, "dist", "cli", "index.js");
  * installed that bogus README primary into every e2e project, diverging
  * from shipped installs and masking install-shape breakage.
  */
-const SHIPPED_AGENT_FILES = ["coordinator.md", "worker.md", "narrator.md", "monitor.md", "verifier.md"];
+const SHIPPED_AGENT_FILES = ["coordinator.md", "worker.md", "narrator.md", "monitor.md", "verifier.md", "teamwork.md", "teamwork-interviewer.md", "teamwork-orchestrator.md", "teamwork-spec-miner.md", "teamwork-spec-reviewer.md", "teamwork-test-writer.md", "teamwork-implementer.md", "teamwork-reviewer.md", "teamwork-challenger.md", "teamwork-critic.md", "teamwork-auditor.md", "teamwork-victory-auditor.md", "teamwork-dependency.md", "teamwork-explorer.md", "teamwork-worker.md"];
 
 function makeProject(bundle: string): Project {
   const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "teamwork-e2e-")));
@@ -326,7 +326,7 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
       );
       saveEvidence("debug-agents-logged.stderr.txt", logged.stderr);
       expect(logged.exitCode).toBe(0);
-      expect(logged.stderr).toContain("[teamwork] registered 19 tools");
+      expect(logged.stderr).toContain("[teamwork] registered 26 tools");
       expect(logged.stderr).not.toContain("[teamwork] WARN: tool registration degraded");
     },
     TEST_TIMEOUT_MS,
@@ -361,7 +361,7 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
         const system = String(byId.get(id)?.["system"] ?? "");
         expect(system.length).toBeGreaterThan(100);
       }
-      expect(result.stderr).toContain("[teamwork] registered 19 tools");
+      expect(result.stderr).toContain("[teamwork] registered 26 tools");
       expect(result.stderr).not.toContain("[teamwork] WARN: agent registration degraded");
       expect(result.stderr).not.toContain("[teamwork] WARN: tool registration degraded");
     },
@@ -1178,7 +1178,7 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
 // or the run_create tool registration. (The effective id
 // `teamwork_run_create` never appears literally in the bundle — the host
 // joins namespace+name — so the bare tool name is the string present;
-// the exact 19-tool inventory is pinned load-bearing in
+// the exact 26-tool inventory is pinned load-bearing in
 // tests/unit/dist-packaging.test.ts and on the host in the
 // debug-agents test, not by this text smoke.)
 {

@@ -1,0 +1,231 @@
+{
+  "id": "t1-teamwork-pipeline",
+  "tier": 1,
+  "capability": "teamwork-pipeline",
+  "description": "Headless /teamwork pipeline: start, Phase 1 approval gate, disjoint ownership plan, flat worker spawn, clean-context orchestrator rotation, gate verdicts, final audit, completion and status.",
+  "agent": "coordinator",
+  "prompt": "Exercise the /teamwork pipeline tools in order and report completion.",
+  "timeout_seconds": 120,
+  "models": [
+    "mock-swarm"
+  ],
+  "responses": [
+    {
+      "tool_calls": [
+        {
+          "name": "teamwork_start",
+          "arguments": {
+            "goal": "sandbox teamwork pipeline"
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "name": "teamwork_interview",
+          "arguments": {
+            "runId": "{{runId}}",
+            "op": "approve",
+            "projectWorkspace": "/tmp/teamwork-sandbox-project",
+            "objectives": [
+              "complete the sandbox teamwork milestone"
+            ],
+            "acceptanceCriteria": [
+              "sandbox gate reports PASS with verbatim evidence"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "name": "teamwork_plan",
+          "arguments": {
+            "runId": "{{runId}}",
+            "plan": {
+              "version": 1,
+              "runId": "{{runId}}",
+              "route": "general",
+              "executionPath": "teamwork_orchestrator",
+              "integrityMode": "development",
+              "goal": "sandbox teamwork pipeline",
+              "workspace": "/tmp/teamwork-sandbox-project",
+              "milestones": [
+                {
+                  "id": "m1",
+                  "title": "Milestone one",
+                  "description": "complete the sandbox milestone",
+                  "state": "pending",
+                  "workerTracks": [
+                    "t1"
+                  ],
+                  "dependsOn": []
+                }
+              ],
+              "workstreams": [
+                {
+                  "trackId": "t1",
+                  "role": "implementer",
+                  "title": "Owned implementation track",
+                  "milestoneId": "m1",
+                  "active": true
+                }
+              ],
+              "ownership": {
+                "t1": [
+                  "src/owned.txt"
+                ]
+              },
+              "dependencyGraph": {
+                "m1": []
+              },
+              "activeGeneration": 1,
+              "updatedAt": "2026-12-29T00:00:00.000Z"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "name": "teamwork_spawn",
+          "arguments": {
+            "runId": "{{runId}}",
+            "role": "implementer",
+            "trackId": "t1",
+            "milestoneId": "m1"
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "name": "teamwork_rotate",
+          "arguments": {
+            "runId": "{{runId}}"
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "name": "teamwork_gate",
+          "arguments": {
+            "runId": "{{runId}}",
+            "op": "verdict",
+            "gate": "test_writer",
+            "verdict": "PASS",
+            "evidence": "sandbox test command exit=0",
+            "milestoneId": "m1"
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "name": "teamwork_gate",
+          "arguments": {
+            "runId": "{{runId}}",
+            "op": "verdict",
+            "gate": "reviewer",
+            "verdict": "PASS",
+            "evidence": "sandbox review PASS against owned diff",
+            "milestoneId": "m1"
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "name": "teamwork_gate",
+          "arguments": {
+            "runId": "{{runId}}",
+            "op": "final_audit",
+            "verdict": "PASS",
+            "evidence": "sandbox final gate PASS with verbatim command output"
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "name": "teamwork_gate",
+          "arguments": {
+            "runId": "{{runId}}",
+            "op": "complete"
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "name": "teamwork_status",
+          "arguments": {
+            "runId": "{{runId}}"
+          }
+        }
+      ]
+    },
+    {
+      "text": "Teamwork pipeline exercise complete."
+    }
+  ],
+  "fallback": {
+    "text": "Scenario fallback response."
+  },
+  "assertions": {
+    "exit_code": 0,
+    "required_tools": [
+      "teamwork_start",
+      "teamwork_interview",
+      "teamwork_plan",
+      "teamwork_spawn",
+      "teamwork_rotate",
+      "teamwork_gate",
+      "teamwork_status"
+    ],
+    "ordered_tools": [
+      "teamwork_start",
+      "teamwork_interview",
+      "teamwork_plan",
+      "teamwork_spawn",
+      "teamwork_rotate",
+      "teamwork_gate",
+      "teamwork_status"
+    ],
+    "forbidden_tools": [],
+    "expect_files": [],
+    "expect_xdg_files": [
+      "run.json"
+    ],
+    "expect_board_contains": [],
+    "expect_stderr_absent": [
+      "failed to load plugin",
+      "[teamwork] WARN: tool registration degraded"
+    ],
+    "expect_successful_tools": [
+      "teamwork_start",
+      "teamwork_interview",
+      "teamwork_plan",
+      "teamwork_spawn",
+      "teamwork_rotate",
+      "teamwork_gate",
+      "teamwork_status"
+    ],
+    "expect_tool_outputs": {
+      "teamwork_status": [
+        "\"phase\":\"completed\"",
+        "\"integrityMode\":\"development\""
+      ]
+    }
+  }
+}

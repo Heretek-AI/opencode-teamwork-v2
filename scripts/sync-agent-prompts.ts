@@ -1,12 +1,12 @@
 #!/usr/bin/env bun
 /**
  * Regenerate the embedded agent definitions in `src/plugin/index.ts` from the
- * five shipped `agents/*.md` files so the plugin can register the same agents
+ * twenty shipped `agents/*.md` files so the plugin can register the same agents
  * at runtime through OpenCode's `agent.transform` API.
  *
  * Definitions live inside `src/plugin/index.ts` itself (not a sibling module)
  * so the package's Bun source entry (`exports["."].bun`) remains self-contained
- * while the npm `files` allowlist stays at the exact 21-file contract.
+ * while the npm `files` allowlist keeps the explicit shipped-agent contract.
  *
  * The agent Markdown files remain the single source of truth. Run this script
  * after editing any of them:
@@ -32,6 +32,21 @@ const AGENT_FILES = [
   "narrator.md",
   "monitor.md",
   "verifier.md",
+  "teamwork.md",
+  "teamwork-interviewer.md",
+  "teamwork-orchestrator.md",
+  "teamwork-spec-miner.md",
+  "teamwork-spec-reviewer.md",
+  "teamwork-test-writer.md",
+  "teamwork-implementer.md",
+  "teamwork-reviewer.md",
+  "teamwork-challenger.md",
+  "teamwork-critic.md",
+  "teamwork-auditor.md",
+  "teamwork-victory-auditor.md",
+  "teamwork-dependency.md",
+  "teamwork-explorer.md",
+  "teamwork-worker.md",
 ] as const;
 
 type AgentMode = "primary" | "subagent" | "all";

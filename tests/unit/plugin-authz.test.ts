@@ -3661,7 +3661,7 @@ describe("#907 tool.transform post-cleanup callback and late rejection", () => {
       },
     });
     expect(added.length).toBe(0);
-    expect(logs.some((l) => l.includes("registered 19 tools"))).toBe(false);
+    expect(logs.some((l) => l.includes("registered 26 tools"))).toBe(false);
   });
 
   test("async tool.transform rejection after cleanup does not mutate notes or log late WARN", async () => {
@@ -5676,7 +5676,7 @@ describe("#1177 thenable host logger and editor returns are handled", () => {
     try {
       await new Promise((resolve) => setTimeout(resolve, 40));
       expect(unhandled).toEqual([]);
-      expect(recorder.logs.some((line) => line.includes("registered 19 tools"))).toBe(false);
+      expect(recorder.logs.some((line) => line.includes("registered 26 tools"))).toBe(false);
       expect(
         recorder.logs.some(
           (line) =>
@@ -5704,7 +5704,7 @@ describe("#1177 thenable host logger and editor returns are handled", () => {
     let notes: string[] = [];
     try {
       await new Promise((resolve) => setTimeout(resolve, 30));
-      expect(recorder.logs.some((line) => line.includes("registered 19 tools"))).toBe(false);
+      expect(recorder.logs.some((line) => line.includes("registered 26 tools"))).toBe(false);
       expect(
         recorder.logs.some(
           (line) =>
@@ -5717,8 +5717,8 @@ describe("#1177 thenable host logger and editor returns are handled", () => {
       notes = cleanup();
     }
     const degradedNotes = notes.filter((note) => note.includes("tool registration degraded: editor.add("));
-    expect(degradedNotes).toHaveLength(19);
-    expect(notes.some((note) => note.includes("registered 19 tools"))).toBe(false);
+    expect(degradedNotes).toHaveLength(26);
+    expect(notes.some((note) => note.includes("registered 26 tools"))).toBe(false);
   });
 
   test("editor.add thenable resolving accepted still registers all tools after settlement", async () => {
@@ -5732,7 +5732,7 @@ describe("#1177 thenable host logger and editor returns are handled", () => {
     try {
       await new Promise((resolve) => setTimeout(resolve, 30));
       expect(
-        recorder.logs.some((line) => line.startsWith("INFO:") && line.includes("registered 19 tools")),
+        recorder.logs.some((line) => line.startsWith("INFO:") && line.includes("registered 26 tools")),
       ).toBe(true);
       expect(recorder.logs.some((line) => line.includes("tool registration degraded"))).toBe(false);
     } finally {
@@ -5765,7 +5765,7 @@ describe("#1177 thenable host logger and editor returns are handled", () => {
         ),
       ).toBe(true);
       expect(
-        recorder.logs.some((line) => line.startsWith("INFO:") && line.includes("registered 19 tools")),
+        recorder.logs.some((line) => line.startsWith("INFO:") && line.includes("registered 26 tools")),
       ).toBe(false);
       const notes = cleanup();
       expect(

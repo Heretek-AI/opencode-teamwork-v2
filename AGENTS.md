@@ -11,11 +11,16 @@ nothing under the old layout exists anymore; do not resurrect it.
   `view.json`/`plan.json` validation, lstat/realpath containment (fail-closed).
 - `src/plugin/index.ts` — OpenCode v2 plugin: plain-object `{id, setup(ctx)}`
   (callable default exports fail validation silently — see GROUND_TRUTH §9),
-  tools via `ctx.tool.transform` → `editor.add({..., options:{namespace:"teamwork", codemode:false}})`.
+  26 tools via `ctx.tool.transform` → `editor.add({..., options:{namespace:"teamwork", codemode:false}})`,
+  TUI `/teamwork` via `ctx.command.transform`, 20 embedded agents via `agent.transform`,
+  and sessionID-keyed `/teamwork` permission confinement in `permission.evaluate`.
   Effective ids: `teamwork_<name>`. No `@opencode/*` imports in shipped code.
 - `src/cli/index.ts` — thin CLI: `doctor|status|run create|board|post|wake|add|monitor|kill|land|tiers`. `doctor` always exits 0 (WARN lines, incl. git/store-writability probes); `kill` first-time flag exits 4, already-killed 0; `add` registers unbound, exit 4; `land` records landing for clean or dirty trees after cherry-pick/unmerged commit; dirty edits still veto a non-force CLI kill (plugin: dirty share/branch only; inherit deletes nothing).
-- `agents/*.md` — coordinator (primary), worker, narrator, monitor, verifier.
-  Copy only these five into `.opencode/agents/` (README.md there registers a bogus agent).
+- `agents/*.md` — coordinator (primary), worker, narrator, monitor, verifier, plus
+  15 `/teamwork` roles (teamwork Sentinel, interviewer, orchestrator, specialists,
+  gates, legacy opt-ins). Copy only the shipped agent files by name into
+  `.opencode/agents/` (README.md there registers a bogus agent); sync embedded
+  prompts with `bun scripts/sync-agent-prompts.ts` after editing them.
 
 ## Rules
 

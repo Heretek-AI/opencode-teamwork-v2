@@ -82,7 +82,7 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
-export const VERSION = "1.4.0";
+export const VERSION = "1.5.0";
 
 /** Run/thread ids per GROUND_TRUTH §8: `^[a-z0-9-]{1,40}$`. */
 export const ID_PATTERN = /^[a-z0-9-]{1,40}$/;
@@ -143,6 +143,9 @@ export type RunErrorCode =
   | "invalid_json"
   | "invalid_view"
   | "invalid_plan"
+  | "invalid_request"
+  | "invalid_progress"
+  | "invalid_session"
   | "invalid_board_message"
   | "invalid_member"
   | "containment"
@@ -14976,4 +14979,2117 @@ export async function waitForControlResponse(
       setTimeout(resolve, Math.min(50, remaining));
     });
   }
+}
+
+// ---------------------------------------------------------------------------
+// /teamwork Sentinel pipeline artifacts, state machine and ownership map
+// ---------------------------------------------------------------------------
+
+/**
+ * Verified 1.6.4 route table (H10): six current routes plus two legacy
+ * opt-ins selected only when explicitly requested by their exact TypeName.
+ * There is no Iterative/Distributed coding route in the pinned ground truth.
+ */
+export const TEAMWORK_ROUTE_IDS = [
+  "document",
+  "lean",
+  "proof-large",
+  "proof",
+  "optimizer",
+  "general",
+  "swe-light",
+  "swe-project",
+] as const;
+export type TeamworkRouteId = (typeof TEAMWORK_ROUTE_IDS)[number];
+
+export interface TeamworkRouteDefinition {
+  readonly id: TeamworkRouteId;
+  readonly typeName: string;
+  readonly legacy: boolean;
+  readonly requiresPreflight: boolean;
+  readonly requiresVictoryAudit: boolean;
+  readonly workspaceOverride?: "inherit";
+  readonly description: string;
+}
+
+export const TEAMWORK_ROUTES: readonly TeamworkRouteDefinition[] = [
+  {
+    id: "document",
+    typeName: "teamwork_document",
+    legacy: false,
+    requiresPreflight: true,
+    requiresVictoryAudit: true,
+    description: "Document Review",
+  },
+  {
+    id: "lean",
+    typeName: "teamwork_lean",
+    legacy: false,
+    requiresPreflight: true,
+    requiresVictoryAudit: true,
+    description: "Formal Math / Lean 4 (LEMMA)",
+  },
+  {
+    id: "proof-large",
+    typeName: "teamwork_proof",
+    legacy: false,
+    requiresPreflight: false,
+    requiresVictoryAudit: true,
+    description: "Math/Proof (Large Team)",
+  },
+  {
+    id: "proof",
+    typeName: "teamwork_pipeline",
+    legacy: false,
+    requiresPreflight: false,
+    requiresVictoryAudit: true,
+    description: "Math/Proof",
+  },
+  {
+    id: "optimizer",
+    typeName: "teamwork_optimizer",
+    legacy: false,
+    requiresPreflight: true,
+    requiresVictoryAudit: true,
+    workspaceOverride: "inherit",
+    description: "Codebase Optimization",
+  },
+  {
+    id: "general",
+    typeName: "teamwork_orchestrator",
+    legacy: false,
+    requiresPreflight: false,
+    requiresVictoryAudit: false,
+    description: "General",
+  },
+  {
+    id: "swe-light",
+    typeName: "teamwork_swe",
+    legacy: true,
+    requiresPreflight: false,
+    requiresVictoryAudit: true,
+    description: "SWE Light (legacy opt-in)",
+  },
+  {
+    id: "swe-project",
+    typeName: "teamwork_legacy_orchestrator",
+    legacy: true,
+    requiresPreflight: false,
+    requiresVictoryAudit: true,
+    description: "SWE Project (legacy opt-in)",
+  },
+];
+
+const TEAMWORK_ROUTE_BY_ID = new Map<string, TeamworkRouteDefinition>(
+  TEAMWORK_ROUTES.map((route) => [route.id, route]),
+);
+const TEAMWORK_ROUTE_BY_TYPE = new Map<string, TeamworkRouteDefinition>(
+  TEAMWORK_ROUTES.map((route) => [route.typeName, route]),
+);
+const TEAMWORK_ROUTE_BY_LOWER_TYPE = new Map<string, TeamworkRouteDefinition>(
+  TEAMWORK_ROUTES.map((route) => [route.typeName.toLowerCase(), route]),
+);
+
+export function teamworkRouteById(id: unknown): TeamworkRouteDefinition | undefined {
+  return typeof id === "string" ? TEAMWORK_ROUTE_BY_ID.get(id) : undefined;
+}
+
+export function teamworkRouteByTypeName(typeName: unknown): TeamworkRouteDefinition | undefined {
+  if (typeof typeName !== "string") return undefined;
+  return TEAMWORK_ROUTE_BY_TYPE.get(typeName) ?? TEAMWORK_ROUTE_BY_LOWER_TYPE.get(typeName.toLowerCase());
+}
+
+function teamworkLegacyMentioned(rawRequest: string): TeamworkRouteDefinition | null {
+  const lower = rawRequest.toLowerCase();
+  for (const route of TEAMWORK_ROUTES) {
+    if (!route.legacy) continue;
+    if (lower.includes(route.typeName.toLowerCase())) return route;
+  }
+  return null;
+}
+
+const TEAMWORK_ROUTE_SIGNAL_ORDER: readonly TeamworkRouteId[] = [
+  "document",
+  "lean",
+  "proof-large",
+  "proof",
+  "optimizer",
+];
+
+const TEAMWORK_ROUTE_SIGNALS: Record<Exclude<TeamworkRouteId, "general" | "swe-light" | "swe-project">, readonly RegExp[]> = {
+  document: [/\bdocument(?:ation)?\s+review\b/i, /\breview\s+(?:the\s+)?docs?\b/i, /\bteamwork_document\b/i],
+  lean: [/\blean\s*4\b/i, /\blemma\b/i, /\bformal\s+math\b/i, /\bteamwork_lean\b/i],
+  "proof-large": [/\blarge[-\s]+team\b/i, /\bteam\s+proof\b/i, /\bteamwork_proof\b/i],
+  proof: [/\bmath\b/i, /\bmath\s*\/\s*proof\b/i, /\bprove\b/i, /\btheorem\b/i, /\bformal\s+proof\b/i, /\bteamwork_pipeline\b/i],
+  optimizer: [/\boptimi[sz](?:e|ation)\b/i, /\bperformance\s+benchmark\b/i, /\bteamwork_optimizer\b/i],
+};
+
+/**
+ * Deterministic route selection (H10): legacy routes win only when their
+ * exact TypeName is named in the request; otherwise the current route table
+ * is matched in a fixed priority order with General as the default.
+ */
+export function selectTeamworkRoute(rawRequest: string, explicitRoute?: unknown): TeamworkRouteDefinition {
+  if (typeof rawRequest !== "string" || rawRequest.trim() === "") {
+    fail("invalid_input", "teamwork request text must be a non-empty string");
+  }
+  const legacy = teamworkLegacyMentioned(rawRequest);
+  if (legacy !== null) return legacy;
+  if (explicitRoute !== undefined) {
+    const selected =
+      typeof explicitRoute === "string"
+        ? (teamworkRouteById(explicitRoute) ?? teamworkRouteByTypeName(explicitRoute))
+        : undefined;
+    if (selected === undefined) {
+      fail("invalid_input", `unknown teamwork route: ${boundedEcho(explicitRoute)}`);
+    }
+    if (selected.legacy) {
+      fail("invalid_input", `legacy route ${selected.typeName} may only be selected by naming it explicitly in the request`);
+    }
+    return selected;
+  }
+  for (const routeId of TEAMWORK_ROUTE_SIGNAL_ORDER) {
+    for (const signal of TEAMWORK_ROUTE_SIGNALS[routeId as keyof typeof TEAMWORK_ROUTE_SIGNALS]) {
+      if (signal.test(rawRequest)) {
+        const route = TEAMWORK_ROUTE_BY_ID.get(routeId);
+        if (route !== undefined) return route;
+      }
+    }
+  }
+  const general = TEAMWORK_ROUTE_BY_ID.get("general");
+  if (general === undefined) return fail("io", "teamwork route table is missing the general route");
+  return general;
+}
+
+export const TEAMWORK_INTEGRITY_MODES = ["development", "demo", "benchmark"] as const;
+export type TeamworkIntegrityMode = (typeof TEAMWORK_INTEGRITY_MODES)[number];
+
+export interface TeamworkShortcutAnswers {
+  copyOssCore?: boolean;
+  prebuiltCoreLibraries?: boolean;
+  externalDelegation?: boolean;
+  readTestSource?: boolean;
+}
+
+export interface TeamworkIntegrityResolution {
+  readonly mode: TeamworkIntegrityMode;
+  readonly shortcuts: Required<TeamworkShortcutAnswers>;
+  readonly forbidden: string[];
+}
+
+const TEAMWORK_FORBIDDEN_DEVELOPMENT = [
+  "fabricated command outputs or test results",
+  "facade or stub implementations presented as complete work",
+];
+const TEAMWORK_FORBIDDEN_DEMO = [
+  "copying core logic from existing or open-source implementations",
+  "using pre-built libraries or frameworks for core logic",
+  "delegating core work to external scripts, tools or services",
+  "reading test source to reverse-engineer expected behavior",
+];
+const TEAMWORK_FORBIDDEN_BENCHMARK = [
+  "using non-stdlib dependencies for core logic (strictly standard library only)",
+  "mocked, skipped or deleted tests instead of real command execution",
+  "copying existing implementations instead of building from scratch",
+];
+
+export function forbiddenShortcutsForIntegrityMode(mode: TeamworkIntegrityMode): readonly string[] {
+  if (mode === "development") return [...TEAMWORK_FORBIDDEN_DEVELOPMENT];
+  if (mode === "demo") return [...TEAMWORK_FORBIDDEN_DEVELOPMENT, ...TEAMWORK_FORBIDDEN_DEMO];
+  return [...TEAMWORK_FORBIDDEN_DEVELOPMENT, ...TEAMWORK_FORBIDDEN_DEMO, ...TEAMWORK_FORBIDDEN_BENCHMARK];
+}
+
+/**
+ * H04 deterministic mapping: none of (a)-(d) -> development; some -> demo;
+ * all four -> benchmark. Floors: "from scratch" lifts to at least demo, and
+ * explicitly forbidding delegation lifts to benchmark.
+ */
+export function resolveTeamworkIntegrity(
+  answers: TeamworkShortcutAnswers | undefined,
+  requestText = "",
+): TeamworkIntegrityResolution {
+  const shortcuts: Required<TeamworkShortcutAnswers> = {
+    copyOssCore: answers?.copyOssCore === true,
+    prebuiltCoreLibraries: answers?.prebuiltCoreLibraries === true,
+    externalDelegation: answers?.externalDelegation === true,
+    readTestSource: answers?.readTestSource === true,
+  };
+  const selected = [
+    shortcuts.copyOssCore,
+    shortcuts.prebuiltCoreLibraries,
+    shortcuts.externalDelegation,
+    shortcuts.readTestSource,
+  ].filter(Boolean).length;
+  let mode: TeamworkIntegrityMode = selected === 4 ? "benchmark" : selected > 0 ? "demo" : "development";
+  const fromScratch = /\bfrom\s+scratch\b/i.test(requestText);
+  const forbidsDelegation =
+    /\b(?:must\s+not|do\s+not|never|without|no)\s+(?:externally\s+)?delegat(?:e|ion|ing)\b/i.test(requestText) ||
+    /\bno\s+external\s+(?:scripts?|tools?|services?)\b/i.test(requestText);
+  if (fromScratch && mode === "development") mode = "demo";
+  if (forbidsDelegation || (fromScratch && shortcuts.externalDelegation)) mode = "benchmark";
+  return { mode, shortcuts, forbidden: [...forbiddenShortcutsForIntegrityMode(mode)] };
+}
+
+export function sanitizeTeamworkProjectName(projectName: string): string {
+  const raw = String(projectName ?? "").trim().toLowerCase();
+  const slug = raw.replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 64);
+  return slug === "" ? "project" : slug;
+}
+
+/** H11 default new-project directory: lowercase `~/teamwork_projects/<project_name>`. */
+export function defaultTeamworkProjectDir(projectName: string, homeDir: string = homedir()): string {
+  if (typeof homeDir !== "string" || !isAbsolute(homeDir)) {
+    fail("invalid_input", "homeDir must be an absolute path");
+  }
+  return join(resolve(homeDir), "teamwork_projects", sanitizeTeamworkProjectName(projectName));
+}
+
+export interface TeamworkProjectDirOptions {
+  homeDir?: string;
+}
+
+/** Create/validate a new-project directory under `~/teamwork_projects` with symlink checks. */
+export function ensureTeamworkProjectDir(
+  projectNameOrPath: string,
+  options: TeamworkProjectDirOptions = {},
+): string {
+  const home = options.homeDir ?? homedir();
+  if (typeof home !== "string" || !isAbsolute(home)) {
+    fail("invalid_input", "homeDir must be an absolute path");
+  }
+  const resolvedHome = resolve(home);
+  const base = join(resolvedHome, "teamwork_projects");
+  const requested = String(projectNameOrPath ?? "").trim();
+  if (requested === "") fail("invalid_input", "project directory name must be non-empty");
+  const target = isAbsolute(requested)
+    ? resolve(requested)
+    : defaultTeamworkProjectDir(requested, resolvedHome);
+  const relToBase = relative(base, target);
+  if (
+    relToBase === "" ||
+    relToBase === ".." ||
+    relToBase.startsWith(`..${sep}`) ||
+    isAbsolute(relToBase)
+  ) {
+    // Explicit existing project directories outside the default base are allowed
+    // only when they are already real directories (checked below).
+    if (isAbsolute(requested)) {
+      assertNoSymlinkPathComponents(resolve(requested), "teamwork project workspace");
+    } else {
+      fail("containment", `teamwork project directory escapes ${base}: ${boundedEcho(target)}`);
+    }
+  } else {
+    assertNoSymlinkPathComponents(target, "teamwork project workspace");
+  }
+  try {
+    mkdirSync(target, { recursive: true, mode: DIR_MODE });
+  } catch (error) {
+    fail("io", `cannot create teamwork project directory ${target}: ${errorMessage(error)}`);
+  }
+  assertNoSymlinkPathComponents(target, "teamwork project workspace");
+  const canonical = canonicalIfExists(target);
+  let stats;
+  try {
+    stats = statSync(canonical);
+  } catch (error) {
+    fail("io", `cannot inspect teamwork project directory ${target}: ${errorMessage(error)}`);
+  }
+  if (!stats.isDirectory()) fail("invalid_input", `teamwork project workspace is not a directory: ${target}`);
+  return canonical;
+}
+
+/** lstat-check every existing component of an absolute path for symlinks. */
+function assertNoSymlinkPathComponents(absolutePath: string, what: string): void {
+  if (!isAbsolute(absolutePath)) fail("containment", `${what} must be an absolute path`);
+  const resolved = resolve(absolutePath);
+  const parts = resolved.split(sep).filter((part) => part.length > 0);
+  let current: string = sep;
+  for (const part of parts) {
+    current = join(current, part);
+    let stats;
+    try {
+      stats = lstatSync(current);
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") break;
+      fail("io", `cannot inspect ${what} component ${current}: ${errorMessage(error)}`);
+    }
+    if (stats.isSymbolicLink()) fail("symlink", `refusing symlinked ${what} component: ${current}`);
+    if (!stats.isDirectory() && current !== resolved) {
+      fail("invalid_input", `${what} component is not a directory: ${current}`);
+    }
+  }
+}
+
+/** Validate an explicit project workspace path: absolute, control-free, no symlinks. */
+export function validateTeamworkProjectWorkspace(workspace: unknown): string {
+  if (typeof workspace !== "string" || workspace.trim() === "") {
+    fail("invalid_input", "projectWorkspace must be a non-empty absolute path");
+  }
+  if (hasControlChars(workspace)) fail("invalid_input", "projectWorkspace must not contain control characters");
+  if (!isAbsolute(workspace)) fail("containment", "projectWorkspace must be an absolute path");
+  assertNoSymlinkPathComponents(workspace, "teamwork project workspace");
+  return resolve(workspace);
+}
+
+export const TEAMWORK_MAX_ARTIFACT_BYTES = 256 * 1024;
+export const TEAMWORK_MAX_REQUEST_BYTES = 256 * 1024;
+export const TEAMWORK_MAX_PLAN_BYTES = 256 * 1024;
+export const TEAMWORK_MAX_PROGRESS_BYTES = 256 * 1024;
+export const TEAMWORK_MAX_SESSIONS_BYTES = 256 * 1024;
+export const TEAMWORK_MAX_REPAIR_ITERATIONS = 32;
+export const TEAMWORK_MAX_DEPTH = 3;
+export const TEAMWORK_MAX_OWNED_PATHS = 128;
+export const TEAMWORK_MAX_MILESTONES = 64;
+export const TEAMWORK_MAX_WORKSTREAMS = 64;
+
+export const TEAMWORK_PHASES = [
+  "scoping",
+  "awaiting_approval",
+  "executing",
+  "verifying",
+  "rotating",
+  "final_audit",
+  "completed",
+  "failed",
+  "aborted",
+] as const;
+export type TeamworkPhase = (typeof TEAMWORK_PHASES)[number];
+
+export const TEAMWORK_MILESTONE_STATES = [
+  "pending",
+  "in_progress",
+  "verifying",
+  "passed",
+  "failed",
+  "blocked",
+] as const;
+export type TeamworkMilestoneState = (typeof TEAMWORK_MILESTONE_STATES)[number];
+
+export const TEAMWORK_ROLES = [
+  "sentinel",
+  "interviewer",
+  "orchestrator",
+  "spec_miner",
+  "spec_reviewer",
+  "test_writer",
+  "implementer",
+  "reviewer",
+  "challenger",
+  "critic",
+  "auditor",
+  "victory_auditor",
+  "dependency",
+  "explorer",
+  "worker",
+] as const;
+export type TeamworkRole = (typeof TEAMWORK_ROLES)[number];
+
+export const TEAMWORK_READ_ONLY_ROLES: ReadonlySet<TeamworkRole> = new Set<TeamworkRole>([
+  "sentinel",
+  "interviewer",
+  "orchestrator",
+  "spec_miner",
+  "spec_reviewer",
+  "reviewer",
+  "challenger",
+  "critic",
+  "auditor",
+  "victory_auditor",
+  "dependency",
+  "explorer",
+]);
+
+export const TEAMWORK_GATES = [
+  "test_writer",
+  "reviewer",
+  "challenger",
+  "critic",
+  "auditor",
+  "victory_auditor",
+  "dependency",
+  "final_gate",
+] as const;
+export type TeamworkGateName = (typeof TEAMWORK_GATES)[number];
+
+export const TEAMWORK_GATE_VERDICTS = [
+  "PASS",
+  "FAIL",
+  "INTEGRITY VIOLATION",
+  "VICTORY CONFIRMED",
+  "VICTORY REJECTED",
+] as const;
+export type TeamworkGateVerdict = (typeof TEAMWORK_GATE_VERDICTS)[number];
+
+const TEAMWORK_ROLE_SET: ReadonlySet<string> = new Set(TEAMWORK_ROLES);
+const TEAMWORK_PHASE_SET: ReadonlySet<string> = new Set(TEAMWORK_PHASES);
+const TEAMWORK_GATE_SET: ReadonlySet<string> = new Set(TEAMWORK_GATES);
+const TEAMWORK_VERDICT_SET: ReadonlySet<string> = new Set(TEAMWORK_GATE_VERDICTS);
+const TEAMWORK_MILESTONE_STATE_SET: ReadonlySet<string> = new Set(TEAMWORK_MILESTONE_STATES);
+const TEAMWORK_MODE_SET: ReadonlySet<string> = new Set(TEAMWORK_INTEGRITY_MODES);
+const TEAMWORK_AGENT_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
+export interface TeamworkRequestArtifact {
+  version: 1;
+  runId: string;
+  goal: string;
+  rawRequest: string;
+  promptDraft: string;
+  scope: string;
+  objectives: string[];
+  acceptanceCriteria: string[];
+  shortcuts: Required<TeamworkShortcutAnswers>;
+  integrityMode: TeamworkIntegrityMode;
+  forbidden: string[];
+  projectWorkspace: string;
+  existingProject: boolean;
+  route: TeamworkRouteId;
+  skipInterview: boolean;
+  approved: boolean;
+  approvedAt: string | null;
+  approvalToken: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TeamworkRequestDraftInput {
+  runId: string;
+  goal: string;
+  rawRequest: string;
+  scope?: string;
+  objectives?: string[];
+  acceptanceCriteria?: string[];
+  shortcuts?: TeamworkShortcutAnswers;
+  projectWorkspace: string;
+  existingProject?: boolean;
+  route?: TeamworkRouteId | string;
+  skipInterview?: boolean;
+  now?: string;
+}
+
+export interface TeamworkMilestone {
+  id: string;
+  title: string;
+  description: string;
+  state: TeamworkMilestoneState;
+  workerTracks: string[];
+  dependsOn: string[];
+}
+
+export interface TeamworkWorkstream {
+  trackId: string;
+  role: TeamworkRole;
+  title: string;
+  milestoneId: string;
+  active: boolean;
+}
+
+export interface TeamworkProjectPlan {
+  version: 1;
+  runId: string;
+  route: TeamworkRouteId;
+  executionPath: string;
+  integrityMode: TeamworkIntegrityMode;
+  goal: string;
+  workspace: string;
+  milestones: TeamworkMilestone[];
+  workstreams: TeamworkWorkstream[];
+  ownership: Record<string, string[]>;
+  dependencyGraph: Record<string, string[]>;
+  activeGeneration: number;
+  updatedAt: string;
+}
+
+export interface TeamworkMilestoneProgress {
+  state: TeamworkMilestoneState;
+  attempts: number;
+}
+
+export interface TeamworkGateVerdictRecord {
+  milestoneId: string;
+  gate: TeamworkGateName;
+  verdict: TeamworkGateVerdict;
+  mode: TeamworkIntegrityMode;
+  evidence: string;
+  treeHash?: string;
+  at: string;
+}
+
+export interface TeamworkFinalAuditRecord {
+  gate: "victory_auditor" | "final_gate";
+  verdict: "PASS" | "FAIL";
+  mode: TeamworkIntegrityMode;
+  evidence: string;
+  at: string;
+}
+
+export interface TeamworkProgressArtifact {
+  version: 1;
+  runId: string;
+  phase: TeamworkPhase;
+  activeMilestone: string | null;
+  milestones: Record<string, TeamworkMilestoneProgress>;
+  generation: number;
+  repairIterations: number;
+  deadEnds: string[];
+  gateVerdicts: TeamworkGateVerdictRecord[];
+  finalAudit: TeamworkFinalAuditRecord | null;
+  updatedAt: string;
+}
+
+export interface TeamworkSessionRecord {
+  sessionID: string;
+  role: TeamworkRole;
+  agentId: string;
+  depth: number;
+  generation: number;
+  workspace: string;
+  ownedPaths: string[];
+  readOnly: boolean;
+  scratchDir: string;
+  milestoneId: string | null;
+  createdAt: string;
+  retired: boolean;
+}
+
+export interface TeamworkSessionMap {
+  version: 1;
+  runId: string;
+  sessions: Record<string, TeamworkSessionRecord>;
+  updatedAt: string;
+}
+
+function teamworkTimestamp(value: unknown, what: string): string {
+  if (typeof value !== "string" || value.trim() === "" || hasControlChars(value) || byteLength(value) > 128) {
+    fail("invalid_input", `${what} must be a non-empty single-line timestamp string`);
+  }
+  return value;
+}
+
+function teamworkOptionalTimestampOrNull(value: unknown, what: string): string | null {
+  if (value === null) return null;
+  return teamworkTimestamp(value, what);
+}
+
+function teamworkStringArray(
+  code: RunErrorCode,
+  value: unknown,
+  what: string,
+  options: { maxItems?: number; allowEmpty?: boolean; itemMaxBytes?: number } = {},
+): string[] {
+  const maxItems = options.maxItems ?? 128;
+  const itemMaxBytes = options.itemMaxBytes ?? 4096;
+  if (!Array.isArray(value)) fail(code, `${what} must be an array of strings`);
+  if (value.length > maxItems) fail(code, `${what} must contain at most ${maxItems} entries`);
+  if (options.allowEmpty === false && value.length === 0) fail(code, `${what} must not be empty`);
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string" || item.trim() === "") fail(code, `${what} items must be non-empty strings`);
+    if (hasControlChars(item) && !item.includes("\n") && !item.includes("\t")) {
+      fail(code, `${what} items must not contain control characters`);
+    }
+    if (byteLength(item) > itemMaxBytes) fail(code, `${what} item exceeds ${itemMaxBytes} bytes`);
+    out.push(item);
+  }
+  return out;
+}
+
+function teamworkText(
+  code: RunErrorCode,
+  value: unknown,
+  what: string,
+  nonEmpty: boolean,
+  maxBytes = TEAMWORK_MAX_ARTIFACT_BYTES,
+): string {
+  if (typeof value !== "string" || (nonEmpty && value.trim() === "")) {
+    fail(code, `${what} must be ${nonEmpty ? "a non-empty " : "a "}string`);
+  }
+  if (byteLength(value) > maxBytes) fail(code, `${what} exceeds the ${maxBytes}-byte cap`);
+  return value;
+}
+
+function requireBooleanField(code: RunErrorCode, value: unknown, what: string): boolean {
+  if (typeof value !== "boolean") fail(code, `${what} must be a boolean`);
+  return value;
+}
+
+function normalizeTeamworkOwnedPath(raw: unknown, code: RunErrorCode, what: string): string {
+  if (typeof raw !== "string" || raw.trim() === "") fail(code, `${what} must be a non-empty relative path`);
+  if (hasControlChars(raw)) fail(code, `${what} must not contain control characters`);
+  if (raw.includes("\\")) fail(code, `${what} must use forward slashes: ${boundedEcho(raw)}`);
+  if (raw.startsWith("/") || /^[A-Za-z]:/.test(raw)) fail(code, `${what} must be relative to the project workspace`);
+  const parts: string[] = [];
+  for (const part of raw.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") fail(code, `${what} must not contain .. segments`);
+    parts.push(part);
+  }
+  if (parts.length === 0) fail(code, `${what} must name a path inside the project workspace`);
+  const normalized = parts.join("/");
+  if (byteLength(normalized) > 1024) fail(code, `${what} exceeds 1024 bytes`);
+  return normalized;
+}
+
+function teamworkPathsOverlap(left: string, right: string): boolean {
+  return left === right || left.startsWith(`${right}/`) || right.startsWith(`${left}/`);
+}
+
+function validateTeamworkOwnershipDisjointness(
+  code: RunErrorCode,
+  workstreams: readonly TeamworkWorkstream[],
+  ownership: Record<string, string[]>,
+): void {
+  const activeTracks = workstreams.filter((ws) => ws.active).map((ws) => ws.trackId);
+  for (let i = 0; i < activeTracks.length; i += 1) {
+    for (let j = i + 1; j < activeTracks.length; j += 1) {
+      const left = ownership[activeTracks[i] as string] ?? [];
+      const right = ownership[activeTracks[j] as string] ?? [];
+      for (const a of left) {
+        for (const b of right) {
+          if (teamworkPathsOverlap(a, b)) {
+            fail(
+              code,
+              `ownership conflict: active workers ${activeTracks[i]} (${a}) and ${activeTracks[j]} (${b}) own overlapping paths`,
+            );
+          }
+        }
+      }
+    }
+  }
+}
+
+function validateTeamworkRequestObject(raw: unknown, what: string): TeamworkRequestArtifact {
+  const code: RunErrorCode = "invalid_request";
+  if (!isRecord(raw)) fail(code, `${what} must be an object`);
+  requireExactKeys(
+    code,
+    raw,
+    [
+      "version",
+      "runId",
+      "goal",
+      "rawRequest",
+      "promptDraft",
+      "scope",
+      "objectives",
+      "acceptanceCriteria",
+      "shortcuts",
+      "integrityMode",
+      "forbidden",
+      "projectWorkspace",
+      "existingProject",
+      "route",
+      "skipInterview",
+      "approved",
+      "approvedAt",
+      "approvalToken",
+      "createdAt",
+      "updatedAt",
+    ],
+    what,
+  );
+  if (raw["version"] !== 1) fail(code, `${what}.version must be 1`);
+  const runId = requireId(code, raw["runId"], `${what}.runId`);
+  const goal = teamworkText(code, raw["goal"], `${what}.goal`, true, MAX_GOAL_BYTES);
+  const rawRequest = teamworkText(code, raw["rawRequest"], `${what}.rawRequest`, true, TEAMWORK_MAX_REQUEST_BYTES);
+  const promptDraft = teamworkText(code, raw["promptDraft"], `${what}.promptDraft`, false, TEAMWORK_MAX_REQUEST_BYTES);
+  const scope = teamworkText(code, raw["scope"], `${what}.scope`, false, 4096);
+  const objectives = teamworkStringArray(code, raw["objectives"], `${what}.objectives`, { maxItems: 64, itemMaxBytes: 4096 });
+  const acceptanceCriteria = teamworkStringArray(code, raw["acceptanceCriteria"], `${what}.acceptanceCriteria`, {
+    maxItems: 64,
+    itemMaxBytes: 4096,
+  });
+  const shortcutsRaw = raw["shortcuts"];
+  if (!isRecord(shortcutsRaw)) fail(code, `${what}.shortcuts must be an object`);
+  requireExactKeys(
+    code,
+    shortcutsRaw,
+    ["copyOssCore", "prebuiltCoreLibraries", "externalDelegation", "readTestSource"],
+    `${what}.shortcuts`,
+  );
+  const shortcuts: Required<TeamworkShortcutAnswers> = {
+    copyOssCore: requireBooleanField(code, shortcutsRaw["copyOssCore"], `${what}.shortcuts.copyOssCore`),
+    prebuiltCoreLibraries: requireBooleanField(code, shortcutsRaw["prebuiltCoreLibraries"], `${what}.shortcuts.prebuiltCoreLibraries`),
+    externalDelegation: requireBooleanField(code, shortcutsRaw["externalDelegation"], `${what}.shortcuts.externalDelegation`),
+    readTestSource: requireBooleanField(code, shortcutsRaw["readTestSource"], `${what}.shortcuts.readTestSource`),
+  };
+  const integrityMode = requireEnum(code, raw["integrityMode"], TEAMWORK_INTEGRITY_MODES, `${what}.integrityMode`);
+  const forbidden = teamworkStringArray(code, raw["forbidden"], `${what}.forbidden`, { maxItems: 32, itemMaxBytes: 512, allowEmpty: false });
+  const projectWorkspace = validateTeamworkProjectWorkspace(raw["projectWorkspace"]);
+  const existingProject = requireBooleanField(code, raw["existingProject"], `${what}.existingProject`);
+  const routeId = requireEnum(code, raw["route"], TEAMWORK_ROUTE_IDS, `${what}.route`);
+  const skipInterview = requireBooleanField(code, raw["skipInterview"], `${what}.skipInterview`);
+  const approved = requireBooleanField(code, raw["approved"], `${what}.approved`);
+  const approvedAt = teamworkOptionalTimestampOrNull(raw["approvedAt"], `${what}.approvedAt`);
+  const approvalToken = raw["approvalToken"] === null
+    ? null
+    : teamworkText(code, raw["approvalToken"], `${what}.approvalToken`, true, 512);
+  if (approved && (approvedAt === null || approvalToken === null)) {
+    fail(code, `${what} approved request requires approvedAt and approvalToken`);
+  }
+  if (!approved && (approvedAt !== null || approvalToken !== null)) {
+    fail(code, `${what} unapproved request must have null approvedAt and approvalToken`);
+  }
+  if (approved && acceptanceCriteria.length === 0) {
+    fail(code, `${what} approved request requires at least one acceptance criterion`);
+  }
+  const createdAt = teamworkTimestamp(raw["createdAt"], `${what}.createdAt`);
+  const updatedAt = teamworkTimestamp(raw["updatedAt"], `${what}.updatedAt`);
+  return {
+    version: 1,
+    runId,
+    goal,
+    rawRequest,
+    promptDraft,
+    scope,
+    objectives,
+    acceptanceCriteria,
+    shortcuts,
+    integrityMode,
+    forbidden,
+    projectWorkspace,
+    existingProject,
+    route: routeId,
+    skipInterview,
+    approved,
+    approvedAt,
+    approvalToken,
+    createdAt,
+    updatedAt,
+  };
+}
+
+export function validateTeamworkRequest(request: unknown): TeamworkRequestArtifact {
+  return validateTeamworkRequestObject(request, "teamwork request");
+}
+
+export function buildTeamworkPromptDraft(input: {
+  goal: string;
+  scope: string;
+  objectives: readonly string[];
+  acceptanceCriteria: readonly string[];
+  forbidden: readonly string[];
+  integrityMode: TeamworkIntegrityMode;
+  projectWorkspace: string;
+}): string {
+  const lines: string[] = [];
+  lines.push(input.goal.trim());
+  lines.push("");
+  if (input.scope.trim() !== "") lines.push(input.scope.trim());
+  if (input.projectWorkspace.trim() !== "") lines.push(`Working directory: ${input.projectWorkspace}`);
+  lines.push(`Integrity mode: ${input.integrityMode}`);
+  lines.push("The team must NOT:");
+  for (const item of input.forbidden) lines.push(`- ${item}`);
+  lines.push("");
+  lines.push("## Requirements");
+  if (input.objectives.length === 0) {
+    lines.push("### R1.");
+    lines.push(input.goal.trim());
+  } else {
+    input.objectives.forEach((objective, index) => {
+      lines.push(`### R${index + 1}.`);
+      lines.push(objective.trim());
+    });
+  }
+  lines.push("");
+  lines.push("## Acceptance Criteria");
+  if (input.acceptanceCriteria.length === 0) {
+    lines.push("- [ ] Complete the stated goal with verifiable evidence.");
+  } else {
+    for (const criterion of input.acceptanceCriteria) lines.push(`- [ ] ${criterion.trim()}`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+export function buildTeamworkRequestDraft(input: TeamworkRequestDraftInput): TeamworkRequestArtifact {
+  const now = input.now ?? new Date().toISOString();
+  const route =
+    input.route === undefined
+      ? selectTeamworkRoute(input.rawRequest)
+      : (teamworkRouteById(input.route) ?? teamworkRouteByTypeName(input.route));
+  if (route === undefined) fail("invalid_input", `unknown teamwork route: ${boundedEcho(input.route)}`);
+  if (route.legacy && !input.rawRequest.toLowerCase().includes(route.typeName.toLowerCase())) {
+    fail("invalid_input", `legacy route ${route.typeName} requires explicit opt-in by exact TypeName`);
+  }
+  const integrity = resolveTeamworkIntegrity(input.shortcuts, `${input.rawRequest}\n${input.goal}`);
+  const scope = input.scope ?? route.description;
+  const skipInterview = input.skipInterview === true;
+  const objectives = input.objectives ?? (skipInterview ? [input.goal] : []);
+  const acceptanceCriteria =
+    input.acceptanceCriteria ?? (skipInterview ? [`Complete the request with verifiable evidence: ${input.goal}`] : []);
+  const promptDraft = buildTeamworkPromptDraft({
+    goal: input.goal,
+    scope,
+    objectives,
+    acceptanceCriteria,
+    forbidden: integrity.forbidden,
+    integrityMode: integrity.mode,
+    projectWorkspace: input.projectWorkspace,
+  });
+  return {
+    version: 1,
+    runId: input.runId,
+    goal: input.goal,
+    rawRequest: input.rawRequest,
+    promptDraft,
+    scope,
+    objectives,
+    acceptanceCriteria,
+    shortcuts: integrity.shortcuts,
+    integrityMode: integrity.mode,
+    forbidden: [...integrity.forbidden],
+    projectWorkspace: validateTeamworkProjectWorkspace(input.projectWorkspace),
+    existingProject: input.existingProject === true,
+    route: route.id,
+    skipInterview,
+    approved: false,
+    approvedAt: null,
+    approvalToken: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+function teamworkArtifactDir(runDir: string, options: StoreOptions | undefined, create: boolean): string | null {
+  const dir = assertContainedRunDir(runDir, options);
+  const tdir = join(dir, "teamwork");
+  assertNoSymlinkComponents(dir, tdir);
+  if (!create) {
+    if (!pathExistsLstat(tdir)) return null;
+    return tdir;
+  }
+  ensureDirectoryWithin(dir, tdir);
+  return tdir;
+}
+
+function teamworkWriteJson(filePath: string, value: unknown): void {
+  assertFileSafe(filePath);
+  const content = `${JSON.stringify(value, null, 2)}\n`;
+  writeTextAtomic(filePath, content);
+}
+
+function teamworkWriteText(filePath: string, content: string): void {
+  assertFileSafe(filePath);
+  writeTextAtomic(filePath, content);
+}
+
+function teamworkReadJsonOptional(filePath: string, invalidCode: RunErrorCode, what: string): unknown | undefined {
+  let content: string;
+  try {
+    content = readTextNoFollow(filePath, invalidCode);
+  } catch (error) {
+    if (error instanceof RunError && error.code === "not_found") return undefined;
+    throw error;
+  }
+  try {
+    return JSON.parse(content) as unknown;
+  } catch {
+    fail(invalidCode, `stored ${what} is corrupt: ${filePath}`);
+  }
+}
+
+function renderRequestMarkdown(request: TeamworkRequestArtifact): string {
+  const lines = [`# Original User Request`, "", request.rawRequest.trim(), "", `## Prompt Draft`, "", request.promptDraft.trim(), ""];
+  lines.push(`Integrity mode: ${request.integrityMode}`);
+  lines.push(`Approved: ${request.approved ? "yes" : "no"}`);
+  if (request.approvedAt !== null) lines.push(`Approved at: ${request.approvedAt}`);
+  lines.push(`Working directory: ${request.projectWorkspace}`);
+  return `${lines.join("\n")}\n`;
+}
+
+export function loadTeamworkRequest(runDir: string, options?: StoreOptions): TeamworkRequestArtifact | undefined {
+  const tdir = teamworkArtifactDir(runDir, options, false);
+  if (tdir === null) return undefined;
+  const raw = teamworkReadJsonOptional(join(tdir, "request.json"), "invalid_request", "teamwork request.json");
+  if (raw === undefined) return undefined;
+  return validateTeamworkRequest(raw);
+}
+
+/**
+ * Write the Phase 1 request artifact. Once approved, the artifact is
+ * immutable: any differing rewrite fails closed (`invalid_request`).
+ */
+export function writeTeamworkRequest(
+  runDir: string,
+  request: unknown,
+  options?: StoreOptions,
+): TeamworkRequestArtifact {
+  const validated = validateTeamworkRequest(request);
+  const handle = loadRun(runDir, options);
+  if (validated.runId !== handle.runId) {
+    fail("invalid_request", `request.runId ${validated.runId} does not match run ${handle.runId}`);
+  }
+  const tdir = teamworkArtifactDir(runDir, options, true) as string;
+  const requestPath = join(tdir, "request.json");
+  const existingRaw = teamworkReadJsonOptional(requestPath, "invalid_request", "teamwork request.json");
+  if (existingRaw !== undefined) {
+    const existing = validateTeamworkRequest(existingRaw);
+    if (existing.approved && canonicalJson(existing) !== canonicalJson(validated)) {
+      fail("invalid_request", "approved teamwork request is immutable; create a new run for a different request");
+    }
+  }
+  if (byteLength(`${JSON.stringify(validated, null, 2)}\n`) > TEAMWORK_MAX_REQUEST_BYTES) {
+    fail("invalid_request", `teamwork request exceeds the ${TEAMWORK_MAX_REQUEST_BYTES}-byte cap`);
+  }
+  teamworkWriteJson(requestPath, validated);
+  const reqMd = renderRequestMarkdown(validated);
+  teamworkWriteText(join(tdir, "ORIGINAL_REQUEST.md"), reqMd);
+  teamworkWriteText(join(tdir, "REQUEST.md"), reqMd);
+  teamworkWriteText(join(tdir, "prompt_draft.md"), `${validated.promptDraft.trim()}\n`);
+  return validated;
+}
+
+/** Explicit single-confirmation approval: records timestamp + token, immutable after. */
+export function approveTeamworkRequest(
+  runDir: string,
+  options?: StoreOptions & { approvalToken?: string; now?: string },
+): TeamworkRequestArtifact {
+  const existing = loadTeamworkRequest(runDir, options);
+  if (existing === undefined) fail("not_found", "teamwork request.json does not exist; write a request draft first");
+  if (existing.approved) return existing;
+  if (existing.acceptanceCriteria.length === 0) {
+    fail("invalid_request", "cannot approve request without at least one acceptance criterion");
+  }
+  const now = options?.now ?? new Date().toISOString();
+  const token =
+    options?.approvalToken !== undefined && options.approvalToken.trim() !== ""
+      ? options.approvalToken
+      : `tw-${randomBytes(12).toString("hex")}`;
+  const approved: TeamworkRequestArtifact = {
+    ...existing,
+    approved: true,
+    approvedAt: teamworkTimestamp(now, "approvedAt"),
+    approvalToken: token,
+    updatedAt: teamworkTimestamp(now, "updatedAt"),
+  };
+  return writeTeamworkRequest(runDir, approved, options);
+}
+
+function validateTeamworkMilestone(raw: unknown, what: string): TeamworkMilestone {
+  const code: RunErrorCode = "invalid_plan";
+  if (!isRecord(raw)) fail(code, `${what} must be an object`);
+  requireExactKeys(code, raw, ["id", "title", "description", "state", "workerTracks", "dependsOn"], what);
+  const id = requireId(code, raw["id"], `${what}.id`);
+  const title = teamworkText(code, raw["title"], `${what}.title`, true, 1024);
+  const description = teamworkText(code, raw["description"], `${what}.description`, false, 4096);
+  const state = requireEnum(code, raw["state"], TEAMWORK_MILESTONE_STATES, `${what}.state`);
+  const workerTracks = teamworkStringArray(code, raw["workerTracks"], `${what}.workerTracks`, { maxItems: 64, itemMaxBytes: 40 });
+  for (const track of workerTracks) {
+    if (!isValidRunId(track)) fail(code, `${what}.workerTracks contains invalid track id ${boundedEcho(track)}`);
+  }
+  const dependsOn = teamworkStringArray(code, raw["dependsOn"], `${what}.dependsOn`, { maxItems: 64, itemMaxBytes: 40 });
+  for (const dep of dependsOn) {
+    if (!isValidRunId(dep)) fail(code, `${what}.dependsOn contains invalid milestone id ${boundedEcho(dep)}`);
+  }
+  return { id, title, description, state, workerTracks, dependsOn };
+}
+
+function validateTeamworkWorkstream(raw: unknown, what: string): TeamworkWorkstream {
+  const code: RunErrorCode = "invalid_plan";
+  if (!isRecord(raw)) fail(code, `${what} must be an object`);
+  requireExactKeys(code, raw, ["trackId", "role", "title", "milestoneId", "active"], what);
+  const trackId = requireId(code, raw["trackId"], `${what}.trackId`);
+  const role = requireEnum(code, raw["role"], TEAMWORK_ROLES, `${what}.role`);
+  const title = teamworkText(code, raw["title"], `${what}.title`, true, 1024);
+  const milestoneId = requireId(code, raw["milestoneId"], `${what}.milestoneId`);
+  const active = requireBooleanField(code, raw["active"], `${what}.active`);
+  return { trackId, role, title, milestoneId, active };
+}
+
+export function validateTeamworkPlan(plan: unknown): TeamworkProjectPlan {
+  const code: RunErrorCode = "invalid_plan";
+  if (!isRecord(plan)) fail(code, "teamwork plan must be an object");
+  requireExactKeys(
+    code,
+    plan,
+    [
+      "version",
+      "runId",
+      "route",
+      "executionPath",
+      "integrityMode",
+      "goal",
+      "workspace",
+      "milestones",
+      "workstreams",
+      "ownership",
+      "dependencyGraph",
+      "activeGeneration",
+      "updatedAt",
+    ],
+    "teamwork plan",
+  );
+  if (plan["version"] !== 1) fail(code, "teamwork plan.version must be 1");
+  const runId = requireId(code, plan["runId"], "teamwork plan.runId");
+  const route = requireEnum(code, plan["route"], TEAMWORK_ROUTE_IDS, "teamwork plan.route");
+  const executionPath = teamworkText(code, plan["executionPath"], "teamwork plan.executionPath", true, 128);
+  const integrityMode = requireEnum(code, plan["integrityMode"], TEAMWORK_INTEGRITY_MODES, "teamwork plan.integrityMode");
+  const goal = teamworkText(code, plan["goal"], "teamwork plan.goal", true, MAX_GOAL_BYTES);
+  const workspace = validateTeamworkProjectWorkspace(plan["workspace"]);
+  if (!Array.isArray(plan["milestones"])) fail(code, "teamwork plan.milestones must be an array");
+  const milestones = plan["milestones"].map((m, i) => validateTeamworkMilestone(m, `teamwork plan.milestones[${i}]`));
+  if (milestones.length === 0 || milestones.length > TEAMWORK_MAX_MILESTONES) {
+    fail(code, `teamwork plan.milestones must contain 1-${TEAMWORK_MAX_MILESTONES} entries`);
+  }
+  const milestoneIds = new Set<string>();
+  for (const milestone of milestones) {
+    if (milestoneIds.has(milestone.id)) fail(code, `duplicate milestone id ${milestone.id}`);
+    milestoneIds.add(milestone.id);
+  }
+  for (const milestone of milestones) {
+    for (const dep of milestone.dependsOn) {
+      if (dep === milestone.id) fail(code, `milestone ${milestone.id} cannot depend on itself`);
+      if (!milestoneIds.has(dep)) fail(code, `milestone ${milestone.id} depends on unknown milestone ${dep}`);
+    }
+  }
+  if (!Array.isArray(plan["workstreams"])) fail(code, "teamwork plan.workstreams must be an array");
+  const workstreams = plan["workstreams"].map((w, i) => validateTeamworkWorkstream(w, `teamwork plan.workstreams[${i}]`));
+  if (workstreams.length === 0 || workstreams.length > TEAMWORK_MAX_WORKSTREAMS) {
+    fail(code, `teamwork plan.workstreams must contain 1-${TEAMWORK_MAX_WORKSTREAMS} entries`);
+  }
+  const trackIds = new Set<string>();
+  for (const ws of workstreams) {
+    if (trackIds.has(ws.trackId)) fail(code, `duplicate workstream trackId ${ws.trackId}`);
+    trackIds.add(ws.trackId);
+    if (!milestoneIds.has(ws.milestoneId)) {
+      fail(code, `workstream ${ws.trackId} references unknown milestone ${ws.milestoneId}`);
+    }
+  }
+  for (const milestone of milestones) {
+    for (const track of milestone.workerTracks) {
+      if (!trackIds.has(track)) fail(code, `milestone ${milestone.id} references unknown workerTrack ${track}`);
+    }
+  }
+  const ownershipRaw = plan["ownership"];
+  if (!isRecord(ownershipRaw)) fail(code, "teamwork plan.ownership must be an object mapping trackId -> ownedPaths[]");
+  const ownership: Record<string, string[]> = {};
+  for (const [trackId, rawPaths] of Object.entries(ownershipRaw)) {
+    if (!trackIds.has(trackId)) fail(code, `teamwork plan.ownership contains unknown trackId ${boundedEcho(trackId)}`);
+    if (!Array.isArray(rawPaths)) fail(code, `teamwork plan.ownership.${trackId} must be an array`);
+    if (rawPaths.length > TEAMWORK_MAX_OWNED_PATHS) {
+      fail(code, `teamwork plan.ownership.${trackId} exceeds ${TEAMWORK_MAX_OWNED_PATHS} paths`);
+    }
+    const seen = new Set<string>();
+    const normalized: string[] = [];
+    for (const rawPath of rawPaths) {
+      const path = normalizeTeamworkOwnedPath(rawPath, code, `teamwork plan.ownership.${trackId}`);
+      if (seen.has(path)) fail(code, `teamwork plan.ownership.${trackId} lists duplicate path ${path}`);
+      seen.add(path);
+      normalized.push(path);
+    }
+    ownership[trackId] = normalized;
+  }
+  for (const ws of workstreams) {
+    if (!Object.hasOwn(ownership, ws.trackId)) {
+      fail(code, `teamwork plan.ownership is missing workstream ${ws.trackId}`);
+    }
+  }
+  validateTeamworkOwnershipDisjointness(code, workstreams, ownership);
+  const graphRaw = plan["dependencyGraph"];
+  if (!isRecord(graphRaw)) fail(code, "teamwork plan.dependencyGraph must be an object");
+  const dependencyGraph: Record<string, string[]> = {};
+  for (const [id, rawDeps] of Object.entries(graphRaw)) {
+    if (!milestoneIds.has(id)) fail(code, `teamwork plan.dependencyGraph contains unknown milestone ${boundedEcho(id)}`);
+    const deps = teamworkStringArray(code, rawDeps, `teamwork plan.dependencyGraph.${id}`, { maxItems: 64, itemMaxBytes: 40 });
+    for (const dep of deps) {
+      if (!milestoneIds.has(dep)) fail(code, `dependencyGraph.${id} references unknown milestone ${boundedEcho(dep)}`);
+    }
+    dependencyGraph[id] = deps;
+  }
+  for (const milestone of milestones) {
+    if (!Object.hasOwn(dependencyGraph, milestone.id)) dependencyGraph[milestone.id] = [...milestone.dependsOn];
+  }
+  const activeGeneration = plan["activeGeneration"];
+  if (typeof activeGeneration !== "number" || !Number.isSafeInteger(activeGeneration) || activeGeneration < 1) {
+    fail(code, "teamwork plan.activeGeneration must be an integer >= 1");
+  }
+  const updatedAt = teamworkTimestamp(plan["updatedAt"], "teamwork plan.updatedAt");
+  return {
+    version: 1,
+    runId,
+    route,
+    executionPath,
+    integrityMode,
+    goal,
+    workspace,
+    milestones,
+    workstreams,
+    ownership,
+    dependencyGraph,
+    activeGeneration,
+    updatedAt,
+  };
+}
+
+function renderProjectPlanMarkdown(plan: TeamworkProjectPlan): string {
+  const lines = [
+    `# Project Plan`,
+    "",
+    `Route: ${plan.route} (${plan.executionPath})`,
+    `Integrity mode: ${plan.integrityMode}`,
+    `Workspace: ${plan.workspace}`,
+    `Generation: ${plan.activeGeneration}`,
+    "",
+    "## Milestones",
+  ];
+  for (const milestone of plan.milestones) {
+    lines.push(`- ${milestone.id}: ${milestone.title} [${milestone.state}] tracks=${milestone.workerTracks.join(",") || "-"} dependsOn=${milestone.dependsOn.join(",") || "-"}`);
+  }
+  lines.push("", "## Workstreams");
+  for (const ws of plan.workstreams) {
+    lines.push(`- ${ws.trackId}: ${ws.title} role=${ws.role} milestone=${ws.milestoneId} active=${ws.active} ownedPaths=${(plan.ownership[ws.trackId] ?? []).join(",") || "-"}`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+function renderPeersMarkdown(plan: TeamworkProjectPlan): string {
+  const lines = ["# Peers", "", "| track | role | milestone | active | owned files |", "| --- | --- | --- | --- | --- |"];
+  for (const ws of plan.workstreams) {
+    lines.push(`| ${ws.trackId} | ${ws.role} | ${ws.milestoneId} | ${ws.active ? "yes" : "no"} | ${(plan.ownership[ws.trackId] ?? []).join(", ") || "-"} |`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+export function loadTeamworkPlan(runDir: string, options?: StoreOptions): TeamworkProjectPlan | undefined {
+  const tdir = teamworkArtifactDir(runDir, options, false);
+  if (tdir === null) return undefined;
+  const raw = teamworkReadJsonOptional(join(tdir, "project-plan.json"), "invalid_plan", "teamwork project-plan.json");
+  if (raw === undefined) return undefined;
+  return validateTeamworkPlan(raw);
+}
+
+export function writeTeamworkPlan(
+  runDir: string,
+  plan: unknown,
+  options?: StoreOptions,
+): TeamworkProjectPlan {
+  const validated = validateTeamworkPlan(plan);
+  const handle = loadRun(runDir, options);
+  if (validated.runId !== handle.runId) fail("invalid_plan", `plan.runId ${validated.runId} does not match run ${handle.runId}`);
+  const request = loadTeamworkRequest(runDir, options);
+  if (request === undefined || !request.approved) {
+    fail("invalid_input", "teamwork plan write refused: Phase 1 request is not approved (hard approval gate)");
+  }
+  if (validated.route !== request.route) {
+    fail("invalid_plan", `plan route ${validated.route} does not match approved request route ${request.route}`);
+  }
+  if (validated.integrityMode !== request.integrityMode) {
+    fail("invalid_plan", `plan integrityMode ${validated.integrityMode} does not match approved request ${request.integrityMode}`);
+  }
+  if (validated.workspace !== request.projectWorkspace) {
+    fail("invalid_plan", "plan workspace does not match approved request projectWorkspace");
+  }
+  const tdir = teamworkArtifactDir(runDir, options, true) as string;
+  if (byteLength(`${JSON.stringify(validated, null, 2)}\n`) > TEAMWORK_MAX_PLAN_BYTES) {
+    fail("invalid_plan", `teamwork plan exceeds the ${TEAMWORK_MAX_PLAN_BYTES}-byte cap`);
+  }
+  teamworkWriteJson(join(tdir, "project-plan.json"), validated);
+  teamworkWriteText(join(tdir, "PROJECT_PLAN.md"), renderProjectPlanMarkdown(validated));
+  teamworkWriteText(join(tdir, "PEERS.md"), renderPeersMarkdown(validated));
+  const progress = loadTeamworkProgress(runDir, options);
+  if (progress !== undefined) {
+    const milestones = { ...progress.milestones };
+    let changed = false;
+    for (const milestone of validated.milestones) {
+      if (!Object.hasOwn(milestones, milestone.id)) {
+        milestones[milestone.id] = { state: milestone.state, attempts: 0 };
+        changed = true;
+      }
+    }
+    const activeMilestone = progress.activeMilestone ?? validated.milestones[0]?.id ?? null;
+    if (changed || activeMilestone !== progress.activeMilestone) {
+      writeTeamworkProgress(
+        runDir,
+        { ...progress, milestones, activeMilestone, updatedAt: validated.updatedAt },
+        options,
+      );
+    }
+  }
+  return validated;
+}
+
+function validateTeamworkGateVerdictRecord(raw: unknown, what: string): TeamworkGateVerdictRecord {
+  const code: RunErrorCode = "invalid_progress";
+  if (!isRecord(raw)) fail(code, `${what} must be an object`);
+  requireClosedKeys(
+    code,
+    raw,
+    ["milestoneId", "gate", "verdict", "mode", "evidence", "at"],
+    ["treeHash"],
+    what,
+  );
+  const milestoneId = requireId(code, raw["milestoneId"], `${what}.milestoneId`);
+  const gate = requireEnum(code, raw["gate"], TEAMWORK_GATES, `${what}.gate`);
+  const verdict = requireEnum(code, raw["verdict"], TEAMWORK_GATE_VERDICTS, `${what}.verdict`);
+  const mode = requireEnum(code, raw["mode"], TEAMWORK_INTEGRITY_MODES, `${what}.mode`);
+  const evidence = teamworkText(code, raw["evidence"], `${what}.evidence`, true, TEAMWORK_MAX_ARTIFACT_BYTES);
+  const at = teamworkTimestamp(raw["at"], `${what}.at`);
+  const record: TeamworkGateVerdictRecord = { milestoneId, gate, verdict, mode, evidence, at };
+  if (raw["treeHash"] !== undefined) {
+    record.treeHash = teamworkText(code, raw["treeHash"], `${what}.treeHash`, true, 256);
+  }
+  return record;
+}
+
+function validateTeamworkFinalAudit(raw: unknown, what: string): TeamworkFinalAuditRecord {
+  const code: RunErrorCode = "invalid_progress";
+  if (!isRecord(raw)) fail(code, `${what} must be an object`);
+  requireExactKeys(code, raw, ["gate", "verdict", "mode", "evidence", "at"], what);
+  const gate = requireEnum(code, raw["gate"], ["victory_auditor", "final_gate"] as const, `${what}.gate`);
+  const verdict = requireEnum(code, raw["verdict"], ["PASS", "FAIL"] as const, `${what}.verdict`);
+  const mode = requireEnum(code, raw["mode"], TEAMWORK_INTEGRITY_MODES, `${what}.mode`);
+  const evidence = teamworkText(code, raw["evidence"], `${what}.evidence`, true, TEAMWORK_MAX_ARTIFACT_BYTES);
+  const at = teamworkTimestamp(raw["at"], `${what}.at`);
+  return { gate, verdict, mode, evidence, at };
+}
+
+export function validateTeamworkProgress(progress: unknown): TeamworkProgressArtifact {
+  const code: RunErrorCode = "invalid_progress";
+  if (!isRecord(progress)) fail(code, "teamwork progress must be an object");
+  requireExactKeys(
+    code,
+    progress,
+    [
+      "version",
+      "runId",
+      "phase",
+      "activeMilestone",
+      "milestones",
+      "generation",
+      "repairIterations",
+      "deadEnds",
+      "gateVerdicts",
+      "finalAudit",
+      "updatedAt",
+    ],
+    "teamwork progress",
+  );
+  if (progress["version"] !== 1) fail(code, "teamwork progress.version must be 1");
+  const runId = requireId(code, progress["runId"], "teamwork progress.runId");
+  const phase = requireEnum(code, progress["phase"], TEAMWORK_PHASES, "teamwork progress.phase");
+  const activeMilestoneRaw = progress["activeMilestone"];
+  const activeMilestone =
+    activeMilestoneRaw === null ? null : requireId(code, activeMilestoneRaw, "teamwork progress.activeMilestone");
+  const milestonesRaw = progress["milestones"];
+  if (!isRecord(milestonesRaw)) fail(code, "teamwork progress.milestones must be an object");
+  const milestones: Record<string, TeamworkMilestoneProgress> = {};
+  for (const [id, rawEntry] of Object.entries(milestonesRaw)) {
+    if (!isValidRunId(id)) fail(code, `invalid milestone id in progress: ${boundedEcho(id)}`);
+    if (!isRecord(rawEntry)) fail(code, `progress.milestones.${id} must be an object`);
+    requireExactKeys(code, rawEntry, ["state", "attempts"], `progress.milestones.${id}`);
+    const state = requireEnum(code, rawEntry["state"], TEAMWORK_MILESTONE_STATES, `progress.milestones.${id}.state`);
+    const attempts = rawEntry["attempts"];
+    if (typeof attempts !== "number" || !Number.isSafeInteger(attempts) || attempts < 0 || attempts > 1000) {
+      fail(code, `progress.milestones.${id}.attempts must be an integer 0..1000`);
+    }
+    milestones[id] = { state, attempts };
+  }
+  const generation = progress["generation"];
+  if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 1) {
+    fail(code, "teamwork progress.generation must be an integer >= 1");
+  }
+  const repairIterations = progress["repairIterations"];
+  if (
+    typeof repairIterations !== "number" ||
+    !Number.isSafeInteger(repairIterations) ||
+    repairIterations < 0 ||
+    repairIterations > TEAMWORK_MAX_REPAIR_ITERATIONS
+  ) {
+    fail(code, `teamwork progress.repairIterations must be an integer 0..${TEAMWORK_MAX_REPAIR_ITERATIONS}`);
+  }
+  const deadEnds = teamworkStringArray(code, progress["deadEnds"], "teamwork progress.deadEnds", { maxItems: 128, itemMaxBytes: 2048 });
+  if (!Array.isArray(progress["gateVerdicts"])) fail(code, "teamwork progress.gateVerdicts must be an array");
+  if (progress["gateVerdicts"].length > 512) fail(code, "teamwork progress.gateVerdicts exceeds 512 entries");
+  const gateVerdicts = progress["gateVerdicts"].map((v, i) =>
+    validateTeamworkGateVerdictRecord(v, `teamwork progress.gateVerdicts[${i}]`),
+  );
+  const finalAuditRaw = progress["finalAudit"];
+  const finalAudit = finalAuditRaw === null ? null : validateTeamworkFinalAudit(finalAuditRaw, "teamwork progress.finalAudit");
+  const updatedAt = teamworkTimestamp(progress["updatedAt"], "teamwork progress.updatedAt");
+  return {
+    version: 1,
+    runId,
+    phase,
+    activeMilestone,
+    milestones,
+    generation,
+    repairIterations,
+    deadEnds,
+    gateVerdicts,
+    finalAudit,
+    updatedAt,
+  };
+}
+
+function renderProgressMarkdown(progress: TeamworkProgressArtifact): string {
+  const lines = [
+    `# Progress`,
+    "",
+    `Phase: ${progress.phase}`,
+    `Active milestone: ${progress.activeMilestone ?? "-"}`,
+    `Orchestrator generation: ${progress.generation}`,
+    `Repair iterations: ${progress.repairIterations}/${TEAMWORK_MAX_REPAIR_ITERATIONS}`,
+    "",
+    "## Milestones",
+  ];
+  for (const [id, entry] of Object.entries(progress.milestones)) {
+    lines.push(`- ${id}: ${entry.state} attempts=${entry.attempts}`);
+  }
+  if (progress.finalAudit !== null) {
+    lines.push("", `## Final audit`, `${progress.finalAudit.gate}: ${progress.finalAudit.verdict} (mode ${progress.finalAudit.mode})`, "", progress.finalAudit.evidence);
+  }
+  if (progress.deadEnds.length > 0) {
+    lines.push("", "## Dead ends");
+    for (const deadEnd of progress.deadEnds) lines.push(`- ${deadEnd}`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+function renderBriefingMarkdown(
+  request: TeamworkRequestArtifact | undefined,
+  progress: TeamworkProgressArtifact,
+): string {
+  const lines = [
+    "# Briefing",
+    "",
+    "## Mission",
+    request?.goal ?? "(no approved request yet)",
+    "## Project Status",
+    `phase=${progress.phase} milestone=${progress.activeMilestone ?? "-"} generation=${progress.generation}`,
+    "## Artifact Index",
+    "- request.json / ORIGINAL_REQUEST.md / prompt_draft.md",
+    "- project-plan.json / PROJECT_PLAN.md / PEERS.md",
+    "- progress.json / progress.md",
+    "- GATE_RESULT.md / handoff.md / BRIEFING.md",
+  ];
+  if (request !== undefined) {
+    lines.push(`## Integrity Mode`, request.integrityMode, "", ...request.forbidden.map((item) => `- must NOT: ${item}`));
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+function teamworkRequiredGatesForRoute(routeId: TeamworkRouteId): readonly TeamworkGateName[] {
+  switch (routeId) {
+    case "general":
+      return ["test_writer", "reviewer"];
+    case "optimizer":
+      return ["test_writer", "auditor"];
+    case "swe-light":
+    case "swe-project":
+      return ["reviewer", "challenger", "auditor"];
+    case "document":
+    case "lean":
+    case "proof-large":
+    case "proof":
+      return ["auditor"];
+  }
+}
+
+export function teamworkRequiredGates(route: TeamworkRouteId): readonly TeamworkGateName[] {
+  return teamworkRequiredGatesForRoute(route);
+}
+
+function resolveFinalAuditRequestedGate(route: TeamworkRouteDefinition): "victory_auditor" | "final_gate" {
+  return route.requiresVictoryAudit ? "victory_auditor" : "final_gate";
+}
+
+function normalizeFinalAuditVerdict(verdict: TeamworkGateVerdict): "PASS" | "FAIL" {
+  if (verdict === "PASS" || verdict === "VICTORY CONFIRMED") return "PASS";
+  return "FAIL";
+}
+
+function assertMilestoneStates(plan: TeamworkProjectPlan, progress: TeamworkProgressArtifact): void {
+  for (const milestone of plan.milestones) {
+    if (!Object.hasOwn(progress.milestones, milestone.id)) {
+      fail("invalid_progress", `progress is missing milestone state for ${milestone.id}`);
+    }
+  }
+  for (const id of Object.keys(progress.milestones)) {
+    if (!plan.milestones.some((milestone) => milestone.id === id)) {
+      fail("invalid_progress", `progress contains unknown milestone ${id}`);
+    }
+  }
+}
+
+function allMilestonesPassed(plan: TeamworkProjectPlan | undefined, progress: TeamworkProgressArtifact): boolean {
+  if (plan === undefined) return false;
+  return plan.milestones.every((milestone) => progress.milestones[milestone.id]?.state === "passed");
+}
+
+/** Validate state-machine invariants that every persisted write must obey. */
+function validateTeamworkProgressInvariants(
+  runDir: string,
+  progress: TeamworkProgressArtifact,
+  options?: StoreOptions,
+): void {
+  const handle = loadRun(runDir, options);
+  if (progress.runId !== handle.runId) {
+    fail("invalid_progress", `progress.runId ${progress.runId} does not match run ${handle.runId}`);
+  }
+  const request = loadTeamworkRequest(runDir, options);
+  const plan = loadTeamworkPlan(runDir, options);
+  if (plan !== undefined) assertMilestoneStates(plan, progress);
+  if (progress.phase !== "scoping" && progress.phase !== "awaiting_approval" && progress.phase !== "aborted" && progress.phase !== "failed") {
+    if (request === undefined || !request.approved) {
+      fail("invalid_progress", `phase ${progress.phase} refused: Phase 1 request is not approved`);
+    }
+  }
+  if (progress.phase === "verifying" || progress.phase === "final_audit" || progress.phase === "completed") {
+    if (plan === undefined) fail("invalid_progress", `phase ${progress.phase} requires a project plan`);
+  }
+  if (progress.phase === "final_audit" && !allMilestonesPassed(plan, progress)) {
+    fail("invalid_progress", "final_audit requires all milestones passed");
+  }
+  if (progress.phase === "completed") {
+    if (plan === undefined) fail("invalid_progress", "completed requires a project plan");
+    if (!allMilestonesPassed(plan, progress)) {
+      fail("invalid_progress", "completed requires every milestone in state passed");
+    }
+    if (progress.finalAudit === null || progress.finalAudit.verdict !== "PASS") {
+      fail("invalid_progress", "completed requires a recorded final audit PASS verdict with verbatim evidence");
+    }
+    if (request === undefined || progress.finalAudit.mode !== request.integrityMode) {
+      fail("invalid_progress", "completed final audit mode must match the approved request integrity mode");
+    }
+    const route = teamworkRouteById(plan.route);
+    if (route !== undefined) {
+      const expectedGate = resolveFinalAuditRequestedGate(route);
+      if (progress.finalAudit.gate !== expectedGate) {
+        fail(
+          "invalid_progress",
+          `completed requires final audit gate ${expectedGate} for route ${route.id} (got ${progress.finalAudit.gate})`,
+        );
+      }
+    }
+  }
+}
+
+function writeProgressArtifacts(
+  runDir: string,
+  tdir: string,
+  progress: TeamworkProgressArtifact,
+  options?: StoreOptions,
+): void {
+  if (byteLength(`${JSON.stringify(progress, null, 2)}\n`) > TEAMWORK_MAX_PROGRESS_BYTES) {
+    fail("invalid_progress", `teamwork progress exceeds the ${TEAMWORK_MAX_PROGRESS_BYTES}-byte cap`);
+  }
+  teamworkWriteJson(join(tdir, "progress.json"), progress);
+  const md = renderProgressMarkdown(progress);
+  teamworkWriteText(join(tdir, "PROGRESS.md"), md);
+  teamworkWriteText(join(tdir, "progress.md"), md);
+  const request = loadTeamworkRequest(runDir, options);
+  teamworkWriteText(join(tdir, "BRIEFING.md"), renderBriefingMarkdown(request, progress));
+  const deadEnds = progress.deadEnds.length === 0 ? "# Dead Ends\n\n(none)\n" : `# Dead Ends\n\n${progress.deadEnds.map((item) => `- ${item}`).join("\n")}\n`;
+  teamworkWriteText(join(tdir, "DEAD_ENDS.md"), deadEnds);
+}
+
+export function loadTeamworkProgress(runDir: string, options?: StoreOptions): TeamworkProgressArtifact | undefined {
+  const tdir = teamworkArtifactDir(runDir, options, false);
+  if (tdir === null) return undefined;
+  const raw = teamworkReadJsonOptional(join(tdir, "progress.json"), "invalid_progress", "teamwork progress.json");
+  if (raw === undefined) return undefined;
+  return validateTeamworkProgress(raw);
+}
+
+export function writeTeamworkProgress(
+  runDir: string,
+  progress: unknown,
+  options?: StoreOptions,
+): TeamworkProgressArtifact {
+  const validated = validateTeamworkProgress(progress);
+  validateTeamworkProgressInvariants(runDir, validated, options);
+  const tdir = teamworkArtifactDir(runDir, options, true) as string;
+  writeProgressArtifacts(runDir, tdir, validated, options);
+  return validated;
+}
+
+export interface CreateTeamworkProgressInput {
+  runId: string;
+  phase?: TeamworkPhase;
+  plan?: TeamworkProjectPlan;
+  now?: string;
+}
+
+function initialMilestoneProgress(plan: TeamworkProjectPlan): Record<string, TeamworkMilestoneProgress> {
+  const out: Record<string, TeamworkMilestoneProgress> = {};
+  for (const milestone of plan.milestones) {
+    out[milestone.id] = { state: milestone.state, attempts: 0 };
+  }
+  return out;
+}
+
+export function createTeamworkProgress(input: CreateTeamworkProgressInput): TeamworkProgressArtifact {
+  const phase = input.phase ?? "scoping";
+  const now = input.now ?? new Date().toISOString();
+  const milestones =
+    input.plan === undefined
+      ? {}
+      : initialMilestoneProgress(input.plan);
+  const firstMilestone = input.plan?.milestones[0]?.id ?? null;
+  const progress: TeamworkProgressArtifact = {
+    version: 1,
+    runId: input.runId,
+    phase,
+    activeMilestone: firstMilestone,
+    milestones,
+    generation: 1,
+    repairIterations: 0,
+    deadEnds: [],
+    gateVerdicts: [],
+    finalAudit: null,
+    updatedAt: now,
+  };
+  return validateTeamworkProgress(progress);
+}
+
+const TEAMWORK_PHASE_TRANSITIONS: Record<TeamworkPhase, readonly TeamworkPhase[]> = {
+  scoping: ["awaiting_approval", "executing", "failed", "aborted"],
+  awaiting_approval: ["executing", "failed", "aborted"],
+  executing: ["verifying", "rotating", "failed", "aborted"],
+  verifying: ["executing", "rotating", "final_audit", "failed", "aborted"],
+  rotating: ["executing", "verifying", "failed", "aborted"],
+  final_audit: ["completed", "executing", "failed", "aborted"],
+  completed: [],
+  failed: [],
+  aborted: [],
+};
+
+export function transitionTeamworkPhase(
+  runDir: string,
+  nextPhase: TeamworkPhase,
+  options?: StoreOptions & { now?: string },
+): TeamworkProgressArtifact {
+  const current = loadTeamworkProgress(runDir, options);
+  if (current === undefined) fail("not_found", "teamwork progress.json does not exist");
+  if (current.phase === nextPhase) return current;
+  if (!TEAMWORK_PHASE_TRANSITIONS[current.phase].includes(nextPhase)) {
+    fail("invalid_progress", `illegal teamwork phase transition ${current.phase} -> ${nextPhase}`);
+  }
+  const next: TeamworkProgressArtifact = {
+    ...current,
+    phase: nextPhase,
+    updatedAt: options?.now ?? new Date().toISOString(),
+  };
+  const request = loadTeamworkRequest(runDir, options);
+  if (nextPhase === "executing" && (request === undefined || !request.approved)) {
+    fail("invalid_progress", "Phase 2 execution refused: Phase 1 request is not approved");
+  }
+  if (nextPhase === "final_audit") {
+    const plan = loadTeamworkPlan(runDir, options);
+    if (!allMilestonesPassed(plan, next)) fail("invalid_progress", "final_audit requires all milestones passed");
+  }
+  return writeTeamworkProgress(runDir, next, options);
+}
+
+export interface TeamworkGateInput {
+  milestoneId?: string;
+  gate: TeamworkGateName;
+  verdict: TeamworkGateVerdict;
+  evidence: string;
+  mode?: TeamworkIntegrityMode;
+  treeHash?: string;
+  at?: string;
+}
+
+export interface TeamworkGateResult {
+  progress: TeamworkProgressArtifact;
+  milestonePassed: boolean;
+  repairCapReached: boolean;
+  oscillationDetected: boolean;
+  integrityViolation: boolean;
+}
+
+function latestVerdictsForMilestone(
+  progress: TeamworkProgressArtifact,
+  milestoneId: string,
+): Map<TeamworkGateName, TeamworkGateVerdictRecord> {
+  const latest = new Map<TeamworkGateName, TeamworkGateVerdictRecord>();
+  for (const record of progress.gateVerdicts) {
+    if (record.milestoneId === milestoneId) latest.set(record.gate, record);
+  }
+  return latest;
+}
+
+function milestonePassedByGates(
+  routeId: TeamworkRouteId,
+  progress: TeamworkProgressArtifact,
+  milestoneId: string,
+): boolean {
+  const latest = latestVerdictsForMilestone(progress, milestoneId);
+  for (const gate of teamworkRequiredGatesForRoute(routeId)) {
+    const record = latest.get(gate);
+    if (record === undefined || record.verdict !== "PASS") return false;
+  }
+  for (const record of latest.values()) {
+    if (record.verdict === "FAIL" || record.verdict === "INTEGRITY VIOLATION" || record.verdict === "VICTORY REJECTED") {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sameAsPreviousVerdict(
+  progress: TeamworkProgressArtifact,
+  milestoneId: string,
+  gate: TeamworkGateName,
+  verdict: TeamworkGateVerdict,
+  evidence: string,
+): boolean {
+  for (let index = progress.gateVerdicts.length - 1; index >= 0; index -= 1) {
+    const previous = progress.gateVerdicts[index];
+    if (previous === undefined) break;
+    if (previous.milestoneId === milestoneId && previous.gate === gate) {
+      return previous.verdict === verdict && previous.evidence.trim() === evidence.trim();
+    }
+  }
+  return false;
+}
+
+export function recordTeamworkGateVerdict(
+  runDir: string,
+  input: TeamworkGateInput,
+  options?: StoreOptions & { now?: string },
+): TeamworkGateResult {
+  const progress = loadTeamworkProgress(runDir, options);
+  if (progress === undefined) fail("not_found", "teamwork progress.json does not exist");
+  const plan = loadTeamworkPlan(runDir, options);
+  if (plan === undefined) fail("invalid_progress", "gate verdict requires a project plan");
+  const request = loadTeamworkRequest(runDir, options);
+  if (request === undefined || !request.approved) {
+    fail("invalid_progress", "gate verdict refused: Phase 1 request is not approved");
+  }
+  if (!TEAMWORK_GATE_SET.has(input.gate)) fail("invalid_input", `unknown gate ${boundedEcho(input.gate)}`);
+  if (!TEAMWORK_VERDICT_SET.has(input.verdict)) fail("invalid_input", `unknown gate verdict ${boundedEcho(input.verdict)}`);
+  if (input.mode !== undefined && input.mode !== request.integrityMode) {
+    fail("invalid_input", `gate verdict mode ${input.mode} does not match recorded integrity mode ${request.integrityMode}`);
+  }
+  const evidence = teamworkText("invalid_input", input.evidence, "gate verdict evidence", true, TEAMWORK_MAX_ARTIFACT_BYTES);
+  const milestoneId = input.milestoneId ?? progress.activeMilestone ?? plan.milestones[0]?.id ?? null;
+  if (milestoneId === null || !plan.milestones.some((milestone) => milestone.id === milestoneId)) {
+    fail("invalid_input", `unknown milestone for gate verdict: ${boundedEcho(input.milestoneId ?? "<active>")}`);
+  }
+  const at = options?.now ?? input.at ?? new Date().toISOString();
+  const verdictRecord = validateTeamworkGateVerdictRecord(
+    {
+      milestoneId,
+      gate: input.gate,
+      verdict: input.verdict,
+      mode: request.integrityMode,
+      evidence,
+      at,
+      ...(input.treeHash === undefined ? {} : { treeHash: input.treeHash }),
+    },
+    "gate verdict",
+  );
+  const previousProgress = progress;
+  const updated: TeamworkProgressArtifact = {
+    ...progress,
+    gateVerdicts: [...progress.gateVerdicts, verdictRecord],
+    updatedAt: at,
+  };
+  const milestoneEntry = updated.milestones[milestoneId] as TeamworkMilestoneProgress;
+  const isFail = input.verdict === "FAIL" || input.verdict === "INTEGRITY VIOLATION" || input.verdict === "VICTORY REJECTED";
+  const isIntegrityViolation = input.verdict === "INTEGRITY VIOLATION";
+  if (isFail) {
+    milestoneEntry.state = isIntegrityViolation ? "failed" : "failed";
+    milestoneEntry.attempts += 1;
+    updated.repairIterations = Math.min(TEAMWORK_MAX_REPAIR_ITERATIONS, updated.repairIterations + 1);
+  }
+  const oscillationDetected = isFail && sameAsPreviousVerdict(previousProgress, milestoneId, input.gate, input.verdict, evidence);
+  if (oscillationDetected) {
+    const deadEnd = `oscillation on ${milestoneId}/${input.gate}: repeated ${input.verdict} — ${evidence.trim().slice(0, 240)}`;
+    if (!updated.deadEnds.includes(deadEnd)) updated.deadEnds.push(deadEnd);
+  }
+  if (isIntegrityViolation) {
+    const deadEnd = `INTEGRITY VIOLATION on ${milestoneId}/${input.gate}: milestone failed; rollback required — ${evidence.trim().slice(0, 240)}`;
+    if (!updated.deadEnds.includes(deadEnd)) updated.deadEnds.push(deadEnd);
+  }
+  const repairCapReached = updated.repairIterations >= TEAMWORK_MAX_REPAIR_ITERATIONS;
+  const milestonePassed = !isFail && milestonePassedByGates(plan.route, updated, milestoneId);
+  if (milestonePassed) {
+    milestoneEntry.state = "passed";
+  } else if (!isFail) {
+    milestoneEntry.state = "verifying";
+  }
+  updated.activeMilestone = milestoneId;
+  const allPassed = plan.milestones.every((milestone) => updated.milestones[milestone.id]?.state === "passed");
+  if (isFail && repairCapReached) {
+    milestoneEntry.state = "blocked";
+    updated.phase = "failed";
+  } else if (updated.phase !== "failed" && updated.phase !== "completed") {
+    updated.phase = allPassed ? "final_audit" : "verifying";
+  }
+  const written = writeTeamworkProgress(runDir, updated, options);
+  return { progress: written, milestonePassed, repairCapReached, oscillationDetected, integrityViolation: isIntegrityViolation };
+}
+
+export interface TeamworkFinalAuditInput {
+  gate?: "victory_auditor" | "final_gate";
+  verdict: TeamworkGateVerdict | "PASS" | "FAIL";
+  evidence: string;
+  mode?: TeamworkIntegrityMode;
+  at?: string;
+}
+
+export function recordTeamworkFinalAudit(
+  runDir: string,
+  input: TeamworkFinalAuditInput,
+  options?: StoreOptions & { now?: string },
+): TeamworkProgressArtifact {
+  const progress = loadTeamworkProgress(runDir, options);
+  if (progress === undefined) fail("not_found", "teamwork progress.json does not exist");
+  const plan = loadTeamworkPlan(runDir, options);
+  if (plan === undefined) fail("invalid_progress", "final audit requires a project plan");
+  const request = loadTeamworkRequest(runDir, options);
+  if (request === undefined || !request.approved) fail("invalid_progress", "final audit refused: request is not approved");
+  if (!allMilestonesPassed(plan, progress)) {
+    fail("invalid_progress", "final audit requires all milestones passed");
+  }
+  const route = teamworkRouteById(plan.route);
+  if (route === undefined) fail("invalid_progress", `unknown plan route ${plan.route}`);
+  const expectedGate = resolveFinalAuditRequestedGate(route);
+  const requestedGate = input.gate ?? expectedGate;
+  if (requestedGate !== expectedGate) {
+    fail("invalid_input", `route ${route.id} requires final audit gate ${expectedGate} (got ${requestedGate})`);
+  }
+  if (input.mode !== undefined && input.mode !== request.integrityMode) {
+    fail("invalid_input", `final audit mode ${input.mode} does not match recorded integrity mode ${request.integrityMode}`);
+  }
+  const normalizedVerdict = normalizeFinalAuditVerdict(input.verdict as TeamworkGateVerdict);
+  const evidence = teamworkText("invalid_input", input.evidence, "final audit evidence", true, TEAMWORK_MAX_ARTIFACT_BYTES);
+  const at = options?.now ?? input.at ?? new Date().toISOString();
+  const finalAudit: TeamworkFinalAuditRecord = {
+    gate: expectedGate,
+    verdict: normalizedVerdict,
+    mode: request.integrityMode,
+    evidence,
+    at,
+  };
+  const updated: TeamworkProgressArtifact = {
+    ...progress,
+    phase: normalizedVerdict === "PASS" ? "final_audit" : "executing",
+    finalAudit,
+    updatedAt: at,
+  };
+  const written = writeTeamworkProgress(runDir, updated, options);
+  const tdir = teamworkArtifactDir(runDir, options, true) as string;
+  const gateResult = `# Gate Result\n\nGate: ${expectedGate}\nVerdict: ${normalizedVerdict}\nMode: ${request.integrityMode}\n\n${evidence}\n`;
+  teamworkWriteText(join(tdir, "GATE_RESULT.md"), gateResult);
+  return written;
+}
+
+export function completeTeamworkRun(
+  runDir: string,
+  options?: StoreOptions & { now?: string },
+): TeamworkProgressArtifact {
+  const progress = loadTeamworkProgress(runDir, options);
+  if (progress === undefined) fail("not_found", "teamwork progress.json does not exist");
+  if (progress.finalAudit === null || progress.finalAudit.verdict !== "PASS") {
+    fail("invalid_progress", "cannot mark teamwork run completed without a recorded final audit PASS verdict");
+  }
+  const next: TeamworkProgressArtifact = {
+    ...progress,
+    phase: "completed",
+    updatedAt: options?.now ?? new Date().toISOString(),
+  };
+  return writeTeamworkProgress(runDir, next, options);
+}
+
+export interface TeamworkRotationResult {
+  progress: TeamworkProgressArtifact;
+  plan: TeamworkProjectPlan;
+  generation: number;
+  handoffPath: string;
+}
+
+/** Deterministic milestone-orchestrator rotation: increments generation, writes artifact-only handoff. */
+export function rotateTeamworkOrchestrator(
+  runDir: string,
+  options?: StoreOptions & { now?: string; expectedGeneration?: number },
+): TeamworkRotationResult {
+  const progress = loadTeamworkProgress(runDir, options);
+  if (progress === undefined) fail("not_found", "teamwork progress.json does not exist");
+  const plan = loadTeamworkPlan(runDir, options);
+  if (plan === undefined) fail("invalid_progress", "orchestrator rotation requires a project plan");
+  const request = loadTeamworkRequest(runDir, options);
+  if (request === undefined || !request.approved) fail("invalid_progress", "orchestrator rotation refused: request is not approved");
+  if (progress.phase === "completed" || progress.phase === "failed" || progress.phase === "aborted") {
+    fail("invalid_progress", `orchestrator rotation refused: run is ${progress.phase}`);
+  }
+  if (options?.expectedGeneration !== undefined && options.expectedGeneration !== progress.generation) {
+    fail("invalid_input", `orchestrator rotation expected generation ${options.expectedGeneration}, found ${progress.generation}`);
+  }
+  const nextGeneration = progress.generation + 1;
+  const now = options?.now ?? new Date().toISOString();
+  const updatedPlan: TeamworkProjectPlan = {
+    ...plan,
+    activeGeneration: nextGeneration,
+    updatedAt: now,
+  };
+  const validatedPlan = writeTeamworkPlan(runDir, updatedPlan, options);
+  const updatedProgress: TeamworkProgressArtifact = {
+    ...progress,
+    generation: nextGeneration,
+    phase: "rotating",
+    updatedAt: now,
+  };
+  const writtenProgress = writeTeamworkProgress(runDir, updatedProgress, options);
+  const tdir = teamworkArtifactDir(runDir, options, true) as string;
+  const handoffContent = [
+    "# Handoff",
+    "",
+    `Generation: ${nextGeneration}`,
+    `Phase: ${writtenProgress.phase}`,
+    `Active milestone: ${writtenProgress.activeMilestone ?? "-"}`,
+    `Route: ${validatedPlan.route} (${validatedPlan.executionPath})`,
+    `Integrity mode: ${validatedPlan.integrityMode}`,
+    `Workspace: ${validatedPlan.workspace}`,
+    "",
+    "## Artifacts",
+    "- request.json / ORIGINAL_REQUEST.md / prompt_draft.md",
+    "- project-plan.json / PROJECT_PLAN.md / PEERS.md",
+    "- progress.json / progress.md",
+    "",
+    "The successor Orchestrator starts from these artifacts only; no prior chat transcript is carried across the rotation.",
+    "",
+  ].join("\n");
+  const handoffPath = join(tdir, "handoff.md");
+  teamworkWriteText(handoffPath, handoffContent);
+  return { progress: writtenProgress, plan: validatedPlan, generation: nextGeneration, handoffPath };
+}
+
+function validateTeamworkSessionRecord(raw: unknown, what: string): TeamworkSessionRecord {
+  const code: RunErrorCode = "invalid_session";
+  if (!isRecord(raw)) fail(code, `${what} must be an object`);
+  requireExactKeys(
+    code,
+    raw,
+    [
+      "sessionID",
+      "role",
+      "agentId",
+      "depth",
+      "generation",
+      "workspace",
+      "ownedPaths",
+      "readOnly",
+      "scratchDir",
+      "milestoneId",
+      "createdAt",
+      "retired",
+    ],
+    what,
+  );
+  const sessionID = teamworkText(code, raw["sessionID"], `${what}.sessionID`, true, 256);
+  if (hasControlChars(sessionID)) fail(code, `${what}.sessionID must not contain control characters`);
+  const role = requireEnum(code, raw["role"], TEAMWORK_ROLES, `${what}.role`);
+  const agentIdRaw = raw["agentId"];
+  if (typeof agentIdRaw !== "string" || !TEAMWORK_AGENT_ID_PATTERN.test(agentIdRaw)) {
+    fail(code, `${what}.agentId is invalid`);
+  }
+  const depth = raw["depth"];
+  if (typeof depth !== "number" || !Number.isSafeInteger(depth) || depth < 0 || depth > TEAMWORK_MAX_DEPTH) {
+    fail(code, `${what}.depth must be an integer 0..${TEAMWORK_MAX_DEPTH}`);
+  }
+  const generation = raw["generation"];
+  if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 0) {
+    fail(code, `${what}.generation must be an integer >= 0`);
+  }
+  const workspace = validateTeamworkProjectWorkspace(raw["workspace"]);
+  if (!Array.isArray(raw["ownedPaths"])) fail(code, `${what}.ownedPaths must be an array`);
+  if (raw["ownedPaths"].length > TEAMWORK_MAX_OWNED_PATHS) {
+    fail(code, `${what}.ownedPaths exceeds ${TEAMWORK_MAX_OWNED_PATHS} entries`);
+  }
+  const ownedPaths = raw["ownedPaths"].map((path) => normalizeTeamworkOwnedPath(path, code, `${what}.ownedPaths`));
+  const readOnly = requireBooleanField(code, raw["readOnly"], `${what}.readOnly`);
+  const scratchDir = teamworkText(code, raw["scratchDir"], `${what}.scratchDir`, true, 4096);
+  if (!isAbsolute(scratchDir)) fail(code, `${what}.scratchDir must be absolute`);
+  if (hasControlChars(scratchDir)) fail(code, `${what}.scratchDir must not contain control characters`);
+  const milestoneIdRaw = raw["milestoneId"];
+  const milestoneId = milestoneIdRaw === null ? null : requireId(code, milestoneIdRaw, `${what}.milestoneId`);
+  const createdAt = teamworkTimestamp(raw["createdAt"], `${what}.createdAt`);
+  const retired = requireBooleanField(code, raw["retired"], `${what}.retired`);
+  return {
+    sessionID,
+    role,
+    agentId: agentIdRaw,
+    depth,
+    generation,
+    workspace,
+    ownedPaths,
+    readOnly,
+    scratchDir: resolve(scratchDir),
+    milestoneId,
+    createdAt,
+    retired,
+  };
+}
+
+export function validateTeamworkSessionMap(map: unknown): TeamworkSessionMap {
+  const code: RunErrorCode = "invalid_session";
+  if (!isRecord(map)) fail(code, "teamwork session map must be an object");
+  requireExactKeys(code, map, ["version", "runId", "sessions", "updatedAt"], "teamwork session map");
+  if (map["version"] !== 1) fail(code, "teamwork session map.version must be 1");
+  const runId = requireId(code, map["runId"], "teamwork session map.runId");
+  const sessionsRaw = map["sessions"];
+  if (!isRecord(sessionsRaw)) fail(code, "teamwork session map.sessions must be an object");
+  const sessions: Record<string, TeamworkSessionRecord> = {};
+  for (const [sessionID, raw] of Object.entries(sessionsRaw)) {
+    const record = validateTeamworkSessionRecord(raw, `teamwork session ${boundedEcho(sessionID)}`);
+    if (record.sessionID !== sessionID) {
+      fail(code, `session map key ${boundedEcho(sessionID)} does not match record sessionID ${boundedEcho(record.sessionID)}`);
+    }
+    sessions[sessionID] = record;
+  }
+  if (Object.keys(sessions).length > 1024) fail(code, "teamwork session map exceeds 1024 entries");
+  const updatedAt = teamworkTimestamp(map["updatedAt"], "teamwork session map.updatedAt");
+  return { version: 1, runId, sessions, updatedAt };
+}
+
+export function loadTeamworkSessionMap(runDir: string, options?: StoreOptions): TeamworkSessionMap | undefined {
+  const tdir = teamworkArtifactDir(runDir, options, false);
+  if (tdir === null) return undefined;
+  const raw = teamworkReadJsonOptional(join(tdir, "sessions.json"), "invalid_session", "teamwork sessions.json");
+  if (raw === undefined) return undefined;
+  return validateTeamworkSessionMap(raw);
+}
+
+export function writeTeamworkSessionMap(
+  runDir: string,
+  map: unknown,
+  options?: StoreOptions,
+): TeamworkSessionMap {
+  const validated = validateTeamworkSessionMap(map);
+  const handle = loadRun(runDir, options);
+  if (validated.runId !== handle.runId) fail("invalid_session", `session map runId ${validated.runId} does not match run ${handle.runId}`);
+  const tdir = teamworkArtifactDir(runDir, options, true) as string;
+  if (byteLength(`${JSON.stringify(validated, null, 2)}\n`) > TEAMWORK_MAX_SESSIONS_BYTES) {
+    fail("invalid_session", `teamwork session map exceeds the ${TEAMWORK_MAX_SESSIONS_BYTES}-byte cap`);
+  }
+  teamworkWriteJson(join(tdir, "sessions.json"), validated);
+  return validated;
+}
+
+function ensureTeamworkSessionMap(runDir: string, options?: StoreOptions): TeamworkSessionMap {
+  const handle = loadRun(runDir, options);
+  const existing = loadTeamworkSessionMap(runDir, options);
+  return existing ?? { version: 1, runId: handle.runId, sessions: {}, updatedAt: new Date().toISOString() };
+}
+
+export function registerTeamworkSession(
+  runDir: string,
+  record: unknown,
+  options?: StoreOptions & { now?: string },
+): TeamworkSessionMap {
+  const validated = validateTeamworkSessionRecord(record, "teamwork session");
+  const map = ensureTeamworkSessionMap(runDir, options);
+  const updated: TeamworkSessionMap = {
+    ...map,
+    sessions: { ...map.sessions, [validated.sessionID]: validated },
+    updatedAt: options?.now ?? new Date().toISOString(),
+  };
+  return writeTeamworkSessionMap(runDir, updated, options);
+}
+
+export function retireTeamworkSession(
+  runDir: string,
+  sessionID: string,
+  options?: StoreOptions & { now?: string },
+): TeamworkSessionMap {
+  if (typeof sessionID !== "string" || sessionID.trim() === "") fail("invalid_input", "sessionID must be non-empty");
+  const map = ensureTeamworkSessionMap(runDir, options);
+  const existing = map.sessions[sessionID];
+  if (existing === undefined) fail("not_found", `teamwork session not found: ${boundedEcho(sessionID)}`);
+  const updated: TeamworkSessionMap = {
+    ...map,
+    sessions: { ...map.sessions, [sessionID]: { ...existing, retired: true } },
+    updatedAt: options?.now ?? new Date().toISOString(),
+  };
+  return writeTeamworkSessionMap(runDir, updated, options);
+}
+
+/** Per-agent scratch directories live under the XDG run dir, never the project root. */
+export function teamworkScratchDir(runDir: string, agentId: string, options?: StoreOptions): string {
+  if (typeof agentId !== "string" || !TEAMWORK_AGENT_ID_PATTERN.test(agentId)) {
+    fail("invalid_input", `invalid teamwork agent id for scratch dir: ${boundedEcho(agentId)}`);
+  }
+  const dir = assertContainedRunDir(runDir, options);
+  const scratchRoot = join(dir, "scratch");
+  ensureDirectoryWithin(dir, scratchRoot);
+  const agentDir = join(scratchRoot, agentId);
+  assertInside(scratchRoot, agentDir, "teamwork scratch dir");
+  ensureDirectoryWithin(dir, agentDir);
+  return agentDir;
+}
+
+/** Read/write a contained file inside a per-agent scratch directory (O_NOFOLLOW). */
+export function teamworkScratchPath(
+  runDir: string,
+  agentId: string,
+  relativeFile: string,
+  options?: StoreOptions,
+): string {
+  const agentDir = teamworkScratchDir(runDir, agentId, options);
+  const validated = normalizeTeamworkOwnedPath(relativeFile, "invalid_input", "scratch file");
+  const target = join(agentDir, ...validated.split("/"));
+  assertInside(agentDir, target, "teamwork scratch file");
+  assertNoSymlinkComponents(agentDir, target);
+  return target;
+}
+
+export function writeTeamworkScratchFile(
+  runDir: string,
+  agentId: string,
+  relativeFile: string,
+  content: string,
+  options?: StoreOptions,
+): string {
+  if (typeof content !== "string") fail("invalid_input", "scratch content must be a string");
+  if (byteLength(content) > TEAMWORK_MAX_ARTIFACT_BYTES) {
+    fail("invalid_input", `scratch file exceeds ${TEAMWORK_MAX_ARTIFACT_BYTES} bytes`);
+  }
+  const target = teamworkScratchPath(runDir, agentId, relativeFile, options);
+  const parent = dirname(target);
+  const agentDir = teamworkScratchDir(runDir, agentId, options);
+  assertInside(agentDir, parent, "teamwork scratch parent");
+  ensureDirectoryWithin(agentDir, parent);
+  teamworkWriteText(target, content);
+  return target;
+}
+
+export function readTeamworkScratchFile(
+  runDir: string,
+  agentId: string,
+  relativeFile: string,
+  options?: StoreOptions,
+): string | undefined {
+  const target = teamworkScratchPath(runDir, agentId, relativeFile, options);
+  try {
+    return readTextNoFollow(target, "invalid_input");
+  } catch (error) {
+    if (error instanceof RunError && error.code === "not_found") return undefined;
+    throw error;
+  }
+}
+
+/** Exact H03 request-parameter parsing: only a bracket at the start is considered. */
+export function parseTeamworkRequestInput(rawRequest: string): {
+  skipInterview: boolean;
+  goal: string;
+  rawRequest: string;
+} {
+  if (typeof rawRequest !== "string" || rawRequest.trim() === "") {
+    fail("invalid_input", "teamwork request must be a non-empty string");
+  }
+  const trimmedStart = rawRequest.replace(/^\s+/, "");
+  if (trimmedStart.startsWith("[")) {
+    const close = trimmedStart.indexOf("]");
+    if (close > 0) {
+      const inside = trimmedStart.slice(1, close).trim();
+      if (inside === "skip-interview" || inside.startsWith("skip-interview ")) {
+        const rest = trimmedStart.slice(close + 1).trim();
+        return { skipInterview: true, goal: rest === "" ? rawRequest.trim() : rest, rawRequest };
+      }
+    }
+  }
+  return { skipInterview: false, goal: rawRequest.trim(), rawRequest };
 }

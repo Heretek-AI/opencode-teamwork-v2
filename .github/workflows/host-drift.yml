@@ -123,12 +123,12 @@ jobs:
           # can exit before flushing that line on a fresh HOME/cwd (AGENTS.md
           # poll note). Require the plugin-load lines here with bounded retry,
           # alongside the setup-side positive evidence (#201; hook parity #653
-          # P3): `[teamwork] registered 19 tools` and BOTH per-kind hook lines
+          # P3): `[teamwork] registered 26 tools` and BOTH per-kind hook lines
           # — permission hook (evaluate) and tool hook (execute.before) — with
           # the degraded WARN line forbidden. `plugin list` never runs setup()
           # and plugin log lines reach stderr under --print-logs while stdout
           # stays clean JSON. The count is pinned exactly (#287: a `[0-9]+`
-          # range accepted 1 or 17): 19 must stay in sync with EXPECTED_TOOLS
+          # range accepted 1 or 17): 26 must stay in sync with EXPECTED_TOOLS
           # in tests/unit/plugin.test.ts, which unit-checks the same count.
           # Presence (>=1 each), not exact count: a host may run plugin setup
           # in multiple contexts per process, repeating the lines. Honest
@@ -144,7 +144,7 @@ jobs:
               > "$RUNNER_TEMP/agents.json" 2> "$RUNNER_TEMP/agents-smoke.log" \
               && grep -Fq "loading plugin" "$RUNNER_TEMP/agents-smoke.log" \
               && grep -Fq "teamwork.js" "$RUNNER_TEMP/agents-smoke.log" \
-              && grep -Fq "[teamwork] registered 19 tools" "$RUNNER_TEMP/agents-smoke.log" \
+              && grep -Fq "[teamwork] registered 26 tools" "$RUNNER_TEMP/agents-smoke.log" \
               && grep -Fq "[teamwork] registered hook: permission hook (evaluate)" "$RUNNER_TEMP/agents-smoke.log" \
               && grep -Fq "[teamwork] registered hook: tool hook (execute.before)" "$RUNNER_TEMP/agents-smoke.log"; then
               agents_ok=1
@@ -162,7 +162,7 @@ jobs:
           fi
           grep -Fq "loading plugin" "$RUNNER_TEMP/agents-smoke.log"
           grep -Fq "teamwork.js" "$RUNNER_TEMP/agents-smoke.log"
-          grep -Fq "[teamwork] registered 19 tools" "$RUNNER_TEMP/agents-smoke.log"
+          grep -Fq "[teamwork] registered 26 tools" "$RUNNER_TEMP/agents-smoke.log"
           grep -Fq "[teamwork] registered hook: permission hook (evaluate)" "$RUNNER_TEMP/agents-smoke.log"
           grep -Fq "[teamwork] registered hook: tool hook (execute.before)" "$RUNNER_TEMP/agents-smoke.log"
           if [ "$agents_ok" != "1" ]; then
@@ -185,12 +185,12 @@ jobs:
             echo "smoke failed: plugin reported degraded tool registration (plugin list)" >&2
             exit 1
           fi
-          # Agent catalog: all five shipped agents must parse.
+          # Agent catalog: all twenty shipped agents (5 swarm + 15 /teamwork roles) must parse.
           node -e '
           const fs = require("fs");
           const agents = JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP + "/agents.json", "utf8"));
           const ids = new Set(agents.map((a) => a.id));
-          const need = ["coordinator", "worker", "narrator", "monitor", "verifier"];
+          const need = ["coordinator", "worker", "narrator", "monitor", "verifier", "teamwork", "teamwork-interviewer", "teamwork-orchestrator", "teamwork-spec-miner", "teamwork-spec-reviewer", "teamwork-test-writer", "teamwork-implementer", "teamwork-reviewer", "teamwork-challenger", "teamwork-critic", "teamwork-auditor", "teamwork-victory-auditor", "teamwork-dependency", "teamwork-explorer", "teamwork-worker"];
           const missing = need.filter((n) => !ids.has(n));
           if (missing.length) console.error("missing agents: " + missing.join(","));
           process.exit(missing.length ? 1 : 0);

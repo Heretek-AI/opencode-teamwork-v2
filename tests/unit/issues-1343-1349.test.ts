@@ -58,6 +58,21 @@ const FULL_AGENT_CATALOG = JSON.stringify([
   { id: "narrator" },
   { id: "monitor" },
   { id: "verifier" },
+  { id: "teamwork" },
+  { id: "teamwork-interviewer" },
+  { id: "teamwork-orchestrator" },
+  { id: "teamwork-spec-miner" },
+  { id: "teamwork-spec-reviewer" },
+  { id: "teamwork-test-writer" },
+  { id: "teamwork-implementer" },
+  { id: "teamwork-reviewer" },
+  { id: "teamwork-challenger" },
+  { id: "teamwork-critic" },
+  { id: "teamwork-auditor" },
+  { id: "teamwork-victory-auditor" },
+  { id: "teamwork-dependency" },
+  { id: "teamwork-explorer" },
+  { id: "teamwork-worker" },
 ]);
 
 function baselineProbe(command: string): string {
@@ -146,18 +161,19 @@ describe("#1343 doctor install ergonomics warnings", () => {
     );
     expect(await main(["doctor"], cap.io)).toBe(0);
     expect(cap.out).toContain(
-      "WARN: missing teamwork agents in OpenCode catalog (narrator, monitor, verifier) — upgrade to a release with agent.transform or copy agents/*.md into ~/.config/opencode/agents/.",
+      "WARN: missing teamwork agents in OpenCode catalog (narrator, monitor, verifier, teamwork, teamwork-interviewer, teamwork-orchestrator, teamwork-spec-miner, teamwork-spec-reviewer, teamwork-test-writer, teamwork-implementer, teamwork-reviewer, teamwork-challenger, teamwork-critic, teamwork-auditor, teamwork-victory-auditor, teamwork-dependency, teamwork-explorer, teamwork-worker) — upgrade to a release with agent.transform or copy agents/*.md into ~/.config/opencode/agents/.",
     );
   });
 
-  test("does not warn when all five agents are present in the catalog", async () => {
+  test("does not warn when all shipped agents are present in the catalog", async () => {
     const fixture = doctorFixture("agents-ok", "/nonexistent-bin");
     const cap = captureIO(doctorIO(fixture));
     expect(await main(["doctor"], cap.io)).toBe(0);
     expect(cap.out.some((line) => line.includes("missing teamwork agents in OpenCode catalog"))).toBe(false);
+    expect(cap.out.some((line) => line.includes("/teamwork command health"))).toBe(true);
   });
 
-  test("reports an unavailable catalog as unverified instead of all five agents missing", async () => {
+  test("reports an unavailable catalog as unverified instead of all shipped agents missing", async () => {
     const fixture = doctorFixture("agents-unverified", "/nonexistent-bin");
     const cap = captureIO(doctorIO(fixture, null));
     expect(await main(["doctor"], cap.io)).toBe(0);

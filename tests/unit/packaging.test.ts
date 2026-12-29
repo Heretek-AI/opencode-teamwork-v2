@@ -88,6 +88,21 @@ const EXPECTED_PACKED_PATHS = [
   "agents/narrator.md",
   "agents/verifier.md",
   "agents/worker.md",
+  "agents/teamwork-auditor.md",
+  "agents/teamwork-challenger.md",
+  "agents/teamwork-critic.md",
+  "agents/teamwork-dependency.md",
+  "agents/teamwork-explorer.md",
+  "agents/teamwork-implementer.md",
+  "agents/teamwork-interviewer.md",
+  "agents/teamwork-orchestrator.md",
+  "agents/teamwork-reviewer.md",
+  "agents/teamwork-spec-miner.md",
+  "agents/teamwork-spec-reviewer.md",
+  "agents/teamwork-test-writer.md",
+  "agents/teamwork-victory-auditor.md",
+  "agents/teamwork-worker.md",
+  "agents/teamwork.md",
   "dist/cli/index.d.ts",
   "dist/cli/index.js",
   "dist/core/index.d.ts",
@@ -144,7 +159,7 @@ afterAll(() => {
 });
 
 describe("shipped dist entries load standalone", () => {
-  test("dist/plugin/index.js copied alone imports and registers the 19 tools with teamwork namespace + codemode:false", () => {
+  test("dist/plugin/index.js copied alone imports and registers the 26 tools with teamwork namespace + codemode:false", () => {
     const script = [
       "const mod = await import(process.env.TEAMWORK_DIST_PLUGIN);",
       "const p = mod.default;",
@@ -209,6 +224,13 @@ describe("shipped dist entries load standalone", () => {
         "monitor_wait",
         "workflow_run",
         "workflow_status",
+        "start",
+        "interview",
+        "plan",
+        "spawn",
+        "rotate",
+        "gate",
+        "status",
       ]),
     );
     for (const tool of summary.tools) {
@@ -282,7 +304,7 @@ describe("shipped dist entries load standalone", () => {
       env: { XDG_DATA_HOME: xdgDataHome },
     });
     expectRunOk(directExec, "direct exec of shipped bin --version");
-    expect(directExec.stdout.trim()).toBe("1.4.0");
+    expect(directExec.stdout.trim()).toBe("1.5.0");
     const script = [
       "const mod = await import(process.env.TEAMWORK_DIST_PLUGIN);",
       "const p = mod.default;",
@@ -301,7 +323,7 @@ describe("shipped dist entries load standalone", () => {
       env: { XDG_DATA_HOME: xdgDataHome },
     });
     expectRunOk(version, "exports bin --version");
-    expect(version.stdout.trim()).toBe("1.4.0");
+    expect(version.stdout.trim()).toBe("1.5.0");
   }, 60_000);
 
   test("package.json main/types fallback + exports.types exist and build emits declarations", () => {
@@ -376,7 +398,7 @@ describe("shipped dist entries load standalone", () => {
 
     const version = runCaptured(["bun", aloneCli, "--version"], { cwd: exitProject, env });
     expect(version.status, `stdout=${version.stdout} stderr=${version.stderr}`).toBe(0);
-    expect(version.stdout.trim()).toBe("1.4.0");
+    expect(version.stdout.trim()).toBe("1.5.0");
 
     const usage = runCaptured(["bun", aloneCli, "bogus-a5-cmd"], { cwd: exitProject, env });
     expect(usage.status, `stdout=${usage.stdout} stderr=${usage.stderr}`).toBe(2);
@@ -440,12 +462,12 @@ describe("shipped dist entries load standalone", () => {
       env: { XDG_DATA_HOME: xdgDataHome },
     });
     expectRunOk(viaBun, "unpacked bin via bun --version");
-    expect(viaBun.stdout.trim()).toBe("1.4.0");
+    expect(viaBun.stdout.trim()).toBe("1.5.0");
     const direct = runCaptured([unpackedBin, "--version"], {
       env: { XDG_DATA_HOME: xdgDataHome },
     });
     expectRunOk(direct, "unpacked bin direct exec --version");
-    expect(direct.stdout.trim()).toBe("1.4.0");
+    expect(direct.stdout.trim()).toBe("1.5.0");
   }, 180_000);
 
   test("scripts/build.mjs keeps stdout empty and routes build progress to stderr", () => {
@@ -456,14 +478,14 @@ describe("shipped dist entries load standalone", () => {
     expect(build.stderr).toContain("build: ok");
   }, 120_000);
 
-  test("npm pack --dry-run --json emits pure JSON with the exact 21-file set, empty runtime dependency fields and pinned devDependencies", () => {
+  test("npm pack --dry-run --json emits pure JSON with the exact 36-file set, empty runtime dependency fields and pinned devDependencies", () => {
     const pack = runCaptured(npmArgv(["pack", "--dry-run", "--json"]), { cwd: REPO_ROOT });
     expectRunOk(pack, "npm pack --dry-run --json");
     const parsed = JSON.parse(pack.stdout) as Array<{ files?: Array<{ path: string }> }>;
     expect(Array.isArray(parsed)).toBe(true);
     const paths = (parsed[0]?.files ?? []).map((file) => file.path).sort();
     const expected = [...EXPECTED_PACKED_PATHS].sort();
-    expect(expected).toHaveLength(21);
+    expect(expected).toHaveLength(36);
     expect(paths).toEqual(expected);
     const pkg = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8")) as Record<
       string,
@@ -594,7 +616,7 @@ describe("preinstall semver floor guard", () => {
       "1.4.4.0",
       "1.4.4.",
       "01.4.4",
-      "1.4.04",
+      "1.5.04",
       "1.4.4e0",
     ]) {
       const run = runPreinstallWithVersion(version);
@@ -691,7 +713,7 @@ describe("CI packaging guard fixture contract", () => {
   ) as Record<string, unknown>;
 
   test("current package.json keeps runtime dependency fields empty/absent and exact devDependency pins", () => {
-    expect(EXPECTED_PACKED_PATHS).toHaveLength(21);
+    expect(EXPECTED_PACKED_PATHS).toHaveLength(36);
     for (const field of RUNTIME_DEP_FIELDS) {
       const value = basePackage[field];
       expect(

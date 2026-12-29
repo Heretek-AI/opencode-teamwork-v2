@@ -290,7 +290,7 @@ function countContaining(lines: string[], needle: string): number {
 const PERMISSION_HOOK_LINE = "[teamwork] registered hook: permission hook (evaluate)";
 const TOOL_HOOK_LINE = "[teamwork] registered hook: tool hook (execute.before)";
 const TOOL_EXECUTE_BEFORE_LINE = "[teamwork] registered hook: tool.execute.before hook";
-const TOOLS_LINE = "[teamwork] registered 19 tools";
+const TOOLS_LINE = "[teamwork] registered 26 tools";
 
 describe("#653 positive hook-registration signal + once-per-setup tools signal", () => {
   test("(A1) sync-ok host logs both per-kind hook success lines exactly once", () => {
@@ -2588,9 +2588,9 @@ describe("#824 sync transform throw after callback fire is loud", () => {
       notes = cleanup();
     });
     const joined = lines.join("\n");
-    expect(joined).toContain("[teamwork] registered 19 tools");
+    expect(joined).toContain("[teamwork] registered 26 tools");
     expect(joined).toContain(
-      "[teamwork] WARN: tool registration degraded: tool.transform failed: sync commit boom (registered 19 tools)",
+      "[teamwork] WARN: tool registration degraded: tool.transform failed: sync commit boom (registered 26 tools)",
     );
     expect(notes.join("\n")).toContain("tool registration degraded: tool.transform failed: sync commit boom");
   });
@@ -2657,18 +2657,18 @@ describe("#825 multi-fire transform signals are not swallowed by once-per-setup 
       notes = cleanup();
     });
     const joined = lines.join("\n");
-    expect(lines.filter((line) => line === "[teamwork] registered 19 tools")).toHaveLength(1);
+    expect(lines.filter((line) => line === "[teamwork] registered 26 tools")).toHaveLength(1);
     expect(joined).toContain(
-      "[teamwork] WARN: tool registration degraded: editor.namespace failed: ns boom fire2 (registered 19 tools)",
+      "[teamwork] WARN: tool registration degraded: editor.namespace failed: ns boom fire2 (registered 26 tools)",
     );
     expect(joined).toContain(
-      "[teamwork] WARN: tool registration degraded: editor.namespace failed: ns boom fire3 (registered 19 tools)",
+      "[teamwork] WARN: tool registration degraded: editor.namespace failed: ns boom fire3 (registered 26 tools)",
     );
     expect(notes.join("\n")).toContain("editor.add(ping) failed: add boom fire2");
     expect(notes.join("\n")).toContain("editor.add(ping) failed: add boom fire3");
   });
 
-  test("transient fire 1 partial failure recovers to the 19-tool success line on fire 2", () => {
+  test("transient fire 1 partial failure recovers to the 26-tool success line on fire 2", () => {
     const added: string[] = [];
     let cleanup: SetupCleanup | undefined;
     let notes: string[] = [];
@@ -2700,13 +2700,13 @@ describe("#825 multi-fire transform signals are not swallowed by once-per-setup 
       if (!cleanup) throw new Error("setup returned no cleanup");
       notes = cleanup();
     });
-    expect(new Set(added).size).toBe(19);
+    expect(new Set(added).size).toBe(26);
     const joined = lines.join("\n");
     expect(joined).toContain(
-      "[teamwork] WARN: tool registration degraded: editor.add(ping) failed: host editor rejected the definition (returned false) (registered 18 tools)",
+      "[teamwork] WARN: tool registration degraded: editor.add(ping) failed: host editor rejected the definition (returned false) (registered 25 tools)",
     );
-    expect(joined).toContain("[teamwork] registered 19 tools");
-    expect(lines.filter((line) => line === "[teamwork] registered 19 tools")).toHaveLength(1);
+    expect(joined).toContain("[teamwork] registered 26 tools");
+    expect(lines.filter((line) => line === "[teamwork] registered 26 tools")).toHaveLength(1);
     expect(notes.join("\n")).toContain("editor.add(ping) failed");
     // Duplicate-only re-fire notes stay rolled back (#293).
     expect(notes.join("\n")).not.toContain("duplicate");

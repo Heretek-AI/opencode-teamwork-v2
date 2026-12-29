@@ -31,7 +31,7 @@ describe("e2e scaffold (M2 placeholder, real runtime in runtime.test.ts)", () =>
     expect(VERSION.length).toBeGreaterThan(0);
   });
 
-  test("setup registers all 19 tools (set + namespace/codemode), ping executes, hooks register + permission denies (#416/#647)", async () => {
+  test("setup registers all 26 tools (set + namespace/codemode), ping executes, hooks register + permission denies (#416/#647)", async () => {
     const tools: Array<{
       name: string;
       options?: { namespace?: unknown; codemode?: unknown };
@@ -92,6 +92,13 @@ describe("e2e scaffold (M2 placeholder, real runtime in runtime.test.ts)", () =>
         "monitor_wait",
         "workflow_run",
         "workflow_status",
+        "start",
+        "interview",
+        "plan",
+        "spawn",
+        "rotate",
+        "gate",
+        "status",
       ]),
     );
     for (const tool of tools) {

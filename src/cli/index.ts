@@ -79,6 +79,9 @@ import {
   enqueueControlRequest,
   isAllChannelMember, isReservedMemberName,
   isValidRunId,
+  loadTeamworkPlan,
+  loadTeamworkProgress,
+  loadTeamworkRequest,
   mentionsFromText,
   messagesFor,
   persistedJsonStringBytes,
@@ -770,6 +773,10 @@ function doctorInstallWarnLines(info: DoctorInfo): string[] {
     if (missing.length > 0) {
       lines.push(
         `WARN: missing teamwork agents in OpenCode catalog (${missing.join(", ")}) — upgrade to a release with agent.transform or copy agents/*.md into ~/.config/opencode/agents/.`,
+      );
+    } else if (present.includes("teamwork")) {
+      lines.push(
+        "INFO: /teamwork command health: Sentinel agent `teamwork` is present; plugin setup registers /teamwork via ctx.command.transform for TUI use (headless opencode run uses the teamwork_start tool, not slash expansion).",
       );
     }
   }
@@ -2081,8 +2088,8 @@ function runDoctorProbe(
   }
 }
 
-/** Shipped embedded agent ids (#1343): doctor verifies the live host catalog exposes all five. */
-const TEAMWORK_AGENT_IDS = ["coordinator", "worker", "narrator", "monitor", "verifier"] as const;
+/** Shipped embedded agent ids (#1343): doctor verifies the live host catalog exposes all twenty (swarm + /teamwork roles). */
+const TEAMWORK_AGENT_IDS = ["coordinator", "worker", "narrator", "monitor", "verifier", "teamwork", "teamwork-interviewer", "teamwork-orchestrator", "teamwork-spec-miner", "teamwork-spec-reviewer", "teamwork-test-writer", "teamwork-implementer", "teamwork-reviewer", "teamwork-challenger", "teamwork-critic", "teamwork-auditor", "teamwork-victory-auditor", "teamwork-dependency", "teamwork-explorer", "teamwork-worker"] as const;
 
 /** Plain PATH scan for the installed CLI binary (#1343; allows symlinked global bins). */
 function resolveCliExecutableOnPath(env: EnvMap): string | null {
@@ -3481,6 +3488,44 @@ async function checkRunBoardLock(
   }
 }
 
+function formatTeamworkGateVerdicts(
+  verdicts: readonly { gate: string; verdict: string }[],
+): string {
+  if (verdicts.length === 0) return "none";
+  return verdicts.map((entry) => `${entry.gate}=${entry.verdict}`).join(",");
+}
+
+async function printTeamworkStatus(
+  s: RunSummary,
+  projectDir: string,
+  env: EnvMap,
+  io: ResolvedIO,
+): Promise<boolean> {
+  if (s.runDir === undefined) return false;
+  if (!existsSync(join(s.runDir, "teamwork"))) return false;
+  let request: ReturnType<typeof loadTeamworkRequest>;
+  let plan: ReturnType<typeof loadTeamworkPlan>;
+  let progress: ReturnType<typeof loadTeamworkProgress>;
+  try {
+    const opts = storeOptsForEnv(env);
+    request = loadTeamworkRequest(s.runDir, opts);
+    plan = loadTeamworkPlan(s.runDir, opts);
+    progress = loadTeamworkProgress(s.runDir, opts);
+  } catch (error) {
+    io.stderr(`WARN: teamwork artifacts corrupt or unreadable for ${s.runId}: ${errorMessageOf(error)}`);
+    return true;
+  }
+  if (request === undefined && plan === undefined && progress === undefined) return false;
+  const gates = formatTeamworkGateVerdicts(progress?.gateVerdicts ?? []);
+  const finalAudit = progress?.finalAudit;
+  io.stdout(
+    escapeControlChars(
+      `  teamwork phase=${progress?.phase ?? "-"} milestone=${progress?.activeMilestone ?? "-"} generation=${String(progress?.generation ?? "-")} integrity=${request?.integrityMode ?? plan?.integrityMode ?? "-"} route=${request?.route ?? plan?.route ?? "-"} gates=${gates} final=${finalAudit ? `${finalAudit.gate}:${finalAudit.verdict}` : "none"} workspace=${request?.projectWorkspace ?? plan?.workspace ?? "-"}`,
+    ),
+  );
+  return false;
+}
+
 async function reportRunStatus(
   core: CoreSeam,
   s: RunSummary,
@@ -3491,10 +3536,11 @@ async function reportRunStatus(
   const view = await boardViewForRun(core, s, projectDir, env, io);
   io.stdout(escapeControlChars(runStatusLine(s, view)));
   const membersBad = await printStatusMembers(core, s, projectDir, env, io);
+  const teamworkBad = await printTeamworkStatus(s, projectDir, env, io);
   const viewBad = await checkStoredArtifact(s, projectDir, env, io, core.loadView, "view.json");
   const planBad = await checkStoredArtifact(s, projectDir, env, io, core.loadPlan, "plan.json");
   const lockBad = await checkRunBoardLock(core, s, projectDir, env, io);
-  return view.unhealthy || membersBad || viewBad || planBad || lockBad;
+  return view.unhealthy || membersBad || teamworkBad || viewBad || planBad || lockBad;
 }
 
 async function runStatus(args: string[], io: ResolvedIO): Promise<number> {
