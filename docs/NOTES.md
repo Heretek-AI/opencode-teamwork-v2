@@ -1050,11 +1050,9 @@ Cut from `main` at `0ef457f` (PR #1350 merge) on branch `release/1.4.0`:
 `package.json` + core `VERSION` → `1.4.0` (description synced),
 `CHANGELOG.md` promotes `[Unreleased]` to `[1.4.0]`, README
 current-release/history updated, `SECURITY.md` heading synced, and
-`tests/unit/packaging.test.ts` version pins → `1.4.0`. Includes the
-
-## 1343–#1349 feature set (PR #1350) plus `contrib/opencode-sandbox/` and
-
-embedded plugin agent registration (PR #1342) already on main.
+`tests/unit/packaging.test.ts` version pins → `1.4.0`. Includes the #1343–#1349
+feature set (PR #1350) plus `contrib/opencode-sandbox/` and embedded plugin
+agent registration (PR #1342) already on main.
 `node scripts/check-release.mjs --tag v1.4.0` and `bun run check` pass.
 Pushing tag `v1.4.0` on the release merge commit triggers
 `.github/workflows/publish.yml` (npm Trusted Publishing OIDC) to publish
