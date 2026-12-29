@@ -18223,22 +18223,26 @@ function verifierGitMutation(args: readonly string[]): string | null {
   return VERIFIER_GIT_MUTATING_SUBCOMMANDS.has(subcommand) ? `git ${subcommand} modifies state` : null;
 }
 
+function verifierLinkMutation(args: readonly string[]): string | null {
+  const operands = verifierCommandOperands(args);
+  const destination = operands.at(-1) ?? "";
+  return operands.length === 0 || verifierAllowedShellTarget(destination) ? null : "ln into a file";
+}
+
+function verifierDdMutation(args: readonly string[]): string | null {
+  for (const arg of args) {
+    if (arg.startsWith("of=") && !verifierAllowedShellTarget(arg.slice(3))) return "dd into a file";
+  }
+  return null;
+}
+
 function verifierMutationFilesystemCommand(command: string, args: readonly string[]): string | null {
   if (VERIFIER_OPERAND_ONLY_MUTATORS.has(command)) {
     return verifierAllOperandsAllowed(args) ? null : `${command} file`;
   }
   if (VERIFIER_COPY_MUTATORS.has(command)) return verifierCopyMutation(command, args);
-  if (command === "ln") {
-    const operands = verifierCommandOperands(args);
-    const destination = operands.at(-1) ?? "";
-    return operands.length === 0 || verifierAllowedShellTarget(destination) ? null : "ln into a file";
-  }
-  if (command === "dd") {
-    for (const arg of args) {
-      if (arg.startsWith("of=") && !verifierAllowedShellTarget(arg.slice(3))) return "dd into a file";
-    }
-    return null;
-  }
+  if (command === "ln") return verifierLinkMutation(args);
+  if (command === "dd") return verifierDdMutation(args);
   if (command === "patch") return "patch modifies files";
   if (command === "git") return verifierGitMutation(args);
   return null;
