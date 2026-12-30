@@ -49,6 +49,12 @@ export interface StallDeps {
   stopped: () => boolean;
 }
 
+/** Who leads a run in which nobody works; null for a session that no longer exists. */
+interface IdleTeam {
+  person: string | null;
+  orchestrator: TeamworkSessionRecord | null;
+}
+
 /** Changes with every verdict, new agent and plan, but not with talk. */
 function progressKey(runDir: string): string {
   return [loadTeamworkProgress(runDir), loadTeamworkSessionMap(runDir), loadTeamworkPlan(runDir)].map((saved) => saved?.updatedAt ?? "-").join("|");
@@ -112,24 +118,37 @@ function nextActor(runDir: string, open: string[], orchestrator: TeamworkSession
   return person ?? orchestrator?.sessionID ?? null;
 }
 
-/** Whether an agent of the run works, or the person stopped the ones that lead it. */
-async function isMovingOrHeld(deps: StallDeps, runDir: string, sessionIDs: ReadonlySet<string>, leaders: ReadonlySet<string>): Promise<{ held: boolean; gone: Set<string> }> {
-  const gone = new Set<string>();
-  for (const sessionID of sessionIDs) {
-    const since = deps.backgroundSince(sessionID);
-    if (since !== null && Date.now() - since < BACKGROUND_TRUST_MS) return { held: true, gone };
-    try {
-      const { busy, interrupted, cutOff } = await deps.session(sessionID);
-      if (busy || (interrupted && leaders.has(sessionID))) return { held: true, gone };
-      // The host that ran that turn may still run it, in another window.
-      if (cutOff && watchedElsewhere(runDir)) return { held: true, gone };
-    } catch (error) {
-      // Any other failure says nothing about the session, which may be working.
-      if (!/not.?found/i.test(error instanceof Error ? `${error.name} ${error.message}` : String(error))) throw error;
-      gone.add(sessionID);
-    }
+/** Whether a session works, or the person stopped it while it led the run; "gone" without such a session. */
+async function sessionState(deps: StallDeps, runDir: string, sessionID: string, leads: boolean): Promise<"held" | "idle" | "gone"> {
+  const since = deps.backgroundSince(sessionID);
+  if (since !== null && Date.now() - since < BACKGROUND_TRUST_MS) return "held";
+  try {
+    const { busy, interrupted, cutOff } = await deps.session(sessionID);
+    if (busy || (interrupted && leads)) return "held";
+    // The host that ran that turn may still run it, in another window.
+    return cutOff && watchedElsewhere(runDir) ? "held" : "idle";
+  } catch (error) {
+    // Any other failure says nothing about the session, which may be working.
+    if (!/not.?found/i.test(error instanceof Error ? `${error.name} ${error.message}` : String(error))) throw error;
+    return "gone";
   }
-  return { held: false, gone };
+}
+
+/** The leading sessions and which of all sessions are gone; null while one of them works or is held. */
+async function idleTeam(deps: StallDeps, runDir: string, person: string): Promise<IdleTeam | null> {
+  const orchestrator = activeOrchestrator(runDir);
+  const live = Object.values(loadTeamworkSessionMap(runDir)?.sessions ?? {}).filter((session) => !session.retired).map((session) => session.sessionID);
+  const leaders = new Set([person, ...(orchestrator === null ? [] : [orchestrator.sessionID])]);
+  const gone = new Set<string>();
+  for (const sessionID of new Set([...leaders, ...live])) {
+    const state = await sessionState(deps, runDir, sessionID, leaders.has(sessionID));
+    if (state === "held") return null;
+    if (state === "gone") gone.add(sessionID);
+  }
+  return {
+    person: gone.has(person) ? null : person,
+    orchestrator: orchestrator === null || gone.has(orchestrator.sessionID) ? null : orchestrator,
+  };
 }
 
 /** Whether the saved run is one that should be moving, with no report owed by another host. */
@@ -139,49 +158,48 @@ function shouldMove(runDir: string): boolean {
   return !Object.values(loadRunDelivery(runDir)?.reports ?? {}).some((host) => hostedElsewhere(host));
 }
 
-async function checkRun(deps: StallDeps, runDir: string, quietMs: number): Promise<void> {
+/** Whether the saved run has looked the same, with nobody at work, for the quiet period. */
+function isQuiet(runDir: string, idle: boolean, quietMs: number): boolean {
   const seen = shared("stallSeen", () => new Map<string, { print: string; since: number }>());
+  const { print } = filesOf(runDir);
+  const before = seen.get(runDir);
+  if (idle && before?.print === print) return Date.now() - before.since >= quietMs;
+  if (idle) seen.set(runDir, { print, since: Date.now() });
+  else seen.delete(runDir);
+  return false;
+}
+
+async function checkRun(deps: StallDeps, runDir: string, quietMs: number): Promise<void> {
   const conversation = loadRunConversation(runDir);
   if (conversation?.mode !== "teamwork" || !shouldMove(runDir)) return;
   if (Date.now() - filesOf(runDir).changedAt > FORGOTTEN_MS) return;
   watchedElsewhere(runDir); // so that a host started later knows of this one
 
-  const orchestrator = activeOrchestrator(runDir);
-  const live = Object.values(loadTeamworkSessionMap(runDir)?.sessions ?? {}).filter((session) => !session.retired).map((session) => session.sessionID);
-  const leaders = new Set([conversation.sessionID, ...(orchestrator === null ? [] : [orchestrator.sessionID])]);
-  const { held, gone } = await isMovingOrHeld(deps, runDir, new Set([...leaders, ...live]), leaders);
+  const team = await idleTeam(deps, runDir, conversation.sessionID);
+  // The run may have moved, or the plugin stopped, while the sessions were looked up.
   if (deps.stopped() || !shouldMove(runDir)) return;
-  // Read after the lookups: the run may have moved while they were under way.
-  const { print } = filesOf(runDir);
-  const before = seen.get(runDir);
-  if (held || before?.print !== print) {
-    seen.delete(runDir);
-    if (!held) seen.set(runDir, { print, since: Date.now() });
-    return;
-  }
-  if (Date.now() - before.since < quietMs) return;
+  if (isQuiet(runDir, team !== null, quietMs) && team !== null) await wakeRun(deps, runDir, team, quietMs);
+}
 
+/** Wake whoever has the next step, or tell the person once that waking did not help. */
+async function wakeRun(deps: StallDeps, runDir: string, team: IdleTeam, quietMs: number): Promise<void> {
   const key = progressKey(runDir);
   const claim = claimStallAttempt(runDir, key, quietMs, MAX_STALL_WAKES + 1);
   if (claim === null) return;
-  const send = async (sessionID: string, text: string): Promise<void> => {
-    try {
-      await deps.prompt(sessionID, text);
-    } catch (error) {
-      refundStallAttempt(runDir, key);
-      throw error;
-    }
-  };
+  const { person, orchestrator } = team;
   const open = openWork(runDir);
-  const person = gone.has(conversation.sessionID) ? null : conversation.sessionID;
-  if (claim.attempt > MAX_STALL_WAKES) {
-    if (!claim.again) appendBoardMessage(runDir, { from: "monitor", text: `[stalled] ${MAX_STALL_WAKES} wake-ups changed nothing, so the run needs you.\n${open.join("\n")}` });
-    if (person !== null) await send(person, stalledText(runDir, open));
-    return;
+  const stalled = claim.attempt > MAX_STALL_WAKES;
+  if (stalled && !claim.again) {
+    appendBoardMessage(runDir, { from: "monitor", text: `[stalled] ${MAX_STALL_WAKES} wake-ups changed nothing, so the run needs you.\n${open.join("\n")}` });
   }
-  const actor = nextActor(runDir, open, orchestrator !== null && gone.has(orchestrator.sessionID) ? null : orchestrator, person);
+  const actor = stalled ? person : nextActor(runDir, open, orchestrator, person);
   if (actor === null) return;
-  await send(actor, wakeText(runDir, open));
+  try {
+    await deps.prompt(actor, stalled ? stalledText(runDir, open) : wakeText(runDir, open));
+  } catch (error) {
+    refundStallAttempt(runDir, key);
+    throw error;
+  }
   if (actor !== person) deps.reports.resumed(runDir, actor);
 }
 
