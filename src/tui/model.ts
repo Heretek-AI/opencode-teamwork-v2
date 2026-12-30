@@ -80,7 +80,7 @@ export type Effect =
   | { type: "close" }
   | { type: "open-session"; sessionID: string }
   | { type: "message"; member: string }
-  | { type: "kill"; member: string }
+  | { type: "kill"; member: string; joined: boolean }
   | { type: "approve"; pending: Pending[] }
   | { type: "deny"; pending: Pending }
   | { type: "approve-request" }
@@ -214,7 +214,7 @@ function plural(count: number, noun: string): string {
 }
 
 /** Left and right text on one row; the left side gives way first. */
-function spread(left: Seg[], right: Seg[], width: number): Seg[] {
+export function spread(left: Seg[], right: Seg[], width: number): Seg[] {
   const rightWidth = right.reduce((sum, seg) => sum + widthOf(seg.text), 0);
   if (rightWidth + 8 > width) return fit(left, width);
   const room = width - rightWidth - 1;
@@ -223,7 +223,7 @@ function spread(left: Seg[], right: Seg[], width: number): Seg[] {
   return [...shown, { text: " ".repeat(room - used + 1) }, ...right];
 }
 
-function fit(segs: Seg[], width: number): Seg[] {
+export function fit(segs: Seg[], width: number): Seg[] {
   const out: Seg[] = [];
   let room = width;
   for (const seg of segs) {
@@ -385,7 +385,7 @@ export function statusRow(live: Live, width: number, now: number): Line {
   };
 }
 
-function oneLine(text: string): string {
+export function oneLine(text: string): string {
   return clean(text).replace(/\s+/g, " ").trim();
 }
 
@@ -405,7 +405,7 @@ function progressText(live: Live): string {
 // ---------------------------------------------------------------------------
 
 /** Keep `focus` (a block of rows) inside a window of `height` rows. */
-function windowed(lines: Line[], height: number, focus: { start: number; end: number } | null): Line[] {
+export function windowed(lines: Line[], height: number, focus: { start: number; end: number } | null): Line[] {
   if (lines.length <= height) return lines;
   const last = lines.length - height;
   if (focus === null) return lines.slice(0, height);
@@ -557,7 +557,7 @@ function messageBody(live: Live, view: View, width: number, now: number): Line[]
   return [{ segs: postHeading(post, width, now) }, { segs: [] }, ...documentLines(post.text, width)];
 }
 
-function scrolled(lines: Line[], height: number, scroll: number): Line[] {
+export function scrolled(lines: Line[], height: number, scroll: number): Line[] {
   const start = Math.max(0, Math.min(scroll, lines.length - height));
   return lines.slice(start, start + height);
 }
@@ -592,7 +592,7 @@ function paneHeight(live: Live, size: Size): number {
   return Math.max(1, size.height - HEADER_ROWS - footerRows(live) - 2);
 }
 
-function hints(entries: ReadonlyArray<[string, string]>, width: number): Line {
+export function hints(entries: ReadonlyArray<[string, string]>, width: number): Line {
   const segs: Seg[] = [];
   let used = 0;
   for (const [key, label] of entries) {
@@ -835,9 +835,9 @@ export function press(live: Live, view: View, key: Key, size: Size, document: st
 }
 
 /** Rows to move by, or an end to jump to. */
-type Step = number | "first" | "last";
+export type Step = number | "first" | "last";
 
-function step(key: Key, page: number): Step | null {
+export function step(key: string, page: number): Step | null {
   switch (key) {
     case "j":
     case "down":
@@ -858,7 +858,7 @@ function step(key: Key, page: number): Step | null {
   }
 }
 
-function moved(index: number, count: number, by: Step): number {
+export function moved(index: number, count: number, by: Step): number {
   if (by === "first") return 0;
   if (by === "last") return Math.max(0, count - 1);
   return Math.max(0, Math.min(count - 1, index + by));
@@ -975,7 +975,7 @@ function pressWorkers(live: Live, view: View, key: Key): Result {
     case "o":
       return { view, effect: openMember(member) };
     case "shift+k":
-      return member === null ? { view } : { view, effect: { type: "kill", member: member.name } };
+      return member === null ? { view } : { view, effect: { type: "kill", member: member.name, joined: member.joined === true } };
     case "shift+a":
       return approval === undefined
         ? { view, effect: { type: "notice", message: "This worker isn't waiting for approval." } }

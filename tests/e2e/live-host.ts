@@ -1,5 +1,5 @@
 /**
- * Runs the real `opencode serve` with the built plugin and a scripted model.
+ * Runs the real OpenCode background service with the built plugin and a scripted model.
  * Only the model's words are fake: sessions, agents, tools, permissions and
  * hooks are the host's own. Every model request is recorded with the agent
  * that made it, so a test can tell an agent that worked from one that was
@@ -7,6 +7,7 @@
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -30,7 +31,8 @@ export interface Turn {
 }
 
 export type Step = { tool: string; args: Record<string, unknown> } | { text: string };
-export type Script = (turn: Turn) => Step;
+/** A pending step keeps the agent's turn running. */
+export type Script = (turn: Turn) => Step | Promise<Step>;
 
 type Json = Record<string, unknown>;
 
@@ -94,17 +96,28 @@ export interface LiveHost {
   say(sessionID: string, text: string): Promise<void>;
   sessions(): Promise<Json[]>;
   until(what: string, ready: () => boolean | Promise<boolean>, timeoutMs?: number): Promise<void>;
+  /** Stop the server and start it again on the same data, as after a crash or an update. */
+  restart(signal?: NodeJS.Signals): Promise<void>;
   /** What the server printed, plugin warnings included. */
   log(): string;
   stop(): Promise<void>;
 }
 
-async function listeningAt(server: ChildProcess, output: () => string): Promise<{ url: string; password: string }> {
+/** The service keeps its port across restarts, so it cannot pick a free one itself. */
+async function freePort(): Promise<number> {
+  const probe = createServer();
+  await new Promise<void>((ready) => probe.listen(0, "127.0.0.1", ready));
+  const address = probe.address();
+  await new Promise((closed) => probe.close(closed));
+  if (address === null || typeof address === "string") throw new Error("no free port");
+  return address.port;
+}
+
+async function listeningAt(server: ChildProcess, output: () => string): Promise<string> {
   const deadline = Date.now() + 40_000;
   while (Date.now() < deadline) {
     const url = /listening on (http:\S+)/.exec(output())?.[1];
-    const password = /server password (\S+)/.exec(output())?.[1];
-    if (url !== undefined && password !== undefined) return { url, password };
+    if (url !== undefined) return url;
     if (server.exitCode !== null) break;
     await Bun.sleep(100);
   }
@@ -128,7 +141,7 @@ export async function startLiveHost(script: Script): Promise<LiveHost> {
       const messages = isObject(body) && Array.isArray(body["messages"]) ? body["messages"].filter(isObject) : [];
       const turn = readTurn(messages);
       turns.push(turn);
-      const step: Step = turn.agent === "" ? { text: "Title" } : script(turn);
+      const step: Step = turn.agent === "" ? { text: "Title" } : await script(turn);
       return new Response(sse(step, turns.length), { headers: { "content-type": "text/event-stream" } });
     },
   });
@@ -165,10 +178,28 @@ export async function startLiveHost(script: Script): Promise<LiveHost> {
   Bun.spawnSync(["git", "init", "-q", project], { env });
 
   let output = "";
-  const server = spawn(process.env["OPENCODE_BIN"] ?? "opencode", ["serve", "--port", "0"], { cwd: project, env });
-  server.stdout.on("data", (chunk: Buffer) => (output += chunk.toString()));
-  server.stderr.on("data", (chunk: Buffer) => (output += chunk.toString()));
-  const { url, password } = await listeningAt(server, () => output);
+  let server: ChildProcess;
+  let url = "";
+  const password = "live-test";
+  writeFileSync(join(root, "config/opencode/service.json"), JSON.stringify({ password, port: await freePort() }));
+  const start = async (): Promise<void> => {
+    let printed = "";
+    const keep = (chunk: Buffer): void => {
+      printed += chunk.toString();
+      output += chunk.toString();
+    };
+    server = spawn(process.env["OPENCODE_BIN"] ?? "opencode", ["serve", "--service"], { cwd: project, env });
+    server.stdout?.on("data", keep);
+    server.stderr?.on("data", keep);
+    url = await listeningAt(server, () => printed);
+  };
+  const kill = async (signal: NodeJS.Signals): Promise<void> => {
+    const gone = new Promise((done) => server.once("exit", done));
+    server.kill(signal);
+    await Promise.race([gone, Bun.sleep(5_000)]);
+    if (server.exitCode === null && server.signalCode === null) server.kill("SIGKILL");
+  };
+  await start();
 
   const call = async (method: string, path: string, body?: Json): Promise<unknown> => {
     const response = await fetch(`${url}${path}`, {
@@ -207,12 +238,13 @@ export async function startLiveHost(script: Script): Promise<LiveHost> {
         await Bun.sleep(100);
       }
     },
+    restart: async (signal = "SIGTERM") => {
+      await kill(signal);
+      await start();
+    },
     log: () => output,
     stop: async () => {
-      const gone = new Promise((done) => server.once("exit", done));
-      server.kill("SIGTERM");
-      await Promise.race([gone, Bun.sleep(5_000)]);
-      if (server.exitCode === null) server.kill("SIGKILL");
+      await kill("SIGTERM");
       await model.stop(true);
       rmSync(root, { recursive: true, force: true });
     },

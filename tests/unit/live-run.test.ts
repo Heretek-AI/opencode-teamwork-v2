@@ -13,7 +13,7 @@ mkdirSync(join(root, "xdg"));
 const core = await import("../../src/core/index.ts");
 const { createUiBridge } = await import("../../src/plugin/ui-bridge.ts");
 const { createTeamworkReports } = await import("../../src/plugin/teamwork-reports.ts");
-const { MAX_WAKES, noteRead, wakeMentioned } = await import("../../src/plugin/mention-wake.ts");
+const { MAX_WAKES, noteRead, recoverWakes, wakeMentioned } = await import("../../src/plugin/mention-wake.ts");
 
 afterAll(() => {
   if (previousXdg === undefined) delete process.env["XDG_DATA_HOME"];
@@ -27,6 +27,11 @@ beforeEach(() => {
   project = join(root, `project-${count++}`);
   mkdirSync(project);
 });
+
+/** A new host process: the same run store, none of the old one's watchers. */
+function restartHost(): void {
+  for (const name of ["watched", "wakes"]) Reflect.deleteProperty(globalThis, Symbol.for(`opencode-teamwork.${name}`));
+}
 
 const settle = () => Bun.sleep(30);
 
@@ -111,7 +116,9 @@ describe("specialist reports", () => {
   function team() {
     const { run, session } = teamRun();
     const host = fakeSessions();
-    const reports = createTeamworkReports({ ...host.deps, lastReply: async (id) => host.replies.get(id) ?? "" }, 1);
+    const reportsOf = (from: typeof host, cutOff: readonly string[] = []) =>
+      createTeamworkReports({ ...from.deps, cutOff: async (id) => cutOff.includes(id), lastReply: async (id) => from.replies.get(id) ?? "" }, 1);
+    const reports = reportsOf(host);
     const add = (role: TeamworkRole, name: string) => {
       const record = session(role, name);
       core.registerTeamworkSession(run.runDir, record);
@@ -120,7 +127,7 @@ describe("specialist reports", () => {
       reports.follow(run.runDir, record.sessionID);
     };
     const state = (name: string) => core.loadMembers(run.runDir).members.find((entry) => entry.name === name)?.state;
-    return { run, host, reports, add, state };
+    return { run, host, reports, reportsOf, add, state };
   }
 
   test("a specialist reports to the orchestrator, which reports to the person's conversation once nobody works", async () => {
@@ -174,6 +181,43 @@ describe("specialist reports", () => {
     expect(host.prompts).toHaveLength(1);
     expect(state("reviewer-2")).toBe("stopped");
   });
+
+  test("after a restart, finished and interrupted specialists still report, once", async () => {
+    const { run, reportsOf, add, state } = team();
+    add("orchestrator", "orchestrator-1");
+    add("implementer", "implementer-1");
+    add("implementer", "implementer-2");
+    restartHost();
+    const next = fakeSessions();
+    next.start("ses_implementer-1");
+    const reports = reportsOf(next, ["ses_implementer-2", "ses_orchestrator-1"]);
+    reports.recover(run.runDir);
+    reports.recover(run.runDir);
+    await settle();
+    expect(next.prompts.map((prompt) => prompt.sessionID)).toEqual(["ses_orchestrator-1"]);
+    expect(next.prompts[0]?.text).toContain("implementer-2");
+    expect(next.prompts[0]?.text).toContain("OpenCode restarted");
+    next.replies.set("ses_implementer-1", "Wrote the parser.");
+    await next.finish("ses_implementer-1");
+    reports.recover(run.runDir);
+    await settle();
+    expect(next.prompts).toHaveLength(2);
+    expect(next.prompts[1]?.text).toContain("Wrote the parser.");
+    expect(state("implementer-1")).toBe("stopped");
+  });
+
+  test("a run that another live OpenCode process watches is left to it", () => {
+    const { run, add } = team();
+    add("orchestrator", "orchestrator-1");
+    const mine = core.loadRunDelivery(run.runDir);
+    if (mine === null) throw new Error("following a specialist did not claim the run");
+    expect(core.deliveredElsewhere(mine)).toBe(false);
+    expect(core.deliveredElsewhere({ ...mine, pid: process.ppid })).toBe(true);
+    const gone = Bun.spawnSync(["true"]).pid;
+    expect(core.deliveredElsewhere({ ...mine, pid: gone })).toBe(false);
+    writeFileSync(join(run.runDir, "delivery.json"), '{"version":1,"pid":1,"posts":{"parser":{"newest":"3"}}}');
+    expect(() => core.loadRunDelivery(run.runDir)).toThrow("invalid delivery record");
+  });
 });
 
 describe("specialist reports on a failing host", () => {
@@ -184,6 +228,7 @@ describe("specialist reports on a failing host", () => {
     const reports = createTeamworkReports(
       {
         ...host.deps,
+        cutOff: async () => false,
         lastReply: async () => {
           if (failing.reads-- > 0) throw new Error("read refused");
           return "Wrote the store.";
@@ -306,6 +351,25 @@ describe("board mentions wake idle members", () => {
     expect(host.prompts[1]?.text).not.toContain("@parser second");
   });
 
+  test("a post its busy member had not received survives a restart, a received one is not repeated", async () => {
+    const run = swarm("parser", "bench");
+    const host = fakeSessions();
+    wakeMentioned(wake(host), run.runDir, run.runId, say(run, "parser", "@bench first"));
+    await settle();
+    expect(host.prompts).toHaveLength(1);
+    wakeMentioned(wake(host), run.runDir, run.runId, say(run, "parser", "@bench second"));
+    restartHost();
+    const next = fakeSessions();
+    recoverWakes(wake(next), run.runDir, run.runId);
+    await settle();
+    expect(next.prompts.map((prompt) => prompt.sessionID)).toEqual(["ses_bench"]);
+    expect(next.prompts[0]?.text).toContain("@bench second");
+    expect(next.prompts[0]?.text).not.toContain("@bench first");
+    recoverWakes(wake(next), run.runDir, run.runId);
+    await settle();
+    expect(next.prompts).toHaveLength(1);
+  });
+
   test("two members answering each other stop after the limit, with a warning", async () => {
     const run = swarm("parser", "bench");
     const host = fakeSessions();
@@ -351,6 +415,19 @@ describe("terminal UI bridge", () => {
       expect(Date.parse(shown?.posts.at(-1)?.at ?? "")).toBeGreaterThan(Date.now() - 60_000);
     }
     expect(ui.snapshot({ sessionID: "ses_stranger" }).run).toBeNull();
+  });
+
+  test("Agent View learns which conversations are workers, and a damaged run hides only itself", () => {
+    const damaged = swarm("lost");
+    const run = swarm("parser");
+    core.addMember(run.runDir, { name: "joined-1", role: "worker", sessionID: "ses_friend", agent: "build", joinedFrom: "build" });
+    writeFileSync(join(damaged.runDir, "members.json"), "{");
+    const { ui, host } = bridge();
+    // A joined conversation is the person's own and stays a row of its own.
+    expect(ui.workers().workers).toEqual([{ sessionID: "ses_parser", owner: "ses_person", name: "parser" }]);
+    ui.workers();
+    expect(host.warnings).toHaveLength(1);
+    expect(host.warnings[0]).toContain(damaged.runId);
   });
 
   test("an unchanged run is not sent again", () => {

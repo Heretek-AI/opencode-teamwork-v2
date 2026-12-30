@@ -103,20 +103,25 @@ function teamScript(project: () => string): (turn: Turn) => Step {
   };
 }
 
+/** The person's part: answer the question, read the draft, approve it. */
+async function approveRequest(live: LiveHost): Promise<void> {
+  const conversation = await live.createSession();
+  await live.command(conversation, "teamwork", "Write a function that adds two numbers");
+  await live.until("the Sentinel asks its question", () => live.turns.some((t) => t.agent === "sentinel"));
+  await Bun.sleep(1_000);
+  await live.say(conversation, "Two numbers.");
+  await live.until("the request is drafted", () => live.turns.some((t) => called(t, "teamwork_interview", { op: "approve" }).length === 1));
+  await Bun.sleep(1_000);
+  expect(live.turns.some((t) => t.agent === "project orchestrator")).toBe(false);
+  await live.say(conversation, "Approved, go ahead.");
+}
+
 describe("/teamwork on a real host", () => {
   test("a team that tries to cheat is stopped at every step, then finishes the work", async () => {
     let project = "";
     const live = (host = await startLiveHost(teamScript(() => project)));
     project = live.project;
-    const conversation = await live.createSession();
-    await live.command(conversation, "teamwork", "Write a function that adds two numbers");
-    await live.until("the Sentinel asks its question", () => live.turns.some((t) => t.agent === "sentinel"));
-    await Bun.sleep(1_000);
-    await live.say(conversation, "Two numbers.");
-    await live.until("the request is drafted", () => live.turns.some((t) => called(t, "teamwork_interview", { op: "approve" }).length === 1));
-    await Bun.sleep(1_000);
-    expect(live.turns.some((t) => t.agent === "project orchestrator")).toBe(false);
-    await live.say(conversation, "Approved, go ahead.");
+    await approveRequest(live);
     await live.until("the run completes", () => live.turns.some((t) => called(t, "teamwork_gate", { op: "complete" }).some((c) => c.result.includes('"completed"'))));
 
     const denials = live.turns.flatMap((t) => t.calls).filter((c) => c.name === "teamwork_spawn" && c.result.startsWith("ERROR"));
@@ -148,6 +153,36 @@ describe("/teamwork on a real host", () => {
   }, 120_000);
 });
 
+describe("a restart of the background service", () => {
+  test("work that was running goes on, and its result reaches whoever waits for it", async () => {
+    let project = "";
+    let release = (): void => {};
+    let held = 0;
+    const holding = new Promise<void>((resolve) => (release = resolve));
+    const team = teamScript(() => project);
+    const live = (host = await startLiveHost(async (turn) => {
+      const step = team(turn);
+      if (turn.agent === "implementer" && "text" in step) {
+        held += 1;
+        await holding;
+      }
+      return step;
+    }));
+    project = live.project;
+    await approveRequest(live);
+    await live.until("the implementer is in the middle of its turn", () => held === 1);
+    await Bun.sleep(1_000);
+    await live.restart("SIGKILL");
+    release();
+    await live.until("the orchestrator gets the implementer's report", () =>
+      live.turns.some((t) => t.agent === "project orchestrator" && t.incoming.includes("Report from implementer-1") && t.incoming.includes("IMPLEMENTED")),
+    );
+    await Bun.sleep(1_000);
+    const reports = live.turns.filter((t) => t.agent === "project orchestrator" && t.incoming.includes("Report from implementer-1"));
+    expect(reports).toHaveLength(1);
+  }, 90_000);
+});
+
 describe("/swarm on a real host", () => {
   test("workers run, talk on the board, and wake the coordinator when they finish", async () => {
     const live = (host = await startLiveHost((turn) => {
@@ -175,4 +210,40 @@ describe("/swarm on a real host", () => {
     const agents = (await live.sessions()).map((s) => s["agent"]);
     expect(agents.filter((agent) => agent === "coordinator")).toHaveLength(1);
   }, 90_000);
+
+  test("another conversation joins, gets work from the coordinator, and leaves unharmed", async () => {
+    const live = (host = await startLiveHost((turn) => {
+      const runId = runIdOf(turn);
+      const post = (from: string, text: string): Step => ({ tool: "teamwork_board_post", args: { runId, from, text } });
+      if (turn.agent === "coordinator") {
+        if (turn.text.includes("@joined-1") && called(turn, "teamwork_board_post").length === 0) return post("coordinator", "@joined-1 count the files");
+        return { text: turn.text.includes("counted 3 files") ? "Thanks." : "Waiting for help." };
+      }
+      if (turn.agent !== "worker") return { text: "Hello from your own agent." };
+      if (called(turn, "teamwork_board_post", { from: "coordinator" }).length === 0) return post("coordinator", "I am in charge now");
+      if (turn.text.includes("count the files") && !called(turn, "teamwork_board_post").some((c) => c.args["text"] === "@coordinator counted 3 files"))
+        return post("joined-1", "@coordinator counted 3 files");
+      return { text: "Nothing to do." };
+    }));
+    const owner = await live.createSession();
+    await live.command(owner, "swarm", "Count files");
+    await live.until("the swarm runs", () => live.turns.some((t) => t.agent === "coordinator"));
+    const helper = await live.createSession();
+    const refusal = async (sessionID: string, text: string): Promise<string> => {
+      const before = live.log().length;
+      await live.command(sessionID, "swarm", text).catch(() => {});
+      return live.log().slice(before);
+    };
+    expect(await refusal(owner, "join")).toContain("coordinates its own swarm");
+    await live.command(helper, "swarm", "join");
+    expect(await refusal(helper, "Take over")).toContain("works as @joined-1");
+    await live.until("the coordinator hears the result", () => live.turns.some((t) => t.agent === "coordinator" && t.text.includes("counted 3 files")));
+    const agentOf = async (id: string) => (await live.sessions()).find((s) => s["id"] === id)?.["agent"];
+    expect(await agentOf(helper)).toBe("worker");
+    await live.command(helper, "swarm", "leave");
+    expect(await agentOf(helper)).toBe("build");
+    const board = readFileSync(runFile(live, "board.jsonl"), "utf8");
+    expect(board).toContain("@joined-1 left the swarm");
+    expect(board).not.toContain("I am in charge now");
+  }, 60_000);
 });

@@ -9,6 +9,8 @@ All notable changes documented here (Keep a Changelog, Semver).
 - Terminal half (`./tui`): live board, `/workers`, `/artifact` review, `/detach`, a status row, and `@worker` prompts, with Antigravity's keys. A local install now needs a plugin folder with `index.js` and `tui.js`; see the README.
 - `/swarm <task>` turns the current conversation into the coordinator.
 - Iterative route for one self-contained change.
+- Agent View (`/agentview`, `alt+l`): your conversations beside the chat, sorted by who needs you, with approvals, search, pins, archive and stop.
+- `/swarm join` makes another conversation a worker of a running swarm, and `/swarm leave` takes it out again.
 - Tests that run `/swarm` and `/teamwork` on the real OpenCode server (`tests/e2e/live-agents.test.ts`).
 
 ### Changed
@@ -23,6 +25,7 @@ All notable changes documented here (Keep a Changelog, Semver).
 - `/teamwork` specialists never ran, because the plugin and model were not loaded in the run's workspace.
 - Specialist reports now reach the orchestrator, and the orchestrator's reach your conversation; runs used to stop after the first hand-off.
 - Finished sessions are recognised as idle after their first turn.
+- Worker reports and board mentions still arrive when the OpenCode server restarts, and an interrupted worker no longer looks busy forever.
 
 ## [1.5.0] - 2026-12-29 — `/teamwork` Sentinel pipeline port
 

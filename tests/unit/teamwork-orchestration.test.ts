@@ -743,7 +743,7 @@ describe("/teamwork flat session orchestration, depth budget, rotation and owner
     cleanup();
 
     const busyHost = makeHost("TRANSCRIPT", {
-      getResponse: () => ({ time: { busy: 123 } }),
+      getResponse: () => ({ time: { busy: Date.now() } }),
     });
     const busyRun = await setupApprovedRun(busyHost, "busy worker goal");
     const busySpawn = busyHost.tools.get("spawn");

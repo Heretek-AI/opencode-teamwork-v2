@@ -5298,7 +5298,7 @@ describe("monitor_wait, authority and permission guards", () => {
             const sessionID = String(asRecord(arg)["sessionID"] ?? "");
             if (sessionID === "ses_partial_ok") {
               return Promise.resolve({
-                time: { busy: 12345, idle: 0 },
+                time: { busy: Date.now(), idle: 0 },
                 tokens: { input: 10, output: 5, reasoning: 2 },
                 model: { id: "host-model" },
               });

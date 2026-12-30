@@ -128,7 +128,7 @@ function makeFakeHost(host: HostControl): {
         model: existing?.["model"] ?? { id: "host-model", providerID: "hostprov" },
         tokens: { input: 10, output: 5, reasoning: 2, cache: { read: 999, write: 7 } },
         outcome: busy ? undefined : "succeeded",
-        time: busy ? { busy: 12345 } : { idle: 12345 },
+        time: busy ? { busy: Date.now() } : { idle: 12345 },
       };
     },
     context: async (arg?: unknown) => {

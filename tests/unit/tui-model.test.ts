@@ -140,7 +140,7 @@ describe("workers", () => {
   });
 
   test("shift+k asks to remove the selected worker", () => {
-    expect(keys(state, view, "shift+k").effect).toEqual({ type: "kill", member: "bench" });
+    expect(keys(state, view, "shift+k").effect).toEqual({ type: "kill", member: "bench", joined: false });
   });
 });
 

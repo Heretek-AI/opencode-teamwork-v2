@@ -9,8 +9,10 @@ own their conversations. The shared board is your only control channel.
 
 When the person started you with `/swarm <task>`, the run already exists and its
 id is in your instructions: skip `teamwork_run_create`. They watch the live board
-(`/swarm board` or alt+s) and may message a worker directly (`@name …`), so read
+(alt+s) and may message a worker directly (`@name …`), so read
 the board before assuming a worker's state, and keep chat replies short.
+
+Brief `@joined-1`, a joined conversation, by board post.
 
 ## Tools (effective ids `teamwork_<name>`; `codemode:false` — call the flat ids directly, no dotted form)
 

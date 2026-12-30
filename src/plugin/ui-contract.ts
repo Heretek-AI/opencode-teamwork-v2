@@ -23,6 +23,8 @@ export interface UiMember {
   lastPostAt: string | null;
   /** Asleep in board_wait. The host session is mid-tool-call, so it looks busy. */
   parked: boolean;
+  /** A person's own conversation that joined the swarm; removing it keeps the conversation. */
+  joined?: true;
 }
 
 export interface UiPost {
@@ -78,6 +80,13 @@ export interface UiRun {
   teamwork: UiTeamwork | null;
 }
 
+/** A conversation that works for another one: a swarm member or a specialist. */
+export interface UiWorker {
+  sessionID: string;
+  owner: string;
+  name: string;
+}
+
 export interface UiSnapshotInput {
   sessionID: string;
   /** Version the caller already holds; a match returns `unchanged`. */
@@ -123,6 +132,10 @@ export const UI_RPC = {
     snapshot: {
       input: object({ sessionID: text, version: text }, ["sessionID"]),
       output: { type: "object" },
+    },
+    workers: {
+      input: object({}, []),
+      output: object({ workers: { type: "array" } }, ["workers"]),
     },
     artifact: {
       input: object({ sessionID: text, id: text }, ["sessionID", "id"]),

@@ -147,9 +147,22 @@ In the OpenCode terminal, `/swarm <task>` makes the current conversation the coo
 | `ctrl+k` | Approve the worker request shown in the row |
 | `alt+j` | Open the conversation of the next worker waiting for you |
 | `alt+x` | Hide the row until the next activity |
+| `/swarm join [id]` | Make this conversation a worker of a swarm another conversation runs in this project; without an id it joins the only one or lists them. Add a post number to take that post as its task |
+| `/swarm leave` | Leave a joined swarm and get your own agent back |
+| `/agentview`, `alt+l` | Open the Agent View |
 | `/detach` | Exit and leave workers running on the background server |
 
 `ctrl+r` and `ctrl+k` replace OpenCode's own bindings only while a run has something to review or approve. The board shows its other keys at the bottom.
+
+A joined conversation gets the `worker` agent and its permissions until it leaves. Removing it from the board makes it leave; its history is never deleted.
+
+When the OpenCode server restarts, the background service continues the turns it interrupted, and about ten seconds later the plugin picks up the reports and board mentions that were still on their way. With `--standalone` or `opencode serve` the host does not continue them; the orchestrator is told which specialist was cut off.
+
+#### Agent View
+
+A list of your conversations beside the chat: pinned, waiting for you, working, unread, recent (three days), older. Swarm workers and subagents show through the conversation they work for. `alt+l` and `alt+h` step between list only, list beside chat, chat beside list, and chat only (Antigravity's `alt+[` and `alt+]` work too where the terminal sends them). Below 108 columns the list takes the whole screen.
+
+`enter` opens a conversation, `space` shows its latest turn, `1` allows a waiting request once and `2` denies it, `/` searches (`w:name` for a workspace), and `n`, `p`, `u`, `s`, `f2`, `f3`, `f4`, `z` start, pin, mark unread, stop, rename, archive, delete and undo an archive. `?` lists them.
 
 ### `/teamwork` Sentinel pipeline
 
@@ -157,7 +170,7 @@ In the OpenCode terminal, `/swarm <task>` makes the current conversation the coo
 - **Headless entry:** `opencode run` does **not** expand slash commands on OpenCode v2.6.7. Use the `teamwork_start` tool (or the equivalent `teamwork_*` tools) for CI/headless: `teamwork_start` creates the run, preserves the raw request, and returns `runId`/phase/request artifacts; then `teamwork_interview`, `teamwork_plan`, `teamwork_spawn`, `teamwork_rotate`, `teamwork_gate`, `teamwork_status` drive the pipeline.
 - **Routes:** General (default), Iterative (one self-contained change; say "keep it small" or "keep it focused"), Document Review, Math/Proof, Math/Proof with a large team, plus Lean 4 and codebase optimization. Two legacy routes apply only when named (`teamwork_swe`, `teamwork_legacy_orchestrator`).
 - **Execution and gates:** each worker owns its own files, and edits outside them are denied. On General a milestone passes only after four separate sessions pass it: `test_writer`, `reviewer`, `challenger` and `auditor`; Iterative needs `test_writer` and `reviewer`. Every route ends with the Success Auditor (`victory_auditor`). A verdict counts only when a live session of that role records it, and a passing test gate or final audit is refused unless that session ran a command. Each specialist's last reply is delivered to the orchestrator, and the orchestrator's to your conversation. A rejected audit goes back to the team. Failures retry up to 32 times, and `teamwork_rotate` hands over to a clean-context orchestrator between milestones.
-- **Limits:** a worker's shell can still write outside its owned files, integrity modes are instructions checked by the gates rather than a sandbox, and a report in flight is lost if the OpenCode server restarts (message the member to continue). See [`docs/GROUND_TRUTH.md`](docs/GROUND_TRUTH.md) §4.3.
+- **Limits:** a worker's shell can still write outside its owned files, and integrity modes are instructions checked by the gates rather than a sandbox. See [`docs/GROUND_TRUTH.md`](docs/GROUND_TRUTH.md) §4.3.
 
 ## Usage
 
@@ -245,7 +258,7 @@ For untrusted repositories, run workers in isolated OpenCode profiles or the con
 - **Worker plugin/MCP isolation is best-effort.** Workers are not stripped of plugins/MCP at `session.create`; `isolateWorkers`/`isolated` only adds `permission.evaluate` denial for MCP tool calls that assert permission. See [Worker isolation and trust boundary](#worker-isolation-and-trust-boundary).
 - **CLI control queue requires a live plugin heartbeat** for dispatch and `workflow`; otherwise cooperative fallback applies. Workflow background records are process-local.
 - **Monitor is a park loop, not a cron service.** `teamwork_monitor_wait` runs deterministic stall detection per slice; the agent re-calls it on timeout or alert.
-- **Differences from Antigravity:** joining a swarm from another conversation (`swarm join`) and the split Agent View are not implemented; use `/sessions` to move between conversations. The terminal screens need the interactive TUI: `opencode run` does not expand slash commands, so headless runs use the `teamwork_*` tools.
+- **Differences from Antigravity:** a swarm lives on one machine, so `/swarm join` reaches only swarms of the same project there. The Agent View sits to the right of the chat, where OpenCode puts panels, lists the newest 200 conversations, and has no cloud conversations or `agentViewOnStart`. The terminal screens need the interactive TUI: `opencode run` does not expand slash commands, so headless runs use the `teamwork_*` tools.
 
 ## Project layout
 
