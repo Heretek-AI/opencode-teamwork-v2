@@ -23,6 +23,7 @@ import {
 } from "../core/index.js";
 import type { BoardMessage, MemberRecord, RunHandle } from "../core/index.js";
 import { shared } from "./shared.js";
+import { isStalled } from "./stall-check.js";
 import { specialistName } from "./teamwork-reports.js";
 import { UI_MAX_ARTIFACT_CHARS, UI_MAX_POST_CHARS, UI_MAX_POSTS, UI_RPC } from "./ui-contract.js";
 import type {
@@ -226,6 +227,7 @@ function teamworkDetails(runDir: string): { teamwork: UiTeamwork; gates: UiPost[
       route: request.route,
       integrityMode: request.integrityMode,
       approved: request.approved,
+      ...(isStalled(runDir) ? { stalled: true as const } : {}),
       generation: progress.generation,
       workspace: request.projectWorkspace,
       milestones: (plan?.milestones ?? []).map((milestone) => ({

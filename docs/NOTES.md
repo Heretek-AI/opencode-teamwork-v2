@@ -1133,3 +1133,12 @@ Fix:
 - Tests: unit cases in `tests/unit/live-run.test.ts` (background turn delivery, multiple background waves, interruption clear, working-without-watcher resume, two-instance idempotency, retired/killed/finished refusal, registry deferred preservation, gate-tool recovery) and real-host E2E in `tests/e2e/live-agents.test.ts` (backgrounded shell command in `test_writer`; direct follow-up prompt to a stopped specialist). Both new E2E tests failed on pre-fix code (premature orchestrator report for the background case; follow-up report timeout for the direct prompt) and pass after the fix.
 
 Verification: `bun run typecheck`, `bun run lint`, `bun test tests/unit/live-run.test.ts` (44 pass), `bun test tests/e2e/live-agents.test.ts` (9 pass). Note: a linked git worktree adds ~30ms of core git probing to plugin setup, which trips the pre-existing 20ms watchdog timing case in `tests/unit/plugin-embedded-agents.test.ts`; full `bun run check` is therefore verified from a normal checkout of the same commit.
+
+## 2026-12-30 — a check for runs that nothing can move
+
+Every step of a `/teamwork` run depended on an agent acting on the report before it, so one agent that ended its turn with "I will wait" left the run silent for good. Reproduced on the real host with a scripted model: every member `stopped`, `delivery.json` empty, no further turn.
+
+`src/plugin/stall-check.ts` looks at the saved run instead of at the steps. A run in a moving phase counts as stuck when, for 30 seconds, its files did not change, no session of it is busy, no background command younger than ten minutes runs, and no other host process owes a report. The orchestrator, or the Sentinel once every milestone passed, is then woken with the open gates. The attempts are counted in `delivery.json` under the run's lock (`stall`), each waiting twice as long as the one before; a new verdict, agent or plan starts the count again. After three the person is told.
+
+- `session.get` reports `outcome: "interrupted"` after a person stops a turn (live, 2.7.0). A run whose Sentinel or orchestrator ended that way is left alone. A server stopped by SIGTERM leaves no outcome.
+- `TEAMWORK_STALL_QUIET_MS` overrides the 30 seconds for the live tests.

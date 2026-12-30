@@ -17,6 +17,7 @@ nothing under the old layout exists anymore; do not resurrect it.
   Effective ids: `teamwork_<name>`. No `@opencode/*` imports in shipped code.
 - `src/plugin/ui-contract.ts` + `ui-bridge.ts` — RPC between the server and terminal halves;
   `teamwork-reports.ts` — specialist reports up the tree; `mention-wake.ts` — board mentions wake idle members;
+  `stall-check.ts` — wakes a run that nothing can move, then tells the person;
   `shared.ts` — state shared by the plugin instances of several directories.
 - `src/tui/` — terminal half (own bundle, `./tui`): `model.ts` is pure state, rendering and keys (test it there);
   `index.ts` is the host shell. `@opentui/solid` and `solid-js` come from the host; never bundle them.

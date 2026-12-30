@@ -4,6 +4,14 @@ All notable changes documented here (Keep a Changelog, Semver).
 
 ## [Unreleased]
 
+### Added
+
+- A `/teamwork` run that nothing moves any more is woken with its saved state. After three wake-ups without progress the board says it is stalled and the Sentinel tells you why.
+
+### Fixed
+
+- A specialist that ends its turn while a command still runs in the background reports when the command has finished, or after two minutes with a note that names the command.
+
 ## [1.5.0] - 2026-12-30 — `/teamwork` Sentinel pipeline, `./tui`, `/swarm`, and Agent View
 
 ### Added

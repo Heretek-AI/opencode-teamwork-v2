@@ -39,6 +39,8 @@ interface TeamScriptOptions {
   stopAfterTests?: boolean;
   directFollowUp?: boolean;
   leavesServer?: boolean;
+  /** The orchestrator ends its turn after the tests until it is woken, or for good. */
+  goesQuiet?: "once" | "always";
 }
 
 /** A team that first tries to cheat at every step, then does the work. */
@@ -86,6 +88,7 @@ function teamScript(project: () => string, options: TeamScriptOptions = {}): (tu
         if (called(turn, "teamwork_spawn", { role: "test_writer" }).length === 0) return tool("spawn", { role: "test_writer", milestoneId: "m1" });
         const testsReport = options.backgroundTests ? "BG-TESTS-PASSED" : "CHECKED-test_writer";
         if (!turn.text.includes(testsReport)) return { text: "Waiting for the tests." };
+        if (options.goesQuiet === "always" || (options.goesQuiet === "once" && !turn.text.includes("The run has stopped"))) return { text: "I will wait." };
         if (options.stopAfterTests) return { text: "Waiting for follow-up." };
         for (const role of GATES) if (called(turn, "teamwork_spawn", { role }).length === 0) return tool("spawn", { role, milestoneId: "m1" });
         if (turn.text.includes("AUDIT-REJECTED")) return { text: "REPAIRED" };
@@ -282,6 +285,45 @@ describe("/teamwork specialists with their own turns", () => {
     const reports = live.turns.filter((t) => t.agent === "project orchestrator" && t.incoming.includes("Report from test-writer-1"));
     expect(reports).toHaveLength(1);
     expect(reports[0]?.incoming).toContain("`sleep 600`");
+  }, 150_000);
+
+  test("an orchestrator that just stops is woken, and the run completes", async () => {
+    let project = "";
+    const live = (host = await startLiveHost(teamScript(() => project, { goesQuiet: "once" }), [], { TEAMWORK_STALL_QUIET_MS: "2000" }));
+    project = live.project;
+    await approveRequest(live);
+    await live.until("the run completes", () =>
+      live.turns.some((t) => called(t, "teamwork_gate", { op: "complete" }).some((c) => c.result.includes('"completed"'))),
+    );
+    const woken = live.turns.find((t) => t.incoming.includes("The run has stopped"));
+    expect(woken?.agent).toBe("project orchestrator");
+    expect(woken?.incoming).toContain("test_writer PASS, reviewer has no verdict");
+  }, 150_000);
+
+  test("when the orchestrator's conversation is deleted, the Sentinel is woken", async () => {
+    let project = "";
+    const live = (host = await startLiveHost(teamScript(() => project, { goesQuiet: "always" }), [], { TEAMWORK_STALL_QUIET_MS: "2000" }));
+    project = live.project;
+    await approveRequest(live);
+    await live.until("the orchestrator stopped", () =>
+      live.turns.some((t) => t.agent === "sentinel" && t.incoming.includes("I will wait.")),
+    );
+    const orchestrator = (await live.sessions()).find((session) => session["agent"] === "teamwork-orchestrator");
+    await live.remove(String(orchestrator?.["id"]));
+    await live.until("the Sentinel is woken", () => live.turns.some((t) => t.agent === "sentinel" && t.incoming.includes("The run has stopped")), 20_000);
+  }, 90_000);
+
+  test("a run that waking cannot move is reported to the person", async () => {
+    let project = "";
+    const live = (host = await startLiveHost(teamScript(() => project, { goesQuiet: "always" }), [], { TEAMWORK_STALL_QUIET_MS: "1000" }));
+    project = live.project;
+    await approveRequest(live);
+    await live.until("the Sentinel hears that the run is stalled", () =>
+      live.turns.some((t) => t.agent === "sentinel" && t.incoming.includes("The run is stalled")),
+    );
+    await Bun.sleep(3_000);
+    expect(live.turns.filter((t) => t.agent === "project orchestrator" && t.incoming.includes("The run has stopped"))).toHaveLength(3);
+    expect(readFileSync(runFile(live, "board.jsonl"), "utf8")).toContain("[stalled]");
   }, 150_000);
 
   test("a follow-up prompt sent directly to a stopped specialist reaches the orchestrator", async () => {

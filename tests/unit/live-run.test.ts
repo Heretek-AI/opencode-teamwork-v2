@@ -12,7 +12,7 @@ process.env["XDG_DATA_HOME"] = join(root, "xdg");
 mkdirSync(join(root, "xdg"));
 
 const core = await import("../../src/core/index.ts");
-const { createUiBridge } = await import("../../src/plugin/ui-bridge.ts");
+const { buildUiRun, createUiBridge } = await import("../../src/plugin/ui-bridge.ts");
 const {
   clearSessionBackground,
   createTeamworkReports,
@@ -23,6 +23,7 @@ const {
 const plugin = (await import("../../src/plugin/index.ts")).default;
 const { MAX_WAKES, noteRead, recoverWakes, wakeMentioned } = await import("../../src/plugin/mention-wake.ts");
 const { shared } = await import("../../src/plugin/shared.ts");
+const { checkStalls, MAX_STALL_WAKES } = await import("../../src/plugin/stall-check.ts");
 
 afterAll(() => {
   if (previousXdg === undefined) delete process.env["XDG_DATA_HOME"];
@@ -39,7 +40,7 @@ beforeEach(() => {
 
 /** A new host process: the same run store, none of the old one's watchers. */
 function restartHost(): void {
-  for (const name of ["watched", "wakes", "background", "following"]) Reflect.deleteProperty(globalThis, Symbol.for(`opencode-teamwork.${name}`));
+  for (const name of ["watched", "wakes", "background", "following", "stallSeen", "stallChecking"]) Reflect.deleteProperty(globalThis, Symbol.for(`opencode-teamwork.${name}`));
 }
 
 /** A background job the test ends when it chooses; `wait` is null while none is active. */
@@ -791,6 +792,130 @@ describe("specialist reports on a failing host", () => {
     await settle();
     reports.resumed(run.runDir, "ses_reviewer-2");
     expect(state("reviewer-2")).toBe("stopped");
+  });
+});
+
+describe("a run that nothing can move", () => {
+  const QUIET = 20;
+  /** An orchestrator and a specialist, both idle, in a run that is not finished. */
+  function stalledRun() {
+    const { run, session } = teamRun();
+    const host = fakeSessions();
+    const reports = createTeamworkReports({ ...host.deps, cutOff: async () => false, lastReply: async () => "I will wait." }, 1);
+    for (const [role, name] of [["orchestrator", "orchestrator-1"], ["test_writer", "test-writer-1"]] as const) {
+      const record = session(role, name);
+      core.registerTeamworkSession(run.runDir, record);
+      reports.join(run.runDir, record);
+      core.updateMember(run.runDir, name, { state: "stopped" });
+    }
+    const interrupted = new Set<string>();
+    const background = new Map<string, number>();
+    const deps = {
+      ...host.deps,
+      reports,
+      session: async (id: string) => ({ busy: (await host.deps.busy(id)) === true, interrupted: interrupted.has(id) }),
+      backgroundSince: (id: string) => background.get(id) ?? null,
+    };
+    /** Check for as long as `times` quiet periods take. */
+    const watch = async (times: number) => {
+      const until = Date.now() + times * QUIET;
+      while (Date.now() < until) {
+        await checkStalls(deps, [run.runDir], QUIET);
+        await Bun.sleep(2);
+      }
+    };
+    return { run, host, interrupted, background, watch, session };
+  }
+
+  test("its orchestrator is woken with the saved state, and its answer is followed again", async () => {
+    const { run, host, watch } = stalledRun();
+    await watch(4);
+    expect(host.prompts.map((prompt) => prompt.sessionID)).toEqual(["ses_orchestrator-1"]);
+    expect(host.prompts[0]?.text).toContain("The run has stopped");
+    expect(core.loadMembers(run.runDir).members.find((member) => member.name === "orchestrator-1")?.state).toBe("working");
+    await host.finish("ses_orchestrator-1");
+    expect(host.prompts.at(-1)).toMatchObject({ sessionID: "ses_person", text: expect.stringContaining("Report from orchestrator-1") });
+  });
+
+  test("when waking changes nothing, the person is told once and the board says so", async () => {
+    const { run, host, watch } = stalledRun();
+    for (let round = 0; round < 60; round += 1) {
+      await watch(1);
+      await host.finish("ses_orchestrator-1");
+      await host.finish("ses_person");
+    }
+    expect(host.prompts.filter((prompt) => prompt.text.startsWith("The run has stopped"))).toHaveLength(MAX_STALL_WAKES);
+    const told = host.prompts.filter((prompt) => prompt.text.startsWith("The run is stalled"));
+    expect(told.map((prompt) => prompt.sessionID)).toEqual(["ses_person"]);
+    expect(core.readBoard(run.runDir).filter((post) => post.text.startsWith("[stalled]"))).toHaveLength(1);
+    expect(buildUiRun(core.loadRun(run.runDir)).teamwork?.stalled).toBe(true);
+    core.updateRunDelivery(run.runDir, { pending: "ses_orchestrator-1" });
+    expect(core.loadRunDelivery(run.runDir)?.stall?.attempts).toBe(MAX_STALL_WAKES + 1);
+  }, 20_000);
+
+  test("later progress ends the stall and the count starts again", async () => {
+    const { run, session } = stalledRun();
+    expect(core.claimStallAttempt(run.runDir, "before", 1, 1)).toBe(1);
+    await Bun.sleep(5);
+    expect(core.claimStallAttempt(run.runDir, "before", 1, 1)).toBeNull();
+    core.registerTeamworkSession(run.runDir, session("reviewer", "reviewer-1"));
+    expect(buildUiRun(core.loadRun(run.runDir)).teamwork?.stalled).toBeUndefined();
+    expect(core.claimStallAttempt(run.runDir, "after", 1, 1)).toBe(1);
+  });
+
+  test("it is left alone while an agent or its command runs, or after the person stopped its leader", async () => {
+    const { run, host, interrupted, background, watch } = stalledRun();
+    host.start("ses_test-writer-1");
+    await watch(3);
+    await host.finish("ses_test-writer-1");
+    background.set("ses_test-writer-1", Date.now());
+    await watch(3);
+    background.clear();
+    interrupted.add("ses_orchestrator-1");
+    await watch(3);
+    interrupted.clear();
+    writeFileSync(join(run.runDir, "delivery.json"), JSON.stringify({ version: 1, posts: {}, reports: { "ses_test-writer-1": { pid: process.ppid, stamp: null } } }));
+    await watch(3);
+    expect(host.prompts).toEqual([]);
+  });
+
+  test("a finished run and one still waiting for approval are never woken", async () => {
+    const { run, host, watch } = stalledRun();
+    core.writeTeamworkProgress(run.runDir, core.createTeamworkProgress({ runId: run.runId, phase: "awaiting_approval" }));
+    await watch(4);
+    core.transitionTeamworkPhase(run.runDir, "failed");
+    await watch(4);
+    expect(host.prompts).toEqual([]);
+  });
+
+  test("a host that cannot say whether a session works is no reason to wake it", async () => {
+    const { run, host } = stalledRun();
+    const deps = {
+      ...host.deps,
+      reports: { resumed: () => {} },
+      session: async () => Promise.reject(new Error("request timed out")),
+      backgroundSince: () => null,
+    };
+    for (let check = 0; check < 5; check += 1) {
+      await checkStalls(deps, [run.runDir], 1);
+      await Bun.sleep(3);
+    }
+    expect(host.prompts).toEqual([]);
+    expect(host.warnings).toEqual([expect.stringContaining("request timed out")]);
+  });
+
+  test("a server left running does not hide the stall forever", async () => {
+    const { host, background, watch } = stalledRun();
+    background.set("ses_test-writer-1", Date.now() - 11 * 60_000);
+    await watch(4);
+    expect(host.prompts).toHaveLength(1);
+  });
+
+  test("without an orchestrator the Sentinel is woken", async () => {
+    const { run, host, watch } = stalledRun();
+    core.retireTeamworkSession(run.runDir, "ses_orchestrator-1");
+    await watch(4);
+    expect(host.prompts.map((prompt) => prompt.sessionID)).toEqual(["ses_person"]);
   });
 });
 

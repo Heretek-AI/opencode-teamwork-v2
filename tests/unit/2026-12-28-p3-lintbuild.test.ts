@@ -179,6 +179,7 @@ const EXPECTED_PACKED = [
   "src/plugin/index.ts",
   "src/plugin/mention-wake.ts",
   "src/plugin/shared.ts",
+  "src/plugin/stall-check.ts",
   "src/plugin/teamwork-plan.ts",
   "src/plugin/teamwork-reports.ts",
   "src/plugin/ui-bridge.ts",

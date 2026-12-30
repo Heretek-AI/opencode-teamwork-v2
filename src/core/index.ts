@@ -17899,6 +17899,17 @@ export interface RunDelivery {
   posts: Record<string, PostDelivery>;
   /** Sessions whose report nobody has received yet. */
   reports: Record<string, ReportDelivery>;
+  /** Set once nothing could move the run any more. */
+  stall?: RunStall;
+}
+
+/** How often a run that nothing could move was woken without a change. */
+export interface RunStall {
+  /** The saved progress it stopped at; any later progress ends the stall. */
+  key: string;
+  attempts: number;
+  /** Milliseconds since the epoch of the last attempt. */
+  at: number;
 }
 
 export interface RunDeliveryChange {
@@ -17960,10 +17971,16 @@ function isRecordOf<T>(raw: unknown, holds: (value: unknown) => value is T): raw
   return typeof raw === "object" && raw !== null && !Array.isArray(raw) && Object.values(raw).every(holds);
 }
 
+function isRunStall(raw: unknown): raw is RunStall {
+  const { key, attempts, at } = (raw ?? {}) as Partial<RunStall>;
+  return typeof key === "string" && Number.isSafeInteger(attempts) && Number.isSafeInteger(at);
+}
+
 function parseRunDelivery(raw: unknown): RunDelivery | null {
-  const { version, posts, reports } = (raw ?? {}) as Partial<RunDelivery>;
+  const { version, posts, reports, stall } = (raw ?? {}) as Partial<RunDelivery>;
   if (version !== 1 || !isRecordOf(posts, isPostDelivery) || !isRecordOf(reports, isReportDelivery)) return null;
-  return { version, posts, reports };
+  if (stall !== undefined && !isRunStall(stall)) return null;
+  return { version, posts, reports, ...(stall === undefined ? {} : { stall }) };
 }
 
 /** Null for runs in which nobody was ever watched. */
@@ -17984,7 +18001,7 @@ export function updateRunDelivery(runDir: string, change: RunDeliveryChange, opt
   const dir = assertContainedRunDir(runDir, options);
   return withBoardLock(dir, () => {
     const previous = loadRunDelivery(dir, options);
-    const next: RunDelivery = { version: 1, posts: { ...previous?.posts }, reports: { ...previous?.reports } };
+    const next: RunDelivery = { version: 1, posts: { ...previous?.posts }, reports: { ...previous?.reports }, ...(previous?.stall === undefined ? {} : { stall: previous.stall }) };
     const { post, pending, settled } = change;
     if (post !== undefined) {
       const known = next.posts[post.name];
@@ -18020,6 +18037,24 @@ export function claimRunDelivery(runDir: string, kind: "posts" | "reports", key:
     Object.assign(owner, thisProcess());
     writeJsonAtomic(join(dir, RUN_DELIVERY_FILE), delivery);
     return true;
+  });
+}
+
+/**
+ * Counts one more attempt to move a run that stopped at `key`, and returns its
+ * number. Null when it is too early for the next one, each waiting twice as
+ * long as the one before, or when `limit` attempts were made. Under the run's
+ * lock, so that of several hosts only one acts.
+ */
+export function claimStallAttempt(runDir: string, key: string, waitMs: number, limit: number, options?: StoreOptions): number | null {
+  const dir = assertContainedRunDir(runDir, options);
+  return withBoardLock(dir, () => {
+    const delivery: RunDelivery = loadRunDelivery(dir, options) ?? { version: 1, posts: {}, reports: {} };
+    const known = delivery.stall?.key === key ? delivery.stall : { key, attempts: 0, at: 0 };
+    if (known.attempts >= limit || Date.now() - known.at < waitMs * 2 ** known.attempts) return null;
+    delivery.stall = { key, attempts: known.attempts + 1, at: Date.now() };
+    writeJsonAtomic(join(dir, RUN_DELIVERY_FILE), delivery);
+    return delivery.stall.attempts;
   });
 }
 

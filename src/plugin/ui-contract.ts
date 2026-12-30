@@ -52,6 +52,8 @@ export interface UiTeamwork {
   route: string;
   integrityMode: string;
   approved: boolean;
+  /** Waking its agents did not help; only the person can move it. */
+  stalled?: true;
   generation: number;
   milestones: UiMilestone[];
   workspace: string;
