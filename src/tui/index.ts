@@ -164,7 +164,7 @@ class Teamwork {
 
   #live(): Live | null {
     const tracked = this.#tracked[0]();
-    if (tracked === null || tracked.run === null || tracked.sessionID !== this.#sessionID()) return null;
+    if (tracked?.run == null || tracked.sessionID !== this.#sessionID()) return null;
     const members = tracked.run.members.flatMap((member) => (member.sessionID === null ? [] : [member.sessionID]));
     const pending: Array<Omit<Pending, "member">> = [
       ...this.#requests[0]().map((request) => ({
@@ -228,7 +228,8 @@ class Teamwork {
     const home = this.#ctx.data.location.default();
     const own = untrack(() => this.#ctx.data.session.get(sessionID))?.location ?? home;
     // A /teamwork specialist runs in the run's workspace; its run is also known at home.
-    const locations = known?.run != null ? [known.location] : own.directory === home.directory ? [own] : [own, home];
+    const unknown = own.directory === home.directory ? [own] : [own, home];
+    const locations = known?.run == null ? unknown : [known.location];
     let failure: unknown;
     for (const location of locations) {
       try {

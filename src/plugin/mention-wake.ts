@@ -86,11 +86,11 @@ export function wakeMentioned(deps: WakeDeps, runDir: string, runId: string, mes
     let delivered = 0;
     while (delivered < target.newest) {
       const before = memberNamed(runDir, name);
-      if (before === null || before.sessionID === null) return;
+      if (before?.sessionID == null) return;
       if ((await deps.busy(before.sessionID)) === null) return;
       await untilIdle(before.sessionID);
       const member = memberNamed(runDir, name);
-      if (member === null || member.sessionID === null || member.state === "killed") return;
+      if (member?.sessionID == null || member.state === "killed") return;
       if (member.state === "stopped" && !deps.specialists.canResume(runDir, member.sessionID)) return;
       const from = Math.max(delivered, member.lastReadSeq, target.read);
       delivered = target.newest;

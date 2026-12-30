@@ -7,5 +7,7 @@
 export function shared<T>(name: string, create: () => T): T {
   const key = Symbol.for(`opencode-teamwork.${name}`);
   const holder = globalThis as unknown as Record<symbol, T | undefined>;
-  return (holder[key] ??= create());
+  const value = holder[key] ?? create();
+  holder[key] = value;
+  return value;
 }

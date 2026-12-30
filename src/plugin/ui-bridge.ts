@@ -106,7 +106,7 @@ function boundedText(text: string): string {
 function boardPosts(runDir: string): { posts: UiPost[]; count: number; finished: boolean } {
   const board = readBoard(runDir);
   const times = readBoardTimes(runDir);
-  const lastReal = board.filter((message) => message.from !== "monitor").at(-1);
+  const lastReal = board.findLast((message) => message.from !== "monitor");
   return {
     count: board.length,
     finished: lastReal?.from === "coordinator" && lastReal.kind === "done",
@@ -164,7 +164,7 @@ function teamworkMembers(runDir: string, finished: boolean, posts: UiPost[]): Ui
   const registry = new Map(loadMembers(runDir).members.map((member) => [member.name, member]));
   const sessions = Object.values(loadTeamworkSessionMap(runDir)?.sessions ?? {});
   return sessions
-    .sort((a, b) => a.depth - b.depth || a.createdAt.localeCompare(b.createdAt))
+    .toSorted((a, b) => a.depth - b.depth || a.createdAt.localeCompare(b.createdAt))
     .map((session) => ({ session, name: specialistName(session) }))
     .map(({ session, name }) => ({
       name,
@@ -426,8 +426,9 @@ export async function registerUiRpc(
   if (typeof rpc?.register !== "function") return false;
   const register = rpc.register as (definition: unknown, handlers: unknown) => Promise<{ dispose?: () => unknown } | undefined>;
   const registration = await register.call(rpc, UI_RPC, {
-    snapshot: async (input: UiSnapshotInput) => bridge.snapshot(input),
-    artifact: async (input: { sessionID: string; id: string }) => bridge.artifact(input),
+    // `try` turns a thrown error into the rejected promise the host expects.
+    snapshot: (input: UiSnapshotInput) => Promise.try(bridge.snapshot, input),
+    artifact: (input: { sessionID: string; id: string }) => Promise.try(bridge.artifact, input),
     act: (input: UiActionInput) => bridge.act(input),
   });
   if (typeof registration?.dispose === "function") {

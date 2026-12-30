@@ -121,9 +121,9 @@ export function initialView(screen: ScreenName, seen: number | null = null): Vie
 // Text
 // ---------------------------------------------------------------------------
 
-const ANSI = /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)|[@-_])/g;
+const ANSI = new RegExp(String.raw`\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)|[@-_])`, "g");
 /** C0/C1 controls and the bidirectional overrides that can disguise text. */
-const CONTROL = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g;
+const CONTROL = new RegExp(String.raw`[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]`, "g");
 
 /** Posts are written by agents; never let them drive the terminal. */
 export function clean(text: string): string {
@@ -158,39 +158,45 @@ function pad(text: string, width: number): string {
   return cut + " ".repeat(Math.max(0, width - widthOf(cut)));
 }
 
-export function wrap(text: string, width: number): string[] {
-  if (width <= 0) return [];
-  const out: string[] = [];
-  for (const source of clean(text).split("\n")) {
-    const indent = (/^\s*(?:[-*] |\d+[.)] )?/.exec(source)?.[0] ?? "").length;
-    const hang = indent < width / 2 ? " ".repeat(indent) : "";
-    let line = "";
-    for (const word of source.split(/(?<=\s)(?=\S)/)) {
-      if (widthOf(line + word.trimEnd()) <= width) {
-        line += word;
-        continue;
-      }
-      if (line.trim() !== "") {
-        out.push(line.trimEnd());
-        line = hang;
-      }
-      let rest = word;
-      while (widthOf(line + rest.trimEnd()) > width) {
-        const [head, tail] = takeWidth(rest, width - widthOf(line));
-        // A glyph wider than the whole pane can never fit; drop it, don't spin.
-        if (head === "" && line === hang) {
-          rest = "";
-          break;
-        }
-        out.push(line + head);
-        line = hang;
-        rest = tail;
-      }
-      line += rest;
-    }
-    out.push(line.trimEnd());
+/** Cut a word that is wider than the line. `line` is what the first piece continues. */
+function breakWord(word: string, line: string, hang: string, width: number): { full: string[]; rest: string } {
+  const full: string[] = [];
+  let start = line;
+  let rest = word;
+  while (widthOf(start + rest.trimEnd()) > width) {
+    const [head, tail] = takeWidth(rest, width - widthOf(start));
+    // A glyph wider than the whole pane can never fit; drop it, don't spin.
+    if (head === "" && start === hang) return { full, rest: start };
+    full.push(start + head);
+    start = hang;
+    rest = tail;
   }
-  return out;
+  return { full, rest: start + rest };
+}
+
+function wrapLine(source: string, width: number): string[] {
+  const out: string[] = [];
+  const indent = (/^\s*(?:[-*] |\d+[.)] )?/.exec(source)?.[0] ?? "").length;
+  const hang = indent < width / 2 ? " ".repeat(indent) : "";
+  let line = "";
+  for (const word of source.split(/(?<=\s)(?=\S)/)) {
+    if (widthOf(line + word.trimEnd()) <= width) {
+      line += word;
+      continue;
+    }
+    if (line.trim() !== "") {
+      out.push(line.trimEnd());
+      line = hang;
+    }
+    const broken = breakWord(word, line, hang, width);
+    out.push(...broken.full);
+    line = broken.rest;
+  }
+  return [...out, line.trimEnd()];
+}
+
+export function wrap(text: string, width: number): string[] {
+  return width <= 0 ? [] : clean(text).split("\n").flatMap((source) => wrapLine(source, width));
 }
 
 export function ago(iso: string | null, now: number): string {
@@ -239,9 +245,9 @@ function documentLines(text: string, width: number): Line[] {
       fenced = !fenced;
       continue;
     }
-    const heading = fenced ? null : /^#{1,6}\s+(.*)$/.exec(source);
-    const body = heading?.[1] ?? source;
-    const style: Omit<Seg, "text"> = fenced ? { tone: "accent" } : heading ? { bold: true } : {};
+    const heading = fenced ? null : /^#{1,6}\s(.*)$/.exec(source);
+    const body = heading?.[1]?.trimStart() ?? source;
+    const style: Omit<Seg, "text"> = { ...(fenced ? { tone: "accent" } : {}), ...(heading === null ? {} : { bold: true }) };
     for (const line of wrap(body, width)) out.push({ segs: [{ text: line, ...style }] });
   }
   return out;
@@ -344,7 +350,7 @@ export function statusRow(live: Live, width: number, now: number): Line {
           { text: `@${ask.member}`, tone: "warning", bold: true },
           { text: ` ${ask.kind === "approval" ? "needs approval" : "has a question"}: ${oneLine(ask.summary)}` },
         ],
-        [{ text: `${live.pending.length > 1 ? `1 of ${live.pending.length} · ` : ""}${keys}`, tone: "muted" }],
+        [{ text: live.pending.length > 1 ? `1 of ${live.pending.length} · ${keys}` : keys, tone: "muted" }],
         width,
       ),
     };
@@ -374,7 +380,7 @@ export function statusRow(live: Live, width: number, now: number): Line {
   return {
     segs: spread(
       [{ text: run.finished ? "✓ " : "● ", tone: "success" }, { text: oneLine(run.title), bold: true }, ...latest],
-      [{ text: `${age === "" ? "" : `${age} · `}${plural(run.postCount, "post")} · alt+s board`, tone: "muted" }],
+      [{ text: [age, plural(run.postCount, "post"), "alt+s board"].filter((part) => part !== "").join(" · "), tone: "muted" }],
       width,
     ),
   };
@@ -418,68 +424,104 @@ const MILESTONE_MARK: Record<string, Seg> = {
   verifying: { text: "◐", tone: "accent" },
 };
 
-function rosterLines(live: Live, view: View, size: Size, now: number): Line[] {
-  const focused = view.pane === "roster";
-  const chosen = selectedMember(live, view);
+interface Rows {
+  lines: Line[];
+  focus: { start: number; end: number } | null;
+}
+
+/** Members under their group headings; `rows` draws one member. */
+function memberRows(live: Live, chosen: LiveMember | null, rows: (member: LiveMember) => Line[]): Rows {
   const lines: Line[] = [];
-  let focus: { start: number; end: number } | null = null;
+  let focus: Rows["focus"] = null;
   for (const { group, members } of groupedMembers(live)) {
     if (lines.length > 0) lines.push({ segs: [] });
     lines.push({ segs: [{ text: `${group} ${members.length}`, tone: "muted" }] });
     for (const member of members) {
       const start = lines.length;
-      const isChosen = member === chosen;
-      const mark: Partial<Line> = { hit: member.name, ...(isChosen ? { selected: focused ? "strong" : "quiet" } : {}) };
-      const state = member.pending.length > 0 ? "needs you" : STATE_LABEL[member.live];
-      const when = ago(member.lastPostAt, now);
-      lines.push({
-        ...mark,
-        segs: spread(
-          [STATE_MARK[member.live], { text: ` ${member.name}`, bold: true }],
-          [{ text: `${state}${when === "" ? "" : ` ${when}`}`, tone: member.pending.length > 0 ? "warning" : "muted" }],
-          size.width,
-        ),
-      });
-      const about = [member.name === member.role ? "" : member.role, member.model ?? ""].filter((part) => part !== "").join(" · ");
-      if (about !== "") lines.push({ ...mark, segs: [{ text: `  ${truncate(about, size.width - 2)}`, tone: "faint" }] });
-      if (isChosen && view.details) {
-        const facts: Array<[string, string | null]> = [
-          ["added by", member.parent === null ? null : `@${member.parent}`],
-          ["workspace", member.workspace],
-          ["last post", member.lastPostSeq === null ? null : `#${member.lastPostSeq}`],
-          ["session", member.sessionID ?? "not started"],
-        ];
-        for (const [label, value] of facts) {
-          if (value === null) continue;
-          for (const text of wrap(`${label} ${value}`, size.width - 2)) lines.push({ ...mark, segs: [{ text: `  ${text}`, tone: "muted" }] });
-        }
-      }
-      if (isChosen) focus = { start, end: lines.length };
+      lines.push(...rows(member));
+      if (member === chosen) focus = { start, end: lines.length };
     }
   }
-  const milestones = live.run.teamwork?.milestones ?? [];
-  if (milestones.length > 0) {
-    lines.push({ segs: [] }, { segs: [{ text: "Milestones", tone: "muted" }] });
-    for (const milestone of milestones) {
-      const retries = milestone.attempts > 1 ? ` (try ${milestone.attempts})` : "";
-      lines.push({
-        segs: fit([MILESTONE_MARK[milestone.state] ?? { text: "○", tone: "faint" }, { text: ` ${oneLine(milestone.title)}${retries}` }], size.width),
-      });
-    }
-  }
-  return windowed(lines, size.height, focus);
+  return { lines, focus };
 }
 
+function stateText(member: LiveMember): Seg {
+  if (member.pending.length > 0) return { text: "needs you", tone: "warning" };
+  return { text: STATE_LABEL[member.live], tone: "muted" };
+}
+
+function memberFacts(member: LiveMember, width: number): Seg[][] {
+  const facts = [
+    member.parent === null ? "" : `added by @${member.parent}`,
+    member.workspace === null ? "" : `workspace ${member.workspace}`,
+    member.lastPostSeq === null ? "" : `last post #${member.lastPostSeq}`,
+    `session ${member.sessionID ?? "not started"}`,
+  ];
+  return facts
+    .filter((fact) => fact !== "")
+    .flatMap((fact) => wrap(fact, width - 2))
+    .map((text) => [{ text: `  ${text}`, tone: "muted" }]);
+}
+
+function rosterMember(member: LiveMember, width: number, now: number, details: boolean): Seg[][] {
+  const state = stateText(member);
+  const when = ago(member.lastPostAt, now);
+  const about = [member.name === member.role ? "" : member.role, member.model ?? ""].filter((part) => part !== "").join(" · ");
+  return [
+    spread(
+      [STATE_MARK[member.live], { text: ` ${member.name}`, bold: true }],
+      [{ ...state, text: `${state.text} ${when}`.trimEnd() }],
+      width,
+    ),
+    ...(about === "" ? [] : [[{ text: `  ${truncate(about, width - 2)}`, tone: "faint" } satisfies Seg]]),
+    ...(details ? memberFacts(member, width) : []),
+  ];
+}
+
+function milestoneLines(live: Live, width: number): Line[] {
+  const milestones = live.run.teamwork?.milestones ?? [];
+  if (milestones.length === 0) return [];
+  const rows = milestones.map((milestone): Line => {
+    const retries = milestone.attempts > 1 ? ` (try ${milestone.attempts})` : "";
+    return { segs: fit([MILESTONE_MARK[milestone.state] ?? { text: "○", tone: "faint" }, { text: ` ${oneLine(milestone.title)}${retries}` }], width) };
+  });
+  return [{ segs: [] }, { segs: [{ text: "Milestones", tone: "muted" }] }, ...rows];
+}
+
+function rosterLines(live: Live, view: View, size: Size, now: number): Line[] {
+  const chosen = selectedMember(live, view);
+  const selected = view.pane === "roster" ? "strong" : "quiet";
+  const { lines, focus } = memberRows(live, chosen, (member) =>
+    rosterMember(member, size.width, now, member === chosen && view.details).map((segs) => ({
+      hit: member.name,
+      ...(member === chosen ? { selected } : {}),
+      segs,
+    })),
+  );
+  return windowed([...lines, ...milestoneLines(live, size.width)], size.height, focus);
+}
+
+const POST_KIND: Record<UiPost["kind"], Seg[]> = {
+  message: [],
+  done: [{ text: " done", tone: "success" }],
+  gate: [{ text: " gate", tone: "warning" }],
+};
+
 function postHeading(post: UiPost, width: number, now: number): Seg[] {
-  const kind: Seg[] =
-    post.kind === "done" ? [{ text: " done", tone: "success" }] : post.kind === "gate" ? [{ text: " gate", tone: "warning" }] : [];
   const to = post.to.length === 0 ? [] : [{ text: ` to ${post.to.join(" ")}`, tone: "muted" as const }];
   const channel = post.channel === "main" || post.kind === "gate" ? "" : `#${post.channel} `;
   return spread(
-    [{ text: `@${post.from}`, tone: "accent", bold: true }, ...kind, ...to],
+    [{ text: `@${post.from}`, tone: "accent", bold: true }, ...POST_KIND[post.kind], ...to],
     [{ text: `${channel}${ago(post.at, now)} #${post.seq}`, tone: "faint" }],
     width,
   );
+}
+
+function postRows(post: UiPost, expanded: boolean, width: number, now: number): Seg[][] {
+  const body = expanded
+    ? documentLines(post.text, width - 2).map((line): Seg[] => [{ text: "  " }, ...line.segs])
+    : [[{ text: `  ${truncate(oneLine(post.text), width - 2)}` }]];
+  return [postHeading(post, width, now), ...body];
 }
 
 function postsLines(live: Live, view: View, size: Size, now: number): Line[] {
@@ -487,27 +529,21 @@ function postsLines(live: Live, view: View, size: Size, now: number): Line[] {
   if (posts.length === 0) {
     return [{ segs: [{ text: view.filter === null ? "No posts yet." : `No posts from @${view.filter} yet.`, tone: "muted" }] }];
   }
+  const { seen } = view;
+  // The divider separates what was read from what is new, so both must be shown.
+  const firstNew = seen === null || (posts[0]?.seq ?? 0) > seen ? undefined : posts.find((post) => post.seq > seen);
   const chosen = selectedPost(live.run, view);
+  const selected: Line["selected"] & string = view.pane === "posts" ? "strong" : "quiet";
   const lines: Line[] = [];
-  let focus: { start: number; end: number } | null = null;
-  let divided = view.seen === null || (posts[0]?.seq ?? 0) > view.seen;
+  let focus: Rows["focus"] = null;
   for (const post of posts) {
-    if (!divided && view.seen !== null && post.seq > view.seen) {
+    if (post === firstNew) {
       const rule = "─".repeat(Math.max(0, Math.floor((size.width - 5) / 2)));
       lines.push({ segs: [{ text: `${rule} New ${rule}`, tone: "warning" }] });
-      divided = true;
     }
     const start = lines.length;
-    const mark: Partial<Line> = {
-      hit: String(post.seq),
-      ...(post === chosen ? { selected: view.pane === "posts" ? "strong" : "quiet" } : {}),
-    };
-    lines.push({ ...mark, segs: postHeading(post, size.width, now) });
-    if (view.expanded.includes(post.seq)) {
-      for (const line of documentLines(post.text, size.width - 2)) lines.push({ ...mark, segs: [{ text: "  " }, ...line.segs] });
-    } else {
-      lines.push({ ...mark, segs: [{ text: `  ${truncate(oneLine(post.text), size.width - 2)}` }] });
-    }
+    const mark = { hit: String(post.seq), ...(post === chosen ? { selected } : {}) } as const;
+    lines.push(...postRows(post, view.expanded.includes(post.seq), size.width, now).map((segs) => ({ ...mark, segs })));
     if (post === chosen) focus = { start, end: lines.length };
   }
   return windowed(lines, size.height, focus);
@@ -585,6 +621,25 @@ function pendingLine(live: Live, width: number): Line[] {
   ];
 }
 
+const PANE_TITLE: Record<View["pane"], string> = { roster: "Roster", posts: "Posts", message: "Message" };
+
+const PANE_HINTS: Record<View["pane"], ReadonlyArray<[string, string]>> = {
+  roster: [["j/k", "move"], ["enter", "details"], ["p", "only this member"], ["m", "message"], ["o", "open conversation"]],
+  posts: [["j/k", "move"], ["enter", "read"], ["space", "expand"], ["f", "follow"], ["p", "only this author"], ["o", "open conversation"]],
+  message: [["j/k", "scroll"], ["[ ]", "previous/next post"], ["o", "open conversation"], ["esc", "back"]],
+};
+
+function boardLines(pane: View["pane"], live: Live, view: View, size: Size, now: number): Line[] {
+  switch (pane) {
+    case "roster":
+      return rosterLines(live, view, size, now);
+    case "posts":
+      return postsLines(live, view, size, now);
+    case "message":
+      return scrolled(messageBody(live, view, size.width, now), size.height, view.scroll);
+  }
+}
+
 function renderBoard(live: Live, view: View, size: Size, now: number): Screen {
   const { run } = live;
   const height = paneHeight(live, size);
@@ -598,23 +653,15 @@ function renderBoard(live: Live, view: View, size: Size, now: number): Screen {
     teamwork === null
       ? progressText(live)
       : `${progressText(live)} · ${teamwork.route} route · ${teamwork.integrityMode} integrity`;
-  const panes = boardPanes(view, size.width).map((slot): Pane => {
-    const inner: Size = { width: slot.width - PANE_CHROME, height };
-    const lines =
-      slot.id === "roster"
-        ? rosterLines(live, view, inner, now)
-        : slot.id === "posts"
-          ? postsLines(live, view, inner, now)
-          : scrolled(messageBody(live, view, inner.width, now), height, view.scroll);
-    const title = slot.id === "roster" ? "Roster" : slot.id === "posts" ? "Posts" : "Message";
-    return { id: slot.id, title, width: slot.width, focused: view.pane === slot.id, lines };
-  });
-  const paneHints: ReadonlyArray<[string, string]> =
-    view.pane === "message"
-      ? [["j/k", "scroll"], ["[ ]", "previous/next post"], ["o", "open conversation"], ["esc", "back"]]
-      : view.pane === "roster"
-        ? [["j/k", "move"], ["enter", "details"], ["p", "only this member"], ["m", "message"], ["o", "open conversation"]]
-        : [["j/k", "move"], ["enter", "read"], ["space", "expand"], ["f", "follow"], ["p", "only this author"], ["o", "open conversation"]];
+  const panes = boardPanes(view, size.width).map(
+    (slot): Pane => ({
+      id: slot.id,
+      title: PANE_TITLE[slot.id],
+      width: slot.width,
+      focused: view.pane === slot.id,
+      lines: boardLines(slot.id, live, view, { width: slot.width - PANE_CHROME, height }, now),
+    }),
+  );
   return {
     header: [
       {
@@ -627,7 +674,7 @@ function renderBoard(live: Live, view: View, size: Size, now: number): Screen {
       { segs: [{ text: truncate(subtitle, size.width - 2), tone: "muted" }] },
     ],
     panes,
-    footer: [...pendingLine(live, size.width - 2), hints([...paneHints, ["tab", "next pane"], ["z", "zoom"], ["q", "close"]], size.width - 2)],
+    footer: [...pendingLine(live, size.width - 2), hints([...PANE_HINTS[view.pane], ["tab", "next pane"], ["z", "zoom"], ["q", "close"]], size.width - 2)],
   };
 }
 
@@ -642,30 +689,25 @@ function renderWorkers(live: Live, view: View, size: Size, now: number): Screen 
   const side = size.width >= 100;
   const listWidth = side ? Math.floor(size.width * 0.55) : size.width;
   const inner = listWidth - PANE_CHROME;
-  const lines: Line[] = [];
-  let focus: { start: number; end: number } | null = null;
-  for (const { group, members } of groupedMembers(live)) {
-    if (lines.length > 0) lines.push({ segs: [] });
-    lines.push({ segs: [{ text: `${group} ${members.length}`, tone: "muted" }] });
-    for (const member of members) {
-      if (member === chosen) focus = { start: lines.length, end: lines.length + 1 };
-      const state = member.pending.length > 0 ? "needs you" : STATE_LABEL[member.live];
-      lines.push({
+  const { lines, focus } = memberRows(live, chosen, (member) => {
+    const state = stateText(member);
+    return [
+      {
         hit: member.name,
-        ...(member === chosen ? { selected: "strong" as const } : {}),
+        ...(member === chosen ? { selected: "strong" } : {}),
         segs: spread(
           [
             STATE_MARK[member.live],
             { text: ` ${pad(member.name, 20)}`, bold: true },
-            { text: ` ${pad(state, 10)}`, tone: member.pending.length > 0 ? "warning" : "muted" },
+            { ...state, text: ` ${pad(state.text, 10)}` },
             { text: ` ${member.role}`, tone: "muted" },
           ],
           [{ text: ago(member.lastPostAt, now), tone: "faint" }],
           inner,
         ),
-      });
-    }
-  }
+      },
+    ];
+  });
   const panes: Pane[] = [
     { id: "workers", title: "Workers", width: listWidth, focused: true, lines: windowed(lines, paneHeight(live, size), focus) },
   ];
@@ -695,10 +737,10 @@ function workerDetails(live: Live, member: LiveMember, width: number, height: nu
     lines.push({ segs: [] }, { segs: [{ text: ask.kind === "approval" ? "Needs approval" : "Has a question", tone: "warning", bold: true }] });
     for (const text of wrap(ask.summary, inner)) lines.push({ segs: [{ text }] });
   }
-  const last = live.run.posts.filter((post) => post.from === member.name).at(-1);
+  const last = live.run.posts.findLast((post) => post.from === member.name);
   if (last !== undefined) {
-    lines.push({ segs: [] }, { segs: spread([{ text: "Latest post", tone: "muted" }], [{ text: ago(last.at, now), tone: "faint" }], inner) });
-    lines.push(...documentLines(last.text, inner));
+    const heading = spread([{ text: "Latest post", tone: "muted" }], [{ text: ago(last.at, now), tone: "faint" }], inner);
+    lines.push({ segs: [] }, { segs: heading }, ...documentLines(last.text, inner));
   }
   return { id: "requests", title: `@${member.name}`, width, focused: false, lines: lines.slice(0, height) };
 }
@@ -710,6 +752,14 @@ export function selectedArtifact(run: UiRun, view: View): UiRun["artifacts"][num
     run.artifacts[0] ??
     null
   );
+}
+
+function note(text: string): Line[] {
+  return [{ segs: [{ text, tone: "muted" }] }];
+}
+
+function documentBody(document: string | null, width: number, height: number, scroll: number): Line[] {
+  return document === null ? note("Loading…") : scrolled(documentLines(document, width), height, scroll);
 }
 
 function renderArtifacts(live: Live, view: View, size: Size, now: number, document: string | null): Screen {
@@ -731,12 +781,7 @@ function renderArtifacts(live: Live, view: View, size: Size, now: number, docume
     title: chosen?.title ?? "Artifacts",
     width: size.width - listWidth,
     focused: view.documentFocused || listWidth === 0,
-    lines:
-      chosen === null
-        ? [{ segs: [{ text: "No artifacts yet.", tone: "muted" }] }]
-        : document === null
-          ? [{ segs: [{ text: "Loading…", tone: "muted" }] }]
-          : scrolled(documentLines(document, size.width - listWidth - PANE_CHROME), height, view.documentScroll),
+    lines: chosen === null ? note("No artifacts yet.") : documentBody(document, size.width - listWidth - PANE_CHROME, height, view.documentScroll),
   };
   const review: Array<[string, string]> = chosen?.needsReview === true ? [["A", "approve and start"], ["c", "request changes"]] : [];
   return {
@@ -787,7 +832,10 @@ export function press(live: Live, view: View, key: Key, size: Size, document: st
   }
 }
 
-function step(key: Key, page: number): number | "first" | "last" | null {
+/** Rows to move by, or an end to jump to. */
+type Step = number | "first" | "last";
+
+function step(key: Key, page: number): Step | null {
   switch (key) {
     case "j":
     case "down":
@@ -808,13 +856,13 @@ function step(key: Key, page: number): number | "first" | "last" | null {
   }
 }
 
-function moved(index: number, count: number, by: number | "first" | "last"): number {
+function moved(index: number, count: number, by: Step): number {
   if (by === "first") return 0;
   if (by === "last") return Math.max(0, count - 1);
   return Math.max(0, Math.min(count - 1, index + by));
 }
 
-function movePost(live: Live, view: View, by: number | "first" | "last"): View {
+function movePost(live: Live, view: View, by: Step): View {
   const posts = visiblePosts(live.run, view.filter);
   const chosen = selectedPost(live.run, view);
   if (chosen === null) return view;
@@ -824,7 +872,7 @@ function movePost(live: Live, view: View, by: number | "first" | "last"): View {
   return { ...view, post: post.seq, follow: by === "last", scroll: 0 };
 }
 
-function moveMember(live: Live, view: View, by: number | "first" | "last"): View {
+function moveMember(live: Live, view: View, by: Step): View {
   const ordered = groupedMembers(live).flatMap((entry) => entry.members);
   const chosen = selectedMember(live, view);
   if (chosen === null) return view;
@@ -845,65 +893,71 @@ function stepBack(view: View): Result {
   return { view, effect: { type: "close" } };
 }
 
+function moveInBoard(live: Live, view: View, by: Step, size: Size): View {
+  if (view.pane === "roster") return moveMember(live, view, by);
+  if (view.pane === "posts") return movePost(live, view, by);
+  const width = (boardPanes(view, size.width).find((slot) => slot.id === "message")?.width ?? size.width) - PANE_CHROME;
+  const rows = Math.max(1, messageBody(live, view, width, 0).length - paneHeight(live, size) + 1);
+  return { ...view, scroll: moved(view.scroll, rows, by) };
+}
+
+/** The member the person is looking at: the selected one, or the selected post's author. */
+function pointedAt(live: Live, view: View, post: UiPost | null): string | null {
+  return (view.pane === "roster" ? selectedMember(live, view)?.name : post?.from) ?? null;
+}
+
+function nextPane(view: View, by: 1 | -1): View {
+  const order: View["pane"][] = view.messageOpen ? ["roster", "posts", "message"] : ["roster", "posts"];
+  return { ...view, pane: order[(order.indexOf(view.pane) + by + order.length) % order.length] ?? "posts" };
+}
+
+function enterPane(view: View, post: UiPost | null, size: Size): View {
+  if (view.pane === "roster") return { ...view, details: !view.details };
+  if (view.pane === "message") return { ...view, pane: "posts", messageOpen: false, scroll: 0 };
+  if (post === null) return view;
+  if (view.messageOpen) return { ...view, messageOpen: false };
+  // On narrow terminals the Message replaces the list, so move there.
+  return { ...view, messageOpen: true, scroll: 0, ...(size.width < 70 || view.zoom ? { pane: "message" } : {}) };
+}
+
+function toggleExpanded(view: View, seq: number): View {
+  return { ...view, expanded: view.expanded.includes(seq) ? view.expanded.filter((other) => other !== seq) : [...view.expanded, seq] };
+}
+
 function pressBoard(live: Live, view: View, key: Key, size: Size): Result {
   const page = Math.max(1, Math.floor(paneHeight(live, size) / 2));
   const by = step(key, view.pane === "message" ? page : Math.ceil(page / 2));
-  if (by !== null) {
-    if (view.pane === "roster") return { view: moveMember(live, view, by) };
-    if (view.pane === "posts") return { view: movePost(live, view, by) };
-    const width = (boardPanes(view, size.width).find((slot) => slot.id === "message")?.width ?? size.width) - PANE_CHROME;
-    const rows = Math.max(1, messageBody(live, view, width, 0).length - paneHeight(live, size) + 1);
-    return { view: { ...view, scroll: moved(view.scroll, rows, by) } };
-  }
+  if (by !== null) return { view: moveInBoard(live, view, by, size) };
   const post = selectedPost(live.run, view);
   switch (key) {
     case "tab":
-    case "shift+tab": {
-      const order: View["pane"][] = view.messageOpen ? ["roster", "posts", "message"] : ["roster", "posts"];
-      const offset = key === "tab" ? 1 : order.length - 1;
-      return { view: { ...view, pane: order[(order.indexOf(view.pane) + offset) % order.length] ?? "posts" } };
-    }
+      return { view: nextPane(view, 1) };
+    case "shift+tab":
+      return { view: nextPane(view, -1) };
     case "return":
-      if (view.pane === "roster") return { view: { ...view, details: !view.details } };
-      if (view.pane === "message") return { view: { ...view, pane: "posts", messageOpen: false, scroll: 0 } };
-      if (post === null) return { view };
-      if (view.messageOpen) return { view: { ...view, messageOpen: false } };
-      // On narrow terminals the Message replaces the list, so move there.
-      return { view: { ...view, messageOpen: true, scroll: 0, ...(size.width < 70 || view.zoom ? { pane: "message" as const } : {}) } };
+      return { view: enterPane(view, post, size) };
     case "space":
-      if (post === null || view.pane !== "posts") return { view };
-      return {
-        view: {
-          ...view,
-          expanded: view.expanded.includes(post.seq) ? view.expanded.filter((seq) => seq !== post.seq) : [...view.expanded, post.seq],
-        },
-      };
+      return { view: view.pane === "posts" && post !== null ? toggleExpanded(view, post.seq) : view };
     case "[":
       return { view: movePost(live, view, -1) };
     case "]":
       return { view: movePost(live, view, 1) };
     case "f":
       return { view: view.follow ? { ...view, follow: false, post: post?.seq ?? null } : { ...view, follow: true, scroll: 0 } };
-    case "p": {
-      if (view.filter !== null) return { view: { ...view, filter: null } };
-      const name = view.pane === "roster" ? selectedMember(live, view)?.name : post?.from;
-      return { view: { ...view, filter: name ?? null } };
-    }
+    case "p":
+      return { view: { ...view, filter: view.filter === null ? pointedAt(live, view, post) : null } };
     case "z":
       return { view: { ...view, zoom: !view.zoom } };
-    case "o": {
-      const author = view.pane === "roster" ? selectedMember(live, view) : live.members.find((member) => member.name === post?.from);
-      return { view, effect: openMember(author ?? null) };
-    }
+    case "o":
+      return { view, effect: openMember(live.members.find((member) => member.name === pointedAt(live, view, post)) ?? null) };
     case "m": {
-      const member = view.pane === "roster" ? selectedMember(live, view)?.name : post?.from;
-      return member === undefined ? { view } : { view, effect: { type: "message", member } };
+      const member = pointedAt(live, view, post);
+      return member === null ? { view } : { view, effect: { type: "message", member } };
     }
     case "escape":
       return stepBack(view);
     case "q":
-    case "s":
-      return key === "q" ? { view, effect: { type: "close" } } : { view };
+      return { view, effect: { type: "close" } };
     default:
       return { view };
   }
@@ -940,6 +994,19 @@ function pressWorkers(live: Live, view: View, key: Key): Result {
   }
 }
 
+function scrollDocument(view: View, by: Step, size: Size, height: number, document: string | null): View {
+  const width = size.width - (size.width < 70 ? 0 : 30) - PANE_CHROME;
+  const rows = Math.max(1, documentLines(document ?? "", width).length - height + 1);
+  return { ...view, documentScroll: moved(view.documentScroll, rows, by) };
+}
+
+function moveArtifact(run: UiRun, view: View, by: Step): View {
+  const chosen = selectedArtifact(run, view);
+  if (chosen === null) return view;
+  const next = run.artifacts[moved(run.artifacts.indexOf(chosen), run.artifacts.length, by)] ?? chosen;
+  return { ...view, artifact: next.id, documentScroll: 0 };
+}
+
 function pressArtifacts(live: Live, view: View, key: Key, size: Size, document: string | null): Result {
   const { artifacts } = live.run;
   const chosen = selectedArtifact(live.run, view);
@@ -947,14 +1014,8 @@ function pressArtifacts(live: Live, view: View, key: Key, size: Size, document: 
   const height = paneHeight(live, size);
   const by = step(key, Math.max(1, Math.floor(height / 2)));
   if (by !== null) {
-    if (view.documentFocused || narrow || key === "pagedown" || key === "pageup") {
-      const width = size.width - (narrow ? 0 : 30) - PANE_CHROME;
-      const rows = Math.max(1, documentLines(document ?? "", width).length - height + 1);
-      return { view: { ...view, documentScroll: moved(view.documentScroll, rows, by) } };
-    }
-    if (chosen === null) return { view };
-    const next = artifacts[moved(artifacts.indexOf(chosen), artifacts.length, by)] ?? chosen;
-    return { view: { ...view, artifact: next.id, documentScroll: 0 } };
+    const scrolls = view.documentFocused || narrow || key === "pagedown" || key === "pageup";
+    return { view: scrolls ? scrollDocument(view, by, size, height, document) : moveArtifact(live.run, view, by) };
   }
   switch (key) {
     case "tab":

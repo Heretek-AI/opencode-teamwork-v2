@@ -132,7 +132,7 @@ export function createTeamworkReports(deps: ReportDeps): TeamworkReports {
     await deps.prompt(
       parentID,
       [
-        `Report from ${name}${record.milestoneId === null ? "" : ` on ${record.milestoneId}`}`,
+        record.milestoneId === null ? `Report from ${name}` : `Report from ${name} on ${record.milestoneId}`,
         "This is what the specialist claims. Check it against the files, gates and command output, then take the next step of the plan.",
         "",
         text,

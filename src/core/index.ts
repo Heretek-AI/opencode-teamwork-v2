@@ -17503,5 +17503,5 @@ export function teamworkRunDirsForWorkspace(workspaceDir: string, options?: Stor
       if (!(error instanceof RunError)) throw error;
     }
   }
-  return found.sort((a, b) => b.createdAt.localeCompare(a.createdAt)).map((entry) => entry.runDir);
+  return found.toSorted((a, b) => b.createdAt.localeCompare(a.createdAt)).map((entry) => entry.runDir);
 }
