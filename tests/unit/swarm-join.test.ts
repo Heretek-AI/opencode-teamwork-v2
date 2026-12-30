@@ -1,0 +1,114 @@
+import { afterAll, beforeEach, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createRun, getMember, memberBySession, readBoard, writeRunConversation } from "../../src/core/index.ts";
+
+const previousXdg = process.env["XDG_DATA_HOME"];
+const root = realpathSync.native(mkdtempSync(join(tmpdir(), "swarm-join-")));
+process.env["XDG_DATA_HOME"] = join(root, "xdg");
+mkdirSync(join(root, "xdg"));
+const { default: plugin } = await import("../../src/plugin/index.ts");
+
+afterAll(() => {
+  if (previousXdg === undefined) delete process.env["XDG_DATA_HOME"];
+  else process.env["XDG_DATA_HOME"] = previousXdg;
+  rmSync(root, { recursive: true, force: true });
+});
+
+const HELPER = "ses_helper";
+let projects = 0;
+let project = "";
+
+/** A host whose prompts and agent switches can be made to fail. */
+function start() {
+  const agents = new Map([[HELPER, "plan"]]);
+  const fail = { prompt: false, switchAgent: false };
+  const warnings: string[] = [];
+  const told: string[] = [];
+  const commands = new Map<string, (input: unknown) => Promise<unknown>>();
+  const refuse = (when: boolean): void => {
+    if (when) throw new Error("host refused");
+  };
+  const cleanup = plugin.setup({
+    location: { directory: project },
+    tool: { transform: (edit: (editor: unknown) => void) => edit({ namespace: () => {}, add: () => {} }) },
+    command: {
+      transform: (edit: (editor: unknown) => void) => {
+        edit({ add: (command: { name: string; execute: (input: unknown) => Promise<unknown> }) => commands.set(command.name, command.execute) });
+        return { dispose: () => {} };
+      },
+    },
+    session: {
+      get: async ({ sessionID }: { sessionID: string }) => ({ id: sessionID, agent: agents.get(sessionID), time: { busy: 1, idle: 2 } }),
+      wait: async () => ({}),
+      prompt: async ({ sessionID, text }: { sessionID: string; text: string }) => {
+        refuse(fail.prompt && sessionID === HELPER);
+        if (sessionID === "ses_owner") told.push(text);
+      },
+      switchAgent: async ({ sessionID, agent }: { sessionID: string; agent: string }) => {
+        refuse(fail.switchAgent);
+        agents.set(sessionID, agent);
+      },
+    },
+    log: { info: () => {}, debug: () => {}, error: () => {}, warn: (text: string) => warnings.push(text) },
+  } as never);
+  const swarm = async (text: string): Promise<unknown> => await commands.get("swarm")?.({ sessionID: HELPER, prompt: { text } });
+  return { agents, fail, warnings, told, swarm, cleanup };
+}
+
+beforeEach(() => {
+  projects += 1;
+  project = join(root, `project-${projects}`);
+  mkdirSync(project);
+});
+
+function otherSwarm() {
+  const run = createRun(project, { goal: "count files" });
+  writeRunConversation(run.runDir, { mode: "swarm", sessionID: "ses_owner" });
+  return run;
+}
+
+describe("/swarm join and leave when the host fails", () => {
+  test("a conversation that joins and leaves gets its own agent back", async () => {
+    const run = otherSwarm();
+    const host = start();
+    expect(await host.swarm("join")).toMatchObject({ ok: true, memberName: "joined-1" });
+    expect(host.agents.get(HELPER)).toBe("worker");
+    expect(await host.swarm("leave")).toMatchObject({ ok: true });
+    expect(host.agents.get(HELPER)).toBe("plan");
+    expect(memberBySession(run.runDir, HELPER)).toBeNull();
+    for (let tries = 0; tries < 100 && !host.told.join().includes("left the swarm"); tries += 1) await Bun.sleep(10);
+    expect(host.told.join()).toContain("@joined-1 left the swarm");
+    host.cleanup();
+  });
+
+  test("a join that cannot start its work is undone and can be repeated", async () => {
+    const run = otherSwarm();
+    const host = start();
+    host.fail.prompt = true;
+    expect(await host.swarm("join")).toBeUndefined();
+    expect(host.warnings.join()).toContain("host refused");
+    expect(host.agents.get(HELPER)).toBe("plan");
+    expect(memberBySession(run.runDir, HELPER)).toBeNull();
+    expect(readBoard(run.runDir).at(-1)?.text).toContain("@joined-1 left the swarm");
+    host.fail.prompt = false;
+    expect(await host.swarm("join")).toMatchObject({ ok: true, memberName: "joined-2" });
+    host.cleanup();
+  });
+
+  test("a leave that cannot switch the agent back keeps the membership, so it can be repeated", async () => {
+    const run = otherSwarm();
+    const host = start();
+    await host.swarm("join");
+    const posts = readBoard(run.runDir).length;
+    host.fail.switchAgent = true;
+    expect(await host.swarm("leave")).toBeUndefined();
+    expect(getMember(run.runDir, "joined-1").state).toBe("working");
+    expect(readBoard(run.runDir)).toHaveLength(posts);
+    host.fail.switchAgent = false;
+    expect(await host.swarm("leave")).toMatchObject({ ok: true });
+    expect(host.agents.get(HELPER)).toBe("plan");
+    host.cleanup();
+  });
+});

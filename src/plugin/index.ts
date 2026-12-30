@@ -22217,8 +22217,16 @@ function joinedSwarmOf(ctx: unknown, sessionID: string): { run: RunHandle; membe
 
 /** Hand a joined conversation back to its person. */
 async function releaseConversation(ctx: unknown, setupState: PluginSetupState, sessionID: string, agent: string): Promise<void> {
-  unregisterBoundSessionID(setupState, sessionID);
   await adoptConversation(ctx, sessionID, agent);
+  unregisterBoundSessionID(setupState, sessionID);
+}
+
+/** The agent goes back first: when the host refuses, the conversation is still a member and can leave again. */
+async function letGo(setupState: PluginSetupState, ctx: unknown, run: RunHandle, member: MemberRecord, sessionID: string, why: string): Promise<void> {
+  await releaseConversation(ctx, setupState, sessionID, member.joinedFrom ?? "build");
+  const bye = appendBoardMessage(run.runDir, { from: member.name, text: `@coordinator @${member.name} left the swarm. ${why}` });
+  updateMember(run.runDir, member.name, { state: "killed" });
+  if (!buildUiRun(run).finished) wakeMentioned({ ...sessionActivity(ctx), specialists: teamworkReports(ctx) }, run.runDir, run.runId, bye);
 }
 
 /** A conversation works for one swarm at a time; a finished one lets it go. */
@@ -22249,38 +22257,15 @@ function swarmToJoin(ctx: unknown, sessionID: string, runId: string | null): Run
   throw new InputError(`${runId === null ? "which swarm? /swarm join <id>" : `no running swarm ${boundedEcho(runId)}`}: ${list}`);
 }
 
-/**
- * agy's `/swarm join <id>`: this conversation becomes a worker of a swarm that
- * another conversation coordinates. `briefSeq` names the post with its task.
- */
-async function joinSwarm(
+/** Announce the new member and give its conversation the brief. */
+async function startJoined(
   setupState: PluginSetupState,
   ctx: unknown,
+  run: RunHandle,
+  name: string,
   sessionID: string,
-  runId: string | null,
-  briefSeq: number | null,
-): Promise<Record<string, unknown>> {
-  await assertFreeConversation(setupState, ctx, sessionID);
-  if (activeSwarmOf(ctx, sessionID) !== null) throw new InputError("this conversation coordinates its own swarm and cannot join another");
-  const session = await requireHostSessionFn(ctx, "get")({ sessionID });
-  const run = swarmToJoin(ctx, sessionID, runId);
-  const brief = briefSeq === null ? null : readBoard(run.runDir).find((message) => message.seq === briefSeq);
-  if (brief === undefined) throw new InputError(`the board of ${run.runId} has no post #${briefSeq}`);
-  const names = new Set(loadMembers(run.runDir).members.map((member) => member.name));
-  let number = 1;
-  while (names.has(`joined-${number}`)) number += 1;
-  const name = `joined-${number}`;
-  const agent = agentOf(session);
-  const joinedFrom = agent === "" ? "build" : agent;
-  addMember(run.runDir, { name, role: "worker", sessionID, agent: "worker", joinedFrom });
-  try {
-    if (!(await adoptConversation(ctx, sessionID, "worker"))) {
-      throw new InputError("/swarm join needs a host that can switch a conversation's agent (session.switchAgent)");
-    }
-  } catch (error) {
-    updateMember(run.runDir, name, { state: "killed" });
-    throw error;
-  }
+  brief: BoardMessage | null,
+): Promise<void> {
   registerBoundSessionID(setupState, sessionID, name);
   updateMember(run.runDir, name, { state: "working" });
   setupState.controlEnsureRun?.(run.runDir);
@@ -22305,6 +22290,50 @@ async function joinSwarm(
       : `Your task is post #${brief.seq} by @${brief.from}:\n\n${brief.text}`,
   ].join("\n");
   await promptWithInstructions(ctx, sessionID, `/swarm join ${run.runId}${brief === null ? "" : ` ${brief.seq}`}`, instructions);
+}
+
+/**
+ * agy's `/swarm join <id>`: this conversation becomes a worker of a swarm that
+ * another conversation coordinates. `briefSeq` names the post with its task.
+ */
+async function joinSwarm(
+  setupState: PluginSetupState,
+  ctx: unknown,
+  sessionID: string,
+  runId: string | null,
+  briefSeq: number | null,
+): Promise<Record<string, unknown>> {
+  await assertFreeConversation(setupState, ctx, sessionID);
+  if (activeSwarmOf(ctx, sessionID) !== null) throw new InputError("this conversation coordinates its own swarm and cannot join another");
+  const session = await requireHostSessionFn(ctx, "get")({ sessionID });
+  const run = swarmToJoin(ctx, sessionID, runId);
+  const brief = briefSeq === null ? null : readBoard(run.runDir).find((message) => message.seq === briefSeq);
+  if (brief === undefined) throw new InputError(`the board of ${run.runId} has no post #${briefSeq}`);
+  const names = new Set(loadMembers(run.runDir).members.map((member) => member.name));
+  let number = 1;
+  while (names.has(`joined-${number}`)) number += 1;
+  const name = `joined-${number}`;
+  const agent = agentOf(session);
+  const joinedFrom = agent === "" ? "build" : agent;
+  const member = addMember(run.runDir, { name, role: "worker", sessionID, agent: "worker", joinedFrom });
+  try {
+    if (!(await adoptConversation(ctx, sessionID, "worker"))) {
+      throw new InputError("/swarm join needs a host that can switch a conversation's agent (session.switchAgent)");
+    }
+  } catch (error) {
+    updateMember(run.runDir, name, { state: "killed" });
+    throw error;
+  }
+  try {
+    await startJoined(setupState, ctx, run, name, sessionID, brief);
+  } catch (error) {
+    try {
+      await letGo(setupState, ctx, run, member, sessionID, "It could not start.");
+    } catch (undo) {
+      throw new Error(`${detailText(error)}; type /swarm leave to get this conversation back (${detailText(undo)})`);
+    }
+    throw error;
+  }
   return { ok: true, runId: run.runId, runDir: run.runDir, callerSessionID: sessionID, memberName: name };
 }
 
@@ -22312,10 +22341,7 @@ async function leaveSwarm(setupState: PluginSetupState, ctx: unknown, sessionID:
   const joined = joinedSwarmOf(ctx, sessionID);
   if (joined === null) throw new InputError("this conversation has not joined a swarm");
   const { run, member } = joined;
-  const bye = appendBoardMessage(run.runDir, { from: member.name, text: `@coordinator @${member.name} left the swarm. Its unfinished work is open again.` });
-  updateMember(run.runDir, member.name, { state: "killed" });
-  await releaseConversation(ctx, setupState, sessionID, member.joinedFrom ?? "build");
-  if (!buildUiRun(run).finished) wakeMentioned({ ...sessionActivity(ctx), specialists: teamworkReports(ctx) }, run.runDir, run.runId, bye);
+  await letGo(setupState, ctx, run, member, sessionID, "Its unfinished work is open again.");
   return { ok: true, runId: run.runId, runDir: run.runDir, callerSessionID: sessionID };
 }
 
