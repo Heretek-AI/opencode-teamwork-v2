@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HookHandler, ToolDefinition } from "../../src/plugin/index.ts";
-import { addMember, createRun, loadMembers, loadTeamworkSessionMap, updateMember, writeRunConversation } from "../../src/core/index.ts";
+import { addMember, createRun, loadMembers, loadTeamworkSessionMap, registerTeamworkSession, updateMember, writeRunConversation } from "../../src/core/index.ts";
 
 const previousXdg = process.env["XDG_DATA_HOME"];
 const root = realpathSync.native(mkdtempSync(join(tmpdir(), "teamwork-orchestration-new-")));
@@ -663,7 +663,7 @@ describe("/teamwork flat session orchestration, depth budget, rotation and owner
     cleanup();
   });
 
-  test("the Sentinel and Success Auditor open the approved project's folders and no others", async () => {
+  test("the Sentinel and the judges open the approved project's folders and no others", async () => {
     const host = makeHost();
     const { cleanup, runId, runDir } = await setupApprovedRun(host, "folder goal");
     const spawn = host.tools.get("spawn");
@@ -673,12 +673,15 @@ describe("/teamwork flat session orchestration, depth budget, rotation and owner
     const auditor = String(spawned["sessionID"]);
     const sentinel = String(parseJson(await spawn.execute({ runId, role: "sentinel" }, { agent: "build" }))["sessionID"]);
     const project = String(spawned["workspace"]);
+    // A judge needs a plan first, so it is registered as the plugin does after spawning it.
+    const judge = `ses_judge-${process.pid}`;
+    registerTeamworkSession(runDir, { ...loadTeamworkSessionMap(runDir)!.sessions[auditor]!, sessionID: judge, role: "challenger", agentId: "teamwork-challenger" });
     const open = (agent: string, sessionID: unknown, folder: string): unknown => {
       const event: Record<string, unknown> = { sessionID, agent, action: "external_directory", resources: [`${folder}/*`], effect: "allow" };
       hook(event);
       return event["effect"];
     };
-    for (const [agent, session] of [["teamwork", sentinel], ["teamwork-victory-auditor", auditor]] as const) {
+    for (const [agent, session] of [["teamwork", sentinel], ["teamwork-victory-auditor", auditor], ["teamwork-challenger", judge]] as const) {
       expect(open(agent, session, project)).toBe("allow");
       expect(open(agent, session, join(project, "src"))).toBe("allow");
       expect(open(agent, session, runDir)).toBe("allow");
@@ -691,6 +694,7 @@ describe("/teamwork flat session orchestration, depth budget, rotation and owner
     // Only the auditor runs the product from a temporary folder; this project is in one too.
     expect(open("teamwork-victory-auditor", auditor, join(tmpdir(), "audit-1"))).toBe("allow");
     expect(open("teamwork", sentinel, join(tmpdir(), "audit-1"))).toBe("deny");
+    expect(open("teamwork-challenger", judge, join(tmpdir(), "audit-1"))).toBe("deny");
     // Other agents keep their own rules.
     expect(open("build", "ses_person", "/etc")).toBe("allow");
     cleanup();

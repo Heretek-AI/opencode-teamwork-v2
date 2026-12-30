@@ -169,7 +169,8 @@ describe("#1317 oversized (>4096B) regular lock", () => {
       const appended = tryAppend(runDir, xdg);
       expect(appended.ok, `append failed code=${appended.code} ms=${appended.ms}`).toBe(true);
       expect(appended.ms).toBeLessThan(5_000);
-      expect(appended.ms).toBeGreaterThanOrEqual(800);
+      // The grace period runs from the lock's creation, not from this append.
+      expect(Date.now() - started).toBeGreaterThanOrEqual(800);
     },
   );
 });

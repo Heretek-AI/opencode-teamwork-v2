@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ToolDefinition } from "../../src/plugin/index.ts";
@@ -193,6 +193,31 @@ describe("starting a /teamwork run (#1436)", () => {
     expect((drafted["request"] as Json)["projectWorkspace"]).toBe(first);
     one.cleanup();
     two.cleanup();
+  });
+
+  test("a folder that already has files is the project, unless the person says it is a new one", async () => {
+    const dir = join(root, `has-files-${process.pid}`);
+    mkdirSync(dir, { recursive: true });
+    const h = host(dir);
+    const elsewhere = join(homedir(), "teamwork_projects");
+    writeFileSync(join(dir, "opencode.json"), "{}");
+    writeFileSync(join(dir, ".gitignore"), "");
+    expect(String((await h.json("start", { goal: "g" }))["workspace"])).toStartWith(elsewhere);
+    writeFileSync(join(dir, "README.md"), "# here\n");
+    const run = await h.json("start", { goal: "Audit the codebase" });
+    expect(run["workspace"]).toBe(dir);
+    const kept = (await h.json("interview", { runId: run["runId"], op: "draft", scope: "all of it" }))["request"] as Json;
+    expect(kept["projectWorkspace"]).toBe(dir);
+    const moved = (await h.json("interview", { runId: run["runId"], op: "draft", existingProject: false }))["request"] as Json;
+    expect(String(moved["projectWorkspace"])).toStartWith(elsewhere);
+    const back = (await h.json("interview", { runId: run["runId"], op: "draft", existingProject: true }))["request"] as Json;
+    expect(back["projectWorkspace"]).toBe(dir);
+    // A folder that was chosen stays, whatever else is answered.
+    const chosen = join(root, `chosen-${process.pid}`);
+    const picked = await h.json("start", { goal: "g", existingProject: true, projectWorkspace: chosen });
+    const answered = (await h.json("interview", { runId: picked["runId"], op: "draft", existingProject: false }))["request"] as Json;
+    expect(answered["projectWorkspace"]).toBe(chosen);
+    h.cleanup();
   });
 
   test("what the person attached to /teamwork and /swarm reaches the agent, with mentions in place", async () => {
