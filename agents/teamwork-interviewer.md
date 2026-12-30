@@ -40,16 +40,7 @@ permissions:
   - action: "teamwork_gate"
     resource: "*"
     effect: allow
-  - action: "teamwork_rotate"
-    resource: "*"
-    effect: allow
-  - action: "teamwork_spawn"
-    resource: "*"
-    effect: allow
   - action: "teamwork_interview"
-    resource: "*"
-    effect: allow
-  - action: "teamwork_plan"
     resource: "*"
     effect: allow
   - action: "edit"

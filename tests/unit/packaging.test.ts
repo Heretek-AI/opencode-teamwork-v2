@@ -527,6 +527,42 @@ describe("shipped dist entries load standalone", () => {
     });
   }, 180_000);
 
+  test("both release checks accept the tarball this package really makes, and refuse one with a stray file (#1436)", () => {
+    const workflow = readFileSync(join(REPO_ROOT, ".github", "workflows", "publish.yml"), "utf8");
+    const scripts = [...workflow.matchAll(/node <<'NODE'\n([\s\S]*?)\n {10}NODE\n/g)].map((match) => match[1] ?? "");
+    const packCheck = scripts.find((script) => script.includes("release-pack: "));
+    const tarballCheck = scripts.find((script) => script.includes("verify-release: "));
+    if (packCheck === undefined || tarballCheck === undefined) throw new Error("publish.yml has no release checks");
+    const temp = join(scratch, "release-temp");
+    const release = join(temp, "release");
+    mkdirSync(release, { recursive: true });
+    const pack = runCaptured(npmArgv(["pack", "--ignore-scripts", "--json", "--pack-destination", release]));
+    expectRunOk(pack, "npm pack");
+    const listing = join(temp, "pack-release.json");
+    writeFileSync(listing, pack.stdout);
+    const env = {
+      RUNNER_TEMP: temp,
+      GITHUB_OUTPUT: join(temp, "output"),
+      GITHUB_RUN_ATTEMPT: "1",
+      GITHUB_WORKSPACE: REPO_ROOT,
+      GITHUB_REPOSITORY: "Heretek-AI/opencode-teamwork-v2",
+    };
+    const run = (script: string): CapturedRun => {
+      const file = join(temp, "check.cjs");
+      writeFileSync(file, script);
+      return runCaptured([process.execPath, file], { env });
+    };
+    expectRunOk(run(packCheck), "release-pack");
+    expectRunOk(run(tarballCheck), "verify-release");
+
+    const packed = JSON.parse(pack.stdout) as Array<{ files: Array<{ path: string }> }>;
+    packed[0]?.files.push({ path: "secrets.txt" });
+    writeFileSync(listing, JSON.stringify(packed));
+    const refused = run(packCheck);
+    expect(refused.status).toBe(1);
+    expect(refused.stderr).toContain("unexpected: secrets.txt");
+  }, 60_000);
+
   test("package.json pins engines.bun and the preinstall bun-floor guard", () => {
     const pkg = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8")) as {
       engines?: { bun?: unknown };

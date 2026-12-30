@@ -22,11 +22,18 @@ All notable changes documented here (Keep a Changelog, Semver).
 - A board post that mentions an idle member starts a new turn for it. `@all` does not restart a `/teamwork` specialist that has already reported.
 - `teamwork_plan` needs only milestones and workstreams with their `ownedPaths`; the rest comes from the approved request. A refused call names everything to correct at once.
 - Swarm evidence notes go into the run directory instead of your project.
+- Only a run's Sentinel and current Orchestrator can plan, rotate or add agents, and a specialist cannot start another run.
+- `teamwork_start` skips the interview only when you wrote `[skip-interview]` yourself, and any agent that records your approval needs a message from you after the draft.
+- Changing a milestone's task or files in the plan drops the gate verdicts it had. A plan whose milestones wait for each other is refused.
+- `existingProject` runs in the current folder. New projects of two folders with the same name no longer share a workspace.
 
 ### Fixed
 
 - `/teamwork` specialists never ran, because the plugin and model were not loaded in the run's workspace.
 - A `/teamwork` worker can no longer edit files outside its own through a symbolic link.
+- The release workflow checks the files the package really has; it would have refused to publish 1.5.0.
+- Files, agents and skills attached to `/teamwork` or `/swarm` reach the agent.
+- "Do not use teamwork_swe" no longer selects that route, "fix the math in the invoice" is not a proof, and "do not delegate to juniors" does not switch on benchmark mode.
 - Token totals and budgets count cached tokens, as Antigravity's do. Budgets sized on the old numbers run out sooner.
 - A failed `call_tool` in a workflow is reported as `ToolError` with `tool`, `denied` and `kind`, as in Antigravity; it was `ToolDeniedError` or `WorkflowError`.
 - Specialist reports now reach the orchestrator, and the orchestrator's reach your conversation; runs used to stop after the first hand-off.

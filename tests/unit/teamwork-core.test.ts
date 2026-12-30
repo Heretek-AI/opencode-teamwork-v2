@@ -157,6 +157,10 @@ describe("teamwork core project workspace and integrity rules", () => {
     ).toBe("benchmark");
     expect(resolveTeamworkIntegrity({}, "implement it from scratch").mode).toBe("demo");
     expect(resolveTeamworkIntegrity({}, "from scratch; do not delegate core work").mode).toBe("benchmark");
+    expect(resolveTeamworkIntegrity({}, "never delegate").mode).toBe("benchmark");
+    expect(resolveTeamworkIntegrity({}, "do not delegate the solver to external services").mode).toBe("benchmark");
+    expect(resolveTeamworkIntegrity({}, "Do not delegate work to a third party").mode).toBe("benchmark");
+    expect(resolveTeamworkIntegrity({}, "Do not delegate to juniors, use external services freely").mode).toBe("development");
     const demo = forbiddenShortcutsForIntegrityMode("demo");
     expect(demo.some((item) => item.includes("copying core logic"))).toBe(true);
     const benchmark = forbiddenShortcutsForIntegrityMode("benchmark");
@@ -174,7 +178,15 @@ describe("teamwork core project workspace and integrity rules", () => {
     expect(selectTeamworkRoute("Fix the crash on empty input, keep it small").id).toBe("iterative");
     expect(selectTeamworkRoute("Fix how the theorem list renders and keep it focused").id).toBe("iterative");
     expect(selectTeamworkRoute("build a small app that keeps users focused").id).toBe("general");
+    expect(selectTeamworkRoute("run the optimizer on the parser").id).toBe("optimizer");
+    expect(selectTeamworkRoute("solve this math problem").id).toBe("proof");
+    expect(selectTeamworkRoute("write a mathematical proof").id).toBe("proof");
+    expect(selectTeamworkRoute("fix the math in the invoice").id).toBe("general");
     expect(selectTeamworkRoute("use teamwork_swe for this").id).toBe("swe-light");
+    expect(selectTeamworkRoute("do NOT use teamwork_swe").id).toBe("general");
+    expect(selectTeamworkRoute("please don't run the legacy teamwork_swe route").id).toBe("general");
+    expect(selectTeamworkRoute("not a big job, use teamwork_swe").id).toBe("swe-light");
+    expect(selectTeamworkRoute("do not use teamwork_legacy_orchestrator, use teamwork_swe").id).toBe("swe-light");
     expect(selectTeamworkRoute("use teamwork_legacy_orchestrator").id).toBe("swe-project");
     rejectsWithCode(() => selectTeamworkRoute("build", "swe-light"), "invalid_input");
   });

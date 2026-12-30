@@ -15209,11 +15209,16 @@ export function teamworkRouteByTypeName(typeName: unknown): TeamworkRouteDefinit
   return TEAMWORK_ROUTE_BY_TYPE.get(typeName) ?? TEAMWORK_ROUTE_BY_LOWER_TYPE.get(typeName.toLowerCase());
 }
 
+/** "do NOT use teamwork_swe" names a route to rule it out. */
+const TEAMWORK_REFUSAL_BEFORE_NAME = /\b(?:not|never|don['’]?t|without|avoid|no|instead\s+of|rather\s+than)(?:\s+(?:use|using|run|running|pick|choose|select|want|the|a|any|legacy|old|route|with))*\s+["'`(]*$/;
+
 function teamworkLegacyMentioned(rawRequest: string): TeamworkRouteDefinition | null {
   const lower = rawRequest.toLowerCase();
   for (const route of TEAMWORK_ROUTES) {
     if (!route.legacy) continue;
-    if (lower.includes(route.typeName.toLowerCase())) return route;
+    const name = route.typeName.toLowerCase();
+    const asked = lower.split(name).slice(0, -1).some((before) => !TEAMWORK_REFUSAL_BEFORE_NAME.test(before));
+    if (asked) return route;
   }
   return null;
 }
@@ -15233,8 +15238,8 @@ const TEAMWORK_ROUTE_SIGNALS: Record<Exclude<TeamworkRouteId, "general" | "swe-l
   document: [/\bdocument(?:ation)?\s+review\b/i, /\b(?:review|critique)\s+(?:(?:the|this|my|our)\s+)?(?:design\s+)?(?:docs?|paper)\b/i, /\bteamwork_document\b/i],
   lean: [/\blean\s*4\b/i, /\blemma\b/i, /\bformal\s+math\b/i, /\bteamwork_lean\b/i],
   "proof-large": [/\blarge[-\s]+team\b/i, /\bteam\s+proof\b/i, /\bteamwork_proof\b/i],
-  proof: [/\bmath(?:ematical)?\b/i, /\bmath\s*\/\s*proof\b/i, /\bprove\b/i, /\btheorem\b/i, /\bformal\s+proof\b/i, /\bteamwork_pipeline\b/i],
-  optimizer: [/\boptimi[sz](?:e|ation)\b/i, /\bperformance\s+benchmark\b/i, /\bteamwork_optimizer\b/i],
+  proof: [/\bmath(?:ematical|ematics|s)?\s*(?:\/\s*|and\s+)?(?:proofs?|problems?|theorems?|conjectures?|olympiad)\b/i, /\bmathematics\b/i, /\bprove\b/i, /\btheorem\b/i, /\bformal\s+proof\b/i, /\bteamwork_pipeline\b/i],
+  optimizer: [/\boptimi[sz](?:e[drs]?|ing|ations?)\b/i, /\bperformance\s+benchmark\b/i, /\bteamwork_optimizer\b/i],
 };
 
 /**
@@ -15345,7 +15350,8 @@ export function resolveTeamworkIntegrity(
   else if (selected > 0) mode = "demo";
   const fromScratch = /\bfrom\s+scratch\b/i.test(requestText);
   const forbidsDelegation =
-    /\b(?:must\s+not|do\s+not|never|without|no)\s+(?:externally\s+)?delegat(?:e|ion|ing)\b/i.test(requestText) ||
+    // "do not delegate to juniors" is about people, not about outside tools.
+    /\b(?:must\s+not|do\s+not|don['’]t|never|without|no)\s+(?:externally\s+)?delegat(?:e|ion|ing)\b(?!(?:\s+[\w-]+){0,4}?\s+to\s+(?!(?:[\w-]+\s+){0,2}(?:external|outside|third[-\s]part(?:y|ies)|other|tools?|scripts?|services?|librar(?:y|ies)|api|apis)\b))/i.test(requestText) ||
     /\bno\s+external\s+(?:scripts?|tools?|services?)\b/i.test(requestText);
   if (fromScratch && mode === "development") mode = "demo";
   if (forbidsDelegation || (fromScratch && shortcuts.externalDelegation)) mode = "benchmark";
@@ -16168,6 +16174,20 @@ function validateTeamworkWorkstream(raw: unknown, what: string): TeamworkWorkstr
   return { trackId, role, title, milestoneId, active };
 }
 
+/** Milestones that wait for each other, directly or in a ring, would never start. */
+function assertMilestonesCanStart(code: RunErrorCode, milestones: readonly TeamworkMilestone[]): void {
+  let waiting = [...milestones];
+  for (;;) {
+    const ids = new Set(waiting.map((milestone) => milestone.id));
+    const blocked = waiting.filter((milestone) => milestone.dependsOn.some((dep) => ids.has(dep)));
+    if (blocked.length === 0) return;
+    if (blocked.length === waiting.length) {
+      fail(code, `milestones ${blocked.map((milestone) => milestone.id).join(", ")} wait for each other, so none of them can start`);
+    }
+    waiting = blocked;
+  }
+}
+
 function validateTeamworkMilestoneList(
   code: RunErrorCode,
   raw: unknown,
@@ -16188,6 +16208,7 @@ function validateTeamworkMilestoneList(
       if (!milestoneIds.has(dep)) fail(code, `milestone ${milestone.id} depends on unknown milestone ${dep}`);
     }
   }
+  assertMilestonesCanStart(code, milestones);
   return { milestones, milestoneIds };
 }
 
@@ -16266,6 +16287,12 @@ function validateOwnershipMap(
   return ownership;
 }
 
+function sameEntries(left: readonly string[], right: readonly string[]): boolean {
+  const a = new Set(left);
+  const b = new Set(right);
+  return a.size === b.size && [...a].every((entry) => b.has(entry));
+}
+
 function validatePlanDependencyGraph(
   code: RunErrorCode,
   raw: unknown,
@@ -16283,7 +16310,12 @@ function validatePlanDependencyGraph(
     dependencyGraph[id] = deps;
   }
   for (const milestone of milestones) {
-    if (!Object.hasOwn(dependencyGraph, milestone.id)) dependencyGraph[milestone.id] = [...milestone.dependsOn];
+    const stated = dependencyGraph[milestone.id];
+    if (stated === undefined || !Object.hasOwn(dependencyGraph, milestone.id)) {
+      dependencyGraph[milestone.id] = [...milestone.dependsOn];
+    } else if (!sameEntries(stated, milestone.dependsOn)) {
+      fail(code, `dependencyGraph.${milestone.id} [${stated.join(", ")}] contradicts its dependsOn [${milestone.dependsOn.join(", ")}]; leave dependencyGraph out`);
+    }
   }
   return dependencyGraph;
 }
@@ -16363,6 +16395,16 @@ export function loadTeamworkPlan(runDir: string, options?: StoreOptions): Teamwo
   return validateTeamworkPlan(raw);
 }
 
+/** What the gates of a milestone judged: its task and who writes which files. */
+function milestoneWork(plan: TeamworkProjectPlan, milestoneId: string): string {
+  const { title, description } = plan.milestones.find((entry) => entry.id === milestoneId) ?? {};
+  const tracks = plan.workstreams
+    .filter((ws) => ws.milestoneId === milestoneId)
+    .map((ws) => [ws.trackId, ws.role, ws.title, [...(plan.ownership[ws.trackId] ?? [])].sort()] as const)
+    .sort((a, b) => a[0].localeCompare(b[0]));
+  return JSON.stringify([title, description, tracks]);
+}
+
 function reconcileTeamworkProgressForPlan(
   runDir: string,
   existingProgress: TeamworkProgressArtifact,
@@ -16375,18 +16417,33 @@ function reconcileTeamworkProgressForPlan(
   const milestoneIds = new Set(plan.milestones.map((milestone) => milestone.id));
   const milestones: Record<string, TeamworkMilestoneProgress> = {};
   let changed = Object.keys(existingProgress.milestones).some((id) => !milestoneIds.has(id));
+  const previous = loadTeamworkPlan(runDir, options);
+  // Verdicts judged the work as it was planned then; other work needs its own.
+  const reworked = new Set(
+    previous === undefined
+      ? []
+      : previous.milestones
+          .map((milestone) => milestone.id)
+          .filter((id) => milestoneIds.has(id) && milestoneWork(previous, id) !== milestoneWork(plan, id)),
+  );
+  const hasVerdicts = (id: string): boolean => existingProgress.gateVerdicts.some((verdict) => verdict.milestoneId === id);
   for (const milestone of plan.milestones) {
     const existing = existingProgress.milestones[milestone.id];
-    if (existing !== undefined) milestones[milestone.id] = existing;
+    if (existing !== undefined && reworked.has(milestone.id) && (existing.state !== "pending" || hasVerdicts(milestone.id))) {
+      milestones[milestone.id] = { state: "pending", attempts: existing.attempts };
+      changed = true;
+    } else if (existing !== undefined) milestones[milestone.id] = existing;
     else {
       milestones[milestone.id] = { state: "pending", attempts: 0 };
       changed = true;
     }
   }
-  const currentActive =
+  const kept =
     existingProgress.activeMilestone !== null && milestoneIds.has(existingProgress.activeMilestone)
       ? existingProgress.activeMilestone
       : (plan.milestones[0]?.id ?? null);
+  const reopened = plan.milestones.find((milestone) => reworked.has(milestone.id) && milestones[milestone.id]?.state === "pending");
+  const currentActive = kept !== null && milestones[kept]?.state === "passed" && reopened !== undefined ? reopened.id : kept;
   if (currentActive !== existingProgress.activeMilestone) changed = true;
   const nextPhase =
     changed && existingProgress.phase === "final_audit" ? "verifying" : existingProgress.phase;
@@ -16396,6 +16453,7 @@ function reconcileTeamworkProgressForPlan(
     phase: nextPhase,
     milestones,
     activeMilestone: currentActive,
+    gateVerdicts: existingProgress.gateVerdicts.filter((verdict) => !reworked.has(verdict.milestoneId)),
     finalAudit: changed ? null : existingProgress.finalAudit,
     updatedAt: changed ? plan.updatedAt : existingProgress.updatedAt,
   };
