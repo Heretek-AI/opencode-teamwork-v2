@@ -509,9 +509,10 @@ const POST_KIND: Record<UiPost["kind"], Seg[]> = {
 function postHeading(post: UiPost, width: number, now: number): Seg[] {
   const to = post.to.length === 0 ? [] : [{ text: ` to ${post.to.join(" ")}`, tone: "muted" as const }];
   const channel = post.channel === "main" || post.kind === "gate" ? "" : `#${post.channel} `;
+  const number = post.seq === null ? "" : ` #${post.seq}`;
   return spread(
     [{ text: `@${post.from}`, tone: "accent", bold: true }, ...POST_KIND[post.kind], ...to],
-    [{ text: `${channel}${ago(post.at, now)}${post.seq === null ? "" : ` #${post.seq}`}`, tone: "faint" }],
+    [{ text: `${channel}${ago(post.at, now)}${number}`, tone: "faint" }],
     width,
   );
 }
