@@ -6806,6 +6806,19 @@ function cloneMember(member: MemberRecord): MemberRecord {
   }) as MemberRecord;
 }
 
+function applyStoredJoinFields(raw: Record<string, unknown>, member: MemberRecord, what: string): void {
+  const joinedFromRaw = ownField(raw, "joinedFrom");
+  if (joinedFromRaw !== undefined) {
+    if (typeof joinedFromRaw !== "string" || !isAgentName(joinedFromRaw)) failInvalidMember(`${what}.joinedFrom must be an agent name`);
+    member.joinedFrom = joinedFromRaw;
+  }
+  const releasedRaw = ownField(raw, "released");
+  if (releasedRaw !== undefined) {
+    if (releasedRaw !== true) failInvalidMember(`${what}.released must be true`);
+    member.released = true;
+  }
+}
+
 function applyStoredMemberOptionalFields(raw: Record<string, unknown>, member: MemberRecord, what: string): void {
   const quotaRaw = ownField(raw, "quotaRemaining");
   if (quotaRaw !== undefined) {
@@ -6833,16 +6846,7 @@ function applyStoredMemberOptionalFields(raw: Record<string, unknown>, member: M
     if (typeof isolatedRaw !== "boolean") failInvalidMember(`${what}.isolated must be a boolean`);
     member.isolated = isolatedRaw;
   }
-  const joinedFromRaw = ownField(raw, "joinedFrom");
-  if (joinedFromRaw !== undefined) {
-    if (typeof joinedFromRaw !== "string" || !isAgentName(joinedFromRaw)) failInvalidMember(`${what}.joinedFrom must be an agent name`);
-    member.joinedFrom = joinedFromRaw;
-  }
-  const releasedRaw = ownField(raw, "released");
-  if (releasedRaw !== undefined) {
-    if (releasedRaw !== true) failInvalidMember(`${what}.released must be true`);
-    member.released = true;
-  }
+  applyStoredJoinFields(raw, member, what);
   const killedAtRaw = ownField(raw, "killedAt");
   if (killedAtRaw !== undefined) {
     member.killedAt = requireRegistryString(killedAtRaw, `${what}.killedAt`);
@@ -17652,8 +17656,9 @@ export function claimRunDelivery(runDir: string, kind: "posts" | "reports", key:
   const dir = assertContainedRunDir(runDir, options);
   return withBoardLock(dir, () => {
     const delivery = loadRunDelivery(dir, options);
-    const entry = delivery?.[kind][key];
-    if (delivery === null || entry === undefined) return false;
+    if (delivery === null) return false;
+    const entry = delivery[kind][key];
+    if (entry === undefined) return false;
     const owner = "host" in entry ? entry.host : entry;
     if (owner.pid !== from.pid || owner.stamp !== from.stamp) return false;
     Object.assign(owner, thisProcess());
