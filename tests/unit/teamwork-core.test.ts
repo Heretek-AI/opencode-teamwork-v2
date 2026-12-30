@@ -668,6 +668,22 @@ describe("teamwork core request, approval gate, plan ownership and artifacts", (
     }
   });
 
+  test("a milestone that is dropped and planned again keeps no old verdicts", () => {
+    const { runId, runDir } = makeApprovedRun();
+    const plan = makePlan(runId);
+    const other = JSON.parse(JSON.stringify(plan).replaceAll('"m1"', '"m2"')) as typeof plan;
+    writeTeamworkPlan(runDir, plan);
+    writeTeamworkProgress(runDir, {
+      ...createTeamworkProgress({ runId, phase: "executing", plan }),
+      gateVerdicts: [{ milestoneId: "m1", gate: "test_writer", verdict: "PASS", mode: "development", evidence: "ok", at: "2026-12-30T00:00:00Z" }],
+    });
+    writeTeamworkPlan(runDir, other);
+    writeTeamworkPlan(runDir, plan);
+    const progress = loadTeamworkProgress(runDir);
+    expect(progress?.milestones["m1"]?.state).toBe("pending");
+    expect(progress?.gateVerdicts).toEqual([]);
+  });
+
   test("writeTeamworkPlan can repair a stored legacy plan with a cyclic dependencyGraph", () => {
     const { runId, runDir } = makeApprovedRun();
     const validPlan = makePlan(runId);

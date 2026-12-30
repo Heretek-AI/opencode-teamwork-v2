@@ -16694,7 +16694,8 @@ function reconcileTeamworkProgressForPlan(
     phase: nextPhase,
     milestones,
     activeMilestone: currentActive,
-    gateVerdicts: existingProgress.gateVerdicts.filter((verdict) => !reworked.has(verdict.milestoneId)),
+    // A dropped milestone that comes back later is judged again.
+    gateVerdicts: existingProgress.gateVerdicts.filter((verdict) => milestoneIds.has(verdict.milestoneId) && !reworked.has(verdict.milestoneId)),
     finalAudit: changed ? null : existingProgress.finalAudit,
     updatedAt: changed ? plan.updatedAt : existingProgress.updatedAt,
   };

@@ -250,7 +250,8 @@ describe("plugin registers the shipped agents through agent.transform", () => {
     const lines: string[] = [];
     const saved = { warn: console.warn, wait: process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"] };
     console.warn = (...args: unknown[]) => lines.push(args.map(String).join(" "));
-    process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"] = "20";
+    // Only a case that waits for the watchdog may see it: setup alone can take longer than 20ms.
+    process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"] = waitMs >= 60 ? "20" : "60000";
     try {
       const cleanup = plugin.setup(ctx);
       await new Promise((resolve) => setTimeout(resolve, waitMs));

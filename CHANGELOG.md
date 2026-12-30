@@ -4,6 +4,10 @@ All notable changes documented here (Keep a Changelog, Semver).
 
 ## [Unreleased]
 
+### Fixed
+
+- A `/teamwork` milestone that is dropped from the plan and added again no longer keeps its old gate verdicts.
+
 ## [1.5.0] - 2026-12-30 — `/teamwork` Sentinel pipeline, `./tui`, `/swarm`, and Agent View
 
 ### Added
