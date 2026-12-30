@@ -50,6 +50,7 @@ export interface HostContext {
     session: {
       create(input: { location: Location }): Promise<{ id: string }>;
       list(input: { limit: number; order: "desc" }): Promise<{ data: AgentSession[] }>;
+      get(input: { sessionID: string }): Promise<AgentSession>;
       active(): Promise<Record<string, unknown>>;
       context(input: { sessionID: string }): Promise<Array<{ type: string }>>;
       update(input: { sessionID: string; title?: string; archived?: boolean }): Promise<void>;

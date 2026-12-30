@@ -4,7 +4,7 @@
  * Members parked in board_wait wake on their own; everyone else gets the posts
  * they have not read yet as a new message once their current turn ends.
  */
-import { loadMembers, loadRunConversation, loadRunDelivery, mentionsMember, readBoard, updateRunDelivery } from "../core/index.js";
+import { hostedElsewhere, loadMembers, loadRunConversation, loadRunDelivery, mentionsMember, readBoard, updateRunDelivery } from "../core/index.js";
 import type { BoardMessage, MemberRecord } from "../core/index.js";
 import { shared } from "./shared.js";
 import type { TeamworkReports } from "./teamwork-reports.js";
@@ -36,20 +36,23 @@ function targetFor(runDir: string, name: string): Target {
   const key = `${runDir}\0${name}`;
   const known = targets.get(key);
   if (known !== undefined) return known;
-  const target: Target = { newest: 0, wakes: 0, running: false, read: 0, ...loadRunDelivery(runDir)?.posts[name] };
+  const stored = loadRunDelivery(runDir)?.posts[name];
+  const target: Target = { newest: stored?.newest ?? 0, wakes: 0, running: false, read: stored?.read ?? 0 };
   targets.set(key, target);
   return target;
 }
 
-function save(runDir: string, name: string, target: Target): void {
-  updateRunDelivery(runDir, { [name]: { newest: target.newest, read: target.read } });
+function save(runDir: string, name: string, target: Target, wakes: boolean): void {
+  const { posts } = updateRunDelivery(runDir, { post: { name, newest: target.newest, read: target.read, wakes } });
+  // Another host process may have delivered more meanwhile.
+  target.read = Math.max(target.read, posts[name]?.read ?? 0);
 }
 
 export function noteRead(runDir: string, name: string, seq: number): void {
   const target = targetFor(runDir, name);
   if (seq <= target.read) return;
   target.read = seq;
-  save(runDir, name, target);
+  save(runDir, name, target, false);
 }
 
 function memberNamed(runDir: string, name: string): Pick<MemberRecord, "state" | "sessionID" | "lastReadSeq"> | null {
@@ -88,6 +91,14 @@ function wake(deps: WakeDeps, runDir: string, runId: string, name: string, targe
     }
   };
 
+  const received = (seq: number): void => {
+    try {
+      noteRead(runDir, name, seq);
+    } catch (error) {
+      deps.warn(`@${name} may get post #${seq} again after a restart: ${errorText(error)}`);
+    }
+  };
+
   const drain = async (): Promise<void> => {
     let delivered = target.read;
     while (delivered < target.newest) {
@@ -104,7 +115,7 @@ function wake(deps: WakeDeps, runDir: string, runId: string, name: string, targe
         (post) => post.seq > from && post.seq <= delivered && post.from !== name && mentionsMember(post.mentions, name),
       );
       if (unread.length === 0) {
-        noteRead(runDir, name, delivered);
+        received(delivered);
         continue;
       }
       if (target.wakes >= MAX_WAKES) {
@@ -113,7 +124,7 @@ function wake(deps: WakeDeps, runDir: string, runId: string, name: string, targe
       }
       target.wakes += 1;
       await deps.prompt(member.sessionID, wakeText(runId, name, unread));
-      noteRead(runDir, name, delivered);
+      received(delivered);
       deps.specialists.resumed(runDir, member.sessionID);
     }
   };
@@ -136,7 +147,7 @@ export function wakeMentioned(deps: WakeDeps, runDir: string, runId: string, mes
     const target = targetFor(runDir, name);
     target.newest = Math.max(target.newest, message.seq);
     try {
-      save(runDir, name, target);
+      save(runDir, name, target, true);
     } catch (error) {
       deps.warn(`a restart would lose post #${message.seq} for @${name}: ${errorText(error)}`);
     }
@@ -147,6 +158,9 @@ export function wakeMentioned(deps: WakeDeps, runDir: string, runId: string, mes
 /** Deliver what a stopped host process had not handed over yet. */
 export function recoverWakes(deps: WakeDeps, runDir: string, runId: string): void {
   for (const [name, post] of Object.entries(loadRunDelivery(runDir)?.posts ?? {})) {
-    if (post.newest > post.read) wake(deps, runDir, runId, name, targetFor(runDir, name));
+    if (post.newest <= post.read || hostedElsewhere(post.host)) continue;
+    const target = targetFor(runDir, name);
+    save(runDir, name, target, true);
+    wake(deps, runDir, runId, name, target);
   }
 }

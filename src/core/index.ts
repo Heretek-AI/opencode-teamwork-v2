@@ -17487,10 +17487,21 @@ export function loadRunConversation(runDir: string, options?: StoreOptions): Run
   return { version: 1, runId: record.runId, mode: record.mode, sessionID: record.sessionID };
 }
 
-/** Newest post addressed to a member, and the newest one it was given or read. */
+/**
+ * One OpenCode process. After a crash or a reboot another program can get its
+ * number, so the time the process started is part of its identity.
+ */
+export interface HostProcess {
+  pid: number;
+  /** Null where the system does not tell. */
+  stamp: string | null;
+}
+
+/** Newest post addressed to a member, the newest one it was given or read, and who wakes it. */
 export interface PostDelivery {
   newest: number;
   read: number;
+  host: HostProcess;
 }
 
 /**
@@ -17500,20 +17511,70 @@ export interface PostDelivery {
  */
 export interface RunDelivery {
   version: 1;
-  pid: number;
   posts: Record<string, PostDelivery>;
+  /** Sessions whose report nobody has received yet. */
+  reports: Record<string, HostProcess>;
+}
+
+export interface RunDeliveryChange {
+  /** A member's cursors, which only move forward. `wakes`: this process delivers the posts between them. */
+  post?: { name: string; newest: number; read: number; wakes: boolean };
+  /** This process reports for the session. */
+  pending?: string;
+  /** Its report arrived, or nobody waits for it any more. */
+  settled?: string;
 }
 
 const RUN_DELIVERY_FILE = "delivery.json";
 
+function processStamp(pid: number): string | null {
+  if (process.platform === "linux") {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      // The name before the last ")" may hold spaces; the start time is field 22.
+      const started = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+      return started === undefined ? null : `${readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim()}:${started}`;
+    } catch {
+      return null; // It ended just now, or /proc is hidden from us.
+    }
+  }
+  if (process.platform === "win32") return null;
+  const listed = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 2_000, env: { ...process.env, LC_ALL: "C" } });
+  return listed.status === 0 && listed.stdout.trim() !== "" ? listed.stdout.trim() : null;
+}
+
+let ownProcess: HostProcess | null = null;
+
+function thisProcess(): HostProcess {
+  ownProcess ??= { pid: process.pid, stamp: processStamp(process.pid) };
+  return ownProcess;
+}
+
+/** Whether another live process does this, so this one must not. */
+export function hostedElsewhere(host: HostProcess): boolean {
+  if (host.pid === process.pid || isPidProvenDead(host.pid)) return false;
+  const stamp = processStamp(host.pid);
+  return stamp === null || host.stamp === null || stamp === host.stamp;
+}
+
+function isHostProcess(raw: unknown): raw is HostProcess {
+  const { pid, stamp } = (raw ?? {}) as Partial<HostProcess>;
+  return Number.isSafeInteger(pid) && Number(pid) > 0 && (stamp === null || typeof stamp === "string");
+}
+
+function isPostDelivery(raw: unknown): raw is PostDelivery {
+  const { newest, read, host } = (raw ?? {}) as Partial<PostDelivery>;
+  return Number.isSafeInteger(newest) && Number.isSafeInteger(read) && isHostProcess(host);
+}
+
+function isRecordOf<T>(raw: unknown, holds: (value: unknown) => value is T): raw is Record<string, T> {
+  return typeof raw === "object" && raw !== null && !Array.isArray(raw) && Object.values(raw).every(holds);
+}
+
 function parseRunDelivery(raw: unknown): RunDelivery | null {
-  const record = raw as Partial<RunDelivery> | null;
-  if (record === null || typeof record !== "object" || record.version !== 1 || !Number.isSafeInteger(record.pid)) return null;
-  const posts: unknown = record.posts;
-  if (posts === null || typeof posts !== "object" || Array.isArray(posts)) return null;
-  const known = Object.entries(posts as Record<string, Partial<PostDelivery> | null>);
-  if (!known.every(([, post]) => Number.isSafeInteger(post?.newest) && Number.isSafeInteger(post?.read))) return null;
-  return { version: 1, pid: Number(record.pid), posts: Object.fromEntries(known) as Record<string, PostDelivery> };
+  const { version, posts, reports } = (raw ?? {}) as Partial<RunDelivery>;
+  if (version !== 1 || !isRecordOf(posts, isPostDelivery) || !isRecordOf(reports, isHostProcess)) return null;
+  return { version, posts, reports };
 }
 
 /** Null for runs in which nobody was ever watched. */
@@ -17529,17 +17590,26 @@ export function loadRunDelivery(runDir: string, options?: StoreOptions): RunDeli
   return parseRunDelivery(raw) ?? fail("invalid_input", `invalid delivery record: ${target}`);
 }
 
-/** Claim the run's hand-overs for this process and record what a member got. */
-export function updateRunDelivery(runDir: string, posts: Record<string, PostDelivery> = {}, options?: StoreOptions): void {
-  const previous = loadRunDelivery(runDir, options);
-  const next: RunDelivery = { version: 1, pid: process.pid, posts: { ...previous?.posts, ...posts } };
-  if (previous !== null && JSON.stringify(previous) === JSON.stringify(next)) return;
-  writeJsonAtomic(join(assertContainedRunDir(runDir, options), RUN_DELIVERY_FILE), next);
-}
-
-/** Whether another live process still watches the run, so this one must not. */
-export function deliveredElsewhere(delivery: RunDelivery): boolean {
-  return delivery.pid !== process.pid && !isPidProvenDead(delivery.pid);
+/** Several host processes may serve one run, so each change is merged under the run's lock. */
+export function updateRunDelivery(runDir: string, change: RunDeliveryChange, options?: StoreOptions): RunDelivery {
+  const dir = assertContainedRunDir(runDir, options);
+  return withBoardLock(dir, () => {
+    const previous = loadRunDelivery(dir, options);
+    const next: RunDelivery = { version: 1, posts: { ...previous?.posts }, reports: { ...previous?.reports } };
+    const { post, pending, settled } = change;
+    if (post !== undefined) {
+      const known = next.posts[post.name];
+      next.posts[post.name] = {
+        newest: Math.max(post.newest, known?.newest ?? 0),
+        read: Math.max(post.read, known?.read ?? 0),
+        host: post.wakes || known === undefined ? thisProcess() : known.host,
+      };
+    }
+    if (pending !== undefined) next.reports[pending] = thisProcess();
+    if (settled !== undefined) delete next.reports[settled];
+    if (JSON.stringify(previous) !== JSON.stringify(next)) writeJsonAtomic(join(dir, RUN_DELIVERY_FILE), next);
+    return next;
+  });
 }
 
 /**

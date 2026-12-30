@@ -10,6 +10,7 @@ import {
   digestOf,
   initialAgentsView,
   listAgents,
+  noteRequest,
   pressAgents,
   pressSearch,
   renderAgents,
@@ -62,6 +63,8 @@ export class AgentView {
   #timer: ReturnType<typeof setTimeout> | undefined;
   #loading = false;
   #warned = false;
+  /** By project directory; a project that runs nothing keeps what it last said. */
+  readonly #workers = new Map<string, AgentWorker[]>();
   #archived: { id: string; at: number } | null = null;
 
   constructor(ctx: HostContext, rpc: UiRpcClient) {
@@ -217,16 +220,43 @@ export class AgentView {
     const running = new Set(Object.keys(active));
     // Only a running conversation can wait for an answer.
     const directories = new Set([home.directory, ...list.data.filter((session) => running.has(session.id)).map((session) => session.location.directory)]);
-    const [requests, workers] = await Promise.all([
+    const [requests] = await Promise.all([
       Promise.all([...directories].map((directory) => this.#requestsIn({ directory }))),
-      this.#rpc.workers({}, { location: home }).catch((error: unknown) => {
-        if (!this.#warned) this.#toast(`Swarm workers show as separate conversations: ${messageOf(error)}`);
-        this.#warned = true;
-        return { workers: [] };
-      }),
+      ...[...directories].map((directory) => this.#loadWorkers(directory, directory === home.directory)),
     ]);
-    this.#snapshot[1]({ sessions: list.data, running, requests: requests.flat(), workers: workers.workers });
+    const workers = [...this.#workers.values()].flat();
+    this.#snapshot[1]({ sessions: await this.#withOwners(list.data, running, workers), running, requests: requests.flat(), workers });
+    this.#view[1](noteRequest(untrack(() => this.#agents()), untrack(this.#view[0]), Date.now()));
     await this.#loadDigest();
+  }
+
+  /**
+   * Asking a project makes the host load it, so only those with running
+   * conversations are asked, which are loaded anyway.
+   */
+  async #loadWorkers(directory: string, home: boolean): Promise<void> {
+    try {
+      this.#workers.set(directory, (await this.#rpc.workers({}, { location: { directory } })).workers);
+    } catch (error) {
+      // Other projects need not have this plugin.
+      if (home && !this.#warned) this.#toast(`Swarm workers show as separate conversations: ${messageOf(error)}`);
+      if (home) this.#warned = true;
+    }
+  }
+
+  /** The list ends after the newest ones; add those that a running worker works for. */
+  async #withOwners(sessions: readonly AgentSession[], running: ReadonlySet<string>, workers: readonly AgentWorker[]): Promise<AgentSession[]> {
+    const all = new Map(sessions.map((session) => [session.id, session]));
+    const ownerOf = (id: string): string | undefined => workers.find((worker) => worker.sessionID === id)?.owner ?? all.get(id)?.parentID;
+    let missing = [...running].map(ownerOf);
+    while (missing.some((id) => id !== undefined && !all.has(id))) {
+      const wanted = [...new Set(missing)].filter((id) => id !== undefined && !all.has(id)) as string[];
+      const found = await Promise.allSettled(wanted.map((sessionID) => this.#ctx.client.session.get({ sessionID })));
+      const loaded = found.flatMap((result) => (result.status === "fulfilled" ? [result.value] : []));
+      for (const session of loaded) all.set(session.id, session);
+      missing = loaded.map((session) => ownerOf(session.id));
+    }
+    return [...all.values()];
   }
 
   async #requestsIn(location: Location): Promise<AgentRequest[]> {
@@ -262,7 +292,9 @@ export class AgentView {
   #apply(change: (agents: Agent[], view: AgentsView) => AgentsResult): void {
     const before = untrack(this.#view[0]);
     this.#now[1](Date.now());
-    const { view, effect } = change(untrack(() => this.#agents()), before);
+    const agents = untrack(() => this.#agents());
+    const { view: changed, effect } = change(agents, before);
+    const view = noteRequest(agents, changed, Date.now());
     this.#view[1](view);
     if (view.dock !== "closed" && (view.selected !== before.selected || view.dock !== before.dock)) {
       this.#loadDigest().catch((error: unknown) => this.#failure[1](messageOf(error)));
@@ -368,8 +400,10 @@ export class AgentView {
       this.#toast("Nothing to undo.");
       return;
     }
-    this.#archived = null;
-    this.#run(() => this.#ctx.client.session.update({ sessionID: archived.id, archived: false }));
+    this.#run(async () => {
+      await this.#ctx.client.session.update({ sessionID: archived.id, archived: false });
+      if (this.#archived === archived) this.#archived = null;
+    });
   }
 
   // --- drawing -----------------------------------------------------------
@@ -401,7 +435,7 @@ export class AgentView {
       const loaded = this.#digest[0]();
       const current = selectedAgent(shownAgents(agents, view), view);
       const inner = { width: Math.max(10, size().width - 2), height: size().height };
-      const screen = renderAgents(agents, view, inner, focused(), loaded?.id === current?.id ? (loaded?.digest ?? null) : null, this.#now[0]());
+      const screen = renderAgents(agents, view, inner, focused(), loaded?.id === current?.id ? (loaded?.digest ?? null) : null, this.#now[0](), failure);
       this.#hidden = screen.hidden;
       return screen.lines.map((line) => {
         const row = this.#draw.line(line);

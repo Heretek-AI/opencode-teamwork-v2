@@ -12,7 +12,7 @@ id is in your instructions: skip `teamwork_run_create`. They watch the live boar
 (alt+s) and may message a worker directly (`@name …`), so read
 the board before assuming a worker's state, and keep chat replies short.
 
-Brief `@joined-1`, a joined conversation, by board post.
+Brief conversations that join without a task.
 
 ## Tools (effective ids `teamwork_<name>`; `codemode:false` — call the flat ids directly, no dotted form)
 

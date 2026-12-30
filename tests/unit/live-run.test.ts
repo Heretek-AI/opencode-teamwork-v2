@@ -1,6 +1,6 @@
 /** The server half of the terminal UI, specialist reports, and wake-ups, against a real run store. */
 import { afterAll, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TeamworkRole } from "../../src/core/index.ts";
@@ -49,6 +49,7 @@ function fakeSessions() {
     prompts,
     warnings,
     refuse: false,
+    hang: false,
     replies: new Map<string, string>(),
     start,
     finish: async (sessionID: string) => {
@@ -62,6 +63,7 @@ function fakeSessions() {
       busy: async (sessionID: string): Promise<boolean | null> => running.has(sessionID),
       prompt: async (sessionID: string, text: string) => {
         if (host.refuse) throw new Error("overloaded");
+        if (host.hang) await new Promise<void>(() => {});
         prompts.push({ sessionID, text });
         start(sessionID);
       },
@@ -207,16 +209,94 @@ describe("specialist reports", () => {
     expect(state("implementer-1")).toBe("stopped");
   });
 
-  test("a run that another live OpenCode process watches is left to it", () => {
+  test("a restart in the middle of a hand-over does not lose the report", async () => {
+    const { run, host, reportsOf, add } = team();
+    add("orchestrator", "orchestrator-1");
+    add("implementer", "implementer-1");
+    await host.finish("ses_orchestrator-1");
+    host.hang = true;
+    await host.finish("ses_implementer-1");
+    restartHost();
+    const next = fakeSessions();
+    next.replies.set("ses_implementer-1", "Wrote the store.");
+    reportsOf(next).recover(run.runDir);
+    await settle();
+    expect(next.prompts.map((prompt) => prompt.sessionID)).toEqual(["ses_orchestrator-1"]);
+    expect(next.prompts[0]?.text).toContain("Wrote the store.");
+    restartHost();
+    const third = fakeSessions();
+    third.start("ses_orchestrator-1");
+    reportsOf(third).recover(run.runDir);
+    await settle();
+    expect(third.prompts).toEqual([]);
+  });
+
+  test("a host that cannot say at once whether a turn was cut off still gets the report", async () => {
     const { run, add } = team();
     add("orchestrator", "orchestrator-1");
-    const mine = core.loadRunDelivery(run.runDir);
-    if (mine === null) throw new Error("following a specialist did not claim the run");
-    expect(core.deliveredElsewhere(mine)).toBe(false);
-    expect(core.deliveredElsewhere({ ...mine, pid: process.ppid })).toBe(true);
-    const gone = Bun.spawnSync(["true"]).pid;
-    expect(core.deliveredElsewhere({ ...mine, pid: gone })).toBe(false);
-    writeFileSync(join(run.runDir, "delivery.json"), '{"version":1,"pid":1,"posts":{"parser":{"newest":"3"}}}');
+    add("implementer", "implementer-1");
+    restartHost();
+    const next = fakeSessions();
+    next.start("ses_orchestrator-1");
+    const asked = new Set<string>();
+    const cutOff = async (id: string) => {
+      if (asked.has(id)) return false;
+      asked.add(id);
+      throw new Error("starting");
+    };
+    createTeamworkReports({ ...next.deps, cutOff, lastReply: async () => "Wrote the store." }, 1).recover(run.runDir);
+    await settle();
+    await next.finish("ses_orchestrator-1");
+    expect(next.prompts.map((prompt) => prompt.sessionID)).toEqual(["ses_orchestrator-1", "ses_person"]);
+  });
+
+  /** Rewrites who delivers, as if another process had. */
+  function hand(runDir: string, host: { pid: number; stamp: string | null }): void {
+    const file = join(runDir, "delivery.json");
+    const all = JSON.parse(readFileSync(file, "utf8")) as { reports: Record<string, unknown> };
+    for (const id of Object.keys(all.reports)) all.reports[id] = host;
+    writeFileSync(file, JSON.stringify(all));
+  }
+
+  test("reports that another live OpenCode process watches are left to it, not to a stranger with its number", async () => {
+    const script = `const c = await import(${JSON.stringify(join(import.meta.dir, "../../src/core/index.ts"))}); process.stdout.write(JSON.stringify(c.updateRunDelivery(process.argv[1], { pending: "x" }).reports.x) + "\\n"); await Bun.sleep(60000);`;
+    const parent = Bun.spawn([process.execPath, "-e", script, core.createRun(project, { goal: "other" }).runDir], { stdout: "pipe", env: { ...process.env } });
+    const { value } = await parent.stdout.getReader().read();
+    const other = JSON.parse(new TextDecoder().decode(value)) as { pid: number; stamp: string | null };
+    const { run, reportsOf, add } = team();
+    add("orchestrator", "orchestrator-1");
+    const recovered = async (host: { pid: number; stamp: string | null }): Promise<number> => {
+      core.updateRunDelivery(run.runDir, { pending: "ses_orchestrator-1" });
+      hand(run.runDir, host);
+      restartHost();
+      const next = fakeSessions();
+      reportsOf(next).recover(run.runDir);
+      await settle();
+      return next.prompts.length;
+    };
+    try {
+      expect(await recovered(other)).toBe(0);
+      if (other.stamp !== null) expect(await recovered({ ...other, stamp: "an earlier start" })).toBe(1);
+    } finally {
+      parent.kill();
+      await parent.exited;
+    }
+    expect(await recovered(other)).toBe(1);
+  });
+
+  test("a mention cursor written here neither takes over another host's reports nor moves back", () => {
+    const { run, add } = team();
+    add("orchestrator", "orchestrator-1");
+    const other = { pid: process.ppid, stamp: null };
+    hand(run.runDir, other);
+    core.updateRunDelivery(run.runDir, { post: { name: "parser", newest: 3, read: 2, wakes: true } });
+    core.updateRunDelivery(run.runDir, { post: { name: "bench", newest: 4, read: 1, wakes: true } });
+    core.updateRunDelivery(run.runDir, { post: { name: "parser", newest: 5, read: 1, wakes: true } });
+    const stored = core.loadRunDelivery(run.runDir);
+    expect(stored?.reports["ses_orchestrator-1"]).toEqual(other);
+    expect(stored?.posts["parser"]).toMatchObject({ newest: 5, read: 2 });
+    expect(stored?.posts["bench"]).toMatchObject({ newest: 4, read: 1 });
+    writeFileSync(join(run.runDir, "delivery.json"), '{"version":1,"posts":{"parser":{"newest":"3"}},"reports":{}}');
     expect(() => core.loadRunDelivery(run.runDir)).toThrow("invalid delivery record");
   });
 });
@@ -386,6 +466,24 @@ describe("board mentions wake idle members", () => {
     await settle();
     expect(host.prompts).toHaveLength(MAX_WAKES);
     expect(host.warnings.join()).toContain(`${MAX_WAKES} times`);
+  });
+});
+
+describe("a wake whose receipt cannot be written", () => {
+  test("still counts as a resumed specialist", async () => {
+    const run = swarm("parser", "bench");
+    const host = fakeSessions();
+    const resumed: string[] = [];
+    const prompt = async (sessionID: string, text: string): Promise<void> => {
+      await host.deps.prompt(sessionID, text);
+      writeFileSync(join(run.runDir, "delivery.json"), "{");
+    };
+    const deps = { ...host.deps, prompt, specialists: { canResume: () => false, resumed: (_run: string, id: string) => void resumed.push(id) } };
+    wakeMentioned(deps, run.runDir, run.runId, core.appendBoardMessage(run.runDir, { from: "bench", text: "@parser go on" }));
+    await settle();
+    expect(host.prompts).toHaveLength(1);
+    expect(resumed).toEqual(["ses_parser"]);
+    expect(host.warnings.join()).toContain("again after a restart");
   });
 });
 

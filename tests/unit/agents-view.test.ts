@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
-  APPROVAL_ARM_MS, digestOf, initialAgentsView, listAgents, pressAgents, pressSearch, renderAgents, shownAgents,
+  APPROVAL_ARM_MS, digestOf, initialAgentsView, listAgents, noteRequest, pressAgents, pressSearch, renderAgents, shownAgents,
   type Agent, type AgentKey, type AgentRequest, type AgentsInput, type AgentSession, type AgentsView,
 } from "../../src/tui/agents.ts";
 import { widthOf } from "../../src/tui/model.ts";
@@ -67,7 +67,47 @@ describe("which conversations need the person", () => {
   });
 });
 
+describe("workers", () => {
+  const workers = [{ sessionID: "parser", owner: "lead", name: "parser" }];
+
+  test("one whose owner is not listed shows by itself while it runs", () => {
+    const sessions = [session("parser", MINUTE), session("idle", MINUTE, { parentID: "older" })];
+    const list = agents({ sessions, workers, active: ["parser"], requests: [request("r1", "parser")] });
+    expect(list.map((agent) => [agent.id, agent.section])).toEqual([["parser", "Needs you"]]);
+  });
+
+  test("one that asks now needs the person, however long its owner has been quiet", () => {
+    const list = agents({ sessions: [session("lead", 9 * DAY), session("parser", MINUTE)], workers, active: ["parser"], requests: [request("r1", "parser")] });
+    expect(list.map((agent) => [agent.id, agent.section])).toEqual([["lead", "Needs you"]]);
+  });
+});
+
 describe("keys", () => {
+  test("a key answers only the request on screen", () => {
+    const requests = [{ ...request("later", "a"), at: NOW - 1 }, { ...request("first", "a", "question"), at: NOW - MINUTE }];
+    const list = agents({ sessions: [session("a", MINUTE)], requests, active: ["a"] });
+    const ready = noteRequest(list, view({ selected: "a" }), NOW - MINUTE);
+    expect(press(list, ready, "1").effect).toMatchObject({ type: "notice" });
+  });
+
+  test("a held key does not approve the request that takes the place of an answered one", () => {
+    const both = agents({ sessions: [session("a", MINUTE)], requests: [request("r1", "a"), request("r2", "a")], active: ["a"] });
+    const ready = noteRequest(both, view({ selected: "a" }), NOW - MINUTE);
+    expect(press(both, ready, "1").effect).toMatchObject({ type: "reply", request: { id: "r1" } });
+    const next = agents({ sessions: [session("a", MINUTE)], requests: [request("r2", "a")], active: ["a"] });
+    const held = press(next, ready, "1");
+    expect(held.effect).toBeUndefined();
+    expect(press(next, held.view, "1", NOW + 1).effect).toBeUndefined();
+    expect(press(next, held.view, "1", NOW + APPROVAL_ARM_MS).effect).toMatchObject({ type: "reply", request: { id: "r2" } });
+  });
+
+  test("a list that could not be refreshed says so", () => {
+    const list = agents({ sessions: [session("a", MINUTE)] });
+    const { lines } = renderAgents(list, view(), { width: 60, height: 14 }, true, null, NOW, "connection refused");
+    expect(lines).toHaveLength(14);
+    expect(lines.at(-1)?.segs.map((seg) => seg.text).join("")).toContain("Not up to date: connection refused");
+  });
+
   const asking = agents({ sessions: [session("a", MINUTE), session("b", 2 * MINUTE)], requests: [request("r1", "a")], active: ["a"] });
 
   test("an approval needs a row the person chose and had time to read", () => {

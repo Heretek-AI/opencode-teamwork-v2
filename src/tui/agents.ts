@@ -80,7 +80,9 @@ export interface AgentsView {
   searching: boolean;
   older: number;
   help: boolean;
-  /** When the selection last changed, for {@link APPROVAL_ARM_MS}. */
+  /** The request on screen for the selected conversation. */
+  request: string | null;
+  /** When the selection or that request last changed, for {@link APPROVAL_ARM_MS}. */
   since: number;
 }
 
@@ -110,17 +112,17 @@ export interface Digest {
 }
 
 export function initialAgentsView(selected: string | null): AgentsView {
-  return { selected, dock: "closed", search: "", searching: false, older: OLDER_ROWS, help: false, since: 0 };
+  return { selected, dock: "closed", search: "", searching: false, older: OLDER_ROWS, help: false, request: null, since: 0 };
 }
 
 // ---------------------------------------------------------------------------
 // List
 // ---------------------------------------------------------------------------
 
-function sectionOf(agent: Omit<Agent, "section">, now: number): Section {
+function sectionOf(agent: Omit<Agent, "section">, asked: number, now: number): Section {
   const age = now - agent.updated;
   if (agent.pinned) return "Pinned";
-  if (agent.requests.length > 0 && age < REQUEST_MAX_AGE_MS) return "Needs you";
+  if (agent.requests.length > 0 && now - asked < REQUEST_MAX_AGE_MS) return "Needs you";
   if (agent.failed && agent.unread) return "Needs you";
   if (agent.working) return "Working";
   if (agent.unread) return "Unread";
@@ -132,10 +134,11 @@ export function listAgents(input: AgentsInput, now: number): Agent[] {
   const byID = new Map(input.sessions.map((session) => [session.id, session]));
   const workers = new Map(input.workers.map((worker) => [worker.sessionID, worker]));
   const ownerOf = (id: string): string | undefined => workers.get(id)?.owner ?? byID.get(id)?.parentID;
+  /** The topmost conversation it works for, as far as the host listed them. */
   const rootOf = (id: string): string => {
     const seen = new Set<string>();
     let root = id;
-    for (let owner = ownerOf(root); owner !== undefined && !seen.has(owner); owner = ownerOf(root)) {
+    for (let owner = ownerOf(root); owner !== undefined && byID.has(owner) && !seen.has(owner); owner = ownerOf(root)) {
       seen.add(root);
       root = owner;
     }
@@ -146,9 +149,12 @@ export function listAgents(input: AgentsInput, now: number): Agent[] {
   const nameOf = (id: string): string => workers.get(id)?.name ?? byID.get(id)?.title ?? "subagent";
   return input.sessions
     .filter((session) => rootOf(session.id) === session.id && session.time.archived === undefined)
-    .map((session) => {
+    .map((session) => ({ session, running: (families.get(session.id) ?? [session]).map((member) => member.id).filter(input.running) }))
+    // Without its owner on the list, a worker shows by itself while it runs, or its requests would be lost.
+    .filter(({ session, running }) => ownerOf(session.id) === undefined || byID.has(ownerOf(session.id) ?? "") || running.length > 0)
+    .map(({ session, running }) => {
       const { idle, viewed } = session.time;
-      const running = (families.get(session.id) ?? [session]).map((member) => member.id).filter(input.running);
+      const asking = (requests.get(session.id) ?? []).toSorted((one, other) => one.at - other.at);
       const agent = {
         id: session.id,
         title: oneLine(session.title ?? "") || "New conversation",
@@ -159,13 +165,14 @@ export function listAgents(input: AgentsInput, now: number): Agent[] {
         pinned: input.pinned.includes(session.id),
         updated: session.time.updated,
         idle: idle ?? null,
-        requests: (requests.get(session.id) ?? []).map((request) => ({
+        requests: asking.map((request) => ({
           ...request,
           from: request.sessionID === session.id ? null : nameOf(request.sessionID),
         })),
         running,
       };
-      return { ...agent, section: sectionOf(agent, now) };
+      const asked = Math.max(0, ...asking.map((request) => byID.get(request.sessionID)?.time.updated ?? 0));
+      return { ...agent, section: sectionOf(agent, asked, now) };
     })
     .toSorted((a, b) => SECTIONS.indexOf(a.section) - SECTIONS.indexOf(b.section) || b.updated - a.updated);
 }
@@ -301,6 +308,12 @@ const HELP: ReadonlyArray<[string, string]> = [
   ["esc", "back to the chat"],
 ];
 
+/** Tells the approval keys which request is on screen, and since when. */
+export function noteRequest(agents: readonly Agent[], view: AgentsView, now: number): AgentsView {
+  const request = selectedAgent(shownAgents(agents, view), view)?.requests[0]?.id ?? null;
+  return request === view.request ? view : { ...view, request, since: now };
+}
+
 export interface AgentsScreen {
   lines: Line[];
   /** Rows of the digest that did not fit, so space can offer more. */
@@ -326,6 +339,7 @@ export function renderAgents(
   focused: boolean,
   digest: Digest | null,
   now: number,
+  failure: string | null = null,
 ): AgentsScreen {
   const { width, height } = size;
   const waiting = agents.filter((agent) => agent.section === "Needs you").length;
@@ -337,7 +351,7 @@ export function renderAgents(
     ),
   };
   const search = searchLines(view, width);
-  const foot = footOf(view, focused, width);
+  const foot = failure === null ? footOf(view, focused, width) : { segs: fit([{ text: `Not up to date: ${oneLine(failure)}`, tone: "warning" as const }], width) };
   const room = Math.max(1, height - 2 - search.length);
   const fill = (lines: Line[], rows: number): Line[] => [...lines, ...Array.from({ length: Math.max(0, rows - lines.length) }, (): Line => ({ segs: [] }))];
   if (view.help) {
@@ -399,10 +413,12 @@ function move(agents: readonly Agent[], view: AgentsView, key: string, now: numb
 }
 
 function answer(agent: Agent, view: AgentsView, decision: "once" | "reject", now: number): AgentsResult {
-  const request = agent.requests.find((entry) => entry.kind === "approval");
+  // The one on screen, never a later one behind it.
+  const [request] = agent.requests;
+  if (request?.kind === "question") return { view, effect: { type: "notice", message: "It asks a question. Press enter to answer it." } };
   if (request === undefined) return { view, effect: { type: "notice", message: "Nothing here waits for an approval." } };
   // Only what the person has had time to see: the row they chose, with this request on it.
-  if (view.selected !== agent.id) return { view: { ...view, selected: agent.id, since: now } };
+  if (view.selected !== agent.id || view.request !== request.id) return { view: { ...view, selected: agent.id, request: request.id, since: now } };
   if (now - Math.max(view.since, request.at) < APPROVAL_ARM_MS) return { view };
   return { view, effect: { type: "reply", request, decision } };
 }

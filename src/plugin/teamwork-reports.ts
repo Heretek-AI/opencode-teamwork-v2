@@ -12,7 +12,9 @@ import {
   appendBoardMessage,
   doneMessage,
   loadMembers,
+  hostedElsewhere,
   loadRunConversation,
+  loadRunDelivery,
   loadTeamworkProgress,
   loadTeamworkSessionMap,
   MAX_BOARD_TEXT_BYTES,
@@ -133,6 +135,17 @@ export function createTeamworkReports(deps: ReportDeps, retryMs = RETRY_MS): Tea
     }
   };
 
+  /** Nobody waits for this report any more, unless a message restarted the specialist meanwhile. */
+  const settle = (runDir: string, record: TeamworkSessionRecord): void => {
+    const name = specialistName(record);
+    if (stateOf(runDir, name) === "working") return;
+    try {
+      updateRunDelivery(runDir, { settled: record.sessionID });
+    } catch (error) {
+      deps.warn(`${name}'s report may arrive again after a restart: ${errorText(error)}`);
+    }
+  };
+
   const deliver = async (runDir: string, record: TeamworkSessionRecord, cutOff: boolean): Promise<void> => {
     const name = specialistName(record);
     // Several reports may have steered one turn; its first watcher speaks for all.
@@ -140,10 +153,12 @@ export function createTeamworkReports(deps: ReportDeps, retryMs = RETRY_MS): Tea
     const current = loadTeamworkSessionMap(runDir)?.sessions[record.sessionID];
     if (current === undefined || current.retired) {
       setState(runDir, name, "stopped");
+      settle(runDir, record);
       return;
     }
     if (record.role === "orchestrator" && othersWorking(runDir, name)) {
       setState(runDir, name, "waiting");
+      settle(runDir, record);
       return;
     }
     setState(runDir, name, "stopped");
@@ -159,7 +174,10 @@ export function createTeamworkReports(deps: ReportDeps, retryMs = RETRY_MS): Tea
     const orchestrator = supervisorOf(runDir, record);
     const parentID = orchestrator?.sessionID ?? loadRunConversation(runDir)?.sessionID ?? null;
     const phase = loadTeamworkProgress(runDir)?.phase;
-    if (parentID === null || (orchestrator !== null && phase !== undefined && FINISHED.has(phase))) return;
+    if (parentID === null || (orchestrator !== null && phase !== undefined && FINISHED.has(phase))) {
+      settle(runDir, record);
+      return;
+    }
     const report = [
       record.milestoneId === null ? `Report from ${name}` : `Report from ${name} on ${record.milestoneId}`,
       "This is what the specialist claims. Check it against the files, gates and command output, then take the next step of the plan.",
@@ -167,26 +185,31 @@ export function createTeamworkReports(deps: ReportDeps, retryMs = RETRY_MS): Tea
       text,
     ].join("\n");
     await persist(`handing over ${name}'s report`, () => deps.prompt(parentID, report));
+    settle(runDir, record);
     if (orchestrator === null) return;
     // Only now: marked working without a watcher, a later message could not restart it.
     setState(runDir, specialistName(orchestrator), "working");
     follow(runDir, orchestrator.sessionID);
   };
 
+  const watch = (key: string, by: 1 | -1): void => {
+    watched.set(key, (watched.get(key) ?? 0) + by);
+  };
+
   const follow = (runDir: string, sessionID: string, cutOff = false): void => {
     const record = loadTeamworkSessionMap(runDir)?.sessions[sessionID];
     if (record === undefined || record.role === "sentinel") return;
     const key = `${runDir}\0${sessionID}`;
-    watched.set(key, (watched.get(key) ?? 0) + 1);
+    watch(key, 1);
     try {
-      updateRunDelivery(runDir);
+      updateRunDelivery(runDir, { pending: sessionID });
     } catch (error) {
       deps.warn(`a restart would lose ${specialistName(record)}'s report: ${errorText(error)}`);
     }
     untilIdle(sessionID)
       .then(() => deliver(runDir, record, cutOff))
       .catch((error: unknown) => deps.warn(`report from ${specialistName(record)} was not delivered: ${errorText(error)}`))
-      .finally(() => watched.set(key, (watched.get(key) ?? 1) - 1));
+      .finally(() => watch(key, -1));
   };
 
   return {
@@ -214,16 +237,28 @@ export function createTeamworkReports(deps: ReportDeps, retryMs = RETRY_MS): Tea
       follow(runDir, sessionID);
     },
     recover: (runDir) => {
-      if (FINISHED.has(loadTeamworkProgress(runDir)?.phase ?? "")) return;
-      for (const record of Object.values(loadTeamworkSessionMap(runDir)?.sessions ?? {})) {
-        if (record.role === "sentinel" || stateOf(runDir, specialistName(record)) !== "working") continue;
-        if ((watched.get(`${runDir}\0${record.sessionID}`) ?? 0) > 0) continue;
-        deps
-          .cutOff(record.sessionID)
-          .then((cutOff) => follow(runDir, record.sessionID, cutOff))
-          .catch((error: unknown) => deps.warn(`${specialistName(record)} was not picked up after the restart: ${errorText(error)}`));
+      for (const [sessionID, host] of Object.entries(loadRunDelivery(runDir)?.reports ?? {})) {
+        const record = loadTeamworkSessionMap(runDir)?.sessions[sessionID];
+        const key = `${runDir}\0${sessionID}`;
+        if (record === undefined || hostedElsewhere(host) || (watched.get(key) ?? 0) > 0) continue;
+        const name = specialistName(record);
+        watch(key, 1);
+        // The old process may have stopped in the middle of the hand-over.
+        setState(runDir, name, "working");
+        persist(`checking on ${name} after the restart`, () => deps.cutOff(sessionID))
+          .catch((error: unknown) => {
+            // Its report says what can be read; without one the orchestrator would wait forever.
+            deps.warn(`${name} may have been cut off by the restart: ${errorText(error)}`);
+            return false;
+          })
+          .then((cutOff) => follow(runDir, sessionID, cutOff))
+          .catch((error: unknown) => deps.warn(`${name} was not picked up after the restart: ${errorText(error)}`))
+          .finally(() => watch(key, -1));
       }
     },
-    leave: (runDir, record) => setState(runDir, specialistName(record), "stopped"),
+    leave: (runDir, record) => {
+      setState(runDir, specialistName(record), "stopped");
+      settle(runDir, record);
+    },
   };
 }

@@ -147,7 +147,7 @@ In the OpenCode terminal, `/swarm <task>` makes the current conversation the coo
 | `ctrl+k` | Approve the worker request shown in the row |
 | `alt+j` | Open the conversation of the next worker waiting for you |
 | `alt+x` | Hide the row until the next activity |
-| `/swarm join [id]` | Make this conversation a worker of a swarm another conversation runs in this project; without an id it joins the only one or lists them. Add a post number to take that post as its task |
+| `/swarm join [id] [#post]` | Make this conversation a worker of a swarm another conversation runs in this project; without an id it joins the only one or lists them. Add a post number to take that post as its task |
 | `/swarm leave` | Leave a joined swarm and get your own agent back |
 | `/agentview`, `alt+l` | Open the Agent View |
 | `/detach` | Exit and leave workers running on the background server |
