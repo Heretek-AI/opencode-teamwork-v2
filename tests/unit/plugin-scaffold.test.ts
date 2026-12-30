@@ -3,11 +3,12 @@ import { VERSION } from "../../src/core/index.ts";
 import plugin from "../../src/plugin/index.ts";
 
 /**
- * M2 scaffold E2E: proves the plugin module loads under bun and exposes the
+ * Direct-import smoke test, run by `bun run check` (it used to sit unrun in
+ * `tests/e2e/` and had gone red, #1400): proves the plugin module loads under bun and exposes the
  * §9 `{ id, setup }` shape, and that setup actually registers + executes its
  * tools under a direct import. This file is NOT real-runtime coverage: it
  * never loads through the OpenCode host loader. Real-runtime coverage lives
- * in `runtime.test.ts` (installed `opencode` binary, bundled plugin) —
+ * in `tests/e2e/` (installed `opencode` binary, bundled plugin) —
  * do not count this scaffold toward host e2e coverage (#223).
  *
  * #416/#647 retarget: this scaffold asserts HOST-VISIBLE behavior only — the
@@ -23,7 +24,7 @@ import plugin from "../../src/plugin/index.ts";
  * effect/denied there (GROUND_TRUTH §9), so its deny is not claimed as
  * enforcement here.
  */
-describe("e2e scaffold (M2 placeholder, real runtime in runtime.test.ts)", () => {
+describe("plugin module loaded directly (real host coverage is in tests/e2e)", () => {
   test("plugin loads with id/setup and core VERSION is present", () => {
     expect(plugin.id).toBe("opencode-teamwork");
     expect(typeof plugin.setup).toBe("function");
@@ -35,7 +36,7 @@ describe("e2e scaffold (M2 placeholder, real runtime in runtime.test.ts)", () =>
     const tools: Array<{
       name: string;
       options?: { namespace?: unknown; codemode?: unknown };
-      execute: (input: Record<string, unknown>) => Promise<{ content: Array<{ type: string; text: string }> }>;
+      execute: (input: Record<string, unknown>) => Promise<{ content: Array<{ type: string; text: string }>; metadata?: Record<string, unknown> }>;
     }> = [];
     const namespaceCalls: Array<{ name?: unknown; description?: unknown }> = [];
     type HookHandler = (event: Record<string, unknown>) => void;
@@ -66,7 +67,7 @@ describe("e2e scaffold (M2 placeholder, real runtime in runtime.test.ts)", () =>
         },
       },
     };
-    plugin.setup(ctx as unknown as Parameters<typeof plugin.setup>[0]);
+    const cleanup = plugin.setup(ctx as unknown as Parameters<typeof plugin.setup>[0]);
 
     expect(namespaceCalls).toEqual([{ name: "teamwork", description: expect.any(String) }]);
     const registeredNames = tools.map((tool) => tool.name);
@@ -107,9 +108,9 @@ describe("e2e scaffold (M2 placeholder, real runtime in runtime.test.ts)", () =>
 
     const ping = tools.find((tool) => tool.name === "ping");
     if (!ping) throw new Error("ping tool not registered by scaffold setup");
-    expect(await ping.execute({ message: "scaffold" })).toEqual({
-      content: [{ type: "text", text: "pong:scaffold" }],
-    });
+    const pong = await ping.execute({ message: "scaffold" });
+    expect(pong.content).toEqual([{ type: "text", text: "pong:scaffold" }]);
+    expect(pong.metadata?.["cliPath"]).toBeString();
 
     // #647: host-visible hook registration happens under the canonical SHORT
     // names on the real host registrar shapes (never the long aliases).
@@ -140,5 +141,6 @@ describe("e2e scaffold (M2 placeholder, real runtime in runtime.test.ts)", () =>
     expect(() => {
       before({ tool: "teamwork_view_write", agent: "alice", effect: "allow" });
     }).not.toThrow();
+    cleanup();
   });
 });

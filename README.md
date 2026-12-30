@@ -258,7 +258,8 @@ For untrusted repositories, run workers in isolated OpenCode profiles or the con
 - **Worker plugin/MCP isolation is best-effort.** Workers are not stripped of plugins/MCP at `session.create`; `isolateWorkers`/`isolated` only adds `permission.evaluate` denial for MCP tool calls that assert permission. See [Worker isolation and trust boundary](#worker-isolation-and-trust-boundary).
 - **CLI control queue requires a live plugin heartbeat** for dispatch and `workflow`; otherwise cooperative fallback applies. Workflow background records are process-local.
 - **Monitor is a park loop, not a cron service.** `teamwork_monitor_wait` runs deterministic stall detection per slice; the agent re-calls it on timeout or alert.
-- **Differences from Antigravity:** a swarm lives on one machine, so `/swarm join` reaches only swarms of the same project there. The Agent View sits to the right of the chat, where OpenCode puts panels, lists the newest 200 conversations, and has no cloud conversations or `agentViewOnStart`. The terminal screens need the interactive TUI: `opencode run` does not expand slash commands, so headless runs use the `teamwork_*` tools.
+- **Differences from Antigravity, by design:** a workflow is a declarative JSON spec, never executed code, where Antigravity runs a Python script, and an agent answers its schema with JSON text instead of a `finish` tool. The `verifier` role, and a narrator that may only write the view, are this plugin's own. `/teamwork` hands over to a fresh orchestrator per milestone instead of after 32 spawns, and keeps its state in the run store instead of `.agents/teamwork/` in the project.
+- **Other differences:** a swarm lives on one machine, so `/swarm join` reaches only swarms of the same project there. The Agent View sits to the right of the chat, where OpenCode puts panels, lists the newest 200 conversations, and has no cloud conversations or `agentViewOnStart`. The terminal screens need the interactive TUI: `opencode run` does not expand slash commands, so headless runs use the `teamwork_*` tools.
 
 ## Project layout
 
@@ -272,7 +273,7 @@ For untrusted repositories, run workers in isolated OpenCode profiles or the con
 | `src/cli/index.ts` | `doctor` / `status` (incl. member sublines + advisory `incomplete=`) / `run create` / `board` / `post` / `wake` / `add` / `monitor` / `kill` / `land` / `tiers` / `workflow` (live-plugin control queue; `--offline` on cooperative verbs) |
 | `agents/` | `coordinator` (primary), `worker`, `narrator`, `monitor`, `verifier`, and 15 `/teamwork` role definitions (`teamwork` Sentinel, interviewer, orchestrator, specialists, gates, legacy opt-ins) |
 | `tests/unit/` | Unit tests (core/plugin/cli, `bun:test`) |
-| `tests/e2e/` | Real-runtime E2E tests (`runtime.test.ts` — bundled plugin in a throwaway project, driven by the installed `opencode` binary, no mocked loader) plus a direct-import scaffold smoke (`e2e.test.ts`, not host coverage) |
+| `tests/e2e/` | Real-runtime E2E tests (`runtime.test.ts` — bundled plugin in a throwaway project, driven by the installed `opencode` binary, no mocked loader) |
 | `contrib/opencode-sandbox/` | Repeatable Docker test and capability-mapping suite: pinned OpenCode v2.6.7 + Bun 1.4.4, offline OpenAI mock (Tiers 0/1), host Magpie alias proxy (Tier 2), per-scenario trace bundles and `report.json`/`report.md` scorecards |
 | `contrib/agy-sandbox/` | Gateway sandbox for live `/teamwork` analysis without a Google account |
 | `.github/workflows/host-drift.yml` | Weekly (Mon 05:17 UTC) + manual-dispatch host-drift probe against pinned OpenCode v2.6.7 |

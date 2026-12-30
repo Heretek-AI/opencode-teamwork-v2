@@ -153,7 +153,7 @@ value (finish gate: empty/non-JSON/invalid fails with `WorkflowError`).
 `sessionID` (reuse across turns). `parallel` fans out concurrently (first
 failure interrupts siblings); `pipeline` is sequential. `budget` limits
 {max_tokens?, max_agents?, max_seconds?|timeout?} breach with
-`BudgetExceeded` (tokens = input+output+reasoning, cache excluded). No
+`BudgetExceeded` (tokens = input+output+reasoning+cache reads). No
 try/catch: step failure fails the workflow. Failures return
 `{status:"failed", error}` JSON — read `status`. Poll
 `teamwork_workflow_status` — required `workflowId`, optional `cancel:true`

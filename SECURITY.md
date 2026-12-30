@@ -52,7 +52,7 @@ with exploit details.
   convention, not a sandbox. Flat `/teamwork` sessions are tracked in
   `sessions.json` by sessionID with role/depth/workspace/ownedPaths/readOnly;
   `permission.evaluate` denies edit outside a worker's disjoint plan-owned
-  paths (and scratch dir), rejects overlapping/parent-child plan ownership,
+  paths (and scratch dir), judged after resolving symbolic links, rejects overlapping/parent-child plan ownership,
   denies edit and shell for read-only gate roles, and denies obvious shell
   mutations for `test_writer`. Shell confinement for writable workers is not
   airtight (documented escape limit) and unmapped non-teamwork sessions keep
@@ -121,6 +121,13 @@ invalidate tokens already copied elsewhere, so rotate any exposed
 credentials as usual.
 
 ## Non-goals
+
+The CLI control queue (`<runDir>/control/requests/`) is not authenticated: the
+plugin acts as coordinator on any well-formed request there. The folder is
+owner-only, so this is your own user account's trust boundary. A worker with a
+shell runs as that user and could write a request, and a signature would not
+stop it, because it could read the key as well (#1394). Run workers you do not
+trust in the sandbox (`contrib/opencode-sandbox/`).
 
 Containment does not defend against a same-UID local writer able to swap
 files between checks (TOCTOU within the run dir). Role boundaries in

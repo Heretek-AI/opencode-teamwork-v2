@@ -109,7 +109,7 @@ let bundlePath: string;
 const distCliPath = join(repoRoot, "dist", "cli", "index.js");
 
 /**
- * The five shipped agent files, copied BY NAME like every shipped install
+ * The five swarm agent files, copied BY NAME like every shipped install
  * path (agents/README.md: "copy them by name, never a `*.md` glob: this
  * `README.md` … registers a bogus agent"). #411/#441: the old glob copy
  * installed that bogus README primary into every e2e project, diverging
@@ -277,11 +277,11 @@ async function exportSession(project: Project, sessionID: string): Promise<ProcR
 
 describe("real-runtime E2E (opencode host, no mocked loader)", () => {
   test(
-    "host parses the five shipped agents (by-name install) via `opencode debug agents`",
+    "host parses the five swarm agents (by-name install) via `opencode debug agents`",
     async () => {
       const project = makeProject(bundlePath);
       // #411/#441 harness fidelity: the installed agents dir is EXACTLY the
-      // five shipped files — no README.md (the glob-copy bogus agent).
+      // five swarm files — no README.md (the glob-copy bogus agent).
       expect(readdirSync(join(project.dir, ".opencode/agents")).sort()).toEqual(
         [...SHIPPED_AGENT_FILES].sort(),
       );
@@ -333,7 +333,7 @@ describe("real-runtime E2E (opencode host, no mocked loader)", () => {
   );
 
   test(
-    "plugin alone registers the five shipped agents via agent.transform (no agent files)",
+    "plugin alone registers the five swarm agents via agent.transform (no agent files)",
     async () => {
       const project = makeProject(bundlePath);
       rmSync(join(project.dir, ".opencode/agents"), { recursive: true, force: true });

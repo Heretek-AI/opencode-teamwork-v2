@@ -64,6 +64,12 @@ const EXPECTED_TOOLS = [
   "teamwork_gate",
   "teamwork_status",
 ];
+test("the sandbox boot check expects the number of tools the plugin really logs (#1419)", () => {
+  const runner = readFileSync(join(SANDBOX_DIR, "suite_runner.py"), "utf8");
+  const counts = [...runner.matchAll(/registered (\d+) tools/g)].map((match) => Number(match[1]));
+  expect(counts).toEqual([EXPECTED_TOOLS.length, EXPECTED_TOOLS.length]);
+});
+
 const REQUIRED_ASSERTION_KEYS = [
   "exit_code",
   "required_tools",

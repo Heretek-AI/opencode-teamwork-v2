@@ -340,6 +340,28 @@ describe("trace lifecycle, completeness markers and safety", () => {
     }
   }, 30_000);
 
+  test("a run killed outright leaves a bundle that says it is incomplete, and a finished one does not (#1402)", () => {
+    // The stub kills the harness itself: the first ancestor running the script.
+    const kill = [
+      "pid=$PPID",
+      'while [ "$pid" -gt 1 ]; do',
+      '  if tr "\\0" "\\n" < "/proc/$pid/cmdline" | grep -q "trace-agy.sh$"; then top=$pid; fi',
+      '  pid=$(awk \'/^PPid:/ {print $2}\' "/proc/$pid/status")',
+      "done",
+      'kill -9 "$top"',
+    ].join("\n");
+    withTraceFixture(`case "$*" in *--print=*) ${kill} ;; esac`, (fixture) => {
+      const bundle = requireBundle(runHarness(fixture, { agyArgs: ["--model", LOCKED_MODEL, "--print=ping"] }));
+      expect(existsSync(join(bundle, "MANIFEST.sha256"))).toBe(false);
+      expect(readIfExists(join(bundle, "INCOMPLETE.txt"))).toContain("did not finish");
+    });
+    withTraceFixture(RESULT_STUB, (fixture) => {
+      const bundle = requireBundle(runHarness(fixture, { agyArgs: ["--model", LOCKED_MODEL, "--print=ping"] }));
+      expect(existsSync(join(bundle, "INCOMPLETE.txt"))).toBe(false);
+      expectManifestStrict(bundle);
+    });
+  });
+
   test("snapshot sort death and find death both leave in-bundle INCOMPLETE markers and fs-diff caveats", () => {
     const realSort = realToolPath("sort");
     const failSort = [

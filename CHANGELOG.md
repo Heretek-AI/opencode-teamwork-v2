@@ -26,6 +26,9 @@ All notable changes documented here (Keep a Changelog, Semver).
 ### Fixed
 
 - `/teamwork` specialists never ran, because the plugin and model were not loaded in the run's workspace.
+- A `/teamwork` worker can no longer edit files outside its own through a symbolic link.
+- Token totals and budgets count cached tokens, as Antigravity's do. Budgets sized on the old numbers run out sooner.
+- A failed `call_tool` in a workflow is reported as `ToolError` with `tool`, `denied` and `kind`, as in Antigravity; it was `ToolDeniedError` or `WorkflowError`.
 - Specialist reports now reach the orchestrator, and the orchestrator's reach your conversation; runs used to stop after the first hand-off.
 - Finished sessions are recognised as idle after their first turn.
 - The Test Writer could not save tests: it now writes the files of its own plan track, and only those. The other gates start after it has reported.
