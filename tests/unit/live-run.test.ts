@@ -644,15 +644,20 @@ describe("specialist reports on a failing host", () => {
     reports.follow(run.runDir, record.sessionID);
     background.start();
     const state = () => core.loadMembers(run.runDir).members.find((member) => member.name === "implementer-1")?.state;
-    return { run, host, background, reports, record, state, remove: () => void (deleted = true) };
+    /** However slow the machine is; without the report the test runs into its own limit. */
+    const reported = async (count: number) => {
+      while (host.prompts.length < count) await Bun.sleep(5);
+      await settle(); // so that one report too many shows
+    };
+    return { run, host, background, reports, record, state, reported, remove: () => void (deleted = true) };
   }
 
   test("a command that never ends delays the report only for a while, and a later turn reports again", async () => {
-    const { run, host, background, reports, record, state } = leftRunning(60);
+    const { run, host, background, reports, record, state, reported } = leftRunning(300);
     host.replies.set(record.sessionID, "The page works.");
     await host.finish(record.sessionID);
     expect(host.prompts).toEqual([]);
-    await Bun.sleep(80);
+    await reported(1);
     expect(host.prompts).toHaveLength(1);
     expect(host.prompts[0]?.text).toContain("`bun run dev`");
     expect(host.prompts[0]?.text).toContain("The page works.");
@@ -663,6 +668,7 @@ describe("specialist reports on a failing host", () => {
     background.clear();
     host.replies.set(record.sessionID, "The server ended.");
     await host.finish(record.sessionID);
+    await reported(2);
     expect(host.prompts.map((prompt) => prompt.text.includes("Not final"))).toEqual([true, false]);
   });
 
@@ -674,7 +680,7 @@ describe("specialist reports on a failing host", () => {
   });
 
   test("a turn that the finished command resumed is not cut short by the limit", async () => {
-    const { host, background, record } = leftRunning(60);
+    const { host, background, record, reported } = leftRunning(60);
     host.replies.set(record.sessionID, "Waiting for the tests.");
     await host.finish(record.sessionID);
     host.start(record.sessionID);
@@ -683,16 +689,17 @@ describe("specialist reports on a failing host", () => {
     host.replies.set(record.sessionID, "Tests passed.");
     background.clear();
     await host.finish(record.sessionID);
+    await reported(1);
     expect(host.prompts).toHaveLength(1);
     expect(host.prompts[0]?.text).toContain("Tests passed.");
   });
 
   test("a specialist deleted while its command runs is reported, not left working", async () => {
-    const { host, background, record, state, remove } = leftRunning(60_000);
+    const { host, background, record, state, reported, remove } = leftRunning(60_000);
     await host.finish(record.sessionID);
     remove();
     background.clear();
-    await settle();
+    await reported(1);
     expect(state()).toBe("stopped");
     expect(host.prompts).toHaveLength(1);
     expect(host.prompts[0]?.text).toContain("could not be read");
