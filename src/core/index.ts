@@ -17642,7 +17642,10 @@ export function updateRunDelivery(runDir: string, change: RunDeliveryChange, opt
       };
     }
     if (pending !== undefined) next.reports[pending] = { ...thisProcess(), turn: Math.max(Date.now(), (next.reports[pending]?.turn ?? 0) + 1) };
-    if (settled !== undefined && (next.reports[settled.sessionID]?.turn ?? 0) === settled.turn) delete next.reports[settled.sessionID];
+    if (settled !== undefined) {
+      const { sessionID, turn } = settled;
+      if ((next.reports[sessionID]?.turn ?? 0) === turn) delete next.reports[sessionID];
+    }
     if (JSON.stringify(previous) !== JSON.stringify(next)) writeJsonAtomic(join(dir, RUN_DELIVERY_FILE), next);
     return next;
   });
