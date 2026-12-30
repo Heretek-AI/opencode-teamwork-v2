@@ -15366,6 +15366,11 @@ const TEAMWORK_REFUSAL_FILLERS = new Set([
 ]);
 const TRAILING_QUOTE_OR_PAREN = /["'`(]+$/;
 
+function trailingWordToken(raw: string): string {
+  const match = /[\w'’]+$/.exec(raw);
+  return match === null ? "" : match[0];
+}
+
 function endsWithTeamworkRefusal(before: string): boolean {
   const trimmed = before.replace(TRAILING_QUOTE_OR_PAREN, "");
   if (!/\s$/.test(trimmed)) return false;
@@ -15373,10 +15378,10 @@ function endsWithTeamworkRefusal(before: string): boolean {
   let index = tokens.length - 1;
   while (index >= 0 && TEAMWORK_REFUSAL_FILLERS.has(tokens[index] ?? "")) index -= 1;
   if (index < 0) return false;
-  const token = (tokens[index] ?? "").replace(/^.*[^\w'’]/, "");
+  const token = trailingWordToken(tokens[index] ?? "");
   if (TEAMWORK_REFUSAL_HEADS.has(token)) return true;
   if (index >= 1) {
-    const prev = (tokens[index - 1] ?? "").replace(/^.*[^\w'’]/, "");
+    const prev = trailingWordToken(tokens[index - 1] ?? "");
     if (TEAMWORK_REFUSAL_PAIRS.has(`${prev} ${token}`)) return true;
   }
   return false;
@@ -15503,23 +15508,24 @@ export function forbiddenShortcutsForIntegrityMode(mode: TeamworkIntegrityMode):
   return [...TEAMWORK_FORBIDDEN_DEVELOPMENT, ...TEAMWORK_FORBIDDEN_DEMO, ...TEAMWORK_FORBIDDEN_BENCHMARK];
 }
 
-const DELEGATION_NEGATION = /\b(?:must\s+not|do\s+not|don['’]t|never|without|no)\s+(?:externally\s+)?delegat(?:e|ion|ing)\b/gi;
-const DELEGATION_TO_PHRASE = /^(?:\s+[\w-]+){0,4}?\s+to\s+/i;
+const DELEGATION_NEGATION = /\b(?:must not|do not|don't|don’t|never|without|no) (?:externally )?delegat(?:e|ion|ing)\b/gi;
+const DELEGATION_TO_PHRASE = /^(?: [\w-]+){0,4}? to /i;
 const EXTERNAL_DELEGATION_TARGET =
-  /^(?:[\w-]+\s+){0,2}(?:external|outside|third[-\s]party|third[-\s]parties|other|tool|tools|script|scripts|service|services|library|libraries|api|apis)\b/i;
-const NO_EXTERNAL_TOOLING = /\bno\s+external\s+(?:script|scripts|tool|tools|service|services)\b/i;
+  /^(?:[\w-]+ ){0,2}(?:external|outside|third[- ]party|third[- ]parties|other|tool|tools|script|scripts|service|services|library|libraries|api|apis)\b/i;
+const NO_EXTERNAL_TOOLING = /\bno external (?:script|scripts|tool|tools|service|services)\b/i;
 
 // "do not delegate to juniors" is about people, not about outside tools.
 function requestForbidsExternalDelegation(requestText: string): boolean {
-  if (NO_EXTERNAL_TOOLING.test(requestText)) return true;
+  const normalized = requestText.replace(/\s+/g, " ");
+  if (NO_EXTERNAL_TOOLING.test(normalized)) return true;
   DELEGATION_NEGATION.lastIndex = 0;
-  let match = DELEGATION_NEGATION.exec(requestText);
+  let match = DELEGATION_NEGATION.exec(normalized);
   while (match !== null) {
-    const tail = requestText.slice(match.index + match[0].length);
+    const tail = normalized.slice(match.index + match[0].length);
     const toMatch = DELEGATION_TO_PHRASE.exec(tail);
     if (toMatch === null) return true;
     if (EXTERNAL_DELEGATION_TARGET.test(tail.slice(toMatch[0].length))) return true;
-    match = DELEGATION_NEGATION.exec(requestText);
+    match = DELEGATION_NEGATION.exec(normalized);
   }
   return false;
 }
