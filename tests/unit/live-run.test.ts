@@ -14,6 +14,7 @@ const core = await import("../../src/core/index.ts");
 const { createUiBridge } = await import("../../src/plugin/ui-bridge.ts");
 const { createTeamworkReports } = await import("../../src/plugin/teamwork-reports.ts");
 const { MAX_WAKES, noteRead, recoverWakes, wakeMentioned } = await import("../../src/plugin/mention-wake.ts");
+const { shared } = await import("../../src/plugin/shared.ts");
 
 afterAll(() => {
   if (previousXdg === undefined) delete process.env["XDG_DATA_HOME"];
@@ -247,9 +248,12 @@ describe("specialist reports on a failing host", () => {
       host.start(record.sessionID);
       reports.follow(run.runDir, record.sessionID);
     }
+    const watchers = shared("watched", () => new Map<string, number>());
     const finishBoth = async () => {
       await host.finish("ses_orchestrator-1");
       await host.finish("ses_implementer-1");
+      // Retries take as long as the machine needs; wait for the last one, not for a fixed time.
+      while ((watchers.get(`${run.runDir}\0ses_implementer-1`) ?? 0) > 0) await Bun.sleep(1);
     };
     return { run, host, reports, finishBoth };
   }
