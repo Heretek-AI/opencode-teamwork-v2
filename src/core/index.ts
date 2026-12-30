@@ -6368,6 +6368,13 @@ export interface MemberRecord {
   lastAutoResumeAt?: number;
   /** Opt-in per-member worker MCP isolation (#1349, default false). */
   isolated?: boolean;
+  /**
+   * Set for a person's own conversation that joined the swarm: the agent it
+   * ran before. Such a member is let go, never deleted, when it leaves.
+   */
+  joinedFrom?: string;
+  /** Set once such a conversation runs its own agent again. */
+  released?: true;
   createdAt: string;
   updatedAt: string;
   killedAt?: string;
@@ -6414,6 +6421,7 @@ export interface AddMemberInput {
   maxAutoResumes?: number;
   lastAutoResumeAt?: number;
   isolated?: boolean;
+  joinedFrom?: string;
 }
 
 export type UpdateMemberPatch = Partial<
@@ -6798,6 +6806,19 @@ function cloneMember(member: MemberRecord): MemberRecord {
   }) as MemberRecord;
 }
 
+function applyStoredJoinFields(raw: Record<string, unknown>, member: MemberRecord, what: string): void {
+  const joinedFromRaw = ownField(raw, "joinedFrom");
+  if (joinedFromRaw !== undefined) {
+    if (typeof joinedFromRaw !== "string" || !isAgentName(joinedFromRaw)) failInvalidMember(`${what}.joinedFrom must be an agent name`);
+    member.joinedFrom = joinedFromRaw;
+  }
+  const releasedRaw = ownField(raw, "released");
+  if (releasedRaw !== undefined) {
+    if (releasedRaw !== true) failInvalidMember(`${what}.released must be true`);
+    member.released = true;
+  }
+}
+
 function applyStoredMemberOptionalFields(raw: Record<string, unknown>, member: MemberRecord, what: string): void {
   const quotaRaw = ownField(raw, "quotaRemaining");
   if (quotaRaw !== undefined) {
@@ -6825,6 +6846,7 @@ function applyStoredMemberOptionalFields(raw: Record<string, unknown>, member: M
     if (typeof isolatedRaw !== "boolean") failInvalidMember(`${what}.isolated must be a boolean`);
     member.isolated = isolatedRaw;
   }
+  applyStoredJoinFields(raw, member, what);
   const killedAtRaw = ownField(raw, "killedAt");
   if (killedAtRaw !== undefined) {
     member.killedAt = requireRegistryString(killedAtRaw, `${what}.killedAt`);
@@ -7169,6 +7191,11 @@ export function getMember(runDir: string, name: string, options?: MembersOptions
   return cloneMember(registry.members[requireMemberIndex(registry, name)] as MemberRecord);
 }
 
+/** A joined conversation that left belongs to its person again. */
+function hasLeft(member: MemberRecord): boolean {
+  return member.joinedFrom !== undefined && member.state === "killed";
+}
+
 /** The member bound to `sessionID` (live binding preferred), else null. */
 export function memberBySession(
   runDir: string,
@@ -7179,7 +7206,7 @@ export function memberBySession(
   const registry = loadMembers(runDir, options);
   const target = sessionID.trim();
   const matches = (member: MemberRecord): boolean =>
-    member.sessionID !== null && member.sessionID.trim() === target;
+    member.sessionID !== null && member.sessionID.trim() === target && !hasLeft(member);
   const live = registry.members.find((member) => matches(member) && member.state !== "killed");
   const found = live ?? registry.members.find((member) => matches(member));
   return found === undefined ? null : cloneMember(found);
@@ -7202,6 +7229,11 @@ interface ValidatedAddMemberInput {
   maxAutoResumes?: number;
   lastAutoResumeAt?: number;
   isolated?: boolean;
+  joinedFrom?: string;
+}
+
+function isAgentName(value: string): boolean {
+  return value.trim() !== "" && !hasControlChars(value) && byteLength(value) <= MAX_REGISTRY_STRING_BYTES;
 }
 
 function validateAddMemberInput(input: AddMemberInput): ValidatedAddMemberInput {
@@ -7276,6 +7308,11 @@ function validateAddMemberOptionalFields(input: AddMemberInput, validated: Valid
     if (typeof isolatedRaw !== "boolean") failInvalidMember("isolated must be a boolean");
     validated.isolated = isolatedRaw;
   }
+  const joinedFromRaw = ownField(input, "joinedFrom");
+  if (joinedFromRaw !== undefined) {
+    if (typeof joinedFromRaw !== "string" || !isAgentName(joinedFromRaw)) failInvalidMember("joinedFrom must be an agent name");
+    validated.joinedFrom = joinedFromRaw;
+  }
 }
 
 /**
@@ -7306,6 +7343,7 @@ export function addMember(
       registry.members.some(
         (member) =>
           member.sessionID !== null &&
+          !hasLeft(member) &&
           member.sessionID.trim() === validated.sessionID,
       )
     ) {
@@ -7340,6 +7378,7 @@ export function addMember(
     if (validated.maxAutoResumes !== undefined) record.maxAutoResumes = validated.maxAutoResumes;
     if (validated.lastAutoResumeAt !== undefined) record.lastAutoResumeAt = validated.lastAutoResumeAt;
     if (validated.isolated !== undefined) record.isolated = validated.isolated;
+    if (validated.joinedFrom !== undefined) record.joinedFrom = validated.joinedFrom;
     registry.members.push(record);
     return { value: cloneMember(record), changed: true };
   }, options);
@@ -7686,6 +7725,21 @@ export function markMemberKilled(
     member.killedAt = now;
     member.updatedAt = now;
     return { value: cloneMember(member), changed: true };
+  }, options);
+}
+
+/** A joined conversation runs its own agent again: it left, and nothing may touch it on this member's account. */
+export function markMemberReleased(runDir: string, name: string, options?: MembersOptions): void {
+  const dir = assertContainedRunDir(runDir, options);
+  const now = resolveCreatedAt(options);
+  mutateMembers(dir, (registry) => {
+    const member = registry.members[requireMemberIndex(registry, name)] as MemberRecord;
+    if (member.released === true) return { value: undefined, changed: false };
+    member.state = "killed";
+    member.killedAt ??= now;
+    member.released = true;
+    member.updatedAt = now;
+    return { value: undefined, changed: true };
   }, options);
 }
 
@@ -17457,6 +17511,163 @@ export function loadRunConversation(runDir: string, options?: StoreOptions): Run
     fail("invalid_input", `invalid conversation record: ${target}`);
   }
   return { version: 1, runId: record.runId, mode: record.mode, sessionID: record.sessionID };
+}
+
+/**
+ * One OpenCode process. After a crash or a reboot another program can get its
+ * number, so the time the process started is part of its identity.
+ */
+export interface HostProcess {
+  pid: number;
+  /** Null where the system does not tell. */
+  stamp: string | null;
+}
+
+/** Newest post addressed to a member, the newest one it was given or read, and who wakes it. */
+export interface PostDelivery {
+  newest: number;
+  read: number;
+  host: HostProcess;
+}
+
+/** Which of a session's turns still has to be reported, and who does it. */
+export interface ReportDelivery extends HostProcess {
+  /** Grows with every turn; a report that arrives must not settle the one after it. */
+  turn?: number;
+}
+
+/**
+ * What the plugin still has to hand over in a run, and which host process does
+ * it. Reports and wake-ups are watched in memory; after a restart the next
+ * host picks them up from here.
+ */
+export interface RunDelivery {
+  version: 1;
+  posts: Record<string, PostDelivery>;
+  /** Sessions whose report nobody has received yet. */
+  reports: Record<string, ReportDelivery>;
+}
+
+export interface RunDeliveryChange {
+  /** A member's cursors, which only move forward. `wakes`: this process delivers the posts between them. */
+  post?: { name: string; newest: number; read: number; wakes: boolean };
+  /** This process reports for the session. */
+  pending?: string;
+  /** The report of this turn arrived, or nobody waits for it any more. */
+  settled?: { sessionID: string; turn: number };
+}
+
+const RUN_DELIVERY_FILE = "delivery.json";
+
+function processStamp(pid: number): string | null {
+  if (process.platform === "linux") {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      // The name before the last ")" may hold spaces; the start time is field 22.
+      const started = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+      return started === undefined ? null : `${readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim()}:${started}`;
+    } catch {
+      return null; // It ended just now, or /proc is hidden from us.
+    }
+  }
+  if (process.platform === "win32") return null;
+  const listed = spawnSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 2_000, env: { LC_ALL: "C", TZ: "UTC" } });
+  return listed.status === 0 && listed.stdout.trim() !== "" ? listed.stdout.trim() : null;
+}
+
+let ownProcess: HostProcess | null = null;
+
+function thisProcess(): HostProcess {
+  ownProcess ??= { pid: process.pid, stamp: processStamp(process.pid) };
+  return ownProcess;
+}
+
+/** Whether another live process does this, so this one must not. */
+export function hostedElsewhere(host: HostProcess): boolean {
+  if (host.pid === process.pid || isPidProvenDead(host.pid)) return false;
+  const stamp = processStamp(host.pid);
+  return stamp === null || host.stamp === null || stamp === host.stamp;
+}
+
+function isHostProcess(raw: unknown): raw is HostProcess {
+  const { pid, stamp } = (raw ?? {}) as Partial<HostProcess>;
+  return Number.isSafeInteger(pid) && Number(pid) > 0 && (stamp === null || typeof stamp === "string");
+}
+
+function isReportDelivery(raw: unknown): raw is ReportDelivery {
+  return isHostProcess(raw) && ((raw as ReportDelivery).turn === undefined || Number.isSafeInteger((raw as ReportDelivery).turn));
+}
+
+function isPostDelivery(raw: unknown): raw is PostDelivery {
+  const { newest, read, host } = (raw ?? {}) as Partial<PostDelivery>;
+  return Number.isSafeInteger(newest) && Number.isSafeInteger(read) && isHostProcess(host);
+}
+
+function isRecordOf<T>(raw: unknown, holds: (value: unknown) => value is T): raw is Record<string, T> {
+  return typeof raw === "object" && raw !== null && !Array.isArray(raw) && Object.values(raw).every(holds);
+}
+
+function parseRunDelivery(raw: unknown): RunDelivery | null {
+  const { version, posts, reports } = (raw ?? {}) as Partial<RunDelivery>;
+  if (version !== 1 || !isRecordOf(posts, isPostDelivery) || !isRecordOf(reports, isReportDelivery)) return null;
+  return { version, posts, reports };
+}
+
+/** Null for runs in which nobody was ever watched. */
+export function loadRunDelivery(runDir: string, options?: StoreOptions): RunDelivery | null {
+  const target = join(assertContainedRunDir(runDir, options), RUN_DELIVERY_FILE);
+  let raw: unknown;
+  try {
+    raw = readJsonFile(target);
+  } catch (error) {
+    if (error instanceof RunError && error.code === "not_found") return null;
+    throw error;
+  }
+  return parseRunDelivery(raw) ?? fail("invalid_input", `invalid delivery record: ${target}`);
+}
+
+/** Several host processes may serve one run, so each change is merged under the run's lock. */
+export function updateRunDelivery(runDir: string, change: RunDeliveryChange, options?: StoreOptions): RunDelivery {
+  const dir = assertContainedRunDir(runDir, options);
+  return withBoardLock(dir, () => {
+    const previous = loadRunDelivery(dir, options);
+    const next: RunDelivery = { version: 1, posts: { ...previous?.posts }, reports: { ...previous?.reports } };
+    const { post, pending, settled } = change;
+    if (post !== undefined) {
+      const known = next.posts[post.name];
+      next.posts[post.name] = {
+        newest: Math.max(post.newest, known?.newest ?? 0),
+        read: Math.max(post.read, known?.read ?? 0),
+        host: post.wakes || known === undefined ? thisProcess() : known.host,
+      };
+    }
+    if (pending !== undefined) next.reports[pending] = { ...thisProcess(), turn: Math.max(Date.now(), (next.reports[pending]?.turn ?? 0) + 1) };
+    if (settled !== undefined) {
+      const { sessionID, turn } = settled;
+      if ((next.reports[sessionID]?.turn ?? 0) === turn) delete next.reports[sessionID];
+    }
+    if (JSON.stringify(previous) !== JSON.stringify(next)) writeJsonAtomic(join(dir, RUN_DELIVERY_FILE), next);
+    return next;
+  });
+}
+
+/**
+ * Takes over what a stopped host process left behind. Several hosts can start
+ * at once, so only the first that still finds the process it read gets it.
+ */
+export function claimRunDelivery(runDir: string, kind: "posts" | "reports", key: string, from: HostProcess, options?: StoreOptions): boolean {
+  const dir = assertContainedRunDir(runDir, options);
+  return withBoardLock(dir, () => {
+    const delivery = loadRunDelivery(dir, options);
+    if (delivery === null) return false;
+    const entry = delivery[kind][key];
+    if (entry === undefined) return false;
+    const owner = "host" in entry ? entry.host : entry;
+    if (owner.pid !== from.pid || owner.stamp !== from.stamp) return false;
+    Object.assign(owner, thisProcess());
+    writeJsonAtomic(join(dir, RUN_DELIVERY_FILE), delivery);
+    return true;
+  });
 }
 
 /**

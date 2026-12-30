@@ -16,6 +16,7 @@ declare module "@opentui/solid" {
 
 declare module "solid-js" {
   export function createSignal<T>(value: T): [get: () => T, set: (next: T) => unknown];
+  export function createEffect(run: () => void): void;
   export function onCleanup(run: () => void): void;
   export function untrack<T>(read: () => T): T;
 }

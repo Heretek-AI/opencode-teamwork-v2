@@ -17,6 +17,8 @@ export interface Line {
   selected?: "strong" | "quiet";
   /** What a click on this row selects. */
   hit?: string;
+  /** The request whose text this row shows. */
+  request?: string;
 }
 export type PaneId = "roster" | "posts" | "message" | "workers" | "requests" | "list" | "document";
 export interface Pane {
@@ -30,6 +32,38 @@ export interface Screen {
   header: Line[];
   panes: Pane[];
   footer: Line[];
+}
+
+/** Whether a person can read all of `text` on these lines, wrapped or not. */
+export function showsWhole(lines: readonly Line[], text: string): boolean {
+  const flat = (value: string): string => clean(value).replaceAll(/\s+/g, "");
+  const wanted = flat(text);
+  return wanted !== "" && flat(lines.flatMap((line) => line.segs.map((seg) => seg.text)).join("")).includes(wanted);
+}
+
+/** How long a request must be readable before a key approves it, so a key pressed for something else does not. */
+export const APPROVAL_ARM_MS = 400;
+
+/** The requests whose whole text each part of the screen shows, and since when. */
+export class ReadableRequests {
+  readonly #surfaces = new Map<string, ReadonlyMap<string, number>>();
+
+  /** After each drawing. Only a request's own rows count: another one's text may contain the same words. */
+  drew(surface: string, lines: readonly Line[], pending: readonly Pending[], now: number): void {
+    const before = this.#surfaces.get(surface);
+    const whole = pending.filter((ask) => showsWhole(lines.filter((line) => line.request === ask.id), ask.summary));
+    this.#surfaces.set(surface, new Map(whole.map((ask) => [ask.id, before?.get(ask.id) ?? now])));
+  }
+
+  gone(surface: string): void {
+    this.#surfaces.delete(surface);
+  }
+
+  state(id: string, now: number): "unread" | "just shown" | "readable" {
+    const since = [...this.#surfaces.values()].flatMap((shown) => shown.get(id) ?? []);
+    if (since.length === 0) return "unread";
+    return now - Math.min(...since) < APPROVAL_ARM_MS ? "just shown" : "readable";
+  }
 }
 
 export type LiveState = "active" | "waiting" | "stopped" | "done" | "error" | "killed";
@@ -80,8 +114,8 @@ export type Effect =
   | { type: "close" }
   | { type: "open-session"; sessionID: string }
   | { type: "message"; member: string }
-  | { type: "kill"; member: string }
-  | { type: "approve"; pending: Pending[] }
+  | { type: "kill"; member: string; joined: boolean }
+  | { type: "approve"; pending: Pending }
   | { type: "deny"; pending: Pending }
   | { type: "approve-request" }
   | { type: "revise-request" }
@@ -214,7 +248,7 @@ function plural(count: number, noun: string): string {
 }
 
 /** Left and right text on one row; the left side gives way first. */
-function spread(left: Seg[], right: Seg[], width: number): Seg[] {
+export function spread(left: Seg[], right: Seg[], width: number): Seg[] {
   const rightWidth = right.reduce((sum, seg) => sum + widthOf(seg.text), 0);
   if (rightWidth + 8 > width) return fit(left, width);
   const room = width - rightWidth - 1;
@@ -223,7 +257,7 @@ function spread(left: Seg[], right: Seg[], width: number): Seg[] {
   return [...shown, { text: " ".repeat(room - used + 1) }, ...right];
 }
 
-function fit(segs: Seg[], width: number): Seg[] {
+export function fit(segs: Seg[], width: number): Seg[] {
   const out: Seg[] = [];
   let room = width;
   for (const seg of segs) {
@@ -274,8 +308,10 @@ export function toLive(
   pending: readonly Omit<Pending, "member">[],
 ): Live {
   const members = run.members.map((member): LiveMember => {
+    // A joined conversation that left is its person's own again, and so are its requests.
+    const left = member.joined === true && member.state === "killed";
     const own = pending
-      .filter((entry) => entry.sessionID === member.sessionID)
+      .filter((entry) => !left && entry.sessionID === member.sessionID)
       .map((entry): Pending => ({ ...entry, member: member.name }));
     return {
       ...member,
@@ -343,6 +379,7 @@ export function statusRow(live: Live, width: number, now: number): Line {
   if (ask !== undefined) {
     const keys = ask.kind === "approval" ? "ctrl+k approve · alt+j open" : "alt+j answer";
     return {
+      request: ask.id,
       segs: spread(
         [
           { text: "● ", tone: "warning" },
@@ -385,7 +422,7 @@ export function statusRow(live: Live, width: number, now: number): Line {
   };
 }
 
-function oneLine(text: string): string {
+export function oneLine(text: string): string {
   return clean(text).replace(/\s+/g, " ").trim();
 }
 
@@ -405,7 +442,7 @@ function progressText(live: Live): string {
 // ---------------------------------------------------------------------------
 
 /** Keep `focus` (a block of rows) inside a window of `height` rows. */
-function windowed(lines: Line[], height: number, focus: { start: number; end: number } | null): Line[] {
+export function windowed(lines: Line[], height: number, focus: { start: number; end: number } | null): Line[] {
   if (lines.length <= height) return lines;
   const last = lines.length - height;
   if (focus === null) return lines.slice(0, height);
@@ -557,7 +594,7 @@ function messageBody(live: Live, view: View, width: number, now: number): Line[]
   return [{ segs: postHeading(post, width, now) }, { segs: [] }, ...documentLines(post.text, width)];
 }
 
-function scrolled(lines: Line[], height: number, scroll: number): Line[] {
+export function scrolled(lines: Line[], height: number, scroll: number): Line[] {
   const start = Math.max(0, Math.min(scroll, lines.length - height));
   return lines.slice(start, start + height);
 }
@@ -592,7 +629,7 @@ function paneHeight(live: Live, size: Size): number {
   return Math.max(1, size.height - HEADER_ROWS - footerRows(live) - 2);
 }
 
-function hints(entries: ReadonlyArray<[string, string]>, width: number): Line {
+export function hints(entries: ReadonlyArray<[string, string]>, width: number): Line {
   const segs: Seg[] = [];
   let used = 0;
   for (const [key, label] of entries) {
@@ -611,6 +648,7 @@ function pendingLine(live: Live, width: number): Line[] {
   const more = live.pending.length > 1 ? ` (+${live.pending.length - 1} more)` : "";
   return [
     {
+      request: ask.id,
       segs: spread(
         [
           { text: `@${ask.member}`, tone: "warning", bold: true },
@@ -737,7 +775,7 @@ function workerDetails(live: Live, member: LiveMember, width: number, height: nu
   fact("Added by", member.parent === null ? null : `@${member.parent}`);
   for (const ask of member.pending) {
     lines.push({ segs: [] }, { segs: [{ text: ask.kind === "approval" ? "Needs approval" : "Has a question", tone: "warning", bold: true }] });
-    for (const text of wrap(ask.summary, inner)) lines.push({ segs: [{ text }] });
+    for (const text of wrap(ask.summary, inner)) lines.push({ request: ask.id, segs: [{ text }] });
   }
   const last = live.run.posts.findLast((post) => post.from === member.name);
   if (last !== undefined) {
@@ -835,9 +873,9 @@ export function press(live: Live, view: View, key: Key, size: Size, document: st
 }
 
 /** Rows to move by, or an end to jump to. */
-type Step = number | "first" | "last";
+export type Step = number | "first" | "last";
 
-function step(key: Key, page: number): Step | null {
+export function step(key: string, page: number): Step | null {
   switch (key) {
     case "j":
     case "down":
@@ -858,7 +896,7 @@ function step(key: Key, page: number): Step | null {
   }
 }
 
-function moved(index: number, count: number, by: Step): number {
+export function moved(index: number, count: number, by: Step): number {
   if (by === "first") return 0;
   if (by === "last") return Math.max(0, count - 1);
   return Math.max(0, Math.min(count - 1, index + by));
@@ -975,11 +1013,11 @@ function pressWorkers(live: Live, view: View, key: Key): Result {
     case "o":
       return { view, effect: openMember(member) };
     case "shift+k":
-      return member === null ? { view } : { view, effect: { type: "kill", member: member.name } };
+      return member === null ? { view } : { view, effect: { type: "kill", member: member.name, joined: member.joined === true } };
     case "shift+a":
       return approval === undefined
         ? { view, effect: { type: "notice", message: "This worker isn't waiting for approval." } }
-        : { view, effect: { type: "approve", pending: member?.pending.filter((ask) => ask.kind === "approval") ?? [] } };
+        : { view, effect: { type: "approve", pending: approval } };
     case "shift+d":
       return approval === undefined
         ? { view, effect: { type: "notice", message: "This worker isn't waiting for approval." } }

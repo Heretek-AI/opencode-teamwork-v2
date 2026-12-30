@@ -15,6 +15,7 @@ import {
   loadTeamworkProgress,
   loadTeamworkRequest,
   loadTeamworkSessionMap,
+  memberBySession,
   readBoard,
   readBoardTimes,
   teamworkRequestRevision,
@@ -35,6 +36,7 @@ import type {
   UiSnapshot,
   UiSnapshotInput,
   UiTeamwork,
+  UiWorker,
 } from "./ui-contract.js";
 
 /** Files whose change means the snapshot changed. */
@@ -65,6 +67,8 @@ const ARTIFACTS: ReadonlyArray<{ id: string; title: string }> = [
 ];
 
 const RUN_LIST_TTL_MS = 2_000;
+/** Runs the Agent View looks into for worker conversations. */
+const WORKER_RUNS = 100;
 
 export interface UiBridgeDeps {
   projectDir: () => string;
@@ -79,6 +83,7 @@ export interface UiBridgeDeps {
 
 export interface UiBridge {
   snapshot: (input: UiSnapshotInput) => UiSnapshot;
+  workers: () => { workers: UiWorker[] };
   artifact: (input: { sessionID: string; id: string }) => UiArtifactText;
   act: (input: UiActionInput) => Promise<UiActionResult>;
 }
@@ -139,6 +144,7 @@ function swarmMembers(runDir: string, conversationID: string | null, posts: UiPo
     lastPostSeq: member.lastPostSeq,
     lastPostAt: lastPost.get(member.name)?.at ?? null,
     parked: member.state === "waiting",
+    ...(member.joinedFrom === undefined ? {} : { joined: true as const }),
   }));
   if (!members.some((member) => member.name === "coordinator")) {
     const last = lastPost.get("coordinator");
@@ -283,7 +289,7 @@ export function buildUiRun(run: RunHandle): UiRun {
 
 function runInvolves(run: RunHandle, sessionID: string): boolean {
   if (loadRunConversation(run.runDir)?.sessionID === sessionID) return true;
-  if (loadMembers(run.runDir).members.some((member) => member.sessionID === sessionID)) return true;
+  if (memberBySession(run.runDir, sessionID) !== null) return true;
   return loadTeamworkSessionMap(run.runDir)?.sessions[sessionID] !== undefined;
 }
 
@@ -316,15 +322,19 @@ export function createUiBridge(deps: UiBridgeDeps): UiBridge {
     return listing.runs;
   };
 
+  const warnOnce = (run: RunHandle, error: unknown): void => {
+    if (warnedRuns.has(run.runId)) return;
+    warnedRuns.add(run.runId);
+    deps.warn(`live board skipped run ${run.runId}: ${error instanceof Error ? error.message : String(error)}`);
+  };
+
   const findRun = (sessionID: string): RunHandle | null => {
     for (const run of runsNewestFirst()) {
       try {
         if (runInvolves(run, sessionID)) return run;
       } catch (error) {
-        // One damaged run must not blind the UI to the others; say so once.
-        if (warnedRuns.has(run.runId)) continue;
-        warnedRuns.add(run.runId);
-        deps.warn(`live board skipped run ${run.runId}: ${error instanceof Error ? error.message : String(error)}`);
+        // One damaged run must not blind the UI to the others.
+        warnOnce(run, error);
       }
     }
     return null;
@@ -404,7 +414,7 @@ export function createUiBridge(deps: UiBridgeDeps): UiBridge {
       case "start": {
         const started = await deps.start(input.sessionID, input.text);
         listing = null;
-        return { ok: true, message: started.runId };
+        return { ok: true, message: input.text === "leave" ? "This conversation left the swarm" : started.runId };
       }
       case "message":
         return await message(input.sessionID, input.member, input.text);
@@ -417,7 +427,30 @@ export function createUiBridge(deps: UiBridgeDeps): UiBridge {
     }
   };
 
+  const workersOf = (run: RunHandle): UiWorker[] => {
+    const owner = loadRunConversation(run.runDir)?.sessionID;
+    if (owner === undefined) return [];
+    // A joined conversation is the person's own, so it keeps its own row.
+    return loadMembers(run.runDir).members.flatMap((member) =>
+      member.sessionID === null || member.sessionID === owner || member.joinedFrom !== undefined
+        ? []
+        : [{ sessionID: member.sessionID, owner, name: member.name }],
+    );
+  };
+
   return {
+    workers: () => ({
+      workers: runsNewestFirst()
+        .slice(0, WORKER_RUNS)
+        .flatMap((run) => {
+          try {
+            return workersOf(run);
+          } catch (error) {
+            warnOnce(run, error);
+            return [];
+          }
+        }),
+    }),
     snapshot: (input) => {
       const run = findRun(input.sessionID);
       if (run === null) return { version: "none", unchanged: input.version === "none", run: null };
@@ -455,6 +488,7 @@ export async function registerUiRpc(
   const registration = await register.call(rpc, UI_RPC, {
     // `try` turns a thrown error into the rejected promise the host expects.
     snapshot: (input: UiSnapshotInput) => Promise.try(bridge.snapshot, input),
+    workers: () => Promise.try(bridge.workers),
     artifact: (input: { sessionID: string; id: string }) => Promise.try(bridge.artifact, input),
     act: (input: UiActionInput) => bridge.act(input),
   });

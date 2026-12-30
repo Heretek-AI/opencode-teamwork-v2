@@ -188,7 +188,7 @@ function fakeSessionApi(host: HostControl): Record<string, (arg?: unknown) => Pr
         model: existing?.["model"] ?? { id: "host-model", providerID: "hostprov" },
         tokens: host.tokensOverride ?? { input: 10, output: 5, reasoning: 2, cache: { read: 999, write: 7 } },
         outcome: host.getOutcome.get(sessionID) ?? (busy ? undefined : "succeeded"),
-        time: busy ? { busy: 12345 } : { idle: 12345 },
+        time: busy ? { busy: Date.now() } : { idle: 12345 },
       };
     },
     context: async (arg?: unknown) => {

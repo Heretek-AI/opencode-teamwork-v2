@@ -3,11 +3,14 @@
  * artifact review for `/swarm` and `/teamwork`. All state and layout come from
  * `model.ts`; this file only talks to the host.
  */
-import { createElement, insert, setProp } from "@opentui/solid";
-import type { Child, HostElement } from "@opentui/solid";
+import { insert, setProp } from "@opentui/solid";
+import type { HostElement } from "@opentui/solid";
 import { createSignal, onCleanup, untrack } from "solid-js";
 import { UI_RPC } from "../plugin/ui-contract.js";
-import type { UiActionInput, UiActionResult, UiArtifactText, UiRun, UiSnapshot, UiSnapshotInput } from "../plugin/ui-contract.js";
+import type { UiActionInput, UiArtifactText, UiRun } from "../plugin/ui-contract.js";
+import { AGENTS_PANEL, AgentView } from "./agent-view.js";
+import { Draw, messageOf } from "./context.js";
+import type { Command, HostContext, Location, PanelInput, PermissionRequest, UiRpcClient } from "./context.js";
 import {
   clean,
   click,
@@ -15,101 +18,18 @@ import {
   initialView,
   KEYS,
   press,
+  ReadableRequests,
   render,
   selectedArtifact,
   statusRow,
   toLive,
 } from "./model.js";
-import type { Effect, Line, Live, Pane, PaneId, Pending, Result, Screen, ScreenName, Size, Tone, View } from "./model.js";
-
-// ---------------------------------------------------------------------------
-// Host API (subset)
-// ---------------------------------------------------------------------------
-
-type Color = object;
-interface Location {
-  directory: string;
-}
-interface PermissionRequest {
-  id: string;
-  sessionID: string;
-  action: string;
-  resources: string[];
-  message?: string;
-}
-interface UiRpcClient {
-  snapshot(input: UiSnapshotInput, options: { location?: Location }): Promise<UiSnapshot>;
-  artifact(input: { sessionID: string; id: string }, options: { location?: Location }): Promise<UiArtifactText>;
-  act(input: UiActionInput, options: { location?: Location }): Promise<UiActionResult>;
-}
-interface Command {
-  id?: string;
-  title?: string;
-  group?: string;
-  enabled?: () => boolean;
-  bind?: string | false;
-  palette?: true;
-  slash?: { name: string; aliases?: string[]; arguments?: true };
-  run: (input?: string) => false | void;
-}
-interface HostContext {
-  client: {
-    rpc(definition: typeof UI_RPC): UiRpcClient;
-    session: { create(input: { location: Location }): Promise<{ id: string }> };
-    permission: {
-      request: { list(input: { location: Location }): Promise<{ data: PermissionRequest[] }> };
-      reply(input: { sessionID: string; requestID: string; decision: "once" | "reject"; message?: string }): Promise<unknown>;
-    };
-  };
-  data: {
-    on(type: string, handler: () => void): () => void;
-    session: {
-      get(sessionID: string): { location?: Location } | undefined;
-      status(sessionID: string): "idle" | "running";
-      form: { list(sessionID: string): Array<{ id: string; title: string }> | undefined };
-    };
-    location: { default(): Location };
-  };
-  theme: {
-    hue: { accent: Record<string, Color> };
-    text: { base: Color; muted: Color; faint: Color; feedback: Record<"success" | "warning" | "error", { base: Color }> };
-    background: { base: Color; raised: { high: Color; max: Color } };
-    border: { base: Color };
-  };
-  themeMode: "dark" | "light";
-  renderer: { readonly currentFocusedRenderable?: { plainText?: unknown; setText?: (text: string) => void } | null };
-  keymap: {
-    layer(factory: () => { mode?: string; priority?: number; enabled?: () => boolean; commands: Command[] }): void;
-    dispatch(id: string): void;
-    mode: { push(mode: string): () => void };
-  };
-  ui: {
-    slot(claim: { append: string; render: (input: never) => Child }): () => void;
-    panel: {
-      open(name: string, options: { presentation: "fullscreen" }): boolean;
-      close(): void;
-      current(): { name: string; sessionID: string } | undefined;
-    };
-    router: {
-      current(): { type: string; sessionID?: string };
-      navigate(to: { type: "session"; sessionID: string }): void;
-    };
-    toast: { show(options: { message: string; variant: "info" | "success" | "warning" | "error" }): void };
-    dialog: {
-      confirm(options: { title: string; message: string; label?: { confirm?: string; cancel?: string } }): Promise<boolean | undefined>;
-      prompt(options: { title: string; description?: string; placeholder?: string }): Promise<string | undefined>;
-    };
-  };
-}
+import type { Effect, Line, Live, Pane, PaneId, Pending, Result, Screen, ScreenName, Size, View } from "./model.js";
 
 const PANEL = "teamwork";
 const MODE = "teamwork";
 const POLL_ACTIVE_MS = 1_000;
 const POLL_IDLE_MS = 3_000;
-
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 /** What the plugin currently knows about the open conversation. */
 interface Tracked {
@@ -121,7 +41,9 @@ interface Tracked {
 
 class Teamwork {
   readonly #ctx: HostContext;
+  readonly #draw: Draw;
   readonly #rpc: UiRpcClient;
+  readonly #agents: AgentView;
   readonly #tracked = createSignal<Tracked | null>(null);
   readonly #requests = createSignal<PermissionRequest[]>([]);
   readonly #view = createSignal<View>(initialView("board"));
@@ -131,6 +53,7 @@ class Teamwork {
   /** Post count at which the status row was dismissed, per run. */
   readonly #dismissed = createSignal<ReadonlyMap<string, number>>(new Map());
   readonly #seen = new Map<string, string>();
+  readonly #readable = new ReadableRequests();
   #timer: ReturnType<typeof setTimeout> | undefined;
   #polling = false;
   #pollAgain = false;
@@ -140,17 +63,21 @@ class Teamwork {
 
   constructor(ctx: HostContext) {
     this.#ctx = ctx;
+    this.#draw = new Draw(ctx);
     this.#rpc = ctx.client.rpc(UI_RPC);
+    this.#agents = new AgentView(ctx, this.#rpc);
   }
 
   start(): () => void {
     this.#registerSlots();
     this.#registerCommands();
+    const stopAgents = this.#agents.start();
     const stops = ["permission.asked", "permission.replied"].map((type) => this.#ctx.data.on(type, () => this.#poll()));
     this.#poll();
     return () => {
       this.#disposed = true;
       clearTimeout(this.#timer);
+      stopAgents();
       for (const stop of stops) stop();
     };
   }
@@ -310,7 +237,7 @@ class Teamwork {
   async #act(input: UiActionInput, location?: Location): Promise<boolean> {
     const target = location ?? untrack(this.#tracked[0])?.location ?? this.#ctx.data.location.default();
     const result = await this.#rpc.act(input, { location: target });
-    if (input.action !== "start" || !result.ok) this.#toast(result.message, result.ok ? "success" : "error");
+    if (input.action !== "start" || input.text === "leave" || !result.ok) this.#toast(result.message, result.ok ? "success" : "error");
     return result.ok;
   }
 
@@ -328,17 +255,27 @@ class Teamwork {
     });
   }
 
-  #reply(pending: readonly Pending[], decision: "once" | "reject", message?: string): void {
+  /** Approves only what the person could read here; otherwise its own conversation shows all of it. */
+  #approve(pending: Pending): void {
+    const state = this.#readable.state(pending.id, Date.now());
+    if (state === "just shown") return;
+    if (state === "readable") {
+      this.#reply(pending, "once");
+      return;
+    }
+    this.#toast(`Read what @${pending.member} asks first: it does not fit on the previous screen.`);
+    this.#perform({ type: "open-session", sessionID: pending.sessionID });
+  }
+
+  #reply(entry: Pending, decision: "once" | "reject", message?: string): void {
     this.#run(async () => {
-      for (const entry of pending) {
-        await this.#ctx.client.permission.reply({
-          sessionID: entry.sessionID,
-          requestID: entry.id,
-          decision,
-          ...(message === undefined ? {} : { message }),
-        });
-        this.#toast(`${decision === "once" ? "Approved" : "Denied"} @${entry.member}: ${entry.summary}`, decision === "once" ? "success" : "warning");
-      }
+      await this.#ctx.client.permission.reply({
+        sessionID: entry.sessionID,
+        requestID: entry.id,
+        decision,
+        ...(message === undefined ? {} : { message }),
+      });
+      this.#toast(`${decision === "once" ? "Approved" : "Denied"} @${entry.member}: ${entry.summary}`, decision === "once" ? "success" : "warning");
     });
   }
 
@@ -395,7 +332,7 @@ class Teamwork {
         this.#ctx.ui.router.navigate({ type: "session", sessionID: effect.sessionID });
         return;
       case "approve":
-        this.#reply(effect.pending, "once");
+        this.#approve(effect.pending);
         return;
       case "deny":
         this.#run(async () => {
@@ -405,7 +342,7 @@ class Teamwork {
             placeholder: "What should it do instead? (optional)",
           });
           if (reason === undefined) return;
-          this.#reply([effect.pending], "reject", reason.trim() === "" ? undefined : reason.trim());
+          this.#reply(effect.pending, "reject", reason.trim() === "" ? undefined : reason.trim());
         });
         return;
       case "message":
@@ -422,7 +359,9 @@ class Teamwork {
         this.#run(async () => {
           const sure = await this.#ctx.ui.dialog.confirm({
             title: `Remove @${effect.member}?`,
-            message: "This stops the worker and deletes its conversation and workspace. A workspace with unlanded work is kept.",
+            message: effect.joined
+              ? "This conversation joined the swarm from outside. It leaves the swarm and is kept."
+              : "This stops the worker and deletes its conversation and workspace. A workspace with unlanded work is kept.",
             label: { confirm: "Remove", cancel: "Keep" },
           });
           if (sure === true) await this.#act({ action: "kill", sessionID, member: effect.member });
@@ -462,7 +401,7 @@ class Teamwork {
     const slash = (input?: string): void => {
       const text = (input ?? "").trim();
       if (text === "board" || (text === "" && untrack(live) !== null)) this.#open("board");
-      else if (text === "") this.#toast("Usage: /swarm <task>");
+      else if (text === "") this.#toast("Usage: /swarm <task>, or /swarm join to help another conversation's swarm");
       else this.#startRun(text);
     };
     const group = "Teamwork";
@@ -571,7 +510,7 @@ class Teamwork {
 
   #approveFirst(): void {
     const next = untrack(() => this.#firstPending());
-    if (next?.kind === "approval") this.#reply([next], "once");
+    if (next?.kind === "approval") this.#approve(next);
   }
 
   #key(key: (typeof KEYS)[number]): void {
@@ -614,15 +553,21 @@ class Teamwork {
     this.#ctx.ui.slot({
       append: "session.composer.top",
       render: () => {
-        const root = this.#box({ width: "100%", flexShrink: 0, paddingLeft: 2, paddingRight: 2 });
+        const root = this.#draw.box({ width: "100%", flexShrink: 0, paddingLeft: 2, paddingRight: 2 });
         const [width, setWidth] = createSignal(80);
         setProp(root, "onSizeChange", () => {
           if (root.width !== untrack(width)) setWidth(root.width);
         });
         insert(root, () => {
           const live = this.#live();
-          if (live === null || !this.#statusVisible(live)) return null;
-          const row = this.#line(statusRow(this.#elsewhere(live), Math.max(20, width() - 4), this.#now[0]()));
+          if (live === null || !this.#statusVisible(live)) {
+            this.#readable.gone("status");
+            return null;
+          }
+          const elsewhere = this.#elsewhere(live);
+          const line = statusRow(elsewhere, Math.max(20, width() - 4), this.#now[0]());
+          this.#readable.drew("status", [line], elsewhere.pending, Date.now());
+          const row = this.#draw.line(line);
           setProp(row, "onMouseDown", () => this.#open("board"));
           return row;
         });
@@ -631,9 +576,12 @@ class Teamwork {
     });
     this.#ctx.ui.slot({
       append: "session.panel",
-      render: (input: { readonly name: string }) => {
-        const outer = this.#box({ flexGrow: 1, width: "100%" });
-        insert(outer, () => (input.name === PANEL ? this.#panel() : null));
+      render: (input: PanelInput) => {
+        const outer = this.#draw.box({ flexGrow: 1, width: "100%" });
+        insert(outer, () => {
+          if (input.name === PANEL) return this.#panel();
+          return input.name === AGENTS_PANEL ? this.#agents.render(input) : null;
+        });
         return outer;
       },
     });
@@ -645,35 +593,38 @@ class Teamwork {
     onCleanup(() => {
       release();
       this.#rememberSeen();
+      this.#readable.gone("panel");
     });
-    const root = this.#box({ flexGrow: 1, width: "100%", height: "100%", flexDirection: "column", backgroundColor: this.#ctx.theme.background.base });
+    const root = this.#draw.box({ flexGrow: 1, width: "100%", height: "100%", flexDirection: "column", backgroundColor: this.#ctx.theme.background.base });
     setProp(root, "onSizeChange", () => {
       const size = untrack(this.#size[0]);
       if (root.width !== size.width || root.height !== size.height) this.#size[1]({ width: root.width, height: root.height });
     });
     insert(root, () => {
       const live = this.#live();
-      if (live === null) return this.#line({ segs: [{ text: "No swarm in this conversation.", tone: "muted" }] });
+      if (live === null) return this.#draw.line({ segs: [{ text: "No swarm in this conversation.", tone: "muted" }] });
       const view = this.#view[0]();
-      return this.#screen(render(live, view, this.#size[0](), this.#now[0](), this.#documentText(live, view) ?? this.#failure[0]()));
+      const screen = render(live, view, this.#size[0](), this.#now[0](), this.#documentText(live, view) ?? this.#failure[0]());
+      this.#readable.drew("panel", [...screen.panes.flatMap((pane) => pane.lines), ...screen.footer], live.pending, Date.now());
+      return this.#screen(screen);
     });
     return root;
   }
 
   #screen(screen: Screen): HostElement[] {
     const bar = (lines: Line[]): HostElement => {
-      const box = this.#box({ flexDirection: "column", flexShrink: 0, height: lines.length, paddingLeft: 1, paddingRight: 1 });
-      insert(box, lines.map((line) => this.#line(line)));
+      const box = this.#draw.box({ flexDirection: "column", flexShrink: 0, height: lines.length, paddingLeft: 1, paddingRight: 1 });
+      insert(box, lines.map((line) => this.#draw.line(line)));
       return box;
     };
-    const body = this.#box({ flexDirection: "row", flexGrow: 1 });
+    const body = this.#draw.box({ flexDirection: "row", flexGrow: 1 });
     insert(body, screen.panes.map((pane) => this.#pane(pane)));
     return [bar(screen.header), body, bar(screen.footer)];
   }
 
   #pane(pane: Pane): HostElement {
     const { theme } = this.#ctx;
-    const box = this.#box({
+    const box = this.#draw.box({
       flexDirection: "column",
       width: pane.width,
       height: "100%",
@@ -681,7 +632,7 @@ class Teamwork {
       overflow: "hidden",
       border: true,
       borderStyle: "rounded",
-      borderColor: pane.focused ? this.#color("accent") : theme.border.base,
+      borderColor: pane.focused ? this.#draw.color("accent") : theme.border.base,
       title: ` ${pane.title} `,
       paddingLeft: 1,
       paddingRight: 1,
@@ -695,7 +646,7 @@ class Teamwork {
     insert(
       box,
       pane.lines.map((line) => {
-        const row = this.#line(line);
+        const row = this.#draw.line(line);
         const { hit } = line;
         if (hit !== undefined) {
           setProp(row, "onMouseDown", (event: { stopPropagation?: () => void }) => {
@@ -707,50 +658,6 @@ class Teamwork {
       }),
     );
     return box;
-  }
-
-  #box(props: Record<string, unknown>): HostElement {
-    const box = createElement("box");
-    for (const [name, value] of Object.entries(props)) setProp(box, name, value);
-    return box;
-  }
-
-  #line(line: Line): HostElement {
-    const { theme } = this.#ctx;
-    const row = this.#box({
-      height: 1,
-      width: "100%",
-      flexShrink: 0,
-      ...(line.selected === undefined ? {} : { backgroundColor: line.selected === "strong" ? theme.background.raised.max : theme.background.raised.high }),
-    });
-    const text = createElement("text");
-    setProp(text, "wrapMode", "none");
-    setProp(text, "fg", theme.text.base);
-    insert(
-      text,
-      line.segs.map((seg) => {
-        const span = createElement("span");
-        setProp(span, "style", { fg: this.#color(seg.tone ?? "base"), ...(seg.bold === true ? { bold: true } : {}) });
-        insert(span, clean(seg.text));
-        return span;
-      }),
-    );
-    insert(row, text);
-    return row;
-  }
-
-  #color(tone: Tone): Color {
-    const { theme, themeMode } = this.#ctx;
-    switch (tone) {
-      case "accent":
-        return theme.hue.accent[themeMode === "dark" ? "400" : "600"] ?? theme.text.base;
-      case "success":
-      case "warning":
-      case "error":
-        return theme.text.feedback[tone].base;
-      default:
-        return theme.text[tone];
-    }
   }
 }
 

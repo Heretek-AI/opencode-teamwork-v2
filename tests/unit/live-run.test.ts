@@ -1,6 +1,6 @@
 /** The server half of the terminal UI, specialist reports, and wake-ups, against a real run store. */
 import { afterAll, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TeamworkRole } from "../../src/core/index.ts";
@@ -13,7 +13,8 @@ mkdirSync(join(root, "xdg"));
 const core = await import("../../src/core/index.ts");
 const { createUiBridge } = await import("../../src/plugin/ui-bridge.ts");
 const { createTeamworkReports } = await import("../../src/plugin/teamwork-reports.ts");
-const { MAX_WAKES, noteRead, wakeMentioned } = await import("../../src/plugin/mention-wake.ts");
+const { MAX_WAKES, noteRead, recoverWakes, wakeMentioned } = await import("../../src/plugin/mention-wake.ts");
+const { shared } = await import("../../src/plugin/shared.ts");
 
 afterAll(() => {
   if (previousXdg === undefined) delete process.env["XDG_DATA_HOME"];
@@ -27,6 +28,11 @@ beforeEach(() => {
   project = join(root, `project-${count++}`);
   mkdirSync(project);
 });
+
+/** A new host process: the same run store, none of the old one's watchers. */
+function restartHost(): void {
+  for (const name of ["watched", "wakes"]) Reflect.deleteProperty(globalThis, Symbol.for(`opencode-teamwork.${name}`));
+}
 
 const settle = () => Bun.sleep(30);
 
@@ -43,6 +49,7 @@ function fakeSessions() {
     prompts,
     warnings,
     refuse: false,
+    hang: false,
     replies: new Map<string, string>(),
     start,
     finish: async (sessionID: string) => {
@@ -56,6 +63,7 @@ function fakeSessions() {
       busy: async (sessionID: string): Promise<boolean | null> => running.has(sessionID),
       prompt: async (sessionID: string, text: string) => {
         if (host.refuse) throw new Error("overloaded");
+        if (host.hang) await new Promise<void>(() => {});
         prompts.push({ sessionID, text });
         start(sessionID);
       },
@@ -111,7 +119,9 @@ describe("specialist reports", () => {
   function team() {
     const { run, session } = teamRun();
     const host = fakeSessions();
-    const reports = createTeamworkReports({ ...host.deps, lastReply: async (id) => host.replies.get(id) ?? "" }, 1);
+    const reportsOf = (from: typeof host, cutOff: readonly string[] = []) =>
+      createTeamworkReports({ ...from.deps, cutOff: async (id) => cutOff.includes(id), lastReply: async (id) => from.replies.get(id) ?? "" }, 1);
+    const reports = reportsOf(host);
     const add = (role: TeamworkRole, name: string) => {
       const record = session(role, name);
       core.registerTeamworkSession(run.runDir, record);
@@ -120,7 +130,7 @@ describe("specialist reports", () => {
       reports.follow(run.runDir, record.sessionID);
     };
     const state = (name: string) => core.loadMembers(run.runDir).members.find((entry) => entry.name === name)?.state;
-    return { run, host, reports, add, state };
+    return { run, host, reports, reportsOf, add, state };
   }
 
   test("a specialist reports to the orchestrator, which reports to the person's conversation once nobody works", async () => {
@@ -174,6 +184,177 @@ describe("specialist reports", () => {
     expect(host.prompts).toHaveLength(1);
     expect(state("reviewer-2")).toBe("stopped");
   });
+
+  test("after a restart, finished and interrupted specialists still report, once", async () => {
+    const { run, reportsOf, add, state } = team();
+    add("orchestrator", "orchestrator-1");
+    add("implementer", "implementer-1");
+    add("implementer", "implementer-2");
+    restartHost();
+    const next = fakeSessions();
+    next.start("ses_implementer-1");
+    const reports = reportsOf(next, ["ses_implementer-2", "ses_orchestrator-1"]);
+    reports.recover(run.runDir);
+    reports.recover(run.runDir);
+    await settle();
+    expect(next.prompts.map((prompt) => prompt.sessionID)).toEqual(["ses_orchestrator-1"]);
+    expect(next.prompts[0]?.text).toContain("implementer-2");
+    expect(next.prompts[0]?.text).toContain("OpenCode restarted");
+    next.replies.set("ses_implementer-1", "Wrote the parser.");
+    await next.finish("ses_implementer-1");
+    reports.recover(run.runDir);
+    await settle();
+    expect(next.prompts).toHaveLength(2);
+    expect(next.prompts[1]?.text).toContain("Wrote the parser.");
+    expect(state("implementer-1")).toBe("stopped");
+  });
+
+  test("a restart in the middle of a hand-over does not lose the report", async () => {
+    const { run, host, reportsOf, add } = team();
+    add("orchestrator", "orchestrator-1");
+    add("implementer", "implementer-1");
+    await host.finish("ses_orchestrator-1");
+    host.hang = true;
+    await host.finish("ses_implementer-1");
+    restartHost();
+    const next = fakeSessions();
+    next.replies.set("ses_implementer-1", "Wrote the store.");
+    reportsOf(next).recover(run.runDir);
+    await settle();
+    expect(next.prompts.map((prompt) => prompt.sessionID)).toEqual(["ses_orchestrator-1"]);
+    expect(next.prompts[0]?.text).toContain("Wrote the store.");
+    restartHost();
+    const third = fakeSessions();
+    third.start("ses_orchestrator-1");
+    reportsOf(third).recover(run.runDir);
+    await settle();
+    expect(third.prompts).toEqual([]);
+  });
+
+  test("a host that cannot say at once whether a turn was cut off still gets the report", async () => {
+    const { run, add } = team();
+    add("orchestrator", "orchestrator-1");
+    add("implementer", "implementer-1");
+    restartHost();
+    const next = fakeSessions();
+    next.start("ses_orchestrator-1");
+    const asked = new Set<string>();
+    const cutOff = async (id: string) => {
+      if (asked.has(id)) return false;
+      asked.add(id);
+      throw new Error("starting");
+    };
+    createTeamworkReports({ ...next.deps, cutOff, lastReply: async () => "Wrote the store." }, 1).recover(run.runDir);
+    await settle();
+    await next.finish("ses_orchestrator-1");
+    expect(next.prompts.map((prompt) => prompt.sessionID)).toEqual(["ses_orchestrator-1", "ses_person"]);
+  });
+
+  test("a removed specialist does not keep the others from being picked up", async () => {
+    const { run, reportsOf, add } = team();
+    add("orchestrator", "orchestrator-1");
+    add("implementer", "implementer-1");
+    add("implementer", "implementer-2");
+    core.markMemberKilled(run.runDir, "implementer-1");
+    restartHost();
+    const next = fakeSessions();
+    next.start("ses_orchestrator-1");
+    next.replies.set("ses_implementer-2", "Wrote the store.");
+    reportsOf(next).recover(run.runDir);
+    await settle();
+    expect(next.prompts.map((prompt) => prompt.sessionID)).toEqual(["ses_orchestrator-1"]);
+    expect(next.prompts[0]?.text).toContain("implementer-2");
+    expect(Object.keys(core.loadRunDelivery(run.runDir)?.reports ?? {})).toEqual(["ses_orchestrator-1"]);
+  });
+
+  test("a report that arrives does not settle the next one of the same specialist", async () => {
+    const { run, reportsOf, add } = team();
+    add("orchestrator", "orchestrator-1");
+    add("implementer", "implementer-1");
+    restartHost();
+    const host = fakeSessions();
+    host.start("ses_orchestrator-1");
+    host.start("ses_implementer-1");
+    const arrivals: Array<() => void> = [];
+    const prompt = async () => await new Promise<void>((resolve) => arrivals.push(resolve));
+    host.deps.prompt = prompt;
+    const reports = reportsOf(host);
+    reports.recover(run.runDir);
+    await host.finish("ses_implementer-1");
+    host.start("ses_implementer-1");
+    reports.resumed(run.runDir, "ses_implementer-1");
+    await host.finish("ses_implementer-1");
+    expect(arrivals).toHaveLength(2);
+    const pending = () => Object.keys(core.loadRunDelivery(run.runDir)?.reports ?? {});
+    arrivals[0]?.();
+    await settle();
+    expect(pending()).toContain("ses_implementer-1");
+    arrivals[1]?.();
+    await settle();
+    expect(pending()).not.toContain("ses_implementer-1");
+  });
+
+  test("only the first host takes over what a stopped one left", () => {
+    const { run, add } = team();
+    add("orchestrator", "orchestrator-1");
+    core.updateRunDelivery(run.runDir, { post: { name: "parser", newest: 3, read: 2, wakes: true } });
+    const gone = { pid: 2 ** 22 + 1, stamp: "long ago" };
+    hand(run.runDir, gone);
+    expect(core.claimRunDelivery(run.runDir, "reports", "ses_orchestrator-1", gone)).toBe(true);
+    expect(core.claimRunDelivery(run.runDir, "reports", "ses_orchestrator-1", gone)).toBe(false);
+    expect(core.claimRunDelivery(run.runDir, "posts", "parser", gone)).toBe(false);
+    expect(core.claimRunDelivery(run.runDir, "posts", "nobody", gone)).toBe(false);
+  });
+
+  /** Rewrites who delivers, as if another process had. */
+  function hand(runDir: string, host: { pid: number; stamp: string | null }): void {
+    const file = join(runDir, "delivery.json");
+    const all = JSON.parse(readFileSync(file, "utf8")) as { reports: Record<string, unknown> };
+    for (const id of Object.keys(all.reports)) all.reports[id] = host;
+    writeFileSync(file, JSON.stringify(all));
+  }
+
+  test("reports that another live OpenCode process watches are left to it, not to a stranger with its number", async () => {
+    const script = `const c = await import(${JSON.stringify(join(import.meta.dir, "../../src/core/index.ts"))}); process.stdout.write(JSON.stringify(c.updateRunDelivery(process.argv[1], { pending: "x" }).reports.x) + "\\n"); await Bun.sleep(60000);`;
+    const parent = Bun.spawn([process.execPath, "-e", script, core.createRun(project, { goal: "other" }).runDir], { stdout: "pipe", env: { ...process.env } });
+    const { value } = await parent.stdout.getReader().read();
+    const other = JSON.parse(new TextDecoder().decode(value)) as { pid: number; stamp: string | null };
+    const { run, reportsOf, add } = team();
+    add("orchestrator", "orchestrator-1");
+    const recovered = async (host: { pid: number; stamp: string | null }): Promise<number> => {
+      core.updateRunDelivery(run.runDir, { pending: "ses_orchestrator-1" });
+      hand(run.runDir, host);
+      restartHost();
+      const next = fakeSessions();
+      reportsOf(next).recover(run.runDir);
+      await settle();
+      return next.prompts.length;
+    };
+    try {
+      expect(await recovered(other)).toBe(0);
+      if (other.stamp !== null) expect(await recovered({ ...other, stamp: "an earlier start" })).toBe(1);
+    } finally {
+      parent.kill();
+      await parent.exited;
+    }
+    expect(await recovered(other)).toBe(1);
+  });
+
+  test("a mention cursor written here neither takes over another host's reports nor moves back", () => {
+    const { run, add } = team();
+    add("orchestrator", "orchestrator-1");
+    const other = { pid: process.ppid, stamp: null };
+    hand(run.runDir, other);
+    core.updateRunDelivery(run.runDir, { post: { name: "parser", newest: 3, read: 2, wakes: true } });
+    core.updateRunDelivery(run.runDir, { post: { name: "bench", newest: 4, read: 1, wakes: true } });
+    core.updateRunDelivery(run.runDir, { post: { name: "parser", newest: 5, read: 1, wakes: true } });
+    const stored = core.loadRunDelivery(run.runDir);
+    expect(stored?.reports["ses_orchestrator-1"]).toEqual(other);
+    expect(stored?.posts["parser"]).toMatchObject({ newest: 5, read: 2 });
+    expect(stored?.posts["bench"]).toMatchObject({ newest: 4, read: 1 });
+    writeFileSync(join(run.runDir, "delivery.json"), '{"version":1,"posts":{"parser":{"newest":"3"}},"reports":{}}');
+    expect(() => core.loadRunDelivery(run.runDir)).toThrow("invalid delivery record");
+  });
 });
 
 describe("specialist reports on a failing host", () => {
@@ -184,6 +365,7 @@ describe("specialist reports on a failing host", () => {
     const reports = createTeamworkReports(
       {
         ...host.deps,
+        cutOff: async () => false,
         lastReply: async () => {
           if (failing.reads-- > 0) throw new Error("read refused");
           return "Wrote the store.";
@@ -202,12 +384,27 @@ describe("specialist reports on a failing host", () => {
       host.start(record.sessionID);
       reports.follow(run.runDir, record.sessionID);
     }
+    const watchers = shared("watched", () => new Map<string, number>());
     const finishBoth = async () => {
       await host.finish("ses_orchestrator-1");
       await host.finish("ses_implementer-1");
+      // Retries take as long as the machine needs; wait for the last one, not for a fixed time.
+      while ((watchers.get(`${run.runDir}\0ses_implementer-1`) ?? 0) > 0) await Bun.sleep(1);
     };
     return { run, host, reports, finishBoth };
   }
+
+  test("a report that was handed over stays on record until the orchestrator's next one is", async () => {
+    const { run, host, finishBoth } = pair({});
+    const prompt = host.deps.prompt;
+    host.deps.prompt = async (id, text) => {
+      await prompt(id, text);
+      // Neither change can be written now, so the warnings tell their order.
+      writeFileSync(join(run.runDir, "delivery.json"), "{}");
+    };
+    await finishBoth();
+    expect(host.warnings.map((warning) => /orchestrator-1|implementer-1/.exec(warning)?.[0])).toEqual(["orchestrator-1", "implementer-1"]);
+  });
 
   test("a report survives a reply or a prompt that fails at first", async () => {
     const { host, finishBoth } = pair({ reads: 2, prompts: 2 });
@@ -306,6 +503,25 @@ describe("board mentions wake idle members", () => {
     expect(host.prompts[1]?.text).not.toContain("@parser second");
   });
 
+  test("a post its busy member had not received survives a restart, a received one is not repeated", async () => {
+    const run = swarm("parser", "bench");
+    const host = fakeSessions();
+    wakeMentioned(wake(host), run.runDir, run.runId, say(run, "parser", "@bench first"));
+    await settle();
+    expect(host.prompts).toHaveLength(1);
+    wakeMentioned(wake(host), run.runDir, run.runId, say(run, "parser", "@bench second"));
+    restartHost();
+    const next = fakeSessions();
+    recoverWakes(wake(next), run.runDir, run.runId);
+    await settle();
+    expect(next.prompts.map((prompt) => prompt.sessionID)).toEqual(["ses_bench"]);
+    expect(next.prompts[0]?.text).toContain("@bench second");
+    expect(next.prompts[0]?.text).not.toContain("@bench first");
+    recoverWakes(wake(next), run.runDir, run.runId);
+    await settle();
+    expect(next.prompts).toHaveLength(1);
+  });
+
   test("two members answering each other stop after the limit, with a warning", async () => {
     const run = swarm("parser", "bench");
     const host = fakeSessions();
@@ -318,6 +534,41 @@ describe("board mentions wake idle members", () => {
     await settle();
     expect(host.prompts).toHaveLength(MAX_WAKES);
     expect(host.warnings.join()).toContain(`${MAX_WAKES} times`);
+  });
+});
+
+describe("a member this process already knew", () => {
+  test("still gets the posts another host left behind", async () => {
+    const run = swarm("parser", "bench");
+    const host = fakeSessions();
+    const deps = { ...host.deps, specialists: { canResume: () => false, resumed: () => {} } };
+    wakeMentioned(deps, run.runDir, run.runId, core.appendBoardMessage(run.runDir, { from: "bench", text: "@parser first" }));
+    await settle();
+    await host.finish("ses_parser");
+    const second = core.appendBoardMessage(run.runDir, { from: "bench", text: "@parser second" });
+    core.updateRunDelivery(run.runDir, { post: { name: "parser", newest: second.seq, read: 0, wakes: true } });
+    recoverWakes(deps, run.runDir, run.runId);
+    await settle();
+    expect(host.prompts).toHaveLength(2);
+    expect(host.prompts[1]?.text).toContain("@parser second");
+  });
+});
+
+describe("a wake whose receipt cannot be written", () => {
+  test("still counts as a resumed specialist", async () => {
+    const run = swarm("parser", "bench");
+    const host = fakeSessions();
+    const resumed: string[] = [];
+    const prompt = async (sessionID: string, text: string): Promise<void> => {
+      await host.deps.prompt(sessionID, text);
+      writeFileSync(join(run.runDir, "delivery.json"), "{");
+    };
+    const deps = { ...host.deps, prompt, specialists: { canResume: () => false, resumed: (_run: string, id: string) => void resumed.push(id) } };
+    wakeMentioned(deps, run.runDir, run.runId, core.appendBoardMessage(run.runDir, { from: "bench", text: "@parser go on" }));
+    await settle();
+    expect(host.prompts).toHaveLength(1);
+    expect(resumed).toEqual(["ses_parser"]);
+    expect(host.warnings.join()).toContain("again after a restart");
   });
 });
 
@@ -351,6 +602,19 @@ describe("terminal UI bridge", () => {
       expect(Date.parse(shown?.posts.at(-1)?.at ?? "")).toBeGreaterThan(Date.now() - 60_000);
     }
     expect(ui.snapshot({ sessionID: "ses_stranger" }).run).toBeNull();
+  });
+
+  test("Agent View learns which conversations are workers, and a damaged run hides only itself", () => {
+    const damaged = swarm("lost");
+    const run = swarm("parser");
+    core.addMember(run.runDir, { name: "joined-1", role: "worker", sessionID: "ses_friend", agent: "build", joinedFrom: "build" });
+    writeFileSync(join(damaged.runDir, "members.json"), "{");
+    const { ui, host } = bridge();
+    // A joined conversation is the person's own and stays a row of its own.
+    expect(ui.workers().workers).toEqual([{ sessionID: "ses_parser", owner: "ses_person", name: "parser" }]);
+    ui.workers();
+    expect(host.warnings).toHaveLength(1);
+    expect(host.warnings[0]).toContain(damaged.runId);
   });
 
   test("an unchanged run is not sent again", () => {
