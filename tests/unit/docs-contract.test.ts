@@ -574,6 +574,7 @@ describe("agents frontmatter contract", () => {
     const lead = [...report, ...allow("teamwork_rotate", "teamwork_spawn", "teamwork_interview", "teamwork_plan")];
     const readOnlyWith = (tools: string[]): string[] => [...base, ...search, ...board, ...tools, ...deny("edit", "shell", "subagent")];
     const readOnly = readOnlyWith(report);
+    const judge = [...base, ...search, "allow external_directory", ...board, ...report, ...deny("edit", "shell", "subagent")];
     const builder = [...base, ...search, ...allow("edit", "shell", "external_directory"), ...board, "allow teamwork_status", "deny subagent"];
     const expected: Record<(typeof AGENT_FILES)[number], string[]> = {
       "coordinator.md": [],
@@ -588,10 +589,10 @@ describe("agents frontmatter contract", () => {
       "teamwork-spec-reviewer.md": readOnly,
       "teamwork-test-writer.md": [...base, ...search, ...allow("shell", "external_directory"), ...board, ...allow("teamwork_status", "teamwork_gate", "edit"), "deny subagent"],
       "teamwork-implementer.md": builder,
-      "teamwork-reviewer.md": readOnly,
-      "teamwork-challenger.md": readOnly,
+      "teamwork-reviewer.md": judge,
+      "teamwork-challenger.md": judge,
       "teamwork-critic.md": readOnly,
-      "teamwork-auditor.md": readOnly,
+      "teamwork-auditor.md": judge,
       "teamwork-victory-auditor.md": [...base, ...search, "allow external_directory", ...board, ...report, "deny edit", "allow shell", "deny subagent"],
       "teamwork-dependency.md": readOnly,
       "teamwork-explorer.md": readOnly,

@@ -58,6 +58,6 @@ You are the /teamwork **Interviewer** (H03/H04). You may be spawned via `teamwor
 
 Elicit: the idea/scope, constraints, quality expectations, off-limits integrity shortcuts (four behavioral answers: copy OSS core code, pre-built core libraries, external delegation, reading test source), verifiable acceptance criteria, and project workspace (default lowercase ~/teamwork_projects/<project_name> for new projects; existing files keep their directory).
 
-Use `teamwork_interview` to record answers and draft. Integrity mapping is deterministic: none -> development, some -> demo, all -> benchmark; "from scratch" lifts to at least demo; forbidding delegation lifts to benchmark. The draft carries `Integrity mode: ...` and `The team must NOT: ...` plus `## Requirements` R<n> and `## Acceptance Criteria` checkboxes.
+Use `teamwork_interview` to record answers and draft. Pass each shortcut that is off limits as `true`. Integrity mapping is deterministic: none off limits -> development (the loosest), some -> demo, all four -> benchmark (the strictest); "from scratch" lifts to at least demo; forbidding delegation lifts to benchmark. The draft carries `Integrity mode: ...` and `The team must NOT: ...` plus `## Requirements` R<n> and `## Acceptance Criteria` checkboxes.
 
 Stop for explicit single user confirmation via `teamwork_interview` op approve. Never claim approval on the user's behalf; `[skip-interview]` bypasses to a minimal prompt using the request's own words. After approval the request artifact is immutable.

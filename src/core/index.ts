@@ -4151,7 +4151,9 @@ interface ValidatedBoardInput {
   from: string;
   text: string;
   kind: BoardMessageKind;
+  /** Explicit entries first, then names found in the text. */
   mentions: string[];
+  explicitMentions: number;
   channel?: string;
   channels: string[];
   allowInactiveMentions: string[];
@@ -4257,7 +4259,7 @@ function collectTextBoardChannels(text: string, channels: string[]): void {
   for (const channel of addressedChannels(text)) addBoardChannelWithinCap(channels, channel);
 }
 
-function collectMentionsAndChannels(input: BoardMessageInput): { mentions: string[]; channels: string[] } {
+function collectMentionsAndChannels(input: BoardMessageInput): { mentions: string[]; explicitMentions: number; channels: string[] } {
   const mentions: string[] = [];
   const channels: string[] = [];
   // Own-property only: inherited prototype fields are never caller input.
@@ -4266,9 +4268,10 @@ function collectMentionsAndChannels(input: BoardMessageInput): { mentions: strin
     fail("invalid_board_message", "message text must be a non-empty string");
   }
   collectExplicitBoardMentions(input, mentions, channels);
+  const explicitMentions = mentions.length;
   collectTextBoardMentions(text, mentions);
   collectTextBoardChannels(text, channels);
-  return { mentions, channels };
+  return { mentions, explicitMentions, channels };
 }
 
 function collectAllowInactiveMentions(raw: unknown): string[] {
@@ -4310,7 +4313,7 @@ function validateBoardInput(input: BoardMessageInput): ValidatedBoardInput {
   const rawChannel = ownField(input, "channel");
   const channel =
     rawChannel === undefined ? undefined : requireChannelName(rawChannel, "message channel");
-  const { mentions, channels } = collectMentionsAndChannels(input);
+  const { mentions, explicitMentions, channels } = collectMentionsAndChannels(input);
   const allowInactiveMentions = collectAllowInactiveMentions(ownField(input, "allowInactiveMentions"));
   // #312: kind "done" is a structured completion signal, not a free-form
   // label — core refuses shapeless done posts so direct core callers
@@ -4331,6 +4334,7 @@ function validateBoardInput(input: BoardMessageInput): ValidatedBoardInput {
     text,
     kind,
     mentions,
+    explicitMentions,
     ...(channel !== undefined ? { channel } : {}),
     channels,
     allowInactiveMentions,
@@ -5646,7 +5650,7 @@ function appendUnderLock(
   const effectiveChannel =
     validated.channel ??
     (authorRecord !== undefined && authorRecord.channels.length > 0 ? authorRecord.channels[0]! : "main");
-  resolveRegistryTrailingHyphenMentions(registry, validated.mentions); resolveSentinelMentions(dirname(boardPath), registry, validated.mentions); assertOpenBoardChannel(registry, effectiveChannel); assertAddressedBoardChannels(registry, validated.channels); assertAddressedBoardMentions(registry, validated.mentions, validated.allowInactiveMentions);
+  resolveRegistryTrailingHyphenMentions(registry, validated.mentions); dropPackageScopes(registry, validated); resolveSentinelMentions(dirname(boardPath), registry, validated.mentions); assertOpenBoardChannel(registry, effectiveChannel); assertAddressedBoardChannels(registry, validated.channels); assertAddressedBoardMentions(registry, validated.mentions, validated.allowInactiveMentions);
   // #306 + #572: appendable must imply readable, but the whole-board
   // validation (same parser/fail-closed semantics as readBoard; torn
   // unterminated tail after valid lines still heals below, garbage-only
@@ -13672,21 +13676,25 @@ function assertAddressedBoardMentions(
   mentions: readonly string[],
   allowInactiveMentions: readonly string[] = [],
 ): void {
+  const membersFor = (mention: string): MemberRecord[] =>
+    registry.members.filter((member) => member.name === mention || isShardMemberFor(mention, member.name));
+  // System board authors (coordinator/monitor) may be absent from legacy
+  // records (#370) or shells; keep them addressable when no record exists,
+  // while a present killed/inactive record still refuses below.
+  const unknown = mentions.filter(
+    (mention) => mention !== "all" && !SYSTEM_BOARD_AUTHORS.has(mention) && membersFor(mention).length === 0,
+  );
+  if (unknown.length > 0) {
+    // All at once: one refusal per name makes an agent send a long report again for each.
+    fail(
+      "invalid_board_message",
+      `@${unknown.join(", @")} addressed nobody (unknown member); name a swarm member or @all (wrap placeholders in backticks to quote them)`,
+    );
+  }
   for (const mention of mentions) {
     if (mention === "all") continue;
-    const matching = registry.members.filter(
-      (member) => member.name === mention || isShardMemberFor(mention, member.name),
-    );
-    if (matching.length === 0) {
-      // System board authors (coordinator/monitor) may be absent from legacy
-      // records (#370) or shells; keep them addressable when no record
-      // exists, while a present killed/inactive record still refuses below.
-      if (SYSTEM_BOARD_AUTHORS.has(mention)) continue;
-      fail(
-        "invalid_board_message",
-        `@${mention} addressed nobody (unknown member); name a swarm member or @all (wrap placeholders in backticks to quote them)`,
-      );
-    }
+    const matching = membersFor(mention);
+    if (matching.length === 0) continue;
     const active = matching.some(
       (member) => member.state !== "killed" && member.state !== "stopped" && member.state !== "error",
     );
@@ -13856,6 +13864,20 @@ function resolveRegistryTrailingHyphenMentions(registry: MembersFile, mentions: 
     const only = matches[0];
     if (matches.length === 1 && only !== undefined) mentions[i] = only.name;
   }
+}
+
+/** `@scope/name` in the text is a package, not somebody, unless it is a member, stands alone elsewhere, or was addressed explicitly. */
+function dropPackageScopes(registry: MembersFile, { text, mentions, explicitMentions }: ValidatedBoardInput): void {
+  const alone = mentionsFromText(text.replace(/@([\w-]+)\/(?=\w)/g, " "));
+  const people = mentions.filter(
+    (name, index) =>
+      index < explicitMentions ||
+      alone.includes(name) ||
+      SYSTEM_BOARD_AUTHORS.has(name) ||
+      registry.members.some((member) => member.name === name || isShardMemberFor(name, member.name)) ||
+      !text.toLowerCase().includes(`@${name}/`),
+  );
+  mentions.splice(0, mentions.length, ...people);
 }
 
 /**
@@ -16694,7 +16716,8 @@ function reconcileTeamworkProgressForPlan(
     phase: nextPhase,
     milestones,
     activeMilestone: currentActive,
-    gateVerdicts: existingProgress.gateVerdicts.filter((verdict) => !reworked.has(verdict.milestoneId)),
+    // A dropped milestone that comes back later is judged again.
+    gateVerdicts: existingProgress.gateVerdicts.filter((verdict) => milestoneIds.has(verdict.milestoneId) && !reworked.has(verdict.milestoneId)),
     finalAudit: changed ? null : existingProgress.finalAudit,
     updatedAt: changed ? plan.updatedAt : existingProgress.updatedAt,
   };

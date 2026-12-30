@@ -1096,7 +1096,11 @@ with tempfile.TemporaryDirectory() as td:
         entries = []
         while time.monotonic() < deadline:
             if os.path.exists(log):
-                entries = [json.loads(line) for line in open(log, encoding="utf-8") if line.strip()]
+                try:
+                    entries = [json.loads(line) for line in open(log, encoding="utf-8") if line.strip()]
+                except ValueError:
+                    # The proxy replaced the line while it was read; look again.
+                    entries = []
                 if entries and entries[0].get("error"):
                     break
             time.sleep(0.01)
@@ -1110,7 +1114,7 @@ with tempfile.TemporaryDirectory() as td:
     print(json.dumps({"entries": entries, "server_log": stderr_buf.getvalue()}))
 `;
     const res = runPython(py);
-    expect(res.status).toBe(0);
+    expect(res.status, res.stderr).toBe(0);
     const data = JSON.parse(res.stdout) as {
       entries: Array<{ seq: number; upstream_status?: number; error?: string }>;
       server_log: string;

@@ -25,6 +25,10 @@ permissions:
   - action: "grep"
     resource: "*"
     effect: allow
+  # The raw logs it judges are in the run's own folder. The plugin refuses every other one.
+  - action: "external_directory"
+    resource: "*"
+    effect: allow
   - action: "teamwork_board_read"
     resource: "*"
     effect: allow

@@ -1073,8 +1073,15 @@ describe("a member this process already knew", () => {
     const post = (text: string) => core.appendBoardMessage(run.runDir, { from: "orchestrator-1", text }).mentions;
     expect(post("@sentinel all milestones passed")).toEqual(["coordinator"]);
     expect(post("@coordinator and @sentinel-1: ready")).toEqual(["coordinator"]);
-    const other = swarm("parser");
+    const other = swarm("parser", "bench");
     expect(() => core.appendBoardMessage(other.runDir, { from: "parser", text: "@sentinel hello" })).toThrow("addressed nobody");
+    // Package names are not people; several wrong names are refused once, not once per name.
+    const say = (text: string) => core.appendBoardMessage(other.runDir, { from: "parser", text }).mentions;
+    expect(say("[done] uses @opentui/core and `@types/node`, see @bench/")).toEqual(["bench"]);
+    expect(say("@bench/parser: your turn")).toEqual(["bench"]);
+    const toAll = { from: "parser", text: "uses `@all/core`", mentions: ["all"] };
+    expect(core.appendBoardMessage(other.runDir, toAll).mentions).toEqual(["all"]);
+    expect(() => say("@nobody and @noone/x, @noone, look")).toThrow("@nobody, @noone addressed nobody (unknown member)");
   });
 });
 
