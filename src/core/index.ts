@@ -13672,21 +13672,25 @@ function assertAddressedBoardMentions(
   mentions: readonly string[],
   allowInactiveMentions: readonly string[] = [],
 ): void {
+  const membersFor = (mention: string): MemberRecord[] =>
+    registry.members.filter((member) => member.name === mention || isShardMemberFor(mention, member.name));
+  // System board authors (coordinator/monitor) may be absent from legacy
+  // records (#370) or shells; keep them addressable when no record exists,
+  // while a present killed/inactive record still refuses below.
+  const unknown = mentions.filter(
+    (mention) => mention !== "all" && !SYSTEM_BOARD_AUTHORS.has(mention) && membersFor(mention).length === 0,
+  );
+  if (unknown.length > 0) {
+    // All at once: one refusal per name makes an agent send a long report again for each.
+    fail(
+      "invalid_board_message",
+      `@${unknown.join(", @")} addressed nobody (unknown member); name a swarm member or @all (wrap placeholders in backticks to quote them)`,
+    );
+  }
   for (const mention of mentions) {
     if (mention === "all") continue;
-    const matching = registry.members.filter(
-      (member) => member.name === mention || isShardMemberFor(mention, member.name),
-    );
-    if (matching.length === 0) {
-      // System board authors (coordinator/monitor) may be absent from legacy
-      // records (#370) or shells; keep them addressable when no record
-      // exists, while a present killed/inactive record still refuses below.
-      if (SYSTEM_BOARD_AUTHORS.has(mention)) continue;
-      fail(
-        "invalid_board_message",
-        `@${mention} addressed nobody (unknown member); name a swarm member or @all (wrap placeholders in backticks to quote them)`,
-      );
-    }
+    const matching = membersFor(mention);
+    if (matching.length === 0) continue;
     const active = matching.some(
       (member) => member.state !== "killed" && member.state !== "stopped" && member.state !== "error",
     );

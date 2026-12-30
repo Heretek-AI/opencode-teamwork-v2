@@ -617,6 +617,9 @@ describe("a member this process already knew", () => {
     expect(post("@coordinator and @sentinel-1: ready")).toEqual(["coordinator"]);
     const other = swarm("parser");
     expect(() => core.appendBoardMessage(other.runDir, { from: "parser", text: "@sentinel hello" })).toThrow("addressed nobody");
+    // A report with package names in it is refused once, not once per name.
+    const report = { from: "parser", text: "[done] uses @opentui/core and @types/node" };
+    expect(() => core.appendBoardMessage(other.runDir, report)).toThrow("@opentui, @types addressed nobody (unknown member)");
   });
 });
 
