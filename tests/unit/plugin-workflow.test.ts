@@ -5809,24 +5809,26 @@ describe("monitor_wait, authority and permission guards", () => {
     test("timeout after scan kill reports a fresh non-stalled report", async () => {
       const projDir = freshProjectDir("1139");
       const run = createRun(projDir, { goal: "stale timeout report" });
+      const timeoutMs = 500;
       addMember(run.runDir, { name: "alice", role: "worker", quotaRemaining: 100 });
       bindMemberSession(run.runDir, "alice", "ses_alice", "worker");
       let killed = false;
       const captured = setupPlugin(projDir, {
         get: async () => {
           if (!killed) {
+            // Kill at once, then block past the call deadline, so a slow
+            // machine cannot let the deadline land before the kill.
             killed = true;
-            await sleep(35);
             markMemberKilled(run.runDir, "coordinator");
             markMemberKilled(run.runDir, "alice");
-            await sleep(45);
+            Bun.sleepSync(timeoutMs);
           }
           return { tokens: {}, outcome: "succeeded" };
         },
       });
       try {
         const result = await tool(captured, "monitor_wait").execute(
-          { runId: run.runId, timeoutMs: 60 },
+          { runId: run.runId, timeoutMs },
           coordCtx,
         );
         const out = parseJsonResult(result);
