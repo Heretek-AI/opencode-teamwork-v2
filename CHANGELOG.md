@@ -2,6 +2,28 @@
 
 All notable changes documented here (Keep a Changelog, Semver).
 
+## [Unreleased]
+
+### Added
+
+- Terminal half (`./tui`): live board, `/workers`, `/artifact` review, `/detach`, a status row, and `@worker` prompts, with Antigravity's keys. A local install now needs a plugin folder with `index.js` and `tui.js`; see the README.
+- `/swarm <task>` turns the current conversation into the coordinator.
+- Iterative route for one self-contained change.
+- Tests that run `/swarm` and `/teamwork` on the real OpenCode server (`tests/e2e/live-agents.test.ts`).
+
+### Changed
+
+- `/teamwork` interviews you in your own conversation instead of a separate one.
+- A gate verdict counts only from a live session of its role; a passing test gate or final audit also needs a command run in that session. A General milestone needs `test_writer`, `reviewer`, `challenger` and `auditor`, and every route needs the final audit.
+- The Sentinel can record approval only after you have answered the draft, and cannot change the request while approving it. The approve key approves the draft you read, not a newer one.
+- A board post that mentions an idle member starts a new turn for it.
+
+### Fixed
+
+- `/teamwork` specialists never ran, because the plugin and model were not loaded in the run's workspace.
+- Specialist reports now reach the orchestrator, and the orchestrator's reach your conversation; runs used to stop after the first hand-off.
+- Finished sessions are recognised as idle after their first turn.
+
 ## [1.5.0] - 2026-12-29 — `/teamwork` Sentinel pipeline port
 
 Closes the Wave-2 verified `/teamwork` port audit (`audit-cycle:2026-12-29-teamwork-port`,

@@ -2535,7 +2535,7 @@ describe("Tier 2C #221: agents/*.md frontmatter host contract", () => {
     return { name: top["name"], mode: top["mode"], triples };
   }
 
-  test("modes: coordinator primary, the other four subagent; name matches filename", () => {
+  test("modes: coordinator primary, Sentinel all, the others subagent; name matches filename", () => {
     const files = readdirSync(join(import.meta.dir, "../../agents"))
       .filter((f) => f.endsWith(".md") && f !== "README.md")
       .sort();
@@ -2565,6 +2565,8 @@ describe("Tier 2C #221: agents/*.md frontmatter host contract", () => {
       "coordinator.md": "primary",
       "monitor.md": "subagent",
       "narrator.md": "subagent",
+      // The Sentinel runs in the person's own conversation as well.
+      "teamwork.md": "all",
       "verifier.md": "subagent",
       "worker.md": "subagent",
     };

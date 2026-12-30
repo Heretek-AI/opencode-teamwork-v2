@@ -171,11 +171,17 @@ const EXPECTED_PACKED = [
   "dist/core/index.js",
   "dist/plugin/index.d.ts",
   "dist/plugin/index.js",
+  "dist/tui/index.js",
   "docs/GROUND_TRUTH.md",
   "package.json",
   "src/cli/index.ts",
   "src/core/index.ts",
   "src/plugin/index.ts",
+  "src/plugin/mention-wake.ts",
+  "src/plugin/shared.ts",
+  "src/plugin/teamwork-reports.ts",
+  "src/plugin/ui-bridge.ts",
+  "src/plugin/ui-contract.ts",
 ];
 
 function extractPackagingGuardScript(ciYml: string): string {

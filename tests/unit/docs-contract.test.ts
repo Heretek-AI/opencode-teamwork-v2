@@ -491,8 +491,8 @@ function parseAgentFrontmatter(raw: string, label: string): ParsedFrontmatter {
     }
   }
   const mode = scalars.get("mode") ?? "";
-  if (mode !== "primary" && mode !== "subagent") {
-    throw new Error(`${label}: frontmatter mode must be primary or subagent (got ${JSON.stringify(mode)})`);
+  if (mode !== "primary" && mode !== "subagent" && mode !== "all") {
+    throw new Error(`${label}: frontmatter mode must be primary, subagent or all (got ${JSON.stringify(mode)})`);
   }
   if (hasPermissions && permissions.length === 0) {
     throw new Error(`${label}: permissions must contain at least one rule`);
@@ -639,7 +639,7 @@ describe("agents frontmatter contract", () => {
       expect(parsed.scalars.get("name"), `${file} name`).toBe(file.replace(/\.md$/, ""));
       expect(parsed.scalars.get("description")?.trim().length ?? 0, `${file} description`).toBeGreaterThan(0);
       expect(parsed.scalars.get("mode"), `${file} mode`).toBe(
-        file === "coordinator.md" ? "primary" : "subagent",
+        file === "coordinator.md" ? "primary" : file === "teamwork.md" ? "all" : "subagent",
       );
       expect([...parsed.topLevelKeys].sort(), `${file} top-level keys`).toEqual(expectedKeys[file]);
       if (file === "coordinator.md") {

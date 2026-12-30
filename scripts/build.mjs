@@ -1616,12 +1616,23 @@ function main() {
     "--format=esm",
     "--outfile=dist/cli/index.js",
   ]);
+  // The terminal half (`exports["./tui"]`). OpenCode supplies these modules.
+  runStep("bun build (tui)", "bun", [
+    "build",
+    "src/tui/index.ts",
+    "--target=bun",
+    "--format=esm",
+    "--external=@opentui/solid",
+    "--external=solid-js",
+    "--outfile=dist/tui/index.js",
+  ]);
 
   // #666: Bun strips `node:` in --target=bun output; restore the node:
   // spelling in both bundles (and fail if any bare builtin remains) so
   // the shipped artifacts match the header claim.
   normalizeBuiltinSpecifiers(join(DIST_DIR, "plugin", "index.js"));
   normalizeBuiltinSpecifiers(join(DIST_DIR, "cli", "index.js"));
+  normalizeBuiltinSpecifiers(join(DIST_DIR, "tui", "index.js"));
 
   // #451: the shipped `bin` entry must be executable as shipped. `dist/`
   // is gitignored build output, so the mode cannot ride in git; the build
@@ -1634,7 +1645,7 @@ function main() {
     fail(`chmod 0755 on dist/cli/index.js failed: ${error instanceof Error ? error.message : String(error)}`);
   }
 
-  console.error("build: ok (dist/core/index.js via tsc; dist/plugin/index.js + dist/cli/index.js bundled standalone; bin chmod 0755)");
+  console.error("build: ok (dist/core/index.js via tsc; dist/plugin/index.js + dist/cli/index.js + dist/tui/index.js bundled standalone; bin chmod 0755)");
 }
 
 /**

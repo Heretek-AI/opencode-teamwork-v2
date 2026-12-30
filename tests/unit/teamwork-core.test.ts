@@ -1,8 +1,8 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   TEAMWORK_MAX_REPAIR_ITERATIONS,
   approveTeamworkRequest,
@@ -37,6 +37,7 @@ import {
   loadTeamworkSessionMap,
   type RunErrorCode,
   type TeamworkProjectPlan,
+  teamworkRunDirsForWorkspace,
 } from "../../src/core/index.ts";
 
 const previousXdg = process.env["XDG_DATA_HOME"];
@@ -113,6 +114,20 @@ function makeApprovedRun(goal = "test goal"): { runId: string; runDir: string } 
   return { runId: handle.runId, runDir: handle.runDir };
 }
 
+/** The two General gates that follow test_writer and reviewer. */
+function passRemainingGates(runDir: string, treeHash?: string) {
+  const pass = (gate: "challenger" | "auditor") =>
+    recordTeamworkGateVerdict(runDir, {
+      milestoneId: "m1",
+      gate,
+      verdict: "PASS",
+      evidence: `${gate} pass`,
+      ...(treeHash === undefined ? {} : { treeHash }),
+    });
+  expect(pass("challenger").milestonePassed).toBe(false);
+  return pass("auditor");
+}
+
 describe("teamwork core project workspace and integrity rules", () => {
   test("default project dir sanitizes to lowercase underscores and refuses symlinked base components", () => {
     expect(sanitizeTeamworkProjectName("My Cool App!!")).toBe("my_cool_app");
@@ -149,14 +164,16 @@ describe("teamwork core project workspace and integrity rules", () => {
     expect(benchmark.some((item) => item.includes("mocked, skipped"))).toBe(true);
   });
 
-  test("route selection covers 6 current paths plus 2 legacy opt-ins and has no Iterative/Distributed route", () => {
+  test("route selection covers 7 current paths, 2 legacy opt-ins and the documented Iterative path", () => {
     expect(selectTeamworkRoute("review the docs for typos").id).toBe("document");
     expect(selectTeamworkRoute("prove this Lean 4 lemma").id).toBe("lean");
     expect(selectTeamworkRoute("run a large-team proof effort").id).toBe("proof-large");
     expect(selectTeamworkRoute("prove the theorem formally").id).toBe("proof");
     expect(selectTeamworkRoute("optimize codebase performance").id).toBe("optimizer");
     expect(selectTeamworkRoute("build a small web app").id).toBe("general");
-    expect(selectTeamworkRoute("Iterative coding keep it small keep it focused").id).toBe("general");
+    expect(selectTeamworkRoute("Fix the crash on empty input, keep it small").id).toBe("iterative");
+    expect(selectTeamworkRoute("Fix how the theorem list renders and keep it focused").id).toBe("iterative");
+    expect(selectTeamworkRoute("build a small app that keeps users focused").id).toBe("general");
     expect(selectTeamworkRoute("use teamwork_swe for this").id).toBe("swe-light");
     expect(selectTeamworkRoute("use teamwork_legacy_orchestrator").id).toBe("swe-project");
     rejectsWithCode(() => selectTeamworkRoute("build", "swe-light"), "invalid_input");
@@ -282,21 +299,32 @@ describe("teamwork core request, approval gate, plan ownership and artifacts", (
       verdict: "PASS",
       evidence: "bun test -> 10 pass 0 fail",
     });
-    const gated = recordTeamworkGateVerdict(runDir, {
+    recordTeamworkGateVerdict(runDir, {
       milestoneId: "m1",
       gate: "reviewer",
       verdict: "PASS",
       evidence: "reviewer PASS on diff",
     });
-    expect(gated.milestonePassed).toBe(true);
+    expect(passRemainingGates(runDir).milestonePassed).toBe(true);
     const finalAudit = recordTeamworkFinalAudit(runDir, {
       verdict: "PASS",
       evidence: "command: bun test -> 10 pass 0 fail",
     });
-    expect(finalAudit.finalAudit?.gate).toBe("final_gate");
+    expect(finalAudit.finalAudit?.gate).toBe("victory_auditor");
     const completed = completeTeamworkRun(runDir);
     expect(completed.phase).toBe("completed");
     rejectsWithCode(() => rotateTeamworkOrchestrator(runDir), "invalid_progress");
+  });
+
+  test("an iterative run plans exactly one milestone", () => {
+    const { runId, runDir } = makeApprovedRun("fix the crash, keep it small");
+    const plan = makePlan(runId, { goal: "fix the crash", route: "iterative", executionPath: "teamwork_iterative" });
+    const second = { id: "m2", title: "Two", description: "two", state: "pending", workerTracks: ["t1"], dependsOn: ["m1"] };
+    rejectsWithCode(
+      () => writeTeamworkPlan(runDir, { ...plan, milestones: [...(plan["milestones"] as unknown[]), second], dependencyGraph: { m1: [], m2: ["m1"] } }),
+      "invalid_plan",
+    );
+    expect(writeTeamworkPlan(runDir, plan).milestones).toHaveLength(1);
   });
 
   test("rotation increments generation and writes artifact-only handoff", () => {
@@ -449,6 +477,23 @@ describe("teamwork core request, approval gate, plan ownership and artifacts", (
     expect(progress?.activeMilestone).toBe("m2");
   });
 
+  test("an unreadable project directory is reported and hides no other run", () => {
+    const { runDir } = makeApprovedRun("workspace discovery");
+    const workspaceDir = loadTeamworkRequest(runDir)?.projectWorkspace ?? "";
+    const locked = join(dirname(dirname(runDir)), "locked-project");
+    mkdirSync(locked);
+    chmodSync(locked, 0o000);
+    const unreadable: string[] = [];
+    try {
+      expect(teamworkRunDirsForWorkspace(workspaceDir, undefined, (dir) => void unreadable.push(dir))).toContain(runDir);
+    } finally {
+      chmodSync(locked, 0o700);
+      rmSync(locked, { recursive: true });
+    }
+    // Permissions do not stop root.
+    expect(unreadable).toEqual(process.getuid?.() === 0 ? [] : [locked]);
+  });
+
   test("gate passes require a shared tree hash and are invalidated by later failures", () => {
     const { runId, runDir } = makeApprovedRun("gate freshness");
     writeTeamworkPlan(runDir, makePlan(runId, { goal: "gate freshness" }));
@@ -460,6 +505,8 @@ describe("teamwork core request, approval gate, plan ownership and artifacts", (
       treeHash: "tree-old",
     });
     expect(first.milestonePassed).toBe(false);
+    passRemainingGates(runDir, "tree-old");
+    // Every required gate has passed now, so only the different tree can refuse it.
     const mismatched = recordTeamworkGateVerdict(runDir, {
       milestoneId: "m1",
       gate: "reviewer",
@@ -484,13 +531,14 @@ describe("teamwork core request, approval gate, plan ownership and artifacts", (
     });
     expect(afterFailure.milestonePassed).toBe(false);
     expect(afterFailure.progress.phase).toBe("verifying");
-    const passed = recordTeamworkGateVerdict(runDir, {
+    recordTeamworkGateVerdict(runDir, {
       milestoneId: "m1",
       gate: "test_writer",
       verdict: "PASS",
       evidence: "tests pass on new tree",
       treeHash: "tree-new",
     });
+    const passed = passRemainingGates(runDir, "tree-new");
     expect(passed.milestonePassed).toBe(true);
     expect(passed.progress.phase).toBe("final_audit");
   });
@@ -500,6 +548,7 @@ describe("teamwork core request, approval gate, plan ownership and artifacts", (
     writeTeamworkPlan(runDir, makePlan(runId, { goal: "final audit invalidation" }));
     recordTeamworkGateVerdict(runDir, { milestoneId: "m1", gate: "test_writer", verdict: "PASS", evidence: "tests pass" });
     recordTeamworkGateVerdict(runDir, { milestoneId: "m1", gate: "reviewer", verdict: "PASS", evidence: "review pass" });
+    passRemainingGates(runDir);
     const audited = recordTeamworkFinalAudit(runDir, { verdict: "PASS", evidence: "audit PASS" });
     expect(audited.finalAudit?.verdict).toBe("PASS");
     rejectsWithCode(
@@ -521,6 +570,7 @@ describe("teamwork core request, approval gate, plan ownership and artifacts", (
     writeTeamworkPlan(rotationRun.runDir, makePlan(rotationRun.runId, { goal: "rotation clears final audit" }));
     recordTeamworkGateVerdict(rotationRun.runDir, { milestoneId: "m1", gate: "test_writer", verdict: "PASS", evidence: "tests pass" });
     recordTeamworkGateVerdict(rotationRun.runDir, { milestoneId: "m1", gate: "reviewer", verdict: "PASS", evidence: "review pass" });
+    passRemainingGates(rotationRun.runDir);
     recordTeamworkFinalAudit(rotationRun.runDir, { verdict: "PASS", evidence: "audit PASS" });
     const rotatedAfterAudit = rotateTeamworkOrchestrator(rotationRun.runDir);
     expect(rotatedAfterAudit.progress.phase).toBe("rotating");

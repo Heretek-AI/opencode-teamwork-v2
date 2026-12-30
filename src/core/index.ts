@@ -5661,7 +5661,7 @@ function appendUnderLock(
   // as pathname locks allow (residual check-to-write race documented above).
   boardLockOwnershipCheckHookForTest?.(lockPath, "before-write");
   assertBoardLockOwned(lock, lockPath);
-  appendMessageToBoard(boardPath, message, tail, noFollow);
+  appendMessageToBoard(boardPath, { ...message, time: new Date().toISOString() } as BoardMessage, tail, noFollow);
   return message;
 }
 
@@ -13489,6 +13489,11 @@ function isShardMemberFor(mention: string, memberName: string): boolean {
   return memberName.startsWith(`${mention}-`);
 }
 
+/** Whether a post's mentions address this member: by name, by the name of its shard group, or `@all`. */
+export function mentionsMember(mentions: readonly string[], memberName: string): boolean {
+  return mentions.some((mention) => mention === "all" || mention === memberName || isShardMemberFor(mention, memberName));
+}
+
 /**
  * #1113: agy 1.6.4 `board.CheckMemberMentions` refuses directly addressed
  * unknown, inactive, or killed member names before the post lands. Mentions
@@ -14986,9 +14991,10 @@ export async function waitForControlResponse(
 // ---------------------------------------------------------------------------
 
 /**
- * Verified 1.6.4 route table (H10): six current routes plus two legacy
- * opt-ins selected only when explicitly requested by their exact TypeName.
- * There is no Iterative/Distributed coding route in the pinned ground truth.
+ * Execution paths. General, Iterative, Document, Math/Proof and Math/Proof
+ * (Large Team) are the documented ones (antigravity.google/docs/teamwork);
+ * Lean and Optimizer are extra. The two legacy routes are selected only by
+ * naming their exact TypeName in the request.
  */
 export const TEAMWORK_ROUTE_IDS = [
   "document",
@@ -14997,6 +15003,7 @@ export const TEAMWORK_ROUTE_IDS = [
   "proof",
   "optimizer",
   "general",
+  "iterative",
   "swe-light",
   "swe-project",
 ] as const;
@@ -15059,8 +15066,16 @@ export const TEAMWORK_ROUTES: readonly TeamworkRouteDefinition[] = [
     typeName: "teamwork_orchestrator",
     legacy: false,
     requiresPreflight: false,
-    requiresVictoryAudit: false,
+    requiresVictoryAudit: true,
     description: "General",
+  },
+  {
+    id: "iterative",
+    typeName: "teamwork_iterative",
+    legacy: false,
+    requiresPreflight: false,
+    requiresVictoryAudit: true,
+    description: "Iterative coding",
   },
   {
     id: "swe-light",
@@ -15109,6 +15124,8 @@ function teamworkLegacyMentioned(rawRequest: string): TeamworkRouteDefinition | 
 }
 
 const TEAMWORK_ROUTE_SIGNAL_ORDER: readonly TeamworkRouteId[] = [
+  // First: "keep it small" is an instruction about the run, not its subject.
+  "iterative",
   "document",
   "lean",
   "proof-large",
@@ -15117,10 +15134,11 @@ const TEAMWORK_ROUTE_SIGNAL_ORDER: readonly TeamworkRouteId[] = [
 ];
 
 const TEAMWORK_ROUTE_SIGNALS: Record<Exclude<TeamworkRouteId, "general" | "swe-light" | "swe-project">, readonly RegExp[]> = {
-  document: [/\bdocument(?:ation)?\s+review\b/i, /\breview\s+(?:the\s+)?docs?\b/i, /\bteamwork_document\b/i],
+  iterative: [/\bkeep\s+(?:it|this)\s+(?:small|focused)\b/i, /\bteamwork_iterative\b/i],
+  document: [/\bdocument(?:ation)?\s+review\b/i, /\b(?:review|critique)\s+(?:(?:the|this|my|our)\s+)?(?:design\s+)?(?:docs?|paper)\b/i, /\bteamwork_document\b/i],
   lean: [/\blean\s*4\b/i, /\blemma\b/i, /\bformal\s+math\b/i, /\bteamwork_lean\b/i],
   "proof-large": [/\blarge[-\s]+team\b/i, /\bteam\s+proof\b/i, /\bteamwork_proof\b/i],
-  proof: [/\bmath\b/i, /\bmath\s*\/\s*proof\b/i, /\bprove\b/i, /\btheorem\b/i, /\bformal\s+proof\b/i, /\bteamwork_pipeline\b/i],
+  proof: [/\bmath(?:ematical)?\b/i, /\bmath\s*\/\s*proof\b/i, /\bprove\b/i, /\btheorem\b/i, /\bformal\s+proof\b/i, /\bteamwork_pipeline\b/i],
   optimizer: [/\boptimi[sz](?:e|ation)\b/i, /\bperformance\s+benchmark\b/i, /\bteamwork_optimizer\b/i],
 };
 
@@ -15417,7 +15435,6 @@ export const TEAMWORK_READ_ONLY_ROLES: ReadonlySet<TeamworkRole> = new Set<Teamw
   "challenger",
   "critic",
   "auditor",
-  "victory_auditor",
   "dependency",
   "explorer",
 ]);
@@ -15959,6 +15976,11 @@ export function writeTeamworkRequest(
   return validated;
 }
 
+/** Identifies exactly this draft, so an approval can name what the person read. */
+export function teamworkRequestRevision(request: TeamworkRequestArtifact): string {
+  return createHash("sha256").update(canonicalJson(request)).digest("hex").slice(0, 24);
+}
+
 /** Explicit single-confirmation approval: records timestamp + token, immutable after. */
 export function approveTeamworkRequest(
   runDir: string,
@@ -16289,6 +16311,9 @@ export function writeTeamworkPlan(
   if (validated.route !== request.route) {
     fail("invalid_plan", `plan route ${validated.route} does not match approved request route ${request.route}`);
   }
+  if (validated.route === "iterative" && validated.milestones.length !== 1) {
+    fail("invalid_plan", "the iterative route is for one self-contained change: plan exactly one milestone");
+  }
   if (validated.integrityMode !== request.integrityMode) {
     fail("invalid_plan", `plan integrityMode ${validated.integrityMode} does not match approved request ${request.integrityMode}`);
   }
@@ -16485,6 +16510,8 @@ function renderBriefingMarkdown(
 function teamworkRequiredGatesForRoute(routeId: TeamworkRouteId): readonly TeamworkGateName[] {
   switch (routeId) {
     case "general":
+      return ["test_writer", "reviewer", "challenger", "auditor"];
+    case "iterative":
       return ["test_writer", "reviewer"];
     case "optimizer":
       return ["test_writer", "auditor"];
@@ -17372,4 +17399,124 @@ export function parseTeamworkRequestInput(rawRequest: string): {
     }
   }
   return { skipInterview: false, goal: rawRequest.trim(), rawRequest };
+}
+
+// ---------------------------------------------------------------------------
+// Conversation ownership and post times (live board, `/swarm`, `/teamwork`)
+// ---------------------------------------------------------------------------
+
+export type RunConversationMode = "swarm" | "teamwork";
+
+/** The host conversation that started a run and acts as its coordinator or Sentinel. */
+export interface RunConversation {
+  version: 1;
+  runId: string;
+  mode: RunConversationMode;
+  sessionID: string;
+}
+
+const RUN_CONVERSATION_FILE = "conversation.json";
+
+/** Record which conversation owns a run. Overwrites: a later conversation may take a run over. */
+export function writeRunConversation(
+  runDir: string,
+  input: { mode: RunConversationMode; sessionID: string },
+  options?: StoreOptions,
+): RunConversation {
+  const dir = assertContainedRunDir(runDir, options);
+  const sessionID = input.sessionID.trim();
+  if (sessionID === "" || hasControlChars(sessionID) || byteLength(sessionID) > MAX_REGISTRY_STRING_BYTES) {
+    fail("invalid_input", `invalid conversation session id: ${boundedEcho(input.sessionID)}`);
+  }
+  const record: RunConversation = { version: 1, runId: loadRun(dir, options).runId, mode: input.mode, sessionID };
+  const target = join(dir, RUN_CONVERSATION_FILE);
+  writeJsonAtomic(target, record);
+  return record;
+}
+
+/** The owning conversation, or null for runs started without one (CLI, headless, older versions). */
+export function loadRunConversation(runDir: string, options?: StoreOptions): RunConversation | null {
+  const dir = assertContainedRunDir(runDir, options);
+  const target = join(dir, RUN_CONVERSATION_FILE);
+  let raw: unknown;
+  try {
+    raw = readJsonFile(target);
+  } catch (error) {
+    if (error instanceof RunError && error.code === "not_found") return null;
+    throw error;
+  }
+  const record = raw as Partial<RunConversation> | null;
+  if (
+    record === null ||
+    typeof record !== "object" ||
+    record.version !== 1 ||
+    typeof record.runId !== "string" ||
+    typeof record.sessionID !== "string" ||
+    (record.mode !== "swarm" && record.mode !== "teamwork")
+  ) {
+    fail("invalid_input", `invalid conversation record: ${target}`);
+  }
+  return { version: 1, runId: record.runId, mode: record.mode, sessionID: record.sessionID };
+}
+
+/**
+ * Post times by seq. The append path stamps `time` on each board line (as
+ * agy boards do); {@link readBoard} keeps its stable message shape, and lines
+ * written by older versions are simply absent here.
+ */
+export function readBoardTimes(runDir: string, options?: StoreOptions): Map<number, string> {
+  const dir = assertContainedRunDir(runDir, options);
+  const times = new Map<number, string>();
+  for (const line of readTextNoFollow(join(dir, "board.jsonl")).split("\n")) {
+    if (line.trim() === "") continue;
+    let entry: { seq?: unknown; time?: unknown } | null;
+    try {
+      entry = JSON.parse(line) as { seq?: unknown; time?: unknown } | null;
+    } catch {
+      break; // torn tail: readBoard owns the fail-closed verdict
+    }
+    if (entry === null || typeof entry.seq !== "number" || typeof entry.time !== "string") continue;
+    if (Number.isFinite(Date.parse(entry.time))) times.set(entry.seq, entry.time);
+  }
+  return times;
+}
+
+/**
+ * Runs whose approved `/teamwork` workspace is `workspaceDir`, newest first.
+ * Specialist sessions work inside that workspace, which is usually another
+ * project than the one that started the run, so the project key alone cannot
+ * find the run from there. A damaged run is skipped: it belongs to some other
+ * project's listing, which reports it. An unreadable directory is skipped too,
+ * and handed to `onUnreadable` because the wanted run may be inside.
+ */
+export function teamworkRunDirsForWorkspace(
+  workspaceDir: string,
+  options?: StoreOptions,
+  onUnreadable?: (dir: string, error: unknown) => void,
+): string[] {
+  const root = storeRootPath(options);
+  const wanted = canonicalIfExists(workspaceDir);
+  const found: Array<{ runDir: string; createdAt: string }> = [];
+  const directories = (dir: string): string[] => {
+    try {
+      return readdirSync(dir, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory() && ID_PATTERN.test(entry.name))
+        .map((entry) => join(dir, entry.name));
+    } catch (error) {
+      onUnreadable?.(dir, error);
+      return [];
+    }
+  };
+  if (!pathExistsLstat(root)) return [];
+  for (const runDir of directories(root).flatMap(directories)) {
+    try {
+      if (!pathExistsLstat(join(runDir, "teamwork", "request.json"))) continue;
+      const request = loadTeamworkRequest(runDir, options);
+      if (request === undefined || canonicalIfExists(request.projectWorkspace) !== wanted) continue;
+      found.push({ runDir, createdAt: request.createdAt });
+    } catch (error) {
+      if (!(error instanceof RunError)) onUnreadable?.(runDir, error);
+    }
+  }
+  return found.toSorted((a, b) => b.createdAt.localeCompare(a.createdAt)).map((entry) => entry.runDir);
 }
