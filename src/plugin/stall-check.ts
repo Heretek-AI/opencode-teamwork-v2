@@ -21,7 +21,7 @@ import {
   teamworkRequiredGates,
   watchedElsewhere,
 } from "../core/index.js";
-import type { TeamworkPhase, TeamworkSessionRecord } from "../core/index.js";
+import type { StallNotice, TeamworkPhase, TeamworkSessionRecord } from "../core/index.js";
 import { shared } from "./shared.js";
 import { activeOrchestrator } from "./teamwork-reports.js";
 import type { TeamworkReports } from "./teamwork-reports.js";
@@ -158,9 +158,14 @@ function shouldMove(runDir: string): boolean {
   return !Object.values(loadRunDelivery(runDir)?.reports ?? {}).some((host) => hostedElsewhere(host));
 }
 
+/** Since when each run has looked the same with nobody at work. */
+function quietSince(): Map<string, { print: string; since: number }> {
+  return shared("stallSeen", () => new Map<string, { print: string; since: number }>());
+}
+
 /** Whether the saved run has looked the same, with nobody at work, for the quiet period. */
 function isQuiet(runDir: string, idle: boolean, quietMs: number): boolean {
-  const seen = shared("stallSeen", () => new Map<string, { print: string; since: number }>());
+  const seen = quietSince();
   const { print } = filesOf(runDir);
   const before = seen.get(runDir);
   if (idle && before?.print === print) return Date.now() - before.since >= quietMs;
@@ -175,7 +180,11 @@ async function checkRun(deps: StallDeps, runDir: string, quietMs: number): Promi
   if (Date.now() - filesOf(runDir).changedAt > FORGOTTEN_MS) return;
   watchedElsewhere(runDir); // so that a host started later knows of this one
 
-  const team = await idleTeam(deps, runDir, conversation.sessionID);
+  const team = await idleTeam(deps, runDir, conversation.sessionID).catch((error: unknown) => {
+    // Somebody may have worked while the host could not say.
+    quietSince().delete(runDir);
+    throw error;
+  });
   // The run may have moved, or the plugin stopped, while the sessions were looked up.
   if (deps.stopped() || !shouldMove(runDir)) return;
   if (isQuiet(runDir, team !== null, quietMs) && team !== null) await wakeRun(deps, runDir, team, quietMs);
@@ -189,18 +198,25 @@ async function wakeRun(deps: StallDeps, runDir: string, team: IdleTeam, quietMs:
   const { person, orchestrator } = team;
   const open = openWork(runDir);
   const stalled = claim.attempt > MAX_STALL_WAKES;
-  if (stalled && !claim.again) {
-    appendBoardMessage(runDir, { from: "monitor", text: `[stalled] ${MAX_STALL_WAKES} wake-ups changed nothing, so the run needs you.\n${open.join("\n")}` });
-  }
   const actor = stalled ? person : nextActor(runDir, open, orchestrator, person);
-  if (actor === null) return;
-  try {
-    await deps.prompt(actor, stalled ? stalledText(runDir, open) : wakeText(runDir, open));
-  } catch (error) {
-    refundStallAttempt(runDir, key);
-    throw error;
+  const notices: Record<StallNotice, () => Promise<void>> = {
+    message: async () => {
+      if (actor === null) return;
+      await deps.prompt(actor, stalled ? stalledText(runDir, open) : wakeText(runDir, open));
+    },
+    post: async () => {
+      if (!stalled) return;
+      appendBoardMessage(runDir, { from: "monitor", text: `[stalled] ${MAX_STALL_WAKES} wake-ups changed nothing, so the run needs you.\n${open.join("\n")}` });
+    },
+  };
+  // One that fails does not keep the other from getting out.
+  const failed: Array<{ notice: StallNotice; error: unknown }> = [];
+  for (const notice of claim.send) await notices[notice]().catch((error: unknown) => failed.push({ notice, error }));
+  if (failed[0] !== undefined) {
+    refundStallAttempt(runDir, key, failed.map(({ notice }) => notice));
+    throw failed[0].error;
   }
-  if (actor !== person) deps.reports.resumed(runDir, actor);
+  if (actor !== null && actor !== person) deps.reports.resumed(runDir, actor);
 }
 
 /** Look at each run once; a damaged one does not hide the others. */

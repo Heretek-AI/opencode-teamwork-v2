@@ -23194,10 +23194,10 @@ function runDirsHere(ctx: unknown): Set<string> {
   return new Set([...listRunsDetailed(projectDir).runs.map((run) => run.runDir), ...teamworkRunDirsForWorkspace(projectDir)]);
 }
 
-/** Undefined without a value a timer can hold; the live tests cannot wait as long as a person's run. */
+/** Undefined without a value, and at most what a timer can hold; the live tests cannot wait as long as a person's run. */
 function positiveMsFromEnv(name: string): number | undefined {
   const parsed = Number(process.env[name]);
-  return Number.isSafeInteger(parsed) && parsed > 0 && parsed < 2 ** 31 ? parsed : undefined;
+  return Number.isSafeInteger(parsed) && parsed > 0 ? Math.min(parsed, 2 ** 31 - 1) : undefined;
 }
 
 /** Keep looking for runs that nothing can move; returns how to stop. */

@@ -842,6 +842,11 @@ describe("a run that nothing can move", () => {
         await Bun.sleep(2);
       }
     };
+    /** Check until something happened, however slow the machine is; the test's own limit bounds it. */
+    const until = async (happened: () => boolean) => {
+      while (!happened()) await watch(1);
+    };
+    const woken = (count: number) => until(() => host.prompts.length >= count);
     /** Until every wake-up is used, or longer. */
     const exhaust = async () => {
       for (let round = 0; round < 60; round += 1) {
@@ -850,12 +855,12 @@ describe("a run that nothing can move", () => {
         await host.finish("ses_person");
       }
     };
-    return { run, host, interrupted, background, state, check, watch, exhaust, session };
+    return { run, host, interrupted, background, state, deps, check, watch, until, woken, exhaust, session };
   }
 
   test("its orchestrator is woken with the saved state, and its answer is followed again", async () => {
-    const { run, host, watch } = stalledRun();
-    await watch(4);
+    const { run, host, woken } = stalledRun();
+    await woken(1);
     expect(host.prompts.map((prompt) => prompt.sessionID)).toEqual(["ses_orchestrator-1"]);
     expect(host.prompts[0]?.text).toContain("The run has stopped");
     expect(core.loadMembers(run.runDir).members.find((member) => member.name === "orchestrator-1")?.state).toBe("working");
@@ -876,23 +881,24 @@ describe("a run that nothing can move", () => {
   }, 20_000);
 
   test("later progress ends the stall and the count starts again", async () => {
-    const { run, session, exhaust, watch } = stalledRun();
+    const { run, session, host, exhaust, woken } = stalledRun();
     const stalled = () => buildUiRun(core.loadRun(run.runDir)).teamwork?.stalled;
     await exhaust();
     expect(stalled()).toBe(true);
     core.registerTeamworkSession(run.runDir, session("reviewer", "reviewer-1"));
     expect(stalled()).toBeUndefined();
-    await watch(4);
+    await woken(host.prompts.length + 1);
     expect(core.loadRunDelivery(run.runDir)?.stall?.attempts).toBe(1);
   }, 20_000);
 
   test("a message the host refuses is sent again, and the board still says so only once", async () => {
-    const { run, host, state, watch, exhaust } = stalledRun();
+    const { run, host, state, until, woken, watch, exhaust } = stalledRun();
+    const undelivered = () => core.loadRunDelivery(run.runDir)?.stall?.undelivered;
     state.refuse = true;
-    await watch(8);
-    expect(core.loadRunDelivery(run.runDir)?.stall).toMatchObject({ attempts: 1, undelivered: true });
+    await until(() => undelivered() !== undefined);
+    expect(core.loadRunDelivery(run.runDir)?.stall).toMatchObject({ attempts: 1, undelivered: ["message"] });
     state.refuse = false;
-    await watch(8);
+    await woken(1);
     expect(host.prompts[0]?.text).toContain("The run has stopped");
     await host.finish("ses_orchestrator-1");
     for (let left = 200; left > 0 && core.loadRunDelivery(run.runDir)?.stall?.attempts !== MAX_STALL_WAKES; left -= 1) {
@@ -901,7 +907,7 @@ describe("a run that nothing can move", () => {
       await host.finish("ses_person");
     }
     state.refuse = true;
-    await watch(20);
+    await until(() => undelivered() !== undefined);
     state.refuse = false;
     await exhaust();
     expect(host.prompts.filter((prompt) => prompt.text.startsWith("The run is stalled"))).toHaveLength(1);
@@ -927,13 +933,13 @@ describe("a run that nothing can move", () => {
   });
 
   test("a turn that began in another window, still open, is not idle", async () => {
-    const { run, host, state, watch } = stalledRun();
+    const { run, host, state, watch, woken } = stalledRun();
     state.cutOff = true;
     writeFileSync(join(run.runDir, "watch.json"), JSON.stringify({ pid: process.ppid, stamp: null }));
     await watch(4);
     expect(host.prompts).toEqual([]);
     writeFileSync(join(run.runDir, "watch.json"), JSON.stringify({ pid: 2 ** 22 + 1, stamp: null }));
-    await watch(4);
+    await woken(1);
     expect(host.prompts).toHaveLength(1);
     expect(JSON.parse(readFileSync(join(run.runDir, "watch.json"), "utf8"))).toMatchObject({ pid: process.pid });
   });
@@ -980,17 +986,55 @@ describe("a run that nothing can move", () => {
     expect(host.warnings).toEqual([expect.stringContaining("request timed out")]);
   });
 
+  test("after a lookup that failed, a new quiet period begins", async () => {
+    const { run, host, deps } = stalledRun();
+    const quiet = 1_000;
+    const check = (session = deps.session) => checkStalls({ ...deps, session }, [run.runDir], quiet);
+    await check();
+    await Bun.sleep(quiet + 50);
+    await check(async () => Promise.reject(new Error("request timed out")));
+    await check();
+    expect(host.prompts).toEqual([]);
+    await Bun.sleep(quiet + 50);
+    await check();
+    expect(host.prompts).toHaveLength(1);
+  }, 20_000);
+
+  test("a board that cannot be written does not keep the stall from the person, and gets its post later", async () => {
+    const { run, host, until, exhaust, woken } = stalledRun();
+    const attempts = () => core.loadRunDelivery(run.runDir)?.stall?.attempts;
+    while (attempts() !== MAX_STALL_WAKES) {
+      await woken(host.prompts.length + 1);
+      await host.finish("ses_orchestrator-1");
+      await host.finish("ses_person");
+    }
+    const board = join(run.runDir, "board.jsonl");
+    const saved = readFileSync(board, "utf8");
+    writeFileSync(board, "broken\n");
+    const told = () => host.prompts.filter((prompt) => prompt.text.startsWith("The run is stalled"));
+    await until(() => told().length > 0);
+    await until(() => core.loadRunDelivery(run.runDir)?.stall?.undelivered !== undefined);
+    expect(core.loadRunDelivery(run.runDir)?.stall?.undelivered).toEqual(["post"]);
+    writeFileSync(board, saved);
+    await host.finish("ses_person");
+    const posts = () => core.readBoard(run.runDir).filter((post) => post.text.startsWith("[stalled]"));
+    await until(() => posts().length > 0);
+    await exhaust();
+    expect(posts()).toHaveLength(1);
+    expect(told()).toHaveLength(1);
+  }, 20_000);
+
   test("a server left running does not hide the stall forever", async () => {
-    const { host, background, watch } = stalledRun();
+    const { host, background, woken } = stalledRun();
     background.set("ses_test-writer-1", Date.now() - 11 * 60_000);
-    await watch(4);
+    await woken(1);
     expect(host.prompts).toHaveLength(1);
   });
 
   test("without an orchestrator the Sentinel is woken", async () => {
-    const { run, host, watch } = stalledRun();
+    const { run, host, woken } = stalledRun();
     core.retireTeamworkSession(run.runDir, "ses_orchestrator-1");
-    await watch(4);
+    await woken(1);
     expect(host.prompts.map((prompt) => prompt.sessionID)).toEqual(["ses_person"]);
   });
 });

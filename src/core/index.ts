@@ -17933,9 +17933,13 @@ export interface RunStall {
   attempts: number;
   /** Milliseconds since the epoch of the last attempt. */
   at: number;
-  /** The host refused the last message, so nobody knows of that attempt yet. */
-  undelivered?: true;
+  /** What of the last attempt did not get out, so that only this is repeated. */
+  undelivered?: StallNotice[];
 }
+
+/** A stall is told to an agent or the person, and, once waking did not help, to the board. */
+export type StallNotice = "message" | "post";
+const STALL_NOTICES: readonly StallNotice[] = ["message", "post"];
 
 export interface RunDeliveryChange {
   /** A member's cursors, which only move forward. `wakes`: this process delivers the posts between them. */
@@ -18089,35 +18093,37 @@ export function watchedElsewhere(runDir: string, options?: StoreOptions): boolea
   });
 }
 
-/** The host refused the message of the last attempt; the next one repeats it. */
-export function refundStallAttempt(runDir: string, key: string, options?: StoreOptions): void {
+/** Part of the last attempt did not get out; the next one repeats that part. */
+export function refundStallAttempt(runDir: string, key: string, undelivered: StallNotice[], options?: StoreOptions): void {
   const dir = assertContainedRunDir(runDir, options);
   withBoardLock(dir, () => {
     const delivery = loadRunDelivery(dir, options);
     if (delivery?.stall?.key !== key) return;
-    delivery.stall.undelivered = true;
+    delivery.stall.undelivered = undelivered;
     writeJsonAtomic(join(dir, RUN_DELIVERY_FILE), delivery);
   });
 }
 
 /**
  * Counts one more attempt to move a run that stopped at `key`, and returns its
- * number: the same number again while the last message was refused. Null when
+ * number and what to send: the same number again while part of it did not get
+ * out, and then only that part. Null when
  * it is too early for the next one, each waiting twice as long as the one
  * before, or when `limit` attempts were made. Under the run's lock, so that of
  * several hosts only one acts.
  */
-export function claimStallAttempt(runDir: string, key: string, waitMs: number, limit: number, options?: StoreOptions): { attempt: number; again: boolean } | null {
+export function claimStallAttempt(runDir: string, key: string, waitMs: number, limit: number, options?: StoreOptions): { attempt: number; send: readonly StallNotice[] } | null {
   const dir = assertContainedRunDir(runDir, options);
   return withBoardLock(dir, () => {
     const delivery: RunDelivery = loadRunDelivery(dir, options) ?? { version: 1, posts: {}, reports: {} };
     const known: RunStall = delivery.stall?.key === key ? delivery.stall : { key, attempts: 0, at: 0 };
-    const again = known.undelivered === true;
+    const left = STALL_NOTICES.filter((notice) => known.undelivered?.includes(notice));
+    const again = left.length > 0;
     if ((known.attempts >= limit && !again) || Date.now() - known.at < waitMs * 2 ** known.attempts) return null;
     const attempt = again ? known.attempts : known.attempts + 1;
     delivery.stall = { key, attempts: attempt, at: Date.now() };
     writeJsonAtomic(join(dir, RUN_DELIVERY_FILE), delivery);
-    return { attempt, again };
+    return { attempt, send: again ? left : STALL_NOTICES };
   });
 }
 
