@@ -121,13 +121,12 @@ export function initialView(screen: ScreenName, seen: number | null = null): Vie
 // Text
 // ---------------------------------------------------------------------------
 
-const ANSI = new RegExp(String.raw`\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)|[@-_])`, "g");
-/** C0/C1 controls and the bidirectional overrides that can disguise text. */
-const CONTROL = new RegExp(String.raw`[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]`, "g");
+/** Control characters except line breaks, and the invisible marks that reorder text. */
+const CONTROL = /[^\P{Cc}\n]|\p{Bidi_Control}/gu;
 
 /** Posts are written by agents; never let them drive the terminal. */
 export function clean(text: string): string {
-  return text.replace(ANSI, "").replaceAll("\r\n", "\n").replaceAll("\t", "  ").replace(CONTROL, "");
+  return Bun.stripANSI(text).replaceAll("\r\n", "\n").replaceAll("\t", "  ").replace(CONTROL, "");
 }
 
 export function widthOf(text: string): number {
