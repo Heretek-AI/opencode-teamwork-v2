@@ -139,7 +139,7 @@ import {
   readFileSync,
   statSync, mkdirSync, realpathSync, writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, normalize, relative, resolve as resolvePath, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -1005,6 +1005,15 @@ function appendCoordinatorBoardMessage(
  * workflow records, reused caches, or wipe them when it unloads/cleans up.
  * Workflow records remain process-local (lost on unload — documented).
  */
+interface TeamworkPendingWorker {
+  runDir: string;
+  role: TeamworkRole;
+  ownedPaths: string[];
+  trackId: string;
+  milestoneId: string | null;
+  starting: boolean;
+}
+
 interface PluginSetupState {
   workflowRecords: Map<string, WorkflowRecord>;
   workflowRetiringRecords: Set<WorkflowRecord>;
@@ -1035,7 +1044,8 @@ interface PluginSetupState {
   /** /teamwork sessionID -> role/ownership registry (H15 enforcement, H14 flat sessions). */
   teamworkSessions: Map<string, { runDir: string; record: TeamworkSessionRecord }>;
   /** /teamwork worker spawn ownership reservations held before session.create resolves. */
-  teamworkPendingWorkers: Map<string, { runDir: string; role: TeamworkRole; ownedPaths: string[]; trackId: string }>;
+  /** `starting` ends when the spawn settles; a failed one may keep its files reserved. */
+  teamworkPendingWorkers: Map<string, TeamworkPendingWorker>;
   /** Project dirs whose persisted teamwork session maps were already scanned. */
   teamworkUnknownSessions: Set<string>;
 }
@@ -8239,6 +8249,17 @@ function boardWaitPollAborted(state: BoardWaitState): ToolResult | null {
   return null;
 }
 
+/** Asks the run, not the role name: a /swarm member may use a teamwork-* agent too. */
+function isTeamworkRunSession(runDir: string, sessionID: string | null): boolean {
+  if (sessionID === null) return false;
+  try {
+    return Object.hasOwn(loadTeamworkSessionMap(runDir)?.sessions ?? {}, sessionID);
+  } catch {
+    // An unreadable session file must not fail the wait.
+    return false;
+  }
+}
+
 function ensureBoardWaitBinding(state: BoardWaitState): ToolResult | null {
   if (state.binding !== null) return null;
   // #1270: first successful board read precedes any persisted
@@ -8251,7 +8272,7 @@ function ensureBoardWaitBinding(state: BoardWaitState): ToolResult | null {
   // A /teamwork specialist reports by ending its turn, and a parked one has
   // not: it stays `working`, or its orchestrator would not wait for it.
   if (state.binding.member !== null) {
-    const specialist = state.binding.member.role.startsWith("teamwork-");
+    const specialist = isTeamworkRunSession(state.runDir, state.binding.member.sessionID);
     bestEffortUpdateMember(
       state.runDir,
       state.member,
@@ -18678,6 +18699,7 @@ function evaluatePermissionHookDecision(
   const action = asString(safeGet(source, "action"));
   const tool = toolNameOf(source);
   evaluatePermissionIsolationDenial(event, source, action, tool, notes, setupState, hostCtx);
+  evaluateTeamworkFolderDenial(event, source, action, notes, setupState, hostCtx);
   evaluateTeamworkPermissionDenial(event, source, action, tool, notes, setupState, hostCtx);
   evaluatePermissionShellDenials(event, source, action, tool, display, notes, hostCtx);
   evaluatePermissionSpawnDenial({
@@ -21401,16 +21423,15 @@ async function retireConflictingWorkerForReplacement(
 async function reserveTeamworkWorkerOwnership(
   setupState: PluginSetupState,
   ctx: unknown,
-  runDir: string,
-  role: TeamworkRole,
-  ownedPaths: readonly string[],
+  spawn: Pick<TeamworkSpawnInternalInput, "runDir" | "role" | "ownedPaths" | "milestoneId">,
   trackId: string,
 ): Promise<string> {
+  const { runDir, role, ownedPaths, milestoneId } = spawn;
   const conflicts = collectTeamworkOwnershipConflicts(setupState, runDir, ownedPaths);
   const pendingConflict = conflicts.find((conflict) => conflict.kind === "pending");
   if (pendingConflict !== undefined) throw ownershipConflictError(pendingConflict, trackId);
   const key = `${runDir}\u0000${trackId}\u0000${randomUUID()}`;
-  setupState.teamworkPendingWorkers.set(key, { runDir, role, ownedPaths: [...ownedPaths], trackId });
+  setupState.teamworkPendingWorkers.set(key, { runDir, role, ownedPaths: [...ownedPaths], trackId, milestoneId, starting: true });
   try {
     for (const conflict of conflicts) {
       await retireConflictingWorkerForReplacement(setupState, ctx, runDir, ownedPaths, conflict, trackId);
@@ -21514,11 +21535,17 @@ const TEAMWORK_REVIEW_ROLES: ReadonlySet<TeamworkRole> = new Set<TeamworkRole>([
 /** The other gates judge the tests too, so a verdict from before they were written would cover files nobody read. */
 function assertTestsWritten(setupState: PluginSetupState, runDir: string, role: TeamworkRole, milestoneId: string | null): void {
   if (!TEAMWORK_REVIEW_ROLES.has(role)) return;
+  const refuse = (writer: string): never => {
+    throw new InputError(`teamwork_spawn refused: ${writer} is still writing tests that the ${role} has to judge; end your turn and spawn the ${role} after its report`);
+  };
+  for (const pending of setupState.teamworkPendingWorkers.values()) {
+    if (pending.starting && pending.runDir === runDir && pending.role === "test_writer" && pending.milestoneId === milestoneId) refuse("a test_writer");
+  }
   const working = new Set(listMembers(runDir).filter((member) => member.state === "working").map((member) => member.name));
   for (const { runDir: dir, record } of setupState.teamworkSessions.values()) {
     if (dir !== runDir || record.role !== "test_writer" || record.retired || record.milestoneId !== milestoneId) continue;
     if (record.ownedPaths.length === 0 || !working.has(specialistName(record))) continue;
-    throw new InputError(`teamwork_spawn refused: ${specialistName(record)} is still writing tests that the ${role} has to judge; end your turn and spawn the ${role} after its report`);
+    refuse(specialistName(record));
   }
 }
 
@@ -21537,20 +21564,15 @@ async function spawnTeamworkSessionWithOwnership(
     if (trackId === undefined) {
       throw new InputError(`teamwork_spawn role ${input.role} requires trackId bound to the plan ownership map`);
     }
-    reservationKey = await reserveTeamworkWorkerOwnership(
-      setupState,
-      ctx,
-      input.runDir,
-      input.role,
-      input.ownedPaths,
-      trackId,
-    );
+    reservationKey = await reserveTeamworkWorkerOwnership(setupState, ctx, input, trackId);
   }
   try {
     const spawned = await spawnTeamworkSessionInternal(setupState, ctx, input);
     if (reservationKey !== null) setupState.teamworkPendingWorkers.delete(reservationKey);
     return spawned;
   } catch (error) {
+    const pending = reservationKey === null ? undefined : setupState.teamworkPendingWorkers.get(reservationKey);
+    if (pending !== undefined) pending.starting = false;
     if (reservationKey !== null && !shouldRetainTeamworkReservation(error)) {
       setupState.teamworkPendingWorkers.delete(reservationKey);
     }
@@ -22006,6 +22028,42 @@ function evaluateTeamworkEditDenial(
     );
     return;
   }
+}
+
+const TEAMWORK_CHECKER_AGENTS: ReadonlySet<string> = new Set([TEAMWORK_ROLE_AGENTS.sentinel, TEAMWORK_ROLE_AGENTS.victory_auditor]);
+
+/** The folders one of these two checks: the approved project, its own run and, for the auditor, temporary ones. */
+function teamworkCheckerRoots(entry: { runDir: string; record: TeamworkSessionRecord }): string[] {
+  const { runDir, record } = entry;
+  const project = loadTeamworkRequest(runDir)?.projectWorkspace;
+  return [runDir, record.workspace, ...(project === undefined ? [] : [project]), ...(record.role === "victory_auditor" ? [tmpdir()] : [])];
+}
+
+/**
+ * Agent rules outrank the person's own, so the grant these two need would also
+ * silence an "ask" on every other folder. The host asks for `<folder>/*`.
+ */
+function evaluateTeamworkFolderDenial(
+  event: HookEvent,
+  source: Record<string, unknown>,
+  action: string,
+  notes: string[],
+  setupState: PluginSetupState,
+  hostCtx: unknown,
+): void {
+  if (action !== "external_directory" || !TEAMWORK_CHECKER_AGENTS.has(agentOf(source))) return;
+  const folders = teamworkEditResources(event).map((resource) => resource.replace(/[\\/]\*+$/, "") || "/");
+  let detail = "outside the approved project";
+  try {
+    const sessionID = eventSessionID(source);
+    const entry = sessionID === null ? null : lookupTeamworkSession(setupState, hostCtx, sessionID);
+    const roots = entry === null || entry.record.retired ? [] : teamworkCheckerRoots(entry);
+    const known = (folder: string): boolean => isAbsolute(folder) && roots.some((root) => isPathInsideRoot(root, resolvePath(folder)));
+    if (folders.length > 0 && folders.every(known)) return;
+  } catch (error) {
+    detail = errorMessage(error);
+  }
+  markDenied(event, notes, `teamwork permission denied: ${agentOf(source)} may not open ${boundedEcho(folders.join(", "))} (${detail})`, hostCtx, "permission.evaluate");
 }
 
 function evaluateTeamworkPermissionDenial(

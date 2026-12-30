@@ -164,19 +164,28 @@ describe("/teamwork on a real host", () => {
 describe("a project outside the conversation's folder", () => {
   test("the Sentinel can check its files and cannot change them", async () => {
     let file = "";
+    let secret = "";
     const live = (host = await startLiveHost((turn) => {
       if (called(turn, "read").length === 0) return { tool: "read", args: { path: file } };
+      if (called(turn, "read").length === 1) return { tool: "read", args: { path: secret } };
       if (called(turn, "write").length === 0) return { tool: "write", args: { path: file, content: "changed" } };
       return { text: "Checked." };
     }));
+    const project = join(live.dataHome, "..", "teamwork_projects", "project");
     const other = join(live.dataHome, "..", "elsewhere");
+    mkdirSync(project, { recursive: true });
     mkdirSync(other);
-    file = join(other, "notes.ts");
+    file = join(project, "notes.ts");
+    secret = join(other, "secret.txt");
     writeFileSync(file, "export const built = true;\n");
+    writeFileSync(secret, "private words");
     await live.command(await live.createSession(), "teamwork", "Build notes");
     await live.until("the Sentinel tried both", () => live.turns.some((t) => called(t, "write").length === 1));
     expect(live.turns.at(-1)?.agent).toBe("sentinel");
     expect(live.turns.at(-1)?.calls[0]?.result).toContain("built = true");
+    // The approved project is open to it, the rest of the disk is not.
+    expect(live.turns.at(-1)?.calls[1]?.result).toContain("Permission denied: external_directory");
+    expect(live.turns.at(-1)?.calls[1]?.result).not.toContain("private words");
     expect(readFileSync(file, "utf8")).toContain("built = true");
   }, 60_000);
 });

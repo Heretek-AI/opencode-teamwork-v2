@@ -549,6 +549,26 @@ describe("/teamwork flat session orchestration, depth budget, rotation and owner
     cleanup();
   });
 
+  test("a gate cannot slip in while the Test Writer is still being created", async () => {
+    const createGate = Promise.withResolvers<void>();
+    const host = makeHost("TRANSCRIPT", { createGate: createGate.promise });
+    const { cleanup, runId } = await setupApprovedRun(host, "race goal");
+    const plan = host.tools.get("plan");
+    const spawn = host.tools.get("spawn");
+    if (!plan || !spawn) throw new Error("missing teamwork tools");
+    const workstreams = [{ trackId: "tests", role: "test_writer", milestoneId: "m1", ownedPaths: ["a.test.ts"] }];
+    parseJson(await plan.execute({ runId, plan: { milestones: [{ id: "m1", title: "A" }, { id: "m2", title: "B" }], workstreams } }, { agent: "build" }));
+    const start = (role: string, milestoneId: string) => spawn.execute({ runId, role, milestoneId }, { agent: "build" });
+    const writer = start("test_writer", "m1");
+    const review = start("reviewer", "m1");
+    const elsewhere = start("reviewer", "m2");
+    createGate.resolve();
+    expect(textOf(await review)).toContain("a test_writer is still writing tests");
+    parseJson(await writer);
+    parseJson(await elsewhere);
+    cleanup();
+  });
+
   test("the Sentinel posts under its own name, and a specialist cannot pose as it", async () => {
     const host = makeHost();
     const { cleanup, runId, runDir } = await setupApprovedRun(host, "names goal");
@@ -583,6 +603,45 @@ describe("/teamwork flat session orchestration, depth budget, rotation and owner
     const parked = parseJson(await wait.execute({ runId, member: "implementer-1", sinceSeq: 0, timeoutMs: 0 }, caller));
     expect(parked["outcome"]).toBe("timeout");
     expect(state()).toBe("working");
+
+    // A /swarm member with the same agent has no session in the run, and nobody waits for its turn to end.
+    addMember(runDir, { name: "helper", role: "teamwork-implementer", sessionID: "ses_helper" });
+    updateMember(runDir, "helper", { state: "working" });
+    parseJson(await wait.execute({ runId, member: "helper", sinceSeq: 0, timeoutMs: 0 }, { agent: "teamwork-implementer", sessionID: "ses_helper" }));
+    expect(loadMembers(runDir).members.find((member) => member.name === "helper")?.state).toBe("waiting");
+    cleanup();
+  });
+
+  test("the Sentinel and Success Auditor open the approved project's folders and no others", async () => {
+    const host = makeHost();
+    const { cleanup, runId, runDir } = await setupApprovedRun(host, "folder goal");
+    const spawn = host.tools.get("spawn");
+    const hook = host.hooks.permission;
+    if (!spawn || !hook) throw new Error("missing teamwork tools");
+    const spawned = parseJson(await spawn.execute({ runId, role: "victory_auditor" }, { agent: "build" }));
+    const auditor = String(spawned["sessionID"]);
+    const sentinel = String(parseJson(await spawn.execute({ runId, role: "sentinel" }, { agent: "build" }))["sessionID"]);
+    const project = String(spawned["workspace"]);
+    const open = (agent: string, sessionID: unknown, folder: string): unknown => {
+      const event: Record<string, unknown> = { sessionID, agent, action: "external_directory", resources: [`${folder}/*`], effect: "allow" };
+      hook(event);
+      return event["effect"];
+    };
+    for (const [agent, session] of [["teamwork", sentinel], ["teamwork-victory-auditor", auditor]] as const) {
+      expect(open(agent, session, project)).toBe("allow");
+      expect(open(agent, session, join(project, "src"))).toBe("allow");
+      expect(open(agent, session, runDir)).toBe("allow");
+      expect(open(agent, session, "/etc")).toBe("deny");
+      expect(open(agent, session, "")).toBe("deny");
+      expect(open(agent, "ses_unknown", project)).toBe("deny");
+    }
+    expect(open("teamwork", sentinel, `${project}-private`)).toBe("deny");
+    expect(open("teamwork", sentinel, join(project, "..", "other"))).toBe("deny");
+    // Only the auditor runs the product from a temporary folder; this project is in one too.
+    expect(open("teamwork-victory-auditor", auditor, join(tmpdir(), "audit-1"))).toBe("allow");
+    expect(open("teamwork", sentinel, join(tmpdir(), "audit-1"))).toBe("deny");
+    // Other agents keep their own rules.
+    expect(open("build", "ses_person", "/etc")).toBe("allow");
     cleanup();
   });
 
