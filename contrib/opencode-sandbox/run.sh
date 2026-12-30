@@ -153,7 +153,7 @@ fi
 if [[ -z "$TIMEOUT" ]]; then
   if [[ "$BACKEND" = "$MAGPIE" ]]; then TIMEOUT="120"; else TIMEOUT="90"; fi
 fi
-if [[ ! "$TIMEOUT" =~ ^[0-9]+$ ]] || [[ "$TIMEOUT" -lt 1 ]]; then
+if [[ ! "$TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
   die "--timeout must be a positive integer (got '$TIMEOUT')"
 fi
 if [[ -z "$MODEL" ]]; then

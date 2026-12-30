@@ -4626,6 +4626,140 @@ describe("workflow spec, schema, expressions and finish gate", () => {
     });
   });
 
+  describe("#1436 workflow input that used to be taken silently", () => {
+    const refusedSpecs: Array<[string, unknown, RegExp]> = [
+      ["an operator that does not exist", { steps: [], result: { $bogus: 1 } }, /unknown operator .*\$bogus/],
+      ["an operator next to another key", { steps: [], result: { $var: "x", other: 1 } }, /\$var must be the only key/],
+      ["a phase step with two names", { steps: [{ phase: ["one", "two"] }] }, /phase step takes one name/],
+      ["half an agent", { steps: [{ budget: { limits: { max_agents: 2.5 }, steps: [] } }] }, /max_agents must be a whole number/],
+      ["half a token", { steps: [{ budget: { limits: { max_tokens: 0.5 }, steps: [] } }] }, /max_tokens must be a whole number/],
+    ];
+    for (const [name, spec, reason] of refusedSpecs) {
+      test(`${name} fails the workflow`, async () => {
+        const captured = setupHost();
+        try {
+          const out = await runSpec(captured, spec);
+          expect(out["status"]).toBe("failed");
+          expect(String(errorOf(out)["message"])).toMatch(reason);
+        } finally {
+          captured.cleanup();
+        }
+      });
+    }
+
+    test("JSON Schema keywords and data from args are not operators", async () => {
+      const captured = setupHost();
+      try {
+        const out = await runSpec(
+          captured,
+          { steps: [{ log: { $schema: "s", $defs: { $comment: "c" } } }], result: { $args: true } },
+          { args: { $bogus: 1 } },
+        );
+        expect(out["status"]).toBe("completed");
+        expect(out["result"]).toEqual({ $bogus: 1 });
+      } finally {
+        captured.cleanup();
+      }
+    });
+
+    test("agentMany.mode may be an expression", async () => {
+      const captured = setupHost();
+      try {
+        const out = await runSpec(
+          captured,
+          { steps: [{ agentMany: { items: [], prompt: "p", mode: { $get: [{ $args: true }, "mode"] } } }] },
+          { args: { mode: "pipeline" } },
+        );
+        expect(out["status"]).toBe("completed");
+      } finally {
+        captured.cleanup();
+      }
+    });
+
+    test("a trajectory the host never answers does not hold up a workflow that has failed", async () => {
+      let calls = 0;
+      const captured = setupPlugin(freshProjectDir("1436-trajectory"), {
+        context: async () => {
+          calls += 1;
+          if (calls === 1) return await new Promise(() => undefined);
+          throw new Error("second read failed");
+        },
+      });
+      try {
+        const out = await Promise.race([
+          runSpec(captured, {
+            steps: [{
+              agentMany: { items: ["a", "b"], prompt: { $trajectory: { last: 1 } }, schema: { type: "string" } },
+            }],
+          }),
+          sleep(3_000).then(() => ({ status: "still waiting" }) as Record<string, unknown>),
+        ]);
+        expect(out["status"]).toBe("failed");
+        expect(String(errorOf(out)["message"])).toContain("second read failed");
+      } finally {
+        captured.cleanup();
+      }
+    });
+
+    test("a tool call that was under way stops once a parallel sibling has failed", async () => {
+      const projDir = freshProjectDir("1436-sibling");
+      let releasePrompt = (): void => {};
+      const promptGate = new Promise<void>((resolve) => { releasePrompt = resolve; });
+      let stop = (): void => {};
+      const stopped = new Promise<void>((resolve) => { stop = resolve; });
+      let waits = 0;
+      let interrupting = false;
+      const captured = setupPlugin(projDir, {
+        prompt: async (arg: unknown) => {
+          if (asRecord(arg)["sessionID"] === "ses_alpha") await promptGate;
+          return {};
+        },
+        // Of the two agents, one keeps running and the other fails.
+        wait: async () => {
+          waits += 1;
+          if (waits > 1) throw new Error("agent failed");
+          await stopped;
+          return { outcome: "interrupted" };
+        },
+        // Stopping the running one takes a while: failed, but not settled yet.
+        interrupt: async () => {
+          interrupting = true;
+          await sleep(300);
+          stop();
+          return {};
+        },
+      });
+      try {
+        const run = createRun(projDir, { goal: "sibling" });
+        for (const name of ["alpha", "beta", "gamma"]) {
+          addMember(run.runDir, { name, role: "worker", workspace: { mode: "inherit" } });
+          bindMemberSession(run.runDir, name, `ses_${name}`, "worker");
+        }
+        const before = getMember(run.runDir, "alpha").state;
+        expect(before).not.toBe("working");
+        const outPromise = runSpec(captured, {
+          steps: [{
+            agentMany: {
+              items: ["alpha", "beta", "gamma"],
+              prompt: { $call: ["swarm_prompt", { runId: run.runId, name: { $template: "{{item}}" }, text: "go on" }] },
+              schema: { type: "string" },
+              opts: { model: { id: "m", providerID: "p" } },
+            },
+          }],
+        }, { runId: run.runId });
+        expect(await waitFor(() => interrupting, 2_000)).toBe(true);
+        releasePrompt();
+        const out = await outPromise;
+        expect(out["status"]).toBe("failed");
+        expect(getMember(run.runDir, "beta").state).toBe("working");
+        expect(getMember(run.runDir, "alpha").state).toBe(before);
+      } finally {
+        releasePrompt();
+        captured.cleanup();
+      }
+    });
+  });
+
   describe("#1132 trajectory options read only own properties", () => {
     test("inherited Object.prototype last/types/tools do not alter the trajectory", async () => {
       const captured = setupPlugin(freshProjectDir("1132"), {

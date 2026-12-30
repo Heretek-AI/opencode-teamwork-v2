@@ -36,6 +36,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from redaction import redact_log_line, redact_path_query
+from request_body import read_request_body, unreadable_body_error
 from request_log import existing_max_seq
 from sandbox_paths import resolve_within
 
@@ -581,17 +582,20 @@ class MockHandler(BaseHTTPRequestHandler):
         return self.server.append_lock  # type: ignore[attr-defined]
 
     def read_body(self) -> Any:
-        try:
-            length = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
-            length = 0
-        raw = self.rfile.read(length) if length > 0 else b""
+        raw = read_request_body(self.headers, self.rfile)
         if not raw:
             return None
         try:
             return json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             return {"_raw": raw.decode("utf-8", "replace")}
+
+    def refuse_unreadable_body(self, safe_path: str, error: ValueError) -> None:
+        """A body the gateway cannot read must not get a normal answer."""
+        entry, payload = unreadable_body_error(time.time(), safe_path, self.redacted_headers(), error)
+        self.append_log(entry)
+        self.close_connection = True
+        self.send_json(payload, 400)
 
     def send_json(self, payload: Any, status: int = 200) -> None:
         text = json.dumps(payload, ensure_ascii=False)
@@ -676,7 +680,11 @@ class MockHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         route_path = urllib.parse.urlsplit(self.path).path
         safe_path = redact_path_query(self.path)
-        body = self.read_body()
+        try:
+            body = self.read_body()
+        except ValueError as error:
+            self.refuse_unreadable_body(safe_path, error)
+            return
         if route_path == "/__sandbox/scenario":
             self.handle_control(safe_path, body)
             return

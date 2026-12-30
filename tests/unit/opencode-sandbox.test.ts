@@ -1162,8 +1162,8 @@ describe("Dockerfile, compose, entrypoint and launcher contract", () => {
     expect(script).toContain('--map "${MODEL}=${UPSTREAM_MODEL}"');
   });
 
-  test("redaction.py and sandbox_paths.py are byte-identical copies of the agy-sandbox modules", () => {
-    for (const file of ["redaction.py", "sandbox_paths.py"]) {
+  test("shared Python modules are byte-identical copies of the agy-sandbox modules", () => {
+    for (const file of ["redaction.py", "request_body.py", "sandbox_paths.py"]) {
       const ours = readFileSync(join(SANDBOX_DIR, file));
       const agy = readFileSync(join(AGY_SANDBOX_DIR, file));
       expect(ours.equals(agy), `${file} drifted from contrib/agy-sandbox`).toBe(true);
@@ -1971,6 +1971,7 @@ with tempfile.TemporaryDirectory() as td:
     expect(compose).toContain("platform: linux/amd64");
     const sonar = readFileSync(join(REPO_ROOT, ".sonarcloud.properties"), "utf8");
     expect(sonar).toContain("contrib/opencode-sandbox/redaction.py");
+    expect(sonar).toContain("contrib/opencode-sandbox/request_body.py");
     expect(sonar).toContain("contrib/opencode-sandbox/sandbox_paths.py");
     const cliScenario = JSON.parse(readFileSync(join(SCENARIOS_DIR, "t1-cli-lifecycle.json"), "utf8")) as {
       assertions: Record<string, unknown>;

@@ -3185,6 +3185,19 @@ describe("CodeRabbit PR #488 plugin findings", () => {
       expect(captured.host.sessions.get(sessionID)?.["model"]).toEqual(expectedHigh);
     });
 
+    test("#1436 retrying swarm_add with another effort replaces the stored variant", async () => {
+      const captured = setupPlugin({ withHostApi: true });
+      const handle = createRun(projectDir, { goal: "1436-effort-retry" });
+      const model = { id: "group/muse-x", providerID: "magpie" };
+      addMember(handle.runDir, { name: "alpha", role: "worker", model: { ...model, variant: "high" } });
+      const text = resultText(await toolByName(captured.tools, "swarm_add").execute(
+        { runId: handle.runId, name: "alpha", brief: "retry", effort: "low" },
+        { agent: "coordinator", sessionID: "ses_effort_retry" },
+      ));
+      expect(text).not.toStartWith("ERROR:");
+      expect(getMember(handle.runDir, "alpha").model).toEqual({ ...model, variant: "low" });
+    });
+
     test("#14 swarm_model controls: declared variant discarded for effort; explicit conflict refused", async () => {
       const captured = setupPlugin({ withHostApi: true });
       const handle = createRun(projectDir, { goal: "cr488-14-model-controls" });

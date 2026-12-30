@@ -471,6 +471,46 @@ describe("#663 P2 (B) createMemberWorkspace rejects a foreign-repo projectDir be
     if (ws.path === undefined) throw new Error("share workspace path missing");
     expect(existsSync(ws.path)).toBe(true);
   });
+
+  for (const how of ["switched to a second branch", "kept on a second branch"] as const) {
+    test(`#1436: share workspace: a commit ${how} still counts as unlanded until the project takes it`, () => {
+      const { xdg, project } = makeGitRepo("p2-1436");
+      const opts = { xdgDataHome: xdg };
+      const git = (dir: string, ...args: string[]): string => {
+        const res = spawnSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { encoding: "utf8" });
+        if (res.status !== 0) throw new Error(`git ${args.join(" ")}: ${res.stderr}`);
+        return res.stdout.trim();
+      };
+      const rec = createRun(project, { goal: "p2-1436", ...opts });
+      for (const name of ["alice", "bob"]) {
+        addMember(rec.runDir, { name, role: "worker", parentMember: "coordinator", workspace: { mode: "share" } }, opts);
+      }
+      const alice = createMemberWorkspace(rec.runDir, project, "alice", "share", opts).path!;
+      const bob = createMemberWorkspace(rec.runDir, project, "bob", "share", opts).path!;
+      const own = git(alice, "symbolic-ref", "--short", "HEAD");
+      const base = git(alice, "rev-parse", "HEAD");
+      if (how === "switched to a second branch") git(alice, "checkout", "-q", "-b", "side");
+      writeFileSync(join(alice, "work.txt"), "work\n");
+      git(alice, "add", "work.txt");
+      git(alice, "commit", "-q", "-m", "work");
+      if (how === "switched to a second branch") git(alice, "checkout", "-q", own);
+      else {
+        git(alice, "branch", "side");
+        git(alice, "reset", "-q", "--hard", base);
+      }
+      // Bob only looks at the branch; the commit is not Bob's.
+      git(bob, "checkout", "-q", "--detach", "side");
+      git(bob, "checkout", "-q", git(bob, "for-each-ref", "--format=%(refname:short)", "refs/heads/teamwork/*/bob"));
+
+      const pending = refreshMemberWorkspace(rec.runDir, "alice", opts);
+      expect(pending.commitsAhead).toBe(1);
+      expect(pending.landed).not.toBe(true);
+      expect(refreshMemberWorkspace(rec.runDir, "bob", opts).commitsAhead).toBe(0);
+
+      git(project, "merge", "-q", "side");
+      expect(refreshMemberWorkspace(rec.runDir, "alice", opts).commitsAhead).toBe(0);
+    });
+  }
 });
 }
 

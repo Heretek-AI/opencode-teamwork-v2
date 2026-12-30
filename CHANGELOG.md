@@ -4,6 +4,8 @@ All notable changes documented here (Keep a Changelog, Semver).
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-30 — `/teamwork` Sentinel pipeline, `./tui`, `/swarm`, and Agent View
+
 ### Added
 
 - Terminal half (`./tui`): live board, `/workers`, `/artifact` review, `/detach`, a status row, and `@worker` prompts, with Antigravity's keys. A local install now needs a plugin folder with `index.js` and `tui.js`; see the README.
@@ -22,11 +24,33 @@ All notable changes documented here (Keep a Changelog, Semver).
 - A board post that mentions an idle member starts a new turn for it. `@all` does not restart a `/teamwork` specialist that has already reported.
 - `teamwork_plan` needs only milestones and workstreams with their `ownedPaths`; the rest comes from the approved request. A refused call names everything to correct at once.
 - Swarm evidence notes go into the run directory instead of your project.
+- Only a run's Sentinel and current Orchestrator can plan, rotate or add agents, and a specialist cannot start another run.
+- `teamwork_start` skips the interview only when you wrote `[skip-interview]` yourself, and any agent that records your approval needs a message from you after the draft.
+- Changing a milestone's task or files in the plan drops the gate verdicts it had. A plan whose milestones wait for each other is refused.
+- `existingProject` runs in the current folder. New projects of two folders with the same name no longer share a workspace.
 
 ### Fixed
 
 - `/teamwork` specialists never ran, because the plugin and model were not loaded in the run's workspace.
 - A `/teamwork` worker can no longer edit files outside its own through a symbolic link.
+- The release workflow checks the files the package really has; it would have refused to publish 1.5.0.
+- Isolated workers cannot reach an MCP server whose name OpenCode rewrites, one added after start-up, or any server while the run's records cannot be read.
+- Commits a `share` worker left on a second branch count as unlanded.
+- One unusable command-line request no longer blocks the rest, a very long answer is shortened instead of lost, and a relative `--script-path` is read from the folder you are in.
+- Workflows refuse what they used to take silently: an unknown `$` operator, a second phase name, and half an agent or token in a budget. `agentMany.mode` may be an expression.
+- When one parallel workflow item fails, tool calls and `trajectory` reads of the others stop too.
+- `fork: {fromMember: "coordinator"}` works, and `swarm_add` says when the host could not fork and context was copied instead.
+- `swarm_add` can be retried with another effort. A failed automatic resume no longer blocks the next mention for five seconds.
+- `@all-` and `@Alice` are read the same way everywhere, `@#all` does not use up the channel limit, and emoji count as the four bytes they take.
+- Agents or commands that OpenCode refuses, drops or never asks for are logged. A complete registration logs one line for the agents and one for the commands.
+- Tools that OpenCode keeps after unloading the plugin refuse to run.
+- The `/teamwork` tools declare the limits they enforce, and a long run can record all its gate evidence. Terminal control codes are removed from the stored request.
+- The verifier may run `gofmt -w=false`, which writes nothing.
+- The weekly drift check loads all twenty agent files, without the plugin's own copies hiding a broken one.
+- Trace redaction covers credential values at any nesting depth, and the sandbox logs hide more credential query names. The sandbox gateways read chunked requests, and the agy one refuses unknown models, team ids and timeouts.
+- Command line: a mistyped `--project` is named as the problem by every command, `--help` works after `--project`, and a repeated `--offline` is refused.
+- Files, agents and skills attached to `/teamwork` or `/swarm` reach the agent.
+- "Do not use teamwork_swe" no longer selects that route, "fix the math in the invoice" is not a proof, and "do not delegate to juniors" does not switch on benchmark mode.
 - Token totals and budgets count cached tokens, as Antigravity's do. Budgets sized on the old numbers run out sooner.
 - A failed `call_tool` in a workflow is reported as `ToolError` with `tool`, `denied` and `kind`, as in Antigravity; it was `ToolDeniedError` or `WorkflowError`.
 - Specialist reports now reach the orchestrator, and the orchestrator's reach your conversation; runs used to stop after the first hand-off.
@@ -41,7 +65,7 @@ All notable changes documented here (Keep a Changelog, Semver).
 - One stall gives at most three alerts; each alert used to restart the count.
 - Worker reports and board mentions still arrive when the OpenCode server restarts, and an interrupted worker no longer looks busy forever.
 
-## [1.5.0] - 2026-12-29 — `/teamwork` Sentinel pipeline port
+### `/teamwork` Sentinel pipeline port (Wave-2)
 
 Closes the Wave-2 verified `/teamwork` port audit (`audit-cycle:2026-12-29-teamwork-port`,
 

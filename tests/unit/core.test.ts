@@ -28,6 +28,10 @@ import {
   RunError,
   VERSION,
   addMember,
+  addressedChannels,
+  doorbellText,
+  persistedJsonStringBytes,
+  withoutAllMentions,
   appendBoardMessage,
   archiveChannel,
   bindMemberSession,
@@ -931,6 +935,25 @@ describe("board append/read and wake rule", () => {
     expect(channelsFromText("@bob only")).toEqual([]);
     expect(mentionsFromText("no tokens")).toEqual([]);
     expect(channelsFromText("no tokens")).toEqual([]);
+  });
+
+  test("#1436: every helper reads mentions by the same rule", () => {
+    for (const text of ["@all- hi", "@@ALL hi", "hi @all", "(@all-)"]) {
+      expect(mentionsFromText(text)).toEqual(["all"]);
+      expect(mentionsFromText(withoutAllMentions(text))).toEqual([]);
+    }
+    for (const text of ["@all-hands hi", "@all.com", "a@all", "@#all", "@alla"]) expect(withoutAllMentions(text)).toBe(text);
+    expect(addressedChannels("@#all @#here @#ops")).toEqual(["ops"]);
+    expect(doorbellText("alice", undefined)).toBe("@alice wake");
+    expect(doorbellText("alice", "go on")).toBe("@alice go on");
+    for (const text of ["@Alice go on", "@alice, go on", "@@alice go on"]) expect(doorbellText("alice", text)).toBe(text);
+    expect(doorbellText("alice", "@alice-2 go on")).toBe("@alice @alice-2 go on");
+  });
+
+  test("#1436: text is measured as it is stored, emoji included", () => {
+    for (const text of ["\u{1F600}", "a\u{1F600}\u00e9\u4e2d\n\u0001", "\ud83d", "\ude00\ud83d"]) {
+      expect(persistedJsonStringBytes(text)).toBe(Buffer.byteLength(JSON.stringify(text)) - 2);
+    }
   });
 
   test("#382: email-shaped tokens never wake; @@ normalization is uniform; text tokens MEMBER_PATTERN-filtered", () => {

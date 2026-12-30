@@ -3902,6 +3902,26 @@ export function mentionsFromText(text: string): string[] {
   return out;
 }
 
+/** The text without its `@all` mentions, by the same rule as {@link mentionsFromText}. */
+export function withoutAllMentions(text: string): string {
+  return text.replace(
+    /(^|[^\p{L}\p{Decimal_Number}._%+\-@])@+all-*(?![\p{L}\p{Decimal_Number}_-])(?!\.\p{L})/giu,
+    "$1",
+  );
+}
+
+/** The post that wakes `member`: the text itself when it already mentions them, else with `@member` in front. */
+export function doorbellText(member: string, text: string | undefined): string {
+  if (text === undefined) return `@${member} wake`;
+  const wanted = trimHyphensEnd(member.toLowerCase());
+  return mentionsFromText(text).includes(wanted) ? text : `@${member} ${text}`;
+}
+
+/** Channels a post addresses. `@#all` and `@#here` are not channels, so they do not count. */
+export function addressedChannels(text: string): string[] {
+  return channelsFromText(text).filter((channel) => channel !== "all" && channel !== "here");
+}
+
 /**
  * `@#channel` targets found in free text, normalized lowercase,
  * de-duplicated in first-seen order. Member `@mentions` are excluded.
@@ -4234,11 +4254,7 @@ function collectTextBoardMentions(text: string, mentions: string[]): void {
 }
 
 function collectTextBoardChannels(text: string, channels: string[]): void {
-  for (const channel of channelsFromText(text)) {
-    if (channel !== "all" && channel !== "here" && CHANNEL_PATTERN.test(channel)) {
-      addBoardChannelWithinCap(channels, channel);
-    }
-  }
+  for (const channel of addressedChannels(text)) addBoardChannelWithinCap(channels, channel);
 }
 
 function collectMentionsAndChannels(input: BoardMessageInput): { mentions: string[]; channels: string[] } {
@@ -9664,12 +9680,22 @@ function addWorkspaceReflogAheadRanges(
 ): void {
   const baseHeadLower = scan.baseHead.toLowerCase();
   let projectTips: string[] | undefined;
+  let ownHistory: WorktreeHistory | undefined;
+  let outsideTips: string[] | undefined;
   for (const sha of reflogShas) {
     const action = `cannot check reflog containment to refresh workspace for member ${member.name}`;
     if (shaIsAncestorInRepo(scan.branchRepo, sha, baseHeadLower, action)) continue;
     if (accountedTips.some((tip) => shaIsAncestorInRepo(scan.branchRepo, sha, tip, action))) continue;
-    projectTips ??= projectRefTipShas(canonicalRunProject, member.name);
-    if (tipContainedInAnyProjectRef(canonicalRunProject, sha, projectTips, member.name)) continue;
+    if (scan.isSharedWorkspace) ownHistory ??= sharedWorktreeHistory(scan.wsDir, member.name);
+    let vouchingTips: string[];
+    if (ownHistory?.created.has(sha) === true) {
+      outsideTips ??= projectTipsOutsideWorktree(canonicalRunProject, ownHistory, member.name);
+      vouchingTips = outsideTips;
+    } else {
+      projectTips ??= projectRefTipShas(canonicalRunProject, member.name);
+      vouchingTips = projectTips;
+    }
+    if (tipContainedInAnyProjectRef(canonicalRunProject, sha, vouchingTips, member.name)) continue;
     scan.aheadRanges.push(`${scan.baseHead}..${sha}`);
     if (!scan.extraBranchRefs.some((entry) => entry.tipSha === sha)) {
       scan.extraBranchRefs.push({ ref: `reflog-${sha}`, tipSha: sha });
@@ -10967,35 +10993,28 @@ const JSON_SHORT_ESCAPE_CODES: ReadonlySet<number> = new Set([
   0x0d,
 ]);
 
-function jsonCodePointByteLength(
-  text: string,
-  index: number,
-  codeUnit: number,
-): { bytes: number; step: number } {
-  if (codeUnit >= 0xd800 && codeUnit <= 0xdbff) {
-    const next = index + 1 < text.length ? text.codePointAt(index + 1)! : -1;
-    if (next >= 0xdc00 && next <= 0xdfff) return { bytes: 4, step: 1 };
-    return { bytes: 6, step: 0 };
-  }
-  if (codeUnit >= 0xdc00 && codeUnit <= 0xdfff) return { bytes: 6, step: 0 };
-  if (codeUnit < 0x80) return { bytes: 1, step: 0 };
-  if (codeUnit < 0x800) return { bytes: 2, step: 0 };
+/** Bytes one code point takes inside a JSON string; `codePoint` is a lone surrogate or a whole character. */
+function jsonCodePointByteLength(codePoint: number): { bytes: number; step: number } {
+  if (codePoint > 0xffff) return { bytes: 4, step: 1 };
+  if (codePoint >= 0xd800 && codePoint <= 0xdfff) return { bytes: 6, step: 0 };
+  if (codePoint < 0x80) return { bytes: 1, step: 0 };
+  if (codePoint < 0x800) return { bytes: 2, step: 0 };
   return { bytes: 3, step: 0 };
 }
 
 function jsonStringByteLength(text: string): number {
   let bytes = 2;
   for (let index = 0; index < text.length; index += 1) {
-    const codeUnit = text.codePointAt(index)!;
-    if (JSON_SHORT_ESCAPE_CODES.has(codeUnit)) {
+    const codePoint = text.codePointAt(index)!;
+    if (JSON_SHORT_ESCAPE_CODES.has(codePoint)) {
       bytes += 2;
       continue;
     }
-    if (codeUnit < 0x20) {
+    if (codePoint < 0x20) {
       bytes += 6;
       continue;
     }
-    const encoded = jsonCodePointByteLength(text, index, codeUnit);
+    const encoded = jsonCodePointByteLength(codePoint);
     bytes += encoded.bytes;
     index += encoded.step;
   }
@@ -13291,7 +13310,7 @@ function shaIsAncestorInRepo(
  * owns (equal to, or an ancestor of, a project ref tip) is a project
  * copy, not member sole-copy work.
  */
-function projectRefTipShas(projectDir: string, memberName: string): string[] {
+function projectRefEntries(projectDir: string, memberName: string): BranchCloneRefEntry[] {
   const result = runGit([
     "-C",
     projectDir,
@@ -13307,15 +13326,89 @@ function projectRefTipShas(projectDir: string, memberName: string): string[] {
       result,
     );
   }
-  const tips = new Set<string>();
-  for (const entry of parseLocalRefListing(
+  return parseLocalRefListing(
     result.stdout,
     memberName,
     "cannot list project refs to compare branch workspace refs",
-  )) {
-    tips.add(entry.tipSha);
+  );
+}
+
+function projectRefTipShas(projectDir: string, memberName: string): string[] {
+  return [...new Set(projectRefEntries(projectDir, memberName).map((entry) => entry.tipSha))];
+}
+
+/** What a shared worktree's HEAD reflog says was done in that worktree. */
+interface WorktreeHistory {
+  /** Commits created there, as opposed to commits it only visited. */
+  created: Set<string>;
+  /** Branch names it switched to or from. */
+  visitedBranches: Set<string>;
+}
+
+const REFLOG_SIMPLE_CREATED = /^(?:commit(?: \([a-z]+\))?|cherry-pick|revert|am): /;
+const REFLOG_REBASE_CREATED = /^rebase[^:]*\((?:pick|continue|edit|reword|squash|fixup|finish)\): /;
+
+function isReflogCreatedCommit(subject: string): boolean {
+  if (REFLOG_SIMPLE_CREATED.test(subject) || REFLOG_REBASE_CREATED.test(subject)) return true;
+  const colon = subject.indexOf(": ");
+  return colon >= 6 && subject.startsWith("merge ") && !subject.slice(6, colon).includes(":");
+}
+
+function sharedWorktreeHistory(wsDir: string, memberName: string): WorktreeHistory {
+  const result = runGit(["-C", wsDir, "log", "-g", "--format=%H%x09%gs", "-n", String(REFLOG_SCAN_LIMIT), "HEAD"]);
+  if (!gitOk(result)) {
+    return failGitIo(`cannot read the worktree history to refresh workspace for member ${memberName}`, result);
+  }
+  const history: WorktreeHistory = { created: new Set(), visitedBranches: new Set() };
+  for (const line of result.stdout.split("\n")) {
+    const tab = line.indexOf("\t");
+    if (tab < 0) continue;
+    const subject = line.slice(tab + 1);
+    const moved = /^checkout: moving from (\S+) to (\S+)$/.exec(subject);
+    if (moved !== null) {
+      history.visitedBranches.add(`refs/heads/${moved[1]}`).add(`refs/heads/${moved[2]}`);
+    } else if (isReflogCreatedCommit(subject) && !subject.endsWith(": Fast-forward")) {
+      history.created.add(line.slice(0, tab).toLowerCase());
+    }
+  }
+  return history;
+}
+
+/**
+ * Project refs that can vouch for a commit made in a shared worktree. The
+ * worktree's branches live in the project repository, so a second branch the
+ * worker made is itself a project ref; it only shows where the work sits, not
+ * that anyone took it over. The branch the project has checked out always counts.
+ */
+function projectTipsOutsideWorktree(
+  projectDir: string,
+  history: WorktreeHistory,
+  memberName: string,
+): string[] {
+  const head = runGit(["-C", projectDir, "symbolic-ref", "--quiet", "HEAD"]);
+  const checkedOut = gitOk(head) ? head.stdout.trim() : "";
+  const tips = new Set<string>([
+    gitHeadSha(projectDir, `cannot read project HEAD to refresh workspace for member ${memberName}`),
+  ]);
+  for (const entry of projectRefEntries(projectDir, memberName)) {
+    const madeThere =
+      entry.ref !== checkedOut &&
+      (history.visitedBranches.has(entry.ref) || branchStartedAt(projectDir, entry.ref, history.created, memberName));
+    if (!madeThere) tips.add(entry.tipSha);
   }
   return [...tips];
+}
+
+/** Whether a branch was created on one of the given commits (`git branch keep` in the worktree). */
+function branchStartedAt(
+  projectDir: string,
+  ref: string,
+  commits: ReadonlySet<string>,
+  memberName: string,
+): boolean {
+  if (!ref.startsWith("refs/heads/") || commits.size === 0) return false;
+  const oldest = reflogEntryShas(projectDir, ref, memberName).at(-1);
+  return oldest !== undefined && commits.has(oldest);
 }
 
 function tipContainedInAnyProjectRef(
@@ -14942,10 +15035,33 @@ export function enqueueControlRequest(
   return request;
 }
 
+export interface ListControlRequestsOptions extends StoreOptions {
+  /** Told about each request that cannot be used, which is then skipped. Without it the first one throws. */
+  onUnusable?: (reqId: string, error: unknown) => void;
+}
+
+function readPendingControlRequestEntry(
+  requestsDir: string,
+  entryName: string,
+  onUnusable?: ListControlRequestsOptions["onUnusable"],
+): ControlRequest | null {
+  if (!entryName.endsWith(".json")) return null;
+  const id = entryName.slice(0, -".json".length);
+  if (!CONTROL_REQUEST_ID_PATTERN.test(id)) return null;
+  try {
+    const raw = readControlJson(join(requestsDir, entryName));
+    return raw === null ? null : validateStoredControlRequest(raw, id);
+  } catch (error) {
+    if (onUnusable === undefined) throw error;
+    onUnusable(id, error);
+    return null;
+  }
+}
+
 /** List pending control requests in enqueue order (#1344); malformed tmp files ignored. */
 export function listPendingControlRequests(
   runDir: string,
-  options?: StoreOptions,
+  options?: ListControlRequestsOptions,
 ): ControlRequest[] {
   const requestsDir = controlSubdir(runDir, options, "requests", false);
   if (requestsDir === null) return [];
@@ -14958,12 +15074,8 @@ export function listPendingControlRequests(
   }
   const requests: ControlRequest[] = [];
   for (const entry of entries) {
-    if (!entry.name.endsWith(".json")) continue;
-    const id = entry.name.slice(0, -".json".length);
-    if (!CONTROL_REQUEST_ID_PATTERN.test(id)) continue;
-    const raw = readControlJson(join(requestsDir, entry.name));
-    if (raw === null) continue;
-    requests.push(validateStoredControlRequest(raw, id));
+    const parsed = readPendingControlRequestEntry(requestsDir, entry.name, options?.onUnusable);
+    if (parsed !== null) requests.push(parsed);
   }
   requests.sort((a, b) => {
     if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
@@ -15011,6 +15123,20 @@ export function claimControlRequest(
   }
 }
 
+/** Remove one request file without reading it; a symlink is unlinked, never followed. */
+export function discardControlRequest(runDir: string, reqId: string, options?: StoreOptions): void {
+  const id = requireControlRequestId(reqId);
+  const requestsDir = controlSubdir(runDir, options, "requests", false);
+  if (requestsDir === null) return;
+  const requestPath = join(requestsDir, `${id}.json`);
+  try {
+    rmSync(requestPath, { force: true });
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return;
+    fail("io", `cannot remove control request ${boundedEcho(requestPath)}: ${errorMessage(error)}`);
+  }
+}
+
 /**
  * Atomically withdraw a still-pending control request (#1344): claims (renames
  * aside + removes) it through the same primitive the plugin poller uses.
@@ -15023,6 +15149,21 @@ export function withdrawControlRequest(
   options?: StoreOptions,
 ): boolean {
   return claimControlRequest(runDir, reqId, options) !== null;
+}
+
+/** Longest start of `text` that fits `maxBytes` once written as JSON, plus how much is missing. */
+function shortenControlText(text: string, maxBytes: number): string {
+  if (jsonStringByteLength(text) <= maxBytes) return text;
+  const total = Buffer.byteLength(text, "utf8");
+  const notice = `\n[shortened: the full text is ${total} bytes, more than a command-line answer can carry]`;
+  let low = 0;
+  let high = text.length;
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    if (jsonStringByteLength(text.slice(0, middle) + notice) <= maxBytes) low = middle;
+    else high = middle - 1;
+  }
+  return text.slice(0, low).toWellFormed() + notice;
 }
 
 /** Atomically write a control response under `<runDir>/control/responses/` (#1344). */
@@ -15051,6 +15192,14 @@ export function writeControlResponse(
     completedAt,
   };
   if (resp.error !== undefined) response.error = resp.error;
+  // The request has already run, so an answer that is too long is shortened:
+  // refusing it would leave the command line waiting for work that is done.
+  const textBudget = CONTROL_PAYLOAD_MAX_BYTES - 1_024;
+  if (response.error !== undefined) response.error = shortenControlText(response.error, textBudget / 2);
+  response.output = shortenControlText(
+    response.output,
+    textBudget - (response.error === undefined ? 0 : jsonStringByteLength(response.error)),
+  );
   const responsesDir = controlSubdir(runDir, options, "responses", true) as string;
   controlWriteJson(join(responsesDir, `${id}.json`), response);
 }
@@ -15209,11 +15358,42 @@ export function teamworkRouteByTypeName(typeName: unknown): TeamworkRouteDefinit
   return TEAMWORK_ROUTE_BY_TYPE.get(typeName) ?? TEAMWORK_ROUTE_BY_LOWER_TYPE.get(typeName.toLowerCase());
 }
 
+/** "do NOT use teamwork_swe" names a route to rule it out. */
+const TEAMWORK_REFUSAL_HEADS = new Set(["not", "never", "dont", "don't", "don’t", "without", "avoid", "no"]);
+const TEAMWORK_REFUSAL_PAIRS = new Set(["instead of", "rather than"]);
+const TEAMWORK_REFUSAL_FILLERS = new Set([
+  "use", "using", "run", "running", "pick", "choose", "select", "want", "the", "a", "any", "legacy", "old", "route", "with",
+]);
+const TRAILING_QUOTE_OR_PAREN = /["'`(]+$/;
+
+function trailingWordToken(raw: string): string {
+  const match = /[\w'’]+$/.exec(raw);
+  return match === null ? "" : match[0];
+}
+
+function endsWithTeamworkRefusal(before: string): boolean {
+  const trimmed = before.replace(TRAILING_QUOTE_OR_PAREN, "");
+  if (!/\s$/.test(trimmed)) return false;
+  const tokens = trimmed.trimEnd().split(/\s+/);
+  let index = tokens.length - 1;
+  while (index >= 0 && TEAMWORK_REFUSAL_FILLERS.has(tokens[index] ?? "")) index -= 1;
+  if (index < 0) return false;
+  const token = trailingWordToken(tokens[index] ?? "");
+  if (TEAMWORK_REFUSAL_HEADS.has(token)) return true;
+  if (index >= 1) {
+    const prev = trailingWordToken(tokens[index - 1] ?? "");
+    if (TEAMWORK_REFUSAL_PAIRS.has(`${prev} ${token}`)) return true;
+  }
+  return false;
+}
+
 function teamworkLegacyMentioned(rawRequest: string): TeamworkRouteDefinition | null {
   const lower = rawRequest.toLowerCase();
   for (const route of TEAMWORK_ROUTES) {
     if (!route.legacy) continue;
-    if (lower.includes(route.typeName.toLowerCase())) return route;
+    const name = route.typeName.toLowerCase();
+    const asked = lower.split(name).slice(0, -1).some((before) => !endsWithTeamworkRefusal(before));
+    if (asked) return route;
   }
   return null;
 }
@@ -15233,8 +15413,17 @@ const TEAMWORK_ROUTE_SIGNALS: Record<Exclude<TeamworkRouteId, "general" | "swe-l
   document: [/\bdocument(?:ation)?\s+review\b/i, /\b(?:review|critique)\s+(?:(?:the|this|my|our)\s+)?(?:design\s+)?(?:docs?|paper)\b/i, /\bteamwork_document\b/i],
   lean: [/\blean\s*4\b/i, /\blemma\b/i, /\bformal\s+math\b/i, /\bteamwork_lean\b/i],
   "proof-large": [/\blarge[-\s]+team\b/i, /\bteam\s+proof\b/i, /\bteamwork_proof\b/i],
-  proof: [/\bmath(?:ematical)?\b/i, /\bmath\s*\/\s*proof\b/i, /\bprove\b/i, /\btheorem\b/i, /\bformal\s+proof\b/i, /\bteamwork_pipeline\b/i],
-  optimizer: [/\boptimi[sz](?:e|ation)\b/i, /\bperformance\s+benchmark\b/i, /\bteamwork_optimizer\b/i],
+  proof: [
+    /\bmath(?:ematical|ematics|s)?\s*(?:proof|proofs|problem|problems|theorem|theorems|conjecture|conjectures|olympiad)\b/i,
+    /\bmath(?:ematical|ematics|s)?\s*\/\s*(?:proof|proofs|problem|problems|theorem|theorems|conjecture|conjectures|olympiad)\b/i,
+    /\bmath(?:ematical|ematics|s)?\s+and\s+(?:proof|proofs|problem|problems|theorem|theorems|conjecture|conjectures|olympiad)\b/i,
+    /\bmathematics\b/i,
+    /\bprove\b/i,
+    /\btheorem\b/i,
+    /\bformal\s+proof\b/i,
+    /\bteamwork_pipeline\b/i,
+  ],
+  optimizer: [/\boptimi[sz](?:e[drs]?|ing|ations?)\b/i, /\bperformance\s+benchmark\b/i, /\bteamwork_optimizer\b/i],
 };
 
 /**
@@ -15319,6 +15508,28 @@ export function forbiddenShortcutsForIntegrityMode(mode: TeamworkIntegrityMode):
   return [...TEAMWORK_FORBIDDEN_DEVELOPMENT, ...TEAMWORK_FORBIDDEN_DEMO, ...TEAMWORK_FORBIDDEN_BENCHMARK];
 }
 
+const DELEGATION_NEGATION = /\b(?:must not|do not|don't|don’t|never|without|no) (?:externally )?delegat(?:e|ion|ing)\b/gi;
+const DELEGATION_TO_PHRASE = /^(?: [\w-]+){0,4}? to /i;
+const EXTERNAL_DELEGATION_TARGET =
+  /^(?:[\w-]+ ){0,2}(?:external|outside|third[- ]party|third[- ]parties|other|tool|tools|script|scripts|service|services|library|libraries|api|apis)\b/i;
+const NO_EXTERNAL_TOOLING = /\bno external (?:script|scripts|tool|tools|service|services)\b/i;
+
+// "do not delegate to juniors" is about people, not about outside tools.
+function requestForbidsExternalDelegation(requestText: string): boolean {
+  const normalized = requestText.replace(/\s+/g, " ");
+  if (NO_EXTERNAL_TOOLING.test(normalized)) return true;
+  DELEGATION_NEGATION.lastIndex = 0;
+  let match = DELEGATION_NEGATION.exec(normalized);
+  while (match !== null) {
+    const tail = normalized.slice(match.index + match[0].length);
+    const toMatch = DELEGATION_TO_PHRASE.exec(tail);
+    if (toMatch === null) return true;
+    if (EXTERNAL_DELEGATION_TARGET.test(tail.slice(toMatch[0].length))) return true;
+    match = DELEGATION_NEGATION.exec(normalized);
+  }
+  return false;
+}
+
 /**
  * H04 deterministic mapping: none of (a)-(d) -> development; some -> demo;
  * all four -> benchmark. Floors: "from scratch" lifts to at least demo, and
@@ -15344,9 +15555,7 @@ export function resolveTeamworkIntegrity(
   if (selected === 4) mode = "benchmark";
   else if (selected > 0) mode = "demo";
   const fromScratch = /\bfrom\s+scratch\b/i.test(requestText);
-  const forbidsDelegation =
-    /\b(?:must\s+not|do\s+not|never|without|no)\s+(?:externally\s+)?delegat(?:e|ion|ing)\b/i.test(requestText) ||
-    /\bno\s+external\s+(?:scripts?|tools?|services?)\b/i.test(requestText);
+  const forbidsDelegation = requestForbidsExternalDelegation(requestText);
   if (fromScratch && mode === "development") mode = "demo";
   if (forbidsDelegation || (fromScratch && shortcuts.externalDelegation)) mode = "benchmark";
   return { mode, shortcuts, forbidden: [...forbiddenShortcutsForIntegrityMode(mode)] };
@@ -15470,7 +15679,14 @@ export function validateTeamworkProjectWorkspace(workspace: unknown): string {
 export const TEAMWORK_MAX_ARTIFACT_BYTES = 256 * 1024;
 export const TEAMWORK_MAX_REQUEST_BYTES = 256 * 1024;
 export const TEAMWORK_MAX_PLAN_BYTES = 256 * 1024;
-export const TEAMWORK_MAX_PROGRESS_BYTES = 256 * 1024;
+/** One verdict's evidence. Every verdict stays in progress.json, so this is well below that file's cap. */
+export const TEAMWORK_MAX_EVIDENCE_BYTES = 64 * 1024;
+/** Scope, and each objective or acceptance criterion. */
+export const TEAMWORK_MAX_LINE_BYTES = 4096;
+/** Milestone, workstream and route ids. */
+export const TEAMWORK_MAX_ID_CHARS = 40;
+/** Holds every gate verdict of a run with its evidence. */
+export const TEAMWORK_MAX_PROGRESS_BYTES = 1024 * 1024;
 export const TEAMWORK_MAX_SESSIONS_BYTES = 256 * 1024;
 export const TEAMWORK_MAX_REPAIR_ITERATIONS = 32;
 export const TEAMWORK_MAX_DEPTH = 3;
@@ -15823,7 +16039,7 @@ function validateTeamworkRequestObject(raw: unknown, what: string): TeamworkRequ
   const goal = teamworkText(code, raw["goal"], `${what}.goal`, true, MAX_GOAL_BYTES);
   const rawRequest = teamworkText(code, raw["rawRequest"], `${what}.rawRequest`, true, TEAMWORK_MAX_REQUEST_BYTES);
   const promptDraft = teamworkText(code, raw["promptDraft"], `${what}.promptDraft`, false, TEAMWORK_MAX_REQUEST_BYTES);
-  const scope = teamworkText(code, raw["scope"], `${what}.scope`, false, 4096);
+  const scope = teamworkText(code, raw["scope"], `${what}.scope`, false, TEAMWORK_MAX_LINE_BYTES);
   const objectives = teamworkStringArray(code, raw["objectives"], `${what}.objectives`, { maxItems: 64, itemMaxBytes: 4096 });
   const acceptanceCriteria = teamworkStringArray(code, raw["acceptanceCriteria"], `${what}.acceptanceCriteria`, {
     maxItems: 64,
@@ -16168,6 +16384,20 @@ function validateTeamworkWorkstream(raw: unknown, what: string): TeamworkWorkstr
   return { trackId, role, title, milestoneId, active };
 }
 
+/** Milestones that wait for each other, directly or in a ring, would never start. */
+function assertMilestonesCanStart(code: RunErrorCode, milestones: readonly TeamworkMilestone[]): void {
+  let waiting = [...milestones];
+  for (;;) {
+    const ids = new Set(waiting.map((milestone) => milestone.id));
+    const blocked = waiting.filter((milestone) => milestone.dependsOn.some((dep) => ids.has(dep)));
+    if (blocked.length === 0) return;
+    if (blocked.length === waiting.length) {
+      fail(code, `milestones ${blocked.map((milestone) => milestone.id).join(", ")} wait for each other, so none of them can start`);
+    }
+    waiting = blocked;
+  }
+}
+
 function validateTeamworkMilestoneList(
   code: RunErrorCode,
   raw: unknown,
@@ -16188,6 +16418,7 @@ function validateTeamworkMilestoneList(
       if (!milestoneIds.has(dep)) fail(code, `milestone ${milestone.id} depends on unknown milestone ${dep}`);
     }
   }
+  assertMilestonesCanStart(code, milestones);
   return { milestones, milestoneIds };
 }
 
@@ -16266,6 +16497,12 @@ function validateOwnershipMap(
   return ownership;
 }
 
+function sameEntries(left: readonly string[], right: readonly string[]): boolean {
+  const a = new Set(left);
+  const b = new Set(right);
+  return a.size === b.size && [...a].every((entry) => b.has(entry));
+}
+
 function validatePlanDependencyGraph(
   code: RunErrorCode,
   raw: unknown,
@@ -16283,7 +16520,12 @@ function validatePlanDependencyGraph(
     dependencyGraph[id] = deps;
   }
   for (const milestone of milestones) {
-    if (!Object.hasOwn(dependencyGraph, milestone.id)) dependencyGraph[milestone.id] = [...milestone.dependsOn];
+    const stated = dependencyGraph[milestone.id];
+    if (stated === undefined || !Object.hasOwn(dependencyGraph, milestone.id)) {
+      dependencyGraph[milestone.id] = [...milestone.dependsOn];
+    } else if (!sameEntries(stated, milestone.dependsOn)) {
+      fail(code, `dependencyGraph.${milestone.id} [${stated.join(", ")}] contradicts its dependsOn [${milestone.dependsOn.join(", ")}]; leave dependencyGraph out`);
+    }
   }
   return dependencyGraph;
 }
@@ -16363,6 +16605,68 @@ export function loadTeamworkPlan(runDir: string, options?: StoreOptions): Teamwo
   return validateTeamworkPlan(raw);
 }
 
+/** What the gates of a milestone judged: its task and who writes which files. */
+function milestoneWork(plan: TeamworkProjectPlan, milestoneId: string): string {
+  const { title, description } = plan.milestones.find((entry) => entry.id === milestoneId) ?? {};
+  const tracks = plan.workstreams
+    .filter((ws) => ws.milestoneId === milestoneId)
+    .map((ws) => [ws.trackId, ws.role, ws.title, [...(plan.ownership[ws.trackId] ?? [])].sort((a, b) => a.localeCompare(b))] as const)
+    .sort((a, b) => a[0].localeCompare(b[0]));
+  return JSON.stringify([title, description, tracks]);
+}
+
+function loadPreviousPlanForReconcile(
+  runDir: string,
+  options?: StoreOptions,
+): { plan: TeamworkProjectPlan | undefined; invalidLegacy: boolean } {
+  try {
+    return { plan: loadTeamworkPlan(runDir, options), invalidLegacy: false };
+  } catch (error) {
+    if (error instanceof RunError && error.code === "invalid_plan") {
+      return { plan: undefined, invalidLegacy: true };
+    }
+    throw error;
+  }
+}
+
+function reworkedMilestoneIds(
+  previous: { plan: TeamworkProjectPlan | undefined; invalidLegacy: boolean },
+  plan: TeamworkProjectPlan,
+  milestoneIds: ReadonlySet<string>,
+): Set<string> {
+  if (previous.invalidLegacy) return new Set(milestoneIds);
+  if (previous.plan === undefined) return new Set();
+  const prevPlan = previous.plan;
+  return new Set(
+    prevPlan.milestones
+      .map((milestone) => milestone.id)
+      .filter((id) => milestoneIds.has(id) && milestoneWork(prevPlan, id) !== milestoneWork(plan, id)),
+  );
+}
+
+function reconcileMilestoneStates(
+  plan: TeamworkProjectPlan,
+  existingProgress: TeamworkProgressArtifact,
+  reworked: ReadonlySet<string>,
+): { milestones: Record<string, TeamworkMilestoneProgress>; changed: boolean } {
+  const milestones: Record<string, TeamworkMilestoneProgress> = {};
+  const verdictMilestones = new Set(existingProgress.gateVerdicts.map((verdict) => verdict.milestoneId));
+  let changed = false;
+  for (const milestone of plan.milestones) {
+    const existing = existingProgress.milestones[milestone.id];
+    if (existing === undefined) {
+      milestones[milestone.id] = { state: "pending", attempts: 0 };
+      changed = true;
+    } else if (reworked.has(milestone.id) && (existing.state !== "pending" || verdictMilestones.has(milestone.id))) {
+      milestones[milestone.id] = { state: "pending", attempts: existing.attempts };
+      changed = true;
+    } else {
+      milestones[milestone.id] = existing;
+    }
+  }
+  return { milestones, changed };
+}
+
 function reconcileTeamworkProgressForPlan(
   runDir: string,
   existingProgress: TeamworkProgressArtifact,
@@ -16373,29 +16677,24 @@ function reconcileTeamworkProgressForPlan(
     fail("invalid_plan", `plan replacement refused: run is terminal (${existingProgress.phase})`);
   }
   const milestoneIds = new Set(plan.milestones.map((milestone) => milestone.id));
-  const milestones: Record<string, TeamworkMilestoneProgress> = {};
-  let changed = Object.keys(existingProgress.milestones).some((id) => !milestoneIds.has(id));
-  for (const milestone of plan.milestones) {
-    const existing = existingProgress.milestones[milestone.id];
-    if (existing !== undefined) milestones[milestone.id] = existing;
-    else {
-      milestones[milestone.id] = { state: "pending", attempts: 0 };
-      changed = true;
-    }
-  }
-  const currentActive =
+  const removed = Object.keys(existingProgress.milestones).some((id) => !milestoneIds.has(id));
+  const reworked = reworkedMilestoneIds(loadPreviousPlanForReconcile(runDir, options), plan, milestoneIds);
+  const { milestones, changed: statesChanged } = reconcileMilestoneStates(plan, existingProgress, reworked);
+  const kept =
     existingProgress.activeMilestone !== null && milestoneIds.has(existingProgress.activeMilestone)
       ? existingProgress.activeMilestone
       : (plan.milestones[0]?.id ?? null);
-  if (currentActive !== existingProgress.activeMilestone) changed = true;
-  const nextPhase =
-    changed && existingProgress.phase === "final_audit" ? "verifying" : existingProgress.phase;
+  const reopened = plan.milestones.find((milestone) => reworked.has(milestone.id) && milestones[milestone.id]?.state === "pending");
+  const currentActive = kept !== null && milestones[kept]?.state === "passed" && reopened !== undefined ? reopened.id : kept;
+  let changed = removed || statesChanged || currentActive !== existingProgress.activeMilestone;
+  const nextPhase = changed && existingProgress.phase === "final_audit" ? "verifying" : existingProgress.phase;
   if (nextPhase !== existingProgress.phase) changed = true;
   const reconciled: TeamworkProgressArtifact = {
     ...existingProgress,
     phase: nextPhase,
     milestones,
     activeMilestone: currentActive,
+    gateVerdicts: existingProgress.gateVerdicts.filter((verdict) => !reworked.has(verdict.milestoneId)),
     finalAudit: changed ? null : existingProgress.finalAudit,
     updatedAt: changed ? plan.updatedAt : existingProgress.updatedAt,
   };
@@ -17096,7 +17395,7 @@ export function recordTeamworkGateVerdict(
   if (input.mode !== undefined && input.mode !== request.integrityMode) {
     fail("invalid_input", `gate verdict mode ${input.mode} does not match recorded integrity mode ${request.integrityMode}`);
   }
-  const evidence = teamworkText("invalid_input", input.evidence, "gate verdict evidence", true, TEAMWORK_MAX_ARTIFACT_BYTES);
+  const evidence = teamworkText("invalid_input", input.evidence, "gate verdict evidence", true, TEAMWORK_MAX_EVIDENCE_BYTES);
   const milestoneId = resolveGateMilestoneId(progress, plan, input.milestoneId);
   const at = options?.now ?? input.at ?? new Date().toISOString();
   const verdictRecord = validateTeamworkGateVerdictRecord(
@@ -17158,7 +17457,7 @@ export function recordTeamworkFinalAudit(
     fail("invalid_input", `final audit mode ${input.mode} does not match recorded integrity mode ${request.integrityMode}`);
   }
   const normalizedVerdict = normalizeFinalAuditVerdict(input.verdict as TeamworkGateVerdict);
-  const evidence = teamworkText("invalid_input", input.evidence, "final audit evidence", true, TEAMWORK_MAX_ARTIFACT_BYTES);
+  const evidence = teamworkText("invalid_input", input.evidence, "final audit evidence", true, TEAMWORK_MAX_EVIDENCE_BYTES);
   const at = options?.now ?? input.at ?? new Date().toISOString();
   const finalAudit: TeamworkFinalAuditRecord = {
     gate: expectedGate,

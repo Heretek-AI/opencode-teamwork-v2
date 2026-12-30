@@ -534,6 +534,14 @@ describe("#1348 opt-in auto-resume for stopped bound members", () => {
       const rolledBack = getMember(fx.runDir, "alpha");
       expect(rolledBack.state).toBe("stopped");
       expect(rolledBack.autoResumeCount ?? 0).toBe(0);
+      // #1436: nothing was resumed, so the next mention is tried at once.
+      const again = boardPostResult(
+        await toolByName(fx.tools, "board_post").execute(
+          { runId: fx.runId, from: "coordinator", text: "@alpha retry again" },
+          { agent: "coordinator", sessionID: "ses_coord_auto" },
+        ),
+      );
+      expect(String(again["autoResumeSkipped"])).toContain("prompt failed");
     } finally {
       fx.cleanup();
     }
@@ -831,6 +839,55 @@ describe("#1345/#1347 feature-detected native fork and host quota", () => {
     }
   });
 
+  test("#1436: a native fork that fails is reported, and the copied context says so", async () => {
+    const fx = setupAutoResumeFixture("fork-failed", {
+      session: {
+        fork: async () => { throw new Error("fork is broken"); },
+        context: async () => [{ role: "user", content: "hello source context" }],
+      },
+    });
+    const warn = console.warn;
+    const warnings: string[] = [];
+    console.warn = (...parts: unknown[]) => { warnings.push(parts.map(String).join(" ")); };
+    try {
+      addMember(fx.runDir, { name: "alpha", role: "worker" });
+      bindMemberSession(fx.runDir, "alpha", "ses_source3", "worker", { role: "worker" });
+      const text = resultText(await toolByName(fx.tools, "swarm_add").execute(
+        { runId: fx.runId, name: "beta", brief: "work beta", fork: { fromMember: "alpha" } },
+        { agent: "coordinator" },
+      ));
+      const parsed = JSON.parse(text) as { forkMode?: unknown; members: Array<Record<string, unknown>> };
+      expect(parsed.forkMode).toBe("context-injection");
+      expect(String(parsed.members[0]?.["forkNote"])).toContain("fork is broken");
+      expect(warnings.some((line) => line.includes("fork is broken"))).toBe(true);
+    } finally {
+      console.warn = warn;
+      fx.cleanup();
+    }
+  });
+
+  test("#1436: fork {fromMember: \"coordinator\"} means the caller, like fork: \"coordinator\"", async () => {
+    const asked: unknown[] = [];
+    const fx = setupAutoResumeFixture("fork-coordinator", {
+      session: {
+        context: async (arg?: unknown) => {
+          asked.push((arg as Record<string, unknown>)["sessionID"]);
+          return [{ role: "user", content: "coordinator context" }];
+        },
+      },
+    });
+    try {
+      const text = resultText(await toolByName(fx.tools, "swarm_add").execute(
+        { runId: fx.runId, name: "beta", brief: "work beta", fork: { fromMember: "coordinator" } },
+        { agent: "coordinator", sessionID: "ses_coord_fork" },
+      ));
+      expect(text).not.toStartWith("ERROR:");
+      expect(asked).toContain("ses_coord_fork");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
   test("swarm_add falls back to context-injection when ctx.session.fork is absent (v2.6.7)", async () => {
     const fx = setupAutoResumeFixture("fork-fallback", {
       session: {
@@ -971,6 +1028,53 @@ describe("#1349 worker MCP/plugin isolation", () => {
       expect(event["effect"]).toBe("allow");
       expect(event["denied"]).not.toBe(true);
     } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("#1436: server names match as the host writes them, also when added after start-up", () => {
+    const fx = setupAutoResumeFixture("iso-names", { mcpServers: ["my.docs server"] });
+    try {
+      addMember(fx.runDir, { name: "alpha", role: "worker", isolated: true });
+      bindMemberSession(fx.runDir, "alpha", "ses_worker_names", "worker", { role: "worker" });
+      const handler = fx.permissionHandlers[0]!;
+      const effectOf = (action: string): unknown => {
+        const event: Record<string, unknown> = {
+          sessionID: "ses_worker_names", agent: "worker", action, resources: ["*"], effect: "allow",
+        };
+        handler(event);
+        return event["effect"];
+      };
+      expect(effectOf("my_docs_server_search")).toBe("deny");
+      expect(effectOf("later_search")).toBe("allow");
+      writeFileSync(
+        join(loadRun(fx.runDir).projectDir, "opencode.json"),
+        JSON.stringify({ mcp: { later: { type: "local", command: ["true"] } } }),
+      );
+      expect(effectOf("later_search")).toBe("deny");
+      expect(effectOf("teamwork_board_read")).toBe("allow");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("#1436: when the member records cannot be read, an MCP call is refused and the reason is logged", () => {
+    const fx = setupAutoResumeFixture("iso-unreadable");
+    const warn = console.warn;
+    const warnings: string[] = [];
+    console.warn = (...parts: unknown[]) => { warnings.push(parts.map(String).join(" ")); };
+    try {
+      addMember(fx.runDir, { name: "alpha", role: "worker", isolated: true });
+      bindMemberSession(fx.runDir, "alpha", "ses_worker_unreadable", "worker", { role: "worker" });
+      writeFileSync(join(fx.runDir, "members.json"), "{broken");
+      const event: Record<string, unknown> = {
+        sessionID: "ses_worker_unreadable", agent: "worker", action: "mcp_tool", resources: ["*"], effect: "allow",
+      };
+      fx.permissionHandlers[0]!(event);
+      expect(event["effect"]).toBe("deny");
+      expect(warnings.some((line) => line.includes("isolated worker"))).toBe(true);
+    } finally {
+      console.warn = warn;
       fx.cleanup();
     }
   });

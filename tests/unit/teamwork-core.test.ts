@@ -157,6 +157,10 @@ describe("teamwork core project workspace and integrity rules", () => {
     ).toBe("benchmark");
     expect(resolveTeamworkIntegrity({}, "implement it from scratch").mode).toBe("demo");
     expect(resolveTeamworkIntegrity({}, "from scratch; do not delegate core work").mode).toBe("benchmark");
+    expect(resolveTeamworkIntegrity({}, "never delegate").mode).toBe("benchmark");
+    expect(resolveTeamworkIntegrity({}, "do not delegate the solver to external services").mode).toBe("benchmark");
+    expect(resolveTeamworkIntegrity({}, "Do not delegate work to a third party").mode).toBe("benchmark");
+    expect(resolveTeamworkIntegrity({}, "Do not delegate to juniors, use external services freely").mode).toBe("development");
     const demo = forbiddenShortcutsForIntegrityMode("demo");
     expect(demo.some((item) => item.includes("copying core logic"))).toBe(true);
     const benchmark = forbiddenShortcutsForIntegrityMode("benchmark");
@@ -174,7 +178,15 @@ describe("teamwork core project workspace and integrity rules", () => {
     expect(selectTeamworkRoute("Fix the crash on empty input, keep it small").id).toBe("iterative");
     expect(selectTeamworkRoute("Fix how the theorem list renders and keep it focused").id).toBe("iterative");
     expect(selectTeamworkRoute("build a small app that keeps users focused").id).toBe("general");
+    expect(selectTeamworkRoute("run the optimizer on the parser").id).toBe("optimizer");
+    expect(selectTeamworkRoute("solve this math problem").id).toBe("proof");
+    expect(selectTeamworkRoute("write a mathematical proof").id).toBe("proof");
+    expect(selectTeamworkRoute("fix the math in the invoice").id).toBe("general");
     expect(selectTeamworkRoute("use teamwork_swe for this").id).toBe("swe-light");
+    expect(selectTeamworkRoute("do NOT use teamwork_swe").id).toBe("general");
+    expect(selectTeamworkRoute("please don't run the legacy teamwork_swe route").id).toBe("general");
+    expect(selectTeamworkRoute("not a big job, use teamwork_swe").id).toBe("swe-light");
+    expect(selectTeamworkRoute("do not use teamwork_legacy_orchestrator, use teamwork_swe").id).toBe("swe-light");
     expect(selectTeamworkRoute("use teamwork_legacy_orchestrator").id).toBe("swe-project");
     rejectsWithCode(() => selectTeamworkRoute("build", "swe-light"), "invalid_input");
   });
@@ -654,5 +666,26 @@ describe("teamwork core request, approval gate, plan ownership and artifacts", (
     } finally {
       child.kill();
     }
+  });
+
+  test("writeTeamworkPlan can repair a stored legacy plan with a cyclic dependencyGraph", () => {
+    const { runId, runDir } = makeApprovedRun();
+    const validPlan = makePlan(runId);
+    writeTeamworkPlan(runDir, validPlan);
+    const progress = createTeamworkProgress({ runId, phase: "executing", plan: validPlan });
+    writeTeamworkProgress(runDir, {
+      ...progress,
+      milestones: { m1: { state: "passed", attempts: 1 } },
+      gateVerdicts: [{ milestoneId: "m1", gate: "test_writer", verdict: "PASS", mode: "development", evidence: "ok", at: "2026-12-30T00:00:00Z" }],
+    });
+    // Simulate a legacy stored plan that predates cycle/graph validation.
+    const planPath = join(runDir, "teamwork", "project-plan.json");
+    const legacy = { ...validPlan, dependencyGraph: { m1: ["m1"] } };
+    writeFileSync(planPath, `${JSON.stringify(legacy, null, 2)}\n`, "utf8");
+    const repaired = writeTeamworkPlan(runDir, validPlan);
+    expect(repaired.dependencyGraph).toEqual({ m1: [] });
+    const afterProgress = loadTeamworkProgress(runDir);
+    expect(afterProgress?.milestones["m1"]?.state).toBe("pending");
+    expect(afterProgress?.gateVerdicts).toEqual([]);
   });
 });

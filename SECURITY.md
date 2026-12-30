@@ -80,21 +80,24 @@ with exploit details.
   allowing worker commands to reach host-network services; both mount the
   repository read-only at `/repo` and keep a writable `/workspace`, not
   unrestricted host filesystem access.
-- **No shell interpolation.** The complete subprocess inventory is six
-  argv-array sites with no shell (no `shell:true`, never a shell string):
-  the core account-home fallback (`src/core/index.ts:585`, `spawnSync`
-  for absolute `getent passwd`, `shell:false`, minimal fixed environment,
-  timeout/buffer caps), the core Git version probe
-  (`src/core/index.ts:878`, `spawnSync`, `shell:false`, scrubbed
-  environment, timeout/buffer caps), and core git operations
-  (`src/core/index.ts:968`, `spawnSync`, `shell:false`, scrubbed
-  environment, timeout/buffer caps);
-  the CLI probe supervisor script (`src/cli/index.ts:694`, `spawn` inside
-  `PROBE_SUPERVISOR_SOURCE`, `shell:false`) launched by the supervisor
-  `spawnSync` (`src/cli/index.ts:745`, `shell:false`, timeout/buffer
-  caps); and the direct CLI version-probe fallback
-  (`src/cli/index.ts:863`, `spawnSync`, timeout/buffer caps). There is no
-  `execFileSync` use in `src/`.
+- **No shell interpolation.** Every program the package starts gets an argument
+  array, never a shell string. `src/` starts programs in eight places, named by
+  function (a test keeps this list complete):
+
+  | File | Function | Program |
+  | --- | --- | --- |
+  | `src/core/index.ts` | `accountHomeFromGetent` | absolute `getent passwd`, when the account home is unknown |
+  | `src/core/index.ts` | `gitSupportsConfigEnvPairs` | `git --version` |
+  | `src/core/index.ts` | `executeGitSpawn` | every git operation |
+  | `src/core/index.ts` | `processStamp` | `/bin/ps`, start time of a process (not on Linux or Windows) |
+  | `src/cli/index.ts` | `PROBE_SUPERVISOR_SOURCE` | the version check, inside the supervisor script |
+  | `src/cli/index.ts` | `runSupervisorProbe` | that supervisor script |
+  | `src/cli/index.ts` | `runDirectProbe` | the version check, without the supervisor |
+  | `src/cli/index.ts` | `probeOpencodeAgentsCatalog` | `opencode debug agents --standalone`, for `doctor` |
+
+  All but the supervised child have a time limit of their own; the supervisor
+  enforces that one. Git runs with a scrubbed environment, and `getent` and
+  `ps` with a fixed minimal one.
 
 ## Host hygiene (outside repo enforcement)
 

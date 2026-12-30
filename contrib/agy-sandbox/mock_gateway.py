@@ -37,6 +37,7 @@ from redaction import (
     redact_log_line,
     redact_path_query,
 )
+from request_body import read_request_body, unreadable_body_error
 from sandbox_paths import resolve_within
 
 MODEL_PATH = re.compile(
@@ -45,6 +46,7 @@ MODEL_PATH = re.compile(
 SCENARIO_ROOT_ENV = "AGY_SANDBOX_SCENARIO_ROOT"
 DEFAULT_SCENARIO_ROOT = "/opt/agy-sandbox/scenarios"
 SSE_DATA_PREFIX = "data: "
+UNKNOWN_MODEL_MESSAGE = "unknown model"
 _JSON_ESCAPES = (
     ("&", "\\u0026"),
     ("<", "\\u003c"),
@@ -224,17 +226,20 @@ class MockHandler(BaseHTTPRequestHandler):
             handle.write(line)
 
     def read_body(self) -> Any:
-        try:
-            length = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
-            length = 0
-        raw = self.rfile.read(length) if length > 0 else b""
+        raw = read_request_body(self.headers, self.rfile)
         if not raw:
             return None
         try:
             return json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             return {"_raw": raw.decode("utf-8", "replace")}
+
+    def refuse_unreadable_body(self, safe_path: str, error: ValueError) -> None:
+        """A body the gateway cannot read must not get a normal answer."""
+        entry, payload = unreadable_body_error(time.time(), safe_path, self.redacted_headers(), error)
+        self.append_log(entry)
+        self.close_connection = True
+        self.send_json(payload, 400)
 
     def send_json(self, payload: Any, status: int = 200) -> None:
         data = encode_json(payload)
@@ -291,7 +296,7 @@ class MockHandler(BaseHTTPRequestHandler):
                 self.send_json(model_entry(requested))
             else:
                 self.send_json(
-                    {"error": {"code": 404, "message": "unknown model"}},
+                    {"error": {"code": 404, "message": UNKNOWN_MODEL_MESSAGE}},
                     404,
                 )
             return
@@ -332,7 +337,11 @@ class MockHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         route_path = urllib.parse.urlsplit(self.path).path
         safe_path = redact_path_query(self.path)
-        body = self.read_body()
+        try:
+            body = self.read_body()
+        except ValueError as error:
+            self.refuse_unreadable_body(safe_path, error)
+            return
         match = MODEL_PATH.match(route_path)
         if match:
             model = match.group("model")
@@ -351,7 +360,7 @@ class MockHandler(BaseHTTPRequestHandler):
                     }
                 )
                 self.send_json(
-                    {"error": {"code": 404, "message": "unknown model"}},
+                    {"error": {"code": 404, "message": UNKNOWN_MODEL_MESSAGE}},
                     404,
                 )
                 return
@@ -375,6 +384,22 @@ class MockHandler(BaseHTTPRequestHandler):
                 self.handle_scenario_error("genai", model, body, error)
             return
         if route_path == "/v1/chat/completions":
+            models = [str(m) for m in self.state.scenario.get("models", [])]
+            model = body.get("model") if isinstance(body, dict) else None
+            if model not in models:
+                self.append_log(
+                    {
+                        "ts": time.time(),
+                        "kind": "other",
+                        "method": "POST",
+                        "path": safe_path,
+                        "model": model,
+                        "headers": self.redacted_headers(),
+                        "body": body,
+                    }
+                )
+                self.send_json({"error": {"code": 404, "message": UNKNOWN_MODEL_MESSAGE}}, 404)
+                return
             try:
                 self.handle_openai_inference(body)
             except ValueError as error:

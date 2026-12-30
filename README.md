@@ -105,7 +105,7 @@ The CLI is required for the CLI-only verbs (`land`, `tiers`, and `workflow`) and
 
 ```sh
 opencode plugin list                 # opencode-teamwork 1.5.0  @heretek-ai/opencode-teamwork-v2
-opencode debug agents --standalone   # lists coordinator, worker, narrator, monitor, verifier
+opencode debug agents --standalone   # lists twenty agents: coordinator, worker, …, teamwork, teamwork-worker
 which opencode-teamwork
 opencode-teamwork doctor             # always exits 0; problems are WARN: lines
 ```

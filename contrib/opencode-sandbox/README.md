@@ -249,8 +249,8 @@ Key isolation contract:
 - No secrets, Magpie keys, or host `~/.config/opencode` state are baked into
   the image.
 
-`redaction.py` and `sandbox_paths.py` are byte-identical copies of the
-`contrib/agy-sandbox/` modules (pinned by unit test).
+`redaction.py`, `request_body.py`, and `sandbox_paths.py` are byte-identical
+copies of the `contrib/agy-sandbox/` modules (pinned by unit test).
 
 ## Interactive TTY and dump
 

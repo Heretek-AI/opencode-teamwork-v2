@@ -140,7 +140,7 @@ jobs:
           if (meta.name !== pkg.name || meta.version !== pkg.version) {
             fail("packed " + meta.name + "@" + meta.version + " does not match package.json " + pkg.name + "@" + pkg.version);
           }
-          const expected = ["AGENTS.md", "CHANGELOG.md", "LICENSE", "README.md", "SECURITY.md", "agents/coordinator.md", "agents/monitor.md", "agents/narrator.md", "agents/verifier.md", "agents/worker.md", "dist/cli/index.d.ts", "dist/cli/index.js", "dist/core/index.d.ts", "dist/core/index.js", "dist/plugin/index.d.ts", "dist/plugin/index.js", "docs/GROUND_TRUTH.md", "package.json", "src/cli/index.ts", "src/core/index.ts", "src/plugin/index.ts"].sort();
+          const expected = [...pkg.files, "package.json"].sort();
           const packed = (Array.isArray(meta.files) ? meta.files.map((file) => file.path) : []).sort();
           const missing = expected.filter((entry) => !packed.includes(entry));
           const extra = packed.filter((entry) => !expected.includes(entry));
@@ -292,7 +292,7 @@ jobs:
           if (tarPkg.publishConfig?.access !== "public" || Object.keys(tarPkg.publishConfig ?? {}).some((key) => key !== "access")) {
             fail("tarball publishConfig must allow only access: public");
           }
-          const expectedFiles = ["AGENTS.md", "CHANGELOG.md", "LICENSE", "README.md", "SECURITY.md", "agents/coordinator.md", "agents/monitor.md", "agents/narrator.md", "agents/verifier.md", "agents/worker.md", "dist/cli/index.d.ts", "dist/cli/index.js", "dist/core/index.d.ts", "dist/core/index.js", "dist/plugin/index.d.ts", "dist/plugin/index.js", "docs/GROUND_TRUTH.md", "package.json", "src/cli/index.ts", "src/core/index.ts", "src/plugin/index.ts"].map((entry) => "package/" + entry).sort();
+          const expectedFiles = [...pkg.files, "package.json"].map((entry) => "package/" + entry).sort();
           let tarFiles;
           try {
             tarFiles = execFileSync("tar", ["-tzf", tarball], { encoding: "utf8" }).split("\n").map((line) => line.trim()).filter((line) => line.length > 0 && !line.endsWith("/")).sort();

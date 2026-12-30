@@ -569,9 +569,11 @@ describe("agents frontmatter contract", () => {
     const deny = (...actions: string[]): string[] => actions.map((action) => `deny ${action}`);
     const search = allow("glob", "grep");
     const board = allow("teamwork_board_read", "teamwork_board_post", "teamwork_board_wait");
-    // The tools themselves decide which role may record, spawn, plan or rotate.
-    const pipeline = allow("teamwork_status", "teamwork_gate", "teamwork_rotate", "teamwork_spawn", "teamwork_interview", "teamwork_plan");
-    const readOnly = [...base, ...search, ...board, ...pipeline, ...deny("edit", "shell", "subagent")];
+    // Only the Sentinel and the Orchestrator lead a run; the tools check that too (#1436).
+    const report = allow("teamwork_status", "teamwork_gate");
+    const lead = [...report, ...allow("teamwork_rotate", "teamwork_spawn", "teamwork_interview", "teamwork_plan")];
+    const readOnlyWith = (tools: string[]): string[] => [...base, ...search, ...board, ...tools, ...deny("edit", "shell", "subagent")];
+    const readOnly = readOnlyWith(report);
     const builder = [...base, ...search, ...allow("edit", "shell", "external_directory"), ...board, "allow teamwork_status", "deny subagent"];
     const expected: Record<(typeof AGENT_FILES)[number], string[]> = {
       "coordinator.md": [],
@@ -580,8 +582,8 @@ describe("agents frontmatter contract", () => {
       "monitor.md": [...base, ...allow("teamwork_board_read", "teamwork_board_wait", "teamwork_board_post", "teamwork_monitor_wait", "teamwork_swarm_channel"), ...deny("edit", "shell", "subagent")],
       "verifier.md": [...base, ...search, ...allow("shell", "external_directory"), ...board, ...allow("teamwork_swarm_status", "teamwork_swarm_channel"), ...deny("edit", "subagent")],
       "teamwork.md": [...base, ...search, "allow external_directory", ...board, ...allow("teamwork_status", "teamwork_gate", "teamwork_rotate", "teamwork_start", "teamwork_spawn", "teamwork_interview", "teamwork_plan", "question"), ...deny("edit", "shell", "subagent")],
-      "teamwork-interviewer.md": readOnly,
-      "teamwork-orchestrator.md": readOnly,
+      "teamwork-interviewer.md": readOnlyWith([...report, "allow teamwork_interview"]),
+      "teamwork-orchestrator.md": readOnlyWith(lead),
       "teamwork-spec-miner.md": readOnly,
       "teamwork-spec-reviewer.md": readOnly,
       "teamwork-test-writer.md": [...base, ...search, ...allow("shell", "external_directory"), ...board, ...allow("teamwork_status", "teamwork_gate", "edit"), "deny subagent"],
@@ -590,7 +592,7 @@ describe("agents frontmatter contract", () => {
       "teamwork-challenger.md": readOnly,
       "teamwork-critic.md": readOnly,
       "teamwork-auditor.md": readOnly,
-      "teamwork-victory-auditor.md": [...base, ...search, "allow external_directory", ...board, ...pipeline, "deny edit", "allow shell", "deny subagent"],
+      "teamwork-victory-auditor.md": [...base, ...search, "allow external_directory", ...board, ...report, "deny edit", "allow shell", "deny subagent"],
       "teamwork-dependency.md": readOnly,
       "teamwork-explorer.md": readOnly,
       "teamwork-worker.md": builder,
@@ -928,6 +930,43 @@ describe("binary pin anchors and docs version contract", () => {
     expect(readRepo("CHANGELOG.md")).toMatch(new RegExp(`^## \\[${escaped}\\]`, "m"));
     const securityHeading = readRepo("SECURITY.md").split("\n").find((line) => /^#\s+/.test(line)) ?? "";
     expect(securityHeading).toContain(version);
+  });
+
+  test("SECURITY names every place in src/ that starts a program (#1436)", () => {
+    const found: string[] = [];
+    for (const file of ["cli", "core", "plugin", "tui"].flatMap((dir) =>
+      readdirSync(join(REPO_ROOT, "src", dir)).map((name) => `src/${dir}/${name}`),
+    )) {
+      let owner = "";
+      let script = false; // Inside a script kept as a template string.
+      for (const line of readRepo(file).split("\n")) {
+        const named = /^(?:export )?(?:async )?function (\w+)/.exec(line);
+        const template = /^const (\w+) = String\.raw`/.exec(line);
+        if (template !== null) script = true;
+        if (template !== null || !script) owner = (template ?? named)?.[1] ?? owner;
+        if (line.startsWith("`;")) script = false;
+        if (/(?<![.\w])(?:spawn|spawnSync|exec|execSync|execFile|execFileSync|fork)\(|Bun\.(?:spawn|spawnSync|\$)/.test(line)) {
+          found.push(`${file} ${owner}`);
+        }
+      }
+    }
+    const listed = [...readRepo("SECURITY.md").matchAll(/^ {2}\| `(src\/[^`]+)` \| `(\w+)` \|/gm)]
+      .map((match) => `${match[1]} ${match[2]}`);
+    expect(found.sort()).toEqual(listed.sort());
+    expect(listed).toHaveLength(8);
+  });
+
+  test("the drift check needs every shipped agent from the plugin and from the files (#1436)", () => {
+    const workflow = readRepo(".github/workflows/host-drift.yml");
+    const shipped = readdirSync(join(REPO_ROOT, "agents"))
+      .filter((name) => name.endsWith(".md") && name !== "README.md")
+      .map((name) => name.slice(0, -3));
+    const needed = /const need = (\[[^\]]*\]);/.exec(workflow)?.[1] ?? "[]";
+    expect((JSON.parse(needed) as string[]).sort()).toEqual(shipped.sort());
+    expect(workflow).toContain("for file in agents/*.md; do");
+    expect(workflow).toContain(
+      `registered ${shipped.length} agents (${shipped.length} by the plugin, 0 already defined)`,
+    );
   });
 
   test("installed agent prompts stay within the shared word budget", () => {

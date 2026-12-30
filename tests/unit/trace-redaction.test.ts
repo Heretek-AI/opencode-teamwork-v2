@@ -56,6 +56,17 @@ def extract_heredoc_list(func_marker, var_name):
                     return ast.literal_eval(node.value)
     raise KeyError(f"{var_name} not found in {func_marker}")
 
+def extract_scan(func_marker):
+    sub = src[src.index(func_marker):]
+    m = re.search(r"<<'PYEOF'[^\\n]*\\n(.*?)\\nPYEOF", sub, re.S)
+    for node in ast.parse(m.group(1)).body:
+        if isinstance(node, ast.FunctionDef) and node.name == "_scrub_credential_containers":
+            return ast.unparse(node)
+    raise KeyError(f"container scan not found in {func_marker}")
+
+scans = [extract_scan(m) for m in ("redact() {", "capture_proc_tree() {", "write_command_json() {")]
+exec(scans[0])
+
 p_redact = extract_heredoc_list("redact() {", "patterns")
 p_argv = extract_heredoc_list("capture_proc_tree() {", "_argv_patterns")
 p_cmd = extract_heredoc_list("write_command_json() {", "_redact_patterns")
@@ -65,6 +76,7 @@ def apply_patterns(pats, text):
     m = re.search(r"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----", out)
     if m is not None:
         out = out[:m.start()] + "[REDACTED]"
+    out = _scrub_credential_containers(out)
     for pat, repl in pats[1:]:
         out = re.sub(pat, repl, out)
     return out
@@ -73,7 +85,7 @@ results = {}
 for label, pats in [("redact", p_redact), ("argv", p_argv), ("command", p_cmd)]:
     results[label] = {c["name"]: apply_patterns(pats, c["input"]) for c in cases}
 
-print(json.dumps({"parityOk": p_redact == p_argv == p_cmd, "results": results}))
+print(json.dumps({"parityOk": p_redact == p_argv == p_cmd and scans[0] == scans[1] == scans[2], "results": results}))
 `;
   const res = spawnSync("python3", ["-c", py, HARNESS, JSON.stringify(cases)], {
     encoding: "utf8",
@@ -474,6 +486,53 @@ describe("trace-agy 2026-12-27 r2 P2 redaction cluster (#966, #1002, #1029, #105
     }
   });
 
+  test("credential arrays and objects are redacted at any nesting depth (#1436)", () => {
+    const deep = (levels: number, leaf: unknown): unknown =>
+      levels === 0 ? leaf : levels % 2 ? [deep(levels - 1, leaf)] : { x: deep(levels - 1, leaf) };
+    const doc = {
+      credentials: deep(9, "LEAK-A]}"),
+      token: { a: deep(8, 'LEAK-B "quoted" \\') },
+      after: { keep: ["visible", "it's"] },
+    };
+    const plain = JSON.stringify(doc);
+    const twice = JSON.stringify({ text: JSON.stringify({ text: plain, tail: "kept" }) });
+    const { parityOk, results } = runPythonRedact([
+      { name: "plain", input: plain },
+      { name: "pretty", input: JSON.stringify(doc, null, 2) },
+      { name: "escaped", input: JSON.stringify({ text: plain, tail: "kept" }) },
+      { name: "twice", input: twice },
+      { name: "python", input: "{'password': [[[[['LEAK-C]']]]]], 'after': 'visible'}" },
+      { name: "cut", input: '{"secret": [[[[{"a": "LEAK-D' },
+      {
+        name: "embeddedCut",
+        input: JSON.stringify({ text: '{"secret": [[[[{"a": "LEAK-E', tail: "visible" }),
+      },
+    ]);
+    expect(parityOk).toBe(true);
+    const redacted = {
+      credentials: ["[REDACTED]"],
+      token: "[REDACTED]",
+      after: { keep: ["visible", "it's"] },
+    };
+    for (const label of ["redact", "argv", "command"] as const) {
+      const r = results[label] ?? {};
+      for (const [name, output] of Object.entries(r)) {
+        expect(output, `${label}/${name}`).not.toContain("LEAK");
+      }
+      expect(JSON.parse(r.plain ?? "")).toEqual(redacted);
+      expect(JSON.parse(r.pretty ?? "")).toEqual(redacted);
+      const once = JSON.parse(r.escaped ?? "") as { text: string; tail: string };
+      expect(JSON.parse(once.text)).toEqual(redacted);
+      expect(once.tail).toBe("kept");
+      const outer = JSON.parse(r.twice ?? "") as { text: string };
+      const inner = JSON.parse(outer.text) as { text: string; tail: string };
+      expect(JSON.parse(inner.text)).toEqual(redacted);
+      expect(inner.tail).toBe("kept");
+      expect(r.python).toBe("{'password': ['[REDACTED]'], 'after': 'visible'}");
+      expect((JSON.parse(r.embeddedCut ?? "") as { tail: string }).tail).toBe("visible");
+    }
+  });
+
   test("escaped structured credential patterns complete linearly on unterminated backslash runs", () => {
     const py = `
 import ast, json, re, sys
@@ -519,6 +578,7 @@ print("ok")
       '{"authorization": ["Basic SYNTH_E2E_AUTH_ARRAY"]}',
       '{"api_key": {"value": "SYNTH_E2E_KEY_OBJ"}}',
       '{"cookie": {"session": "SYNTH_E2E_COOKIE_OBJ"}}',
+      '{"token": [[[[[{"value": "SYNTH_E2E_DEEP"}]]]]]}',
       String.raw`{\"set-cookie\": [\"a=SYNTH_E2E_ESC1; Path=/\"]}`,
       'cookie="sid=SYNTH_E2E_QUOTED1"; next=SYNTH_E2E_QUOTED2',
       "cookie=sid=SYNTH_E2E_NL1;",
@@ -580,6 +640,7 @@ print("ok")
         "SYNTH_E2E_AUTH_ARRAY",
         "SYNTH_E2E_KEY_OBJ",
         "SYNTH_E2E_COOKIE_OBJ",
+        "SYNTH_E2E_DEEP",
         "SYNTH_E2E_ESC1",
         "SYNTH_E2E_QUOTED1",
         "SYNTH_E2E_QUOTED2",

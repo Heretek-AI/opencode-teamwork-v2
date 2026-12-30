@@ -48,7 +48,7 @@ RUN mkdir -p /tmp/opencode-extract /tmp/bun-extract \
     && test "$(/usr/local/bin/bun --version)" = "${BUN_VERSION}" \
     && rm -rf /tmp/opencode.tar.gz /tmp/bun.zip /tmp/opencode-extract /tmp/bun-extract
 
-COPY mock_openai_gateway.py openai_alias_proxy.py redaction.py sandbox_paths.py \
+COPY mock_openai_gateway.py openai_alias_proxy.py redaction.py request_body.py sandbox_paths.py \
     request_log.py suite_runner.py bundle.py scorecard.py entrypoint.sh /opt/opencode-sandbox/
 COPY scenarios /opt/opencode-sandbox/scenarios
 

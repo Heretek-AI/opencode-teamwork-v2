@@ -24,9 +24,29 @@ REDACTED_QUERY_PARAMS = {
     "x-amz-signature",
     "x-goog-signature",
     "x-amz-credential",
+    "x-amz-security-token",
     "secret",
     "x-goog-api-key",
     "client_secret",
+    "authorization",
+    "proxy-authorization",
+    "bearer",
+    "cookie",
+    "set-cookie",
+    "session",
+    "session_id",
+    "sessionid",
+    "passwd",
+    "passphrase",
+    "pwd",
+    "private_key",
+    "secret_key",
+    "access_key",
+    "access_key_id",
+    "aws_access_key_id",
+    "aws_secret_access_key",
+    "code_verifier",
+    "jwt",
 }
 
 
@@ -34,7 +54,7 @@ def is_redacted_query_param(name: str) -> bool:
     normalized = name.lower()
     while normalized.endswith("[]"):
         normalized = normalized[:-2]
-    return normalized in REDACTED_QUERY_PARAMS
+    return normalized in REDACTED_QUERY_PARAMS or normalized.replace("-", "_") in REDACTED_QUERY_PARAMS
 
 
 def _credential_index(parts: list[str]) -> int | None:

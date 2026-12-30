@@ -2181,6 +2181,8 @@ describe("#818 per-setup tool execute registry isolation", () => {
   });
 
   test("cleanup releases only the unloading setup's registry entries", async () => {
+    const textAfterUnload = async (workflowRun: ToolDefinition): Promise<string> =>
+      resultText(await workflowRun.execute({ description: "late", script: '{"steps":[]}' }, COORDINATOR));
     const p1 = freshProject("p1-cleanup");
     const p2 = freshProject("p2-cleanup");
     const setup1 = setupPlugin(p1);
@@ -2193,18 +2195,14 @@ describe("#818 per-setup tool execute registry isolation", () => {
 
       setup2.cleanup();
 
-      // Setup 2's registry entries are released on unload...
-      const wf2After = await callPing(wf2, "s2-after-cleanup");
-      expect(wf2After["status"]).toBe("failed");
-      expect(errorOf(wf2After).message).toContain("unknown tool ping");
+      // Setup 2's tools stop on unload, also when the host kept them (#1436)...
+      expect(await textAfterUnload(wf2)).toContain("was unloaded");
 
       // ...while setup 1's registry and handlers remain intact.
       expectPingCompleted(await callPing(wf1, "s1-after-s2-cleanup"), "s1-after-s2-cleanup");
 
       setup1.cleanup();
-      const wf1After = await callPing(wf1, "s1-after-cleanup");
-      expect(wf1After["status"]).toBe("failed");
-      expect(errorOf(wf1After).message).toContain("unknown tool ping");
+      expect(await textAfterUnload(wf1)).toContain("was unloaded");
     } finally {
       setup2.cleanup();
       setup1.cleanup();

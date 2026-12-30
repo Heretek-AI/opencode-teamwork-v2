@@ -1222,6 +1222,58 @@ describe("status via listRunsDetailed contract (#144/#156/#160/#172/#189)", () =
   });
 });
 
+describe("flags every command reads the same way (#1436)", () => {
+  const run = "run-20260101-000000-abcdef";
+  const commands: string[][] = [
+    ["status"], ["board", run], ["post", run, "alice", "hi"], ["wake", run, "alice"], ["add", run, "alice", "--brief", "b"],
+    ["monitor", run], ["kill", run, "alice"], ["land", run, "alice"], ["tiers", run], ["workflow", run, "--script", "{}"], ["run", "create", "goal"],
+  ];
+
+  test("a mistyped --project is named as the problem", async () => {
+    const missing = join(mkdtempSync(join(tmpdir(), "tw-typo-")), "typo");
+    for (const command of commands) {
+      const { io, err } = captureIO({});
+      expect(await main([...command, "--project", missing], io), command[0]).toBe(1);
+      expect(err.join("\n"), command[0]).toContain("project dir does not exist");
+    }
+  });
+
+  test("--help works after --project, and stays text where text is expected", async () => {
+    for (const command of [["status"], ["board"], ["board", run], ["wake", run, "alice"], ["run", "create"]]) {
+      for (const project of [["--project", "/tmp"], ["--project=/tmp"]]) {
+        const { io, out } = captureIO({});
+        expect(await main([...command, ...project, "--help"], io), command.join(" ")).toBe(0);
+        expect(out.join("\n")).toContain("Usage:");
+      }
+    }
+    for (const project of [["--project", "/tmp"], ["--project=/tmp"]]) {
+      const doctor = captureIO({});
+      expect(await main(["doctor", ...project, "--help", "junk"], doctor.io), project.join(" ")).toBe(0);
+    }
+    const xdg = mkdtempSync(join(tmpdir(), "tw-post-help-"));
+    try {
+      const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+      const handle = createRun(xdg, { goal: "post help text", xdgDataHome: xdg });
+      addMember(handle.runDir, { name: "alice" }, { xdgDataHome: xdg });
+      const post = captureIO({ env });
+      expect(await main(["post", handle.runId, "alice", "hi", "--project", xdg, "--help"], post.io)).toBe(0);
+      const board = captureIO({ env, projectDir: xdg });
+      expect(await main(["board", handle.runId], board.io)).toBe(0);
+      expect(board.out.join("\n")).toContain("hi --help");
+    } finally {
+      rmSync(xdg, { recursive: true, force: true });
+    }
+  });
+
+  test("a repeated --offline is refused like every other repeated flag", async () => {
+    for (const command of [["post", run, "alice", "hi"], ["wake", run, "alice"], ["add", run, "alice", "--brief", "b"], ["kill", run, "alice"]]) {
+      const { io, err } = captureIO({});
+      expect(await main([...command, "--offline", "--offline"], io), command[0]).toBe(2);
+      expect(err.join("\n")).toContain("--offline given more than once");
+    }
+  });
+});
+
 describe("status against the real core store (post-1A contract)", () => {
   test("corrupt run.json, missing board and symlinked run.json surface without hiding valid runs", async () => {
     const xdg = mkdtempSync(join(tmpdir(), "tw-real-xdg-"));

@@ -1056,6 +1056,15 @@ describe("verifier shell mutation guard preservation controls", () => {
     }
   });
 
+  test("reads the value of gofmt's write flag (#1436)", () => {
+    for (const command of ["gofmt -w=false ./...", "gofmt --w=0 -l .", "gofmt -w -w=false ."]) {
+      expectShellEffect(command, "allow");
+    }
+    for (const command of ["gofmt -w=true .", "gofmt -w=false -w .", "gofmt -w= .", "gofmt -w=$X .", "gofmt -w sample.go -w=false"]) {
+      expectShellEffect(command, "deny");
+    }
+  });
+
   test("denies existing formatter write flags", () => {
     for (const command of [
       "gofmt -w ./...",
