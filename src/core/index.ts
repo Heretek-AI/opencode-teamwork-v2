@@ -17910,6 +17910,8 @@ export interface RunStall {
   attempts: number;
   /** Milliseconds since the epoch of the last attempt. */
   at: number;
+  /** The host refused the last message, so nobody knows of that attempt yet. */
+  undelivered?: true;
 }
 
 export interface RunDeliveryChange {
@@ -18040,21 +18042,59 @@ export function claimRunDelivery(runDir: string, kind: "posts" | "reports", key:
   });
 }
 
+const RUN_WATCH_FILE = "watch.json";
+
+/**
+ * Whether another live host process was looking after this run first; if not,
+ * this one does from now on. In a file of its own: writing it is no progress.
+ */
+export function watchedElsewhere(runDir: string, options?: StoreOptions): boolean {
+  const dir = assertContainedRunDir(runDir, options);
+  return withBoardLock(dir, () => {
+    let watcher: unknown;
+    try {
+      watcher = readJsonFile(join(dir, RUN_WATCH_FILE));
+    } catch (error) {
+      if (!(error instanceof RunError)) throw error; // missing or damaged: written again below
+    }
+    if (isHostProcess(watcher)) {
+      if (watcher.pid === process.pid && watcher.stamp === thisProcess().stamp) return false;
+      if (hostedElsewhere(watcher)) return true;
+    }
+    writeJsonAtomic(join(dir, RUN_WATCH_FILE), thisProcess());
+    return false;
+  });
+}
+
+/** The host refused the message of the last attempt; the next one repeats it. */
+export function refundStallAttempt(runDir: string, key: string, options?: StoreOptions): void {
+  const dir = assertContainedRunDir(runDir, options);
+  withBoardLock(dir, () => {
+    const delivery = loadRunDelivery(dir, options);
+    if (delivery?.stall?.key !== key) return;
+    delivery.stall.undelivered = true;
+    writeJsonAtomic(join(dir, RUN_DELIVERY_FILE), delivery);
+  });
+}
+
 /**
  * Counts one more attempt to move a run that stopped at `key`, and returns its
- * number. Null when it is too early for the next one, each waiting twice as
- * long as the one before, or when `limit` attempts were made. Under the run's
- * lock, so that of several hosts only one acts.
+ * number: the same number again while the last message was refused. Null when
+ * it is too early for the next one, each waiting twice as long as the one
+ * before, or when `limit` attempts were made. Under the run's lock, so that of
+ * several hosts only one acts.
  */
-export function claimStallAttempt(runDir: string, key: string, waitMs: number, limit: number, options?: StoreOptions): number | null {
+export function claimStallAttempt(runDir: string, key: string, waitMs: number, limit: number, options?: StoreOptions): { attempt: number; again: boolean } | null {
   const dir = assertContainedRunDir(runDir, options);
   return withBoardLock(dir, () => {
     const delivery: RunDelivery = loadRunDelivery(dir, options) ?? { version: 1, posts: {}, reports: {} };
-    const known = delivery.stall?.key === key ? delivery.stall : { key, attempts: 0, at: 0 };
-    if (known.attempts >= limit || Date.now() - known.at < waitMs * 2 ** known.attempts) return null;
-    delivery.stall = { key, attempts: known.attempts + 1, at: Date.now() };
+    const known: RunStall = delivery.stall?.key === key ? delivery.stall : { key, attempts: 0, at: 0 };
+    const again = known.undelivered === true;
+    if ((known.attempts >= limit && !again) || Date.now() - known.at < waitMs * 2 ** known.attempts) return null;
+    const attempt = again ? known.attempts : known.attempts + 1;
+    delivery.stall = { key, attempts: attempt, at: Date.now() };
     writeJsonAtomic(join(dir, RUN_DELIVERY_FILE), delivery);
-    return delivery.stall.attempts;
+    return { attempt, again };
   });
 }
 

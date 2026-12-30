@@ -17,7 +17,9 @@ import {
   loadTeamworkProgress,
   loadTeamworkRequest,
   loadTeamworkSessionMap,
+  refundStallAttempt,
   teamworkRequiredGates,
+  watchedElsewhere,
 } from "../core/index.js";
 import type { TeamworkPhase, TeamworkSessionRecord } from "../core/index.js";
 import { shared } from "./shared.js";
@@ -36,13 +38,15 @@ const MOVING_PHASES: ReadonlySet<TeamworkPhase> = new Set<TeamworkPhase>(["execu
 const RUN_FILES = ["board.jsonl", "members.json", "delivery.json", "teamwork/progress.json", "teamwork/sessions.json", "teamwork/project-plan.json"];
 
 export interface StallDeps {
-  /** What the host knows about a session; rejects when it has none by that id. */
-  session: (sessionID: string) => Promise<{ busy: boolean; interrupted: boolean }>;
+  /** What the host knows about a session; rejects when it has none by that id. `cutOff`: its turn began before this process did. */
+  session: (sessionID: string) => Promise<{ busy: boolean; interrupted: boolean; cutOff: boolean }>;
   /** Since when the session has a command running in the background; null without one. */
   backgroundSince: (sessionID: string) => number | null;
   prompt: (sessionID: string, text: string) => Promise<void>;
   reports: Pick<TeamworkReports, "resumed">;
   warn: (message: string) => void;
+  /** Whether the plugin was unloaded, also while a check was under way. */
+  stopped: () => boolean;
 }
 
 /** Changes with every verdict, new agent and plan, but not with talk. */
@@ -109,14 +113,16 @@ function nextActor(runDir: string, open: string[], orchestrator: TeamworkSession
 }
 
 /** Whether an agent of the run works, or the person stopped the ones that lead it. */
-async function isMovingOrHeld(deps: StallDeps, sessionIDs: ReadonlySet<string>, leaders: ReadonlySet<string>): Promise<{ held: boolean; gone: Set<string> }> {
+async function isMovingOrHeld(deps: StallDeps, runDir: string, sessionIDs: ReadonlySet<string>, leaders: ReadonlySet<string>): Promise<{ held: boolean; gone: Set<string> }> {
   const gone = new Set<string>();
   for (const sessionID of sessionIDs) {
     const since = deps.backgroundSince(sessionID);
     if (since !== null && Date.now() - since < BACKGROUND_TRUST_MS) return { held: true, gone };
     try {
-      const { busy, interrupted } = await deps.session(sessionID);
+      const { busy, interrupted, cutOff } = await deps.session(sessionID);
       if (busy || (interrupted && leaders.has(sessionID))) return { held: true, gone };
+      // The host that ran that turn may still run it, in another window.
+      if (cutOff && watchedElsewhere(runDir)) return { held: true, gone };
     } catch (error) {
       // Any other failure says nothing about the session, which may be working.
       if (!/not.?found/i.test(error instanceof Error ? `${error.name} ${error.message}` : String(error))) throw error;
@@ -126,19 +132,27 @@ async function isMovingOrHeld(deps: StallDeps, sessionIDs: ReadonlySet<string>, 
   return { held: false, gone };
 }
 
+/** Whether the saved run is one that should be moving, with no report owed by another host. */
+function shouldMove(runDir: string): boolean {
+  const phase = loadTeamworkProgress(runDir)?.phase;
+  if (phase === undefined || !MOVING_PHASES.has(phase)) return false;
+  return !Object.values(loadRunDelivery(runDir)?.reports ?? {}).some((host) => hostedElsewhere(host));
+}
+
 async function checkRun(deps: StallDeps, runDir: string, quietMs: number): Promise<void> {
   const seen = shared("stallSeen", () => new Map<string, { print: string; since: number }>());
   const conversation = loadRunConversation(runDir);
-  const phase = loadTeamworkProgress(runDir)?.phase;
-  if (conversation?.mode !== "teamwork" || phase === undefined || !MOVING_PHASES.has(phase)) return;
-  const { print, changedAt } = filesOf(runDir);
-  if (Date.now() - changedAt > FORGOTTEN_MS) return;
-  if (Object.values(loadRunDelivery(runDir)?.reports ?? {}).some((host) => hostedElsewhere(host))) return;
+  if (conversation?.mode !== "teamwork" || !shouldMove(runDir)) return;
+  if (Date.now() - filesOf(runDir).changedAt > FORGOTTEN_MS) return;
+  watchedElsewhere(runDir); // so that a host started later knows of this one
 
   const orchestrator = activeOrchestrator(runDir);
   const live = Object.values(loadTeamworkSessionMap(runDir)?.sessions ?? {}).filter((session) => !session.retired).map((session) => session.sessionID);
   const leaders = new Set([conversation.sessionID, ...(orchestrator === null ? [] : [orchestrator.sessionID])]);
-  const { held, gone } = await isMovingOrHeld(deps, new Set([...leaders, ...live]), leaders);
+  const { held, gone } = await isMovingOrHeld(deps, runDir, new Set([...leaders, ...live]), leaders);
+  if (deps.stopped() || !shouldMove(runDir)) return;
+  // Read after the lookups: the run may have moved while they were under way.
+  const { print } = filesOf(runDir);
   const before = seen.get(runDir);
   if (held || before?.print !== print) {
     seen.delete(runDir);
@@ -147,18 +161,27 @@ async function checkRun(deps: StallDeps, runDir: string, quietMs: number): Promi
   }
   if (Date.now() - before.since < quietMs) return;
 
-  const attempt = claimStallAttempt(runDir, progressKey(runDir), quietMs, MAX_STALL_WAKES + 1);
-  if (attempt === null) return;
+  const key = progressKey(runDir);
+  const claim = claimStallAttempt(runDir, key, quietMs, MAX_STALL_WAKES + 1);
+  if (claim === null) return;
+  const send = async (sessionID: string, text: string): Promise<void> => {
+    try {
+      await deps.prompt(sessionID, text);
+    } catch (error) {
+      refundStallAttempt(runDir, key);
+      throw error;
+    }
+  };
   const open = openWork(runDir);
   const person = gone.has(conversation.sessionID) ? null : conversation.sessionID;
-  if (attempt > MAX_STALL_WAKES) {
-    appendBoardMessage(runDir, { from: "monitor", text: `[stalled] ${MAX_STALL_WAKES} wake-ups changed nothing, so the run needs you.\n${open.join("\n")}` });
-    if (person !== null) await deps.prompt(person, stalledText(runDir, open));
+  if (claim.attempt > MAX_STALL_WAKES) {
+    if (!claim.again) appendBoardMessage(runDir, { from: "monitor", text: `[stalled] ${MAX_STALL_WAKES} wake-ups changed nothing, so the run needs you.\n${open.join("\n")}` });
+    if (person !== null) await send(person, stalledText(runDir, open));
     return;
   }
   const actor = nextActor(runDir, open, orchestrator !== null && gone.has(orchestrator.sessionID) ? null : orchestrator, person);
   if (actor === null) return;
-  await deps.prompt(actor, wakeText(runDir, open));
+  await send(actor, wakeText(runDir, open));
   if (actor !== person) deps.reports.resumed(runDir, actor);
 }
 

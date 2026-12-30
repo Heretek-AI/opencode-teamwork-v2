@@ -76,6 +76,8 @@ export function noteSessionIdle(sessionID: string, backgroundCount: number, jobs
   if (backgroundCount > 0) {
     const existing = entries.get(sessionID);
     if (existing !== undefined) {
+      // A command started beside an old one is as young as if it ran alone.
+      if (backgroundCount > existing.count || jobs.some((job) => !existing.jobs.includes(job))) existing.since = Date.now();
       existing.count = backgroundCount;
       existing.jobs = jobs;
       return true;

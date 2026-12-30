@@ -23168,13 +23168,15 @@ function positiveMsFromEnv(name: string): number | undefined {
 /** Keep looking for runs that nothing can move; returns how to stop. */
 function startStallCheck(ctx: unknown): () => void {
   const quietMs = positiveMsFromEnv("TEAMWORK_STALL_QUIET_MS") ?? STALL_QUIET_MS;
+  let stopped = false;
   const deps = {
+    stopped: () => stopped,
     ...sessionActivity(ctx),
     reports: teamworkReports(ctx),
     backgroundSince: sessionBackgroundSince,
     session: async (sessionID: string) => {
-      const { busy, outcome } = parseSessionGet(await requireHostSessionFn(ctx, "get")({ sessionID }));
-      return { busy: busy === true, interrupted: outcome === "interrupted" };
+      const { busy, outcome, cutOff } = parseSessionGet(await requireHostSessionFn(ctx, "get")({ sessionID }));
+      return { busy: busy === true, interrupted: outcome === "interrupted", cutOff };
     },
   };
   let warned = false;
@@ -23190,7 +23192,10 @@ function startStallCheck(ctx: unknown): () => void {
     void checkStalls(deps, runDirs, quietMs);
   }, quietMs / 2);
   timer.unref();
-  return () => clearInterval(timer);
+  return () => {
+    stopped = true;
+    clearInterval(timer);
+  };
 }
 
 /** Take over the reports and wake-ups that the previous host process still owed. */
