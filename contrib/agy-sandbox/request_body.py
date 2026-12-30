@@ -3,10 +3,29 @@
 from __future__ import annotations
 
 from email.message import Message
-from typing import BinaryIO
+from typing import Any, BinaryIO
 
 MAX_BODY_BYTES = 64 * 1024 * 1024
 _MAX_LINE_BYTES = 8192
+
+
+def unreadable_body_error(
+    ts: float,
+    safe_path: str,
+    headers: dict[str, Any],
+    error: ValueError,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build the log entry and 400 JSON payload for an unreadable POST body."""
+    message = str(error)
+    entry = {
+        "ts": ts,
+        "kind": "error",
+        "method": "POST",
+        "path": safe_path,
+        "headers": headers,
+        "error": message,
+    }
+    return entry, {"error": {"code": 400, "message": message}}
 
 
 def _chunk_size(line: bytes) -> int:

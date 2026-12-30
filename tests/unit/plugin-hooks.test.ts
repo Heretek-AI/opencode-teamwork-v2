@@ -1060,7 +1060,7 @@ describe("verifier shell mutation guard preservation controls", () => {
     for (const command of ["gofmt -w=false ./...", "gofmt --w=0 -l .", "gofmt -w -w=false ."]) {
       expectShellEffect(command, "allow");
     }
-    for (const command of ["gofmt -w=true .", "gofmt -w=false -w .", "gofmt -w= .", "gofmt -w=$X ."]) {
+    for (const command of ["gofmt -w=true .", "gofmt -w=false -w .", "gofmt -w= .", "gofmt -w=$X .", "gofmt -w sample.go -w=false"]) {
       expectShellEffect(command, "deny");
     }
   });

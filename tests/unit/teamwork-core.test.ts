@@ -667,4 +667,25 @@ describe("teamwork core request, approval gate, plan ownership and artifacts", (
       child.kill();
     }
   });
+
+  test("writeTeamworkPlan can repair a stored legacy plan with a cyclic dependencyGraph", () => {
+    const { runId, runDir } = makeApprovedRun();
+    const validPlan = makePlan(runId);
+    writeTeamworkPlan(runDir, validPlan);
+    const progress = createTeamworkProgress({ runId, phase: "executing", plan: validPlan });
+    writeTeamworkProgress(runDir, {
+      ...progress,
+      milestones: { m1: { state: "passed", attempts: 1 } },
+      gateVerdicts: [{ milestoneId: "m1", gate: "test_writer", verdict: "PASS", mode: "development", evidence: "ok", at: "2026-12-30T00:00:00Z" }],
+    });
+    // Simulate a legacy stored plan that predates cycle/graph validation.
+    const planPath = join(runDir, "teamwork", "project-plan.json");
+    const legacy = { ...validPlan, dependencyGraph: { m1: ["m1"] } };
+    writeFileSync(planPath, `${JSON.stringify(legacy, null, 2)}\n`, "utf8");
+    const repaired = writeTeamworkPlan(runDir, validPlan);
+    expect(repaired.dependencyGraph).toEqual({ m1: [] });
+    const afterProgress = loadTeamworkProgress(runDir);
+    expect(afterProgress?.milestones["m1"]?.state).toBe("pending");
+    expect(afterProgress?.gateVerdicts).toEqual([]);
+  });
 });

@@ -166,7 +166,6 @@ import {
   bindMemberSession,
   boundedEcho,
   buildTeamworkRequestDraft,
-  channelsFromText,
   claimControlRequest,
   clearControlHeartbeat,
   clearPendingSessionRemoval,
@@ -14779,10 +14778,17 @@ function verifierTeeMutation(args: string[]): string | null {
   return null;
 }
 
+const GOFMT_VALUE_FLAGS = new Set(["-r", "--r", "-cpuprofile", "--cpuprofile"]);
+
 function verifierGofmtMutation(args: string[]): string | null {
   let writes = false; // Go reads a repeated flag's last value.
-  for (const arg of args) {
-    if (arg === "--") break;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i] ?? "";
+    if (arg === "--" || arg === "-" || !arg.startsWith("-")) break;
+    if (GOFMT_VALUE_FLAGS.has(arg)) {
+      i += 1;
+      continue;
+    }
     const flag = /^--?w(?:=(.*))?$/s.exec(arg);
     if (flag !== null) writes = !/^(?:0|f|F|false|False|FALSE)$/.test(flag[1] ?? "true");
   }
@@ -21271,7 +21277,7 @@ async function teamworkStartTool(
     "acceptanceCriteria",
   ]);
   const goal = requireNonEmptyString(record, "goal");
-  const rawRequest = optionalString(record, "rawRequest") ?? goal;
+  const rawRequest = withoutControlCodes(optionalString(record, "rawRequest") ?? goal);
   const skipInterview = optionalBooleanField(record, "skipInterview");
   const existingProject = optionalBooleanField(record, "existingProject");
   const route = optionalString(record, "route");

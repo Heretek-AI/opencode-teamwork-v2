@@ -5205,7 +5205,7 @@ function handleHelpRequest(
   // #669 CR exception: doctor always exits 0 — malformed doctor
   // invocations (incl. trailing help junk) run diagnostics, they do
   // not route to usage.
-  if (command === "doctor" && helpIndex === 1 && argv.length > 2) {
+  if (command === "doctor" && helpIndex !== argv.length - 1) {
     return runDoctor(io);
   }
   if (helpIndex !== argv.length - 1) {

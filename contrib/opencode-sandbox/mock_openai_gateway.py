@@ -36,7 +36,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from redaction import redact_log_line, redact_path_query
-from request_body import read_request_body
+from request_body import read_request_body, unreadable_body_error
 from request_log import existing_max_seq
 from sandbox_paths import resolve_within
 
@@ -592,18 +592,10 @@ class MockHandler(BaseHTTPRequestHandler):
 
     def refuse_unreadable_body(self, safe_path: str, error: ValueError) -> None:
         """A body the gateway cannot read must not get a normal answer."""
-        self.append_log(
-            {
-                "ts": time.time(),
-                "kind": "error",
-                "method": "POST",
-                "path": safe_path,
-                "headers": self.redacted_headers(),
-                "error": str(error),
-            }
-        )
+        entry, payload = unreadable_body_error(time.time(), safe_path, self.redacted_headers(), error)
+        self.append_log(entry)
         self.close_connection = True
-        self.send_json({"error": {"code": 400, "message": str(error)}}, 400)
+        self.send_json(payload, 400)
 
     def send_json(self, payload: Any, status: int = 200) -> None:
         text = json.dumps(payload, ensure_ascii=False)

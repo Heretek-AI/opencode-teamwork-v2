@@ -4,6 +4,8 @@ All notable changes documented here (Keep a Changelog, Semver).
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-30 — `/teamwork` Sentinel pipeline, `./tui`, `/swarm`, and Agent View
+
 ### Added
 
 - Terminal half (`./tui`): live board, `/workers`, `/artifact` review, `/detach`, a status row, and `@worker` prompts, with Antigravity's keys. A local install now needs a plugin folder with `index.js` and `tui.js`; see the README.
@@ -63,7 +65,7 @@ All notable changes documented here (Keep a Changelog, Semver).
 - One stall gives at most three alerts; each alert used to restart the count.
 - Worker reports and board mentions still arrive when the OpenCode server restarts, and an interrupted worker no longer looks busy forever.
 
-## [1.5.0] - 2026-12-29 — `/teamwork` Sentinel pipeline port
+### `/teamwork` Sentinel pipeline port (Wave-2)
 
 Closes the Wave-2 verified `/teamwork` port audit (`audit-cycle:2026-12-29-teamwork-port`,
 

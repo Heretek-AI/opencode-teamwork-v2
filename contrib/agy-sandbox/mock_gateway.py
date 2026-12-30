@@ -37,7 +37,7 @@ from redaction import (
     redact_log_line,
     redact_path_query,
 )
-from request_body import read_request_body
+from request_body import read_request_body, unreadable_body_error
 from sandbox_paths import resolve_within
 
 MODEL_PATH = re.compile(
@@ -46,6 +46,7 @@ MODEL_PATH = re.compile(
 SCENARIO_ROOT_ENV = "AGY_SANDBOX_SCENARIO_ROOT"
 DEFAULT_SCENARIO_ROOT = "/opt/agy-sandbox/scenarios"
 SSE_DATA_PREFIX = "data: "
+UNKNOWN_MODEL_MESSAGE = "unknown model"
 _JSON_ESCAPES = (
     ("&", "\\u0026"),
     ("<", "\\u003c"),
@@ -235,18 +236,10 @@ class MockHandler(BaseHTTPRequestHandler):
 
     def refuse_unreadable_body(self, safe_path: str, error: ValueError) -> None:
         """A body the gateway cannot read must not get a normal answer."""
-        self.append_log(
-            {
-                "ts": time.time(),
-                "kind": "error",
-                "method": "POST",
-                "path": safe_path,
-                "headers": self.redacted_headers(),
-                "error": str(error),
-            }
-        )
+        entry, payload = unreadable_body_error(time.time(), safe_path, self.redacted_headers(), error)
+        self.append_log(entry)
         self.close_connection = True
-        self.send_json({"error": {"code": 400, "message": str(error)}}, 400)
+        self.send_json(payload, 400)
 
     def send_json(self, payload: Any, status: int = 200) -> None:
         data = encode_json(payload)
@@ -303,7 +296,7 @@ class MockHandler(BaseHTTPRequestHandler):
                 self.send_json(model_entry(requested))
             else:
                 self.send_json(
-                    {"error": {"code": 404, "message": "unknown model"}},
+                    {"error": {"code": 404, "message": UNKNOWN_MODEL_MESSAGE}},
                     404,
                 )
             return
@@ -367,7 +360,7 @@ class MockHandler(BaseHTTPRequestHandler):
                     }
                 )
                 self.send_json(
-                    {"error": {"code": 404, "message": "unknown model"}},
+                    {"error": {"code": 404, "message": UNKNOWN_MODEL_MESSAGE}},
                     404,
                 )
                 return
@@ -405,7 +398,7 @@ class MockHandler(BaseHTTPRequestHandler):
                         "body": body,
                     }
                 )
-                self.send_json({"error": {"code": 404, "message": "unknown model"}}, 404)
+                self.send_json({"error": {"code": 404, "message": UNKNOWN_MODEL_MESSAGE}}, 404)
                 return
             try:
                 self.handle_openai_inference(body)

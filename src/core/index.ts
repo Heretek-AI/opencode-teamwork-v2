@@ -13345,8 +13345,14 @@ interface WorktreeHistory {
   visitedBranches: Set<string>;
 }
 
-const REFLOG_CREATED_COMMIT =
-  /^(?:commit(?: \([a-z]+\))?|cherry-pick|revert|am|merge [^:]*|rebase[^:]*\((?:pick|continue|edit|reword|squash|fixup|finish)\)): /;
+const REFLOG_SIMPLE_CREATED = /^(?:commit(?: \([a-z]+\))?|cherry-pick|revert|am): /;
+const REFLOG_REBASE_CREATED = /^rebase[^:]*\((?:pick|continue|edit|reword|squash|fixup|finish)\): /;
+
+function isReflogCreatedCommit(subject: string): boolean {
+  if (REFLOG_SIMPLE_CREATED.test(subject) || REFLOG_REBASE_CREATED.test(subject)) return true;
+  const colon = subject.indexOf(": ");
+  return colon >= 6 && subject.startsWith("merge ") && !subject.slice(6, colon).includes(":");
+}
 
 function sharedWorktreeHistory(wsDir: string, memberName: string): WorktreeHistory {
   const result = runGit(["-C", wsDir, "log", "-g", "--format=%H%x09%gs", "-n", String(REFLOG_SCAN_LIMIT), "HEAD"]);
@@ -13361,7 +13367,7 @@ function sharedWorktreeHistory(wsDir: string, memberName: string): WorktreeHisto
     const moved = /^checkout: moving from (\S+) to (\S+)$/.exec(subject);
     if (moved !== null) {
       history.visitedBranches.add(`refs/heads/${moved[1]}`).add(`refs/heads/${moved[2]}`);
-    } else if (REFLOG_CREATED_COMMIT.test(subject) && !/: Fast-forward$/.test(subject)) {
+    } else if (isReflogCreatedCommit(subject) && !subject.endsWith(": Fast-forward")) {
       history.created.add(line.slice(0, tab).toLowerCase());
     }
   }
@@ -15034,6 +15040,24 @@ export interface ListControlRequestsOptions extends StoreOptions {
   onUnusable?: (reqId: string, error: unknown) => void;
 }
 
+function readPendingControlRequestEntry(
+  requestsDir: string,
+  entryName: string,
+  onUnusable?: ListControlRequestsOptions["onUnusable"],
+): ControlRequest | null {
+  if (!entryName.endsWith(".json")) return null;
+  const id = entryName.slice(0, -".json".length);
+  if (!CONTROL_REQUEST_ID_PATTERN.test(id)) return null;
+  try {
+    const raw = readControlJson(join(requestsDir, entryName));
+    return raw === null ? null : validateStoredControlRequest(raw, id);
+  } catch (error) {
+    if (onUnusable === undefined) throw error;
+    onUnusable(id, error);
+    return null;
+  }
+}
+
 /** List pending control requests in enqueue order (#1344); malformed tmp files ignored. */
 export function listPendingControlRequests(
   runDir: string,
@@ -15050,17 +15074,8 @@ export function listPendingControlRequests(
   }
   const requests: ControlRequest[] = [];
   for (const entry of entries) {
-    if (!entry.name.endsWith(".json")) continue;
-    const id = entry.name.slice(0, -".json".length);
-    if (!CONTROL_REQUEST_ID_PATTERN.test(id)) continue;
-    try {
-      const raw = readControlJson(join(requestsDir, entry.name));
-      if (raw === null) continue;
-      requests.push(validateStoredControlRequest(raw, id));
-    } catch (error) {
-      if (options?.onUnusable === undefined) throw error;
-      options.onUnusable(id, error);
-    }
+    const parsed = readPendingControlRequestEntry(requestsDir, entry.name, options?.onUnusable);
+    if (parsed !== null) requests.push(parsed);
   }
   requests.sort((a, b) => {
     if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
@@ -15344,14 +15359,35 @@ export function teamworkRouteByTypeName(typeName: unknown): TeamworkRouteDefinit
 }
 
 /** "do NOT use teamwork_swe" names a route to rule it out. */
-const TEAMWORK_REFUSAL_BEFORE_NAME = /\b(?:not|never|don['’]?t|without|avoid|no|instead\s+of|rather\s+than)(?:\s+(?:use|using|run|running|pick|choose|select|want|the|a|any|legacy|old|route|with))*\s+["'`(]*$/;
+const TEAMWORK_REFUSAL_HEADS = new Set(["not", "never", "dont", "don't", "don’t", "without", "avoid", "no"]);
+const TEAMWORK_REFUSAL_PAIRS = new Set(["instead of", "rather than"]);
+const TEAMWORK_REFUSAL_FILLERS = new Set([
+  "use", "using", "run", "running", "pick", "choose", "select", "want", "the", "a", "any", "legacy", "old", "route", "with",
+]);
+const TRAILING_QUOTE_OR_PAREN = /["'`(]+$/;
+
+function endsWithTeamworkRefusal(before: string): boolean {
+  const trimmed = before.replace(TRAILING_QUOTE_OR_PAREN, "");
+  if (!/\s$/.test(trimmed)) return false;
+  const tokens = trimmed.trimEnd().split(/\s+/);
+  let index = tokens.length - 1;
+  while (index >= 0 && TEAMWORK_REFUSAL_FILLERS.has(tokens[index] ?? "")) index -= 1;
+  if (index < 0) return false;
+  const token = (tokens[index] ?? "").replace(/^.*[^\w'’]/, "");
+  if (TEAMWORK_REFUSAL_HEADS.has(token)) return true;
+  if (index >= 1) {
+    const prev = (tokens[index - 1] ?? "").replace(/^.*[^\w'’]/, "");
+    if (TEAMWORK_REFUSAL_PAIRS.has(`${prev} ${token}`)) return true;
+  }
+  return false;
+}
 
 function teamworkLegacyMentioned(rawRequest: string): TeamworkRouteDefinition | null {
   const lower = rawRequest.toLowerCase();
   for (const route of TEAMWORK_ROUTES) {
     if (!route.legacy) continue;
     const name = route.typeName.toLowerCase();
-    const asked = lower.split(name).slice(0, -1).some((before) => !TEAMWORK_REFUSAL_BEFORE_NAME.test(before));
+    const asked = lower.split(name).slice(0, -1).some((before) => !endsWithTeamworkRefusal(before));
     if (asked) return route;
   }
   return null;
@@ -15372,7 +15408,16 @@ const TEAMWORK_ROUTE_SIGNALS: Record<Exclude<TeamworkRouteId, "general" | "swe-l
   document: [/\bdocument(?:ation)?\s+review\b/i, /\b(?:review|critique)\s+(?:(?:the|this|my|our)\s+)?(?:design\s+)?(?:docs?|paper)\b/i, /\bteamwork_document\b/i],
   lean: [/\blean\s*4\b/i, /\blemma\b/i, /\bformal\s+math\b/i, /\bteamwork_lean\b/i],
   "proof-large": [/\blarge[-\s]+team\b/i, /\bteam\s+proof\b/i, /\bteamwork_proof\b/i],
-  proof: [/\bmath(?:ematical|ematics|s)?\s*(?:\/\s*|and\s+)?(?:proofs?|problems?|theorems?|conjectures?|olympiad)\b/i, /\bmathematics\b/i, /\bprove\b/i, /\btheorem\b/i, /\bformal\s+proof\b/i, /\bteamwork_pipeline\b/i],
+  proof: [
+    /\bmath(?:ematical|ematics|s)?\s*(?:proof|proofs|problem|problems|theorem|theorems|conjecture|conjectures|olympiad)\b/i,
+    /\bmath(?:ematical|ematics|s)?\s*\/\s*(?:proof|proofs|problem|problems|theorem|theorems|conjecture|conjectures|olympiad)\b/i,
+    /\bmath(?:ematical|ematics|s)?\s+and\s+(?:proof|proofs|problem|problems|theorem|theorems|conjecture|conjectures|olympiad)\b/i,
+    /\bmathematics\b/i,
+    /\bprove\b/i,
+    /\btheorem\b/i,
+    /\bformal\s+proof\b/i,
+    /\bteamwork_pipeline\b/i,
+  ],
   optimizer: [/\boptimi[sz](?:e[drs]?|ing|ations?)\b/i, /\bperformance\s+benchmark\b/i, /\bteamwork_optimizer\b/i],
 };
 
@@ -15458,6 +15503,27 @@ export function forbiddenShortcutsForIntegrityMode(mode: TeamworkIntegrityMode):
   return [...TEAMWORK_FORBIDDEN_DEVELOPMENT, ...TEAMWORK_FORBIDDEN_DEMO, ...TEAMWORK_FORBIDDEN_BENCHMARK];
 }
 
+const DELEGATION_NEGATION = /\b(?:must\s+not|do\s+not|don['’]t|never|without|no)\s+(?:externally\s+)?delegat(?:e|ion|ing)\b/gi;
+const DELEGATION_TO_PHRASE = /^(?:\s+[\w-]+){0,4}?\s+to\s+/i;
+const EXTERNAL_DELEGATION_TARGET =
+  /^(?:[\w-]+\s+){0,2}(?:external|outside|third[-\s]party|third[-\s]parties|other|tool|tools|script|scripts|service|services|library|libraries|api|apis)\b/i;
+const NO_EXTERNAL_TOOLING = /\bno\s+external\s+(?:script|scripts|tool|tools|service|services)\b/i;
+
+// "do not delegate to juniors" is about people, not about outside tools.
+function requestForbidsExternalDelegation(requestText: string): boolean {
+  if (NO_EXTERNAL_TOOLING.test(requestText)) return true;
+  DELEGATION_NEGATION.lastIndex = 0;
+  let match = DELEGATION_NEGATION.exec(requestText);
+  while (match !== null) {
+    const tail = requestText.slice(match.index + match[0].length);
+    const toMatch = DELEGATION_TO_PHRASE.exec(tail);
+    if (toMatch === null) return true;
+    if (EXTERNAL_DELEGATION_TARGET.test(tail.slice(toMatch[0].length))) return true;
+    match = DELEGATION_NEGATION.exec(requestText);
+  }
+  return false;
+}
+
 /**
  * H04 deterministic mapping: none of (a)-(d) -> development; some -> demo;
  * all four -> benchmark. Floors: "from scratch" lifts to at least demo, and
@@ -15483,10 +15549,7 @@ export function resolveTeamworkIntegrity(
   if (selected === 4) mode = "benchmark";
   else if (selected > 0) mode = "demo";
   const fromScratch = /\bfrom\s+scratch\b/i.test(requestText);
-  const forbidsDelegation =
-    // "do not delegate to juniors" is about people, not about outside tools.
-    /\b(?:must\s+not|do\s+not|don['’]t|never|without|no)\s+(?:externally\s+)?delegat(?:e|ion|ing)\b(?!(?:\s+[\w-]+){0,4}?\s+to\s+(?!(?:[\w-]+\s+){0,2}(?:external|outside|third[-\s]part(?:y|ies)|other|tools?|scripts?|services?|librar(?:y|ies)|api|apis)\b))/i.test(requestText) ||
-    /\bno\s+external\s+(?:scripts?|tools?|services?)\b/i.test(requestText);
+  const forbidsDelegation = requestForbidsExternalDelegation(requestText);
   if (fromScratch && mode === "development") mode = "demo";
   if (forbidsDelegation || (fromScratch && shortcuts.externalDelegation)) mode = "benchmark";
   return { mode, shortcuts, forbidden: [...forbiddenShortcutsForIntegrityMode(mode)] };
@@ -16541,9 +16604,61 @@ function milestoneWork(plan: TeamworkProjectPlan, milestoneId: string): string {
   const { title, description } = plan.milestones.find((entry) => entry.id === milestoneId) ?? {};
   const tracks = plan.workstreams
     .filter((ws) => ws.milestoneId === milestoneId)
-    .map((ws) => [ws.trackId, ws.role, ws.title, [...(plan.ownership[ws.trackId] ?? [])].sort()] as const)
+    .map((ws) => [ws.trackId, ws.role, ws.title, [...(plan.ownership[ws.trackId] ?? [])].sort((a, b) => a.localeCompare(b))] as const)
     .sort((a, b) => a[0].localeCompare(b[0]));
   return JSON.stringify([title, description, tracks]);
+}
+
+function loadPreviousPlanForReconcile(
+  runDir: string,
+  options?: StoreOptions,
+): { plan: TeamworkProjectPlan | undefined; invalidLegacy: boolean } {
+  try {
+    return { plan: loadTeamworkPlan(runDir, options), invalidLegacy: false };
+  } catch (error) {
+    if (error instanceof RunError && error.code === "invalid_plan") {
+      return { plan: undefined, invalidLegacy: true };
+    }
+    throw error;
+  }
+}
+
+function reworkedMilestoneIds(
+  previous: { plan: TeamworkProjectPlan | undefined; invalidLegacy: boolean },
+  plan: TeamworkProjectPlan,
+  milestoneIds: ReadonlySet<string>,
+): Set<string> {
+  if (previous.invalidLegacy) return new Set(milestoneIds);
+  if (previous.plan === undefined) return new Set();
+  const prevPlan = previous.plan;
+  return new Set(
+    prevPlan.milestones
+      .map((milestone) => milestone.id)
+      .filter((id) => milestoneIds.has(id) && milestoneWork(prevPlan, id) !== milestoneWork(plan, id)),
+  );
+}
+
+function reconcileMilestoneStates(
+  plan: TeamworkProjectPlan,
+  existingProgress: TeamworkProgressArtifact,
+  reworked: ReadonlySet<string>,
+): { milestones: Record<string, TeamworkMilestoneProgress>; changed: boolean } {
+  const milestones: Record<string, TeamworkMilestoneProgress> = {};
+  const verdictMilestones = new Set(existingProgress.gateVerdicts.map((verdict) => verdict.milestoneId));
+  let changed = false;
+  for (const milestone of plan.milestones) {
+    const existing = existingProgress.milestones[milestone.id];
+    if (existing === undefined) {
+      milestones[milestone.id] = { state: "pending", attempts: 0 };
+      changed = true;
+    } else if (reworked.has(milestone.id) && (existing.state !== "pending" || verdictMilestones.has(milestone.id))) {
+      milestones[milestone.id] = { state: "pending", attempts: existing.attempts };
+      changed = true;
+    } else {
+      milestones[milestone.id] = existing;
+    }
+  }
+  return { milestones, changed };
 }
 
 function reconcileTeamworkProgressForPlan(
@@ -16556,38 +16671,17 @@ function reconcileTeamworkProgressForPlan(
     fail("invalid_plan", `plan replacement refused: run is terminal (${existingProgress.phase})`);
   }
   const milestoneIds = new Set(plan.milestones.map((milestone) => milestone.id));
-  const milestones: Record<string, TeamworkMilestoneProgress> = {};
-  let changed = Object.keys(existingProgress.milestones).some((id) => !milestoneIds.has(id));
-  const previous = loadTeamworkPlan(runDir, options);
-  // Verdicts judged the work as it was planned then; other work needs its own.
-  const reworked = new Set(
-    previous === undefined
-      ? []
-      : previous.milestones
-          .map((milestone) => milestone.id)
-          .filter((id) => milestoneIds.has(id) && milestoneWork(previous, id) !== milestoneWork(plan, id)),
-  );
-  const hasVerdicts = (id: string): boolean => existingProgress.gateVerdicts.some((verdict) => verdict.milestoneId === id);
-  for (const milestone of plan.milestones) {
-    const existing = existingProgress.milestones[milestone.id];
-    if (existing !== undefined && reworked.has(milestone.id) && (existing.state !== "pending" || hasVerdicts(milestone.id))) {
-      milestones[milestone.id] = { state: "pending", attempts: existing.attempts };
-      changed = true;
-    } else if (existing !== undefined) milestones[milestone.id] = existing;
-    else {
-      milestones[milestone.id] = { state: "pending", attempts: 0 };
-      changed = true;
-    }
-  }
+  const removed = Object.keys(existingProgress.milestones).some((id) => !milestoneIds.has(id));
+  const reworked = reworkedMilestoneIds(loadPreviousPlanForReconcile(runDir, options), plan, milestoneIds);
+  const { milestones, changed: statesChanged } = reconcileMilestoneStates(plan, existingProgress, reworked);
   const kept =
     existingProgress.activeMilestone !== null && milestoneIds.has(existingProgress.activeMilestone)
       ? existingProgress.activeMilestone
       : (plan.milestones[0]?.id ?? null);
   const reopened = plan.milestones.find((milestone) => reworked.has(milestone.id) && milestones[milestone.id]?.state === "pending");
   const currentActive = kept !== null && milestones[kept]?.state === "passed" && reopened !== undefined ? reopened.id : kept;
-  if (currentActive !== existingProgress.activeMilestone) changed = true;
-  const nextPhase =
-    changed && existingProgress.phase === "final_audit" ? "verifying" : existingProgress.phase;
+  let changed = removed || statesChanged || currentActive !== existingProgress.activeMilestone;
+  const nextPhase = changed && existingProgress.phase === "final_audit" ? "verifying" : existingProgress.phase;
   if (nextPhase !== existingProgress.phase) changed = true;
   const reconciled: TeamworkProgressArtifact = {
     ...existingProgress,

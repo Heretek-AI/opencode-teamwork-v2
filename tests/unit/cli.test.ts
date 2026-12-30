@@ -1246,8 +1246,23 @@ describe("flags every command reads the same way (#1436)", () => {
         expect(out.join("\n")).toContain("Usage:");
       }
     }
-    const post = captureIO({});
-    expect(await main(["post", run, "alice", "hi", "--project", "/tmp", "--help"], post.io)).not.toBe(0);
+    for (const project of [["--project", "/tmp"], ["--project=/tmp"]]) {
+      const doctor = captureIO({});
+      expect(await main(["doctor", ...project, "--help", "junk"], doctor.io), project.join(" ")).toBe(0);
+    }
+    const xdg = mkdtempSync(join(tmpdir(), "tw-post-help-"));
+    try {
+      const env = { ...process.env, XDG_DATA_HOME: xdg, XDG_CONFIG_HOME: xdg };
+      const handle = createRun(xdg, { goal: "post help text", xdgDataHome: xdg });
+      addMember(handle.runDir, { name: "alice" }, { xdgDataHome: xdg });
+      const post = captureIO({ env });
+      expect(await main(["post", handle.runId, "alice", "hi", "--project", xdg, "--help"], post.io)).toBe(0);
+      const board = captureIO({ env, projectDir: xdg });
+      expect(await main(["board", handle.runId], board.io)).toBe(0);
+      expect(board.out.join("\n")).toContain("hi --help");
+    } finally {
+      rmSync(xdg, { recursive: true, force: true });
+    }
   });
 
   test("a repeated --offline is refused like every other repeated flag", async () => {
