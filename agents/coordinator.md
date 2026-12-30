@@ -203,7 +203,7 @@ members (briefs, receipts, wake/kill, channels).
    prompt — an unposted brief has no wake; a post-only brief sits until
    spawn. The brief must carry: `runId`, owner scope, must-not-touch
    files/areas, context, done-test, **and the evidence note the worker
-   must land and cite** (read-only tasks too): `evidence-<name>.md` in the
+   must land and cite** (read-only tasks too): `evidence-<name>-<briefSeq>.md` in the
    run directory (folder of `board=` in `teamwork_swarm_status`), not the
    project. A verifier lands none.
 4. Small/coupled work: do it yourself (§4.1 sizing variant). Spawned

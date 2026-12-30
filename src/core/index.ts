@@ -5630,7 +5630,7 @@ function appendUnderLock(
   const effectiveChannel =
     validated.channel ??
     (authorRecord !== undefined && authorRecord.channels.length > 0 ? authorRecord.channels[0]! : "main");
-  resolveRegistryTrailingHyphenMentions(registry, validated.mentions); resolveSentinelMentions(registry, validated.mentions); assertOpenBoardChannel(registry, effectiveChannel); assertAddressedBoardChannels(registry, validated.channels); assertAddressedBoardMentions(registry, validated.mentions, validated.allowInactiveMentions);
+  resolveRegistryTrailingHyphenMentions(registry, validated.mentions); resolveSentinelMentions(dirname(boardPath), registry, validated.mentions); assertOpenBoardChannel(registry, effectiveChannel); assertAddressedBoardChannels(registry, validated.channels); assertAddressedBoardMentions(registry, validated.mentions, validated.allowInactiveMentions);
   // #306 + #572: appendable must imply readable, but the whole-board
   // validation (same parser/fail-closed semantics as readBoard; torn
   // unterminated tail after valid lines still heals below, garbage-only
@@ -13769,22 +13769,22 @@ function resolveRegistryTrailingHyphenMentions(registry: MembersFile, mentions: 
  * In a /teamwork run the person's conversation is on the board as
  * `coordinator`, while the team and every panel call it the Sentinel.
  */
-function isSentinelName(registry: MembersFile, name: string): boolean {
+function isSentinelName(runDir: string, registry: MembersFile, name: string): boolean {
   return (
     (name === "sentinel" || name === "sentinel-1") &&
-    registry.members.some((member) => member.role.startsWith("teamwork-")) &&
-    !registry.members.some((member) => member.name === name)
+    !registry.members.some((member) => member.name === name) &&
+    pathExistsLstat(join(runDir, "teamwork", "request.json"))
   );
 }
 
-function resolveSentinelMentions(registry: MembersFile, mentions: string[]): void {
-  const resolved = mentions.map((name) => (isSentinelName(registry, name) ? "coordinator" : name));
+function resolveSentinelMentions(runDir: string, registry: MembersFile, mentions: string[]): void {
+  const resolved = mentions.map((name) => (isSentinelName(runDir, registry, name) ? "coordinator" : name));
   mentions.splice(0, mentions.length, ...new Set(resolved));
 }
 
 /** The name under which a member posts: its own, or the board's name for the Sentinel. */
 export function boardAuthorName(runDir: string, name: string): string {
-  return isSentinelName(loadMembers(runDir), name) ? "coordinator" : name;
+  return isSentinelName(runDir, loadMembers(runDir), name) ? "coordinator" : name;
 }
 
 // ---------------------------------------------------------------------------

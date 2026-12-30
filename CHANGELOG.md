@@ -28,7 +28,8 @@ All notable changes documented here (Keep a Changelog, Semver).
 - `/teamwork` specialists never ran, because the plugin and model were not loaded in the run's workspace.
 - Specialist reports now reach the orchestrator, and the orchestrator's reach your conversation; runs used to stop after the first hand-off.
 - Finished sessions are recognised as idle after their first turn.
-- The Test Writer could not save tests: it now writes the files of its own plan track, and only those.
+- The Test Writer could not save tests: it now writes the files of its own plan track, and only those. The other gates start after it has reported.
+- A specialist that waits for a board message still counts as working, so its report is no longer lost or overtaken.
 - The shell guard for the verifier, Test Writer and Success Auditor refused harmless multi-line checks and let `… | sh` through, because it took OpenCode's list of commands for a list of words.
 - The Sentinel can post on its own run's board, and `@sentinel` reaches it.
 - A specialist's result no longer appears on the board twice.

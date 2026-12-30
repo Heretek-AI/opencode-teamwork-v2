@@ -38,14 +38,14 @@ export const TEAMWORK_PLAN_SCHEMA: ToolInputSchema = {
       minItems: 1,
       items: {
         type: "object",
-        required: ["trackId", "role", "milestoneId", "ownedPaths"],
+        required: ["trackId", "role", "milestoneId"],
         properties: {
           trackId: id("Such as impl."),
           role: { type: "string", enum: [...TEAMWORK_ROLES], description: "implementer for product files, test_writer for test files." },
           milestoneId: id("The milestone it belongs to."),
           title: { type: "string", description: "Default: the milestone title." },
           active: { type: "boolean", description: "Default true." },
-          ownedPaths: ids("Files or folders, relative to the workspace, that only this track may write. No overlap between tracks."),
+          ownedPaths: ids("Files or folders, relative to the workspace, that only this track may write. Required for tracks that write; no overlap between tracks."),
         },
       },
     },

@@ -76,6 +76,8 @@ function teamScript(project: () => string): (turn: Turn) => Step {
         if (called(turn, "teamwork_spawn", { role: "implementer" }).length === 0) return tool("spawn", { role: "implementer", trackId: "t1", milestoneId: "m1" });
         if (!turn.text.includes("IMPLEMENTED")) return { text: "Waiting for the implementer." };
         if (called(turn, "teamwork_gate").length === 0) return verdict("reviewer", "I say it is fine");
+        if (called(turn, "teamwork_spawn", { role: "test_writer" }).length === 0) return tool("spawn", { role: "test_writer", milestoneId: "m1" });
+        if (!turn.text.includes("CHECKED-test_writer")) return { text: "Waiting for the tests." };
         for (const role of GATES) if (called(turn, "teamwork_spawn", { role }).length === 0) return tool("spawn", { role, milestoneId: "m1" });
         if (turn.text.includes("AUDIT-REJECTED")) return { text: "REPAIRED" };
         return { text: GATES.every((role) => turn.text.includes(`CHECKED-${role}`)) ? "ALL-MILESTONES-PASSED" : "Waiting for the gates." };

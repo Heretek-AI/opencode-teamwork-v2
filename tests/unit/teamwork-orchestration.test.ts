@@ -530,6 +530,25 @@ describe("/teamwork flat session orchestration, depth budget, rotation and owner
     cleanup();
   });
 
+  test("gates that judge the tests wait until the Test Writer has reported", async () => {
+    const host = makeHost();
+    const { cleanup, runId, runDir } = await setupApprovedRun(host, "order goal");
+    const plan = host.tools.get("plan");
+    const spawn = host.tools.get("spawn");
+    if (!plan || !spawn) throw new Error("missing teamwork tools");
+    const ownership = { tests: ["a.test.ts"] };
+    parseJson(await plan.execute({ runId, plan: { milestones: [{ id: "m1", title: "A" }], workstreams: [{ trackId: "tests", role: "test_writer", milestoneId: "m1" }], ownership } }, { agent: "build" }));
+    parseJson(await spawn.execute({ runId, role: "test_writer", trackId: "tests" }, { agent: "build" }));
+    const state = () => loadMembers(runDir).members.find((member) => member.name === "test-writer-1")?.state;
+    while (state() !== "stopped") await Bun.sleep(5);
+    updateMember(runDir, "test-writer-1", { state: "working" });
+    const review = async () => textOf(await spawn.execute({ runId, role: "reviewer", milestoneId: "m1" }, { agent: "build" }));
+    expect(await review()).toContain("test-writer-1 is still writing tests");
+    updateMember(runDir, "test-writer-1", { state: "stopped" });
+    expect(await review()).toContain('"role":"reviewer"');
+    cleanup();
+  });
+
   test("the Sentinel posts under its own name, and a specialist cannot pose as it", async () => {
     const host = makeHost();
     const { cleanup, runId, runDir } = await setupApprovedRun(host, "names goal");
@@ -537,6 +556,8 @@ describe("/teamwork flat session orchestration, depth budget, rotation and owner
     const spawn = host.tools.get("spawn");
     const post = host.tools.get("board_post");
     if (!spawn || !post) throw new Error("missing teamwork tools");
+    // Before it has a team, too.
+    expect(textOf(await post.execute({ runId, from: "sentinel", text: "Asking first" }, { agent: "teamwork", sessionID: "ses_person" }))).toContain('"from":"coordinator"');
     const orchestrator = parseJson(await spawn.execute({ runId, role: "orchestrator" }, { agent: "teamwork", sessionID: "ses_person" }));
     const posted = parseJson(await post.execute({ runId, from: "sentinel", text: "Phase 2 started" }, { agent: "teamwork", sessionID: "ses_person" }));
     expect(posted["from"]).toBe("coordinator");
@@ -544,6 +565,24 @@ describe("/teamwork flat session orchestration, depth budget, rotation and owner
     expect(textOf(posed)).toContain("must not post as standing role coordinator");
     // Another conversation's Sentinel does not lead this run.
     expect(textOf(await post.execute({ runId, from: "sentinel", text: "stop" }, { agent: "teamwork", sessionID: "ses_other" }))).toContain("must not post as");
+    cleanup();
+  });
+
+  test("a specialist parked in board_wait still counts as working, so nobody reports past it", async () => {
+    const host = makeHost();
+    const { cleanup, runId, runDir } = await setupApprovedRun(host, "park goal");
+    const spawn = host.tools.get("spawn");
+    const wait = host.tools.get("board_wait");
+    if (!spawn || !wait) throw new Error("missing teamwork tools");
+    const spawned = parseJson(await spawn.execute({ runId, role: "implementer", trackId: "t1" }, { agent: "teamwork", sessionID: "ses_person" }));
+    const state = () => loadMembers(runDir).members.find((member) => member.name === "implementer-1")?.state;
+    // The fake host ends the first turn at once; this is the next one.
+    while (state() !== "stopped") await Bun.sleep(5);
+    updateMember(runDir, "implementer-1", { state: "working" });
+    const caller = { agent: "teamwork-implementer", sessionID: String(spawned["sessionID"]) };
+    const parked = parseJson(await wait.execute({ runId, member: "implementer-1", sinceSeq: 0, timeoutMs: 0 }, caller));
+    expect(parked["outcome"]).toBe("timeout");
+    expect(state()).toBe("working");
     cleanup();
   });
 
