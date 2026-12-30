@@ -17,6 +17,8 @@ export interface Line {
   selected?: "strong" | "quiet";
   /** What a click on this row selects. */
   hit?: string;
+  /** The request whose text this row shows. */
+  request?: string;
 }
 export type PaneId = "roster" | "posts" | "message" | "workers" | "requests" | "list" | "document";
 export interface Pane {
@@ -46,10 +48,10 @@ export const APPROVAL_ARM_MS = 400;
 export class ReadableRequests {
   readonly #surfaces = new Map<string, ReadonlyMap<string, number>>();
 
-  /** After each drawing; `blocks` are read separately, such as panes side by side. */
-  drew(surface: string, blocks: ReadonlyArray<readonly Line[]>, pending: readonly Pending[], now: number): void {
+  /** After each drawing. Only a request's own rows count: another one's text may contain the same words. */
+  drew(surface: string, lines: readonly Line[], pending: readonly Pending[], now: number): void {
     const before = this.#surfaces.get(surface);
-    const whole = pending.filter((ask) => blocks.some((lines) => showsWhole(lines, ask.summary)));
+    const whole = pending.filter((ask) => showsWhole(lines.filter((line) => line.request === ask.id), ask.summary));
     this.#surfaces.set(surface, new Map(whole.map((ask) => [ask.id, before?.get(ask.id) ?? now])));
   }
 
@@ -306,8 +308,10 @@ export function toLive(
   pending: readonly Omit<Pending, "member">[],
 ): Live {
   const members = run.members.map((member): LiveMember => {
+    // A joined conversation that left is its person's own again, and so are its requests.
+    const left = member.joined === true && member.state === "killed";
     const own = pending
-      .filter((entry) => entry.sessionID === member.sessionID)
+      .filter((entry) => !left && entry.sessionID === member.sessionID)
       .map((entry): Pending => ({ ...entry, member: member.name }));
     return {
       ...member,
@@ -375,6 +379,7 @@ export function statusRow(live: Live, width: number, now: number): Line {
   if (ask !== undefined) {
     const keys = ask.kind === "approval" ? "ctrl+k approve · alt+j open" : "alt+j answer";
     return {
+      request: ask.id,
       segs: spread(
         [
           { text: "● ", tone: "warning" },
@@ -643,6 +648,7 @@ function pendingLine(live: Live, width: number): Line[] {
   const more = live.pending.length > 1 ? ` (+${live.pending.length - 1} more)` : "";
   return [
     {
+      request: ask.id,
       segs: spread(
         [
           { text: `@${ask.member}`, tone: "warning", bold: true },
@@ -769,7 +775,7 @@ function workerDetails(live: Live, member: LiveMember, width: number, height: nu
   fact("Added by", member.parent === null ? null : `@${member.parent}`);
   for (const ask of member.pending) {
     lines.push({ segs: [] }, { segs: [{ text: ask.kind === "approval" ? "Needs approval" : "Has a question", tone: "warning", bold: true }] });
-    for (const text of wrap(ask.summary, inner)) lines.push({ segs: [{ text }] });
+    for (const text of wrap(ask.summary, inner)) lines.push({ request: ask.id, segs: [{ text }] });
   }
   const last = live.run.posts.findLast((post) => post.from === member.name);
   if (last !== undefined) {

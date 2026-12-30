@@ -81,7 +81,7 @@ export interface AgentsView {
 }
 
 export type AgentsEffect =
-  | { type: "open"; id: string }
+  | { type: "open"; id: string; why?: string }
   | { type: "focus-chat" }
   | { type: "reply"; request: AgentRequest; decision: "once" | "reject" }
   | { type: "new" }
@@ -438,7 +438,7 @@ function answer(agent: Agent, view: AgentsView, decision: "once" | "reject", now
   if (seen === null) {
     const dock = cycleDock(view, hidden);
     if (dock !== "closed") return { view: { ...view, selected: agent.id, dock } };
-    return { view, effect: { type: "notice", message: "The request does not fit here. Press enter to read and answer it in the chat." } };
+    return { view, effect: { type: "open", id: request.sessionID, why: "The request does not fit here. Read and answer it in this chat." } };
   }
   if (seen.id !== request.id || now - seen.since < APPROVAL_ARM_MS) return { view };
   return { view, effect: { type: "reply", request, decision } };

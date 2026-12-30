@@ -153,10 +153,20 @@ describe("keys", () => {
       expect(state.dock).toBe(dock as AgentsView["dock"]);
     }
     person.look(list, state, NOW - MINUTE);
-    expect(person.press(list, state, "1", NOW).effect).toMatchObject({ type: "notice" });
+    expect(person.press(list, state, "1", NOW).effect).toMatchObject({ type: "open", id: "a" });
     const roomy = reader({ width: 40, height: 60 });
     expect(roomy.look(list, state, NOW - MINUTE)).toContain("DANGER");
     expect(roomy.press(list, state, "1", NOW).effect).toMatchObject({ type: "reply" });
+  });
+
+  test("a worker's command that never fits opens the worker's chat, not its owner's", () => {
+    const long = { ...request("r1", "child"), summary: `shell ${"echo harmless && ".repeat(30)}DANGER` };
+    const list = agents({ sessions: [session("lead", MINUTE), session("child", MINUTE, { parentID: "lead" })], requests: [long], active: ["child"] });
+    const person = reader({ width: 40, height: 12 });
+    const state = view({ selected: "lead", dock: "tall" });
+    person.look(list, state, NOW - MINUTE);
+    expect(person.press(list, state, "1", NOW).effect).toMatchObject({ type: "open", id: "child" });
+    expect(press(list, view(), "return").effect).toEqual({ type: "open", id: "lead" });
   });
 
   test("a list that could not be refreshed says so", () => {

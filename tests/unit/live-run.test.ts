@@ -394,6 +394,18 @@ describe("specialist reports on a failing host", () => {
     return { run, host, reports, finishBoth };
   }
 
+  test("a report that was handed over stays on record until the orchestrator's next one is", async () => {
+    const { run, host, finishBoth } = pair({});
+    const prompt = host.deps.prompt;
+    host.deps.prompt = async (id, text) => {
+      await prompt(id, text);
+      // Neither change can be written now, so the warnings tell their order.
+      writeFileSync(join(run.runDir, "delivery.json"), "{}");
+    };
+    await finishBoth();
+    expect(host.warnings.map((warning) => /orchestrator-1|implementer-1/.exec(warning)?.[0])).toEqual(["orchestrator-1", "implementer-1"]);
+  });
+
   test("a report survives a reply or a prompt that fails at first", async () => {
     const { host, finishBoth } = pair({ reads: 2, prompts: 2 });
     await finishBoth();

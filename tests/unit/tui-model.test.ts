@@ -149,7 +149,7 @@ describe("workers", () => {
     const [ask] = long.pending;
     if (ask === undefined) throw new Error("nothing pending");
     const readable = new ReadableRequests();
-    const draw = (width: number, at: number): void => readable.drew("status", [[statusRow(long, width, NOW)]], long.pending, at);
+    const draw = (width: number, at: number): void => readable.drew("status", [statusRow(long, width, NOW)], long.pending, at);
     draw(100, NOW);
     expect(readable.state(ask.id, NOW + 60_000)).toBe("unread");
     draw(300, NOW);
@@ -160,10 +160,26 @@ describe("workers", () => {
     expect(readable.state(ask.id, NOW + 60_000)).toBe("unread");
     // The details beside the worker list wrap it, so there it is whole.
     const { panes } = render(long, view, { width: 120, height: 30 }, NOW);
-    readable.drew("panel", panes.map((pane) => pane.lines), long.pending, NOW);
+    readable.drew("panel", panes.flatMap((pane) => pane.lines), long.pending, NOW);
     expect(readable.state(ask.id, NOW + 60_000)).toBe("readable");
     readable.gone("panel");
     expect(readable.state(ask.id, NOW + 60_000)).toBe("unread");
+  });
+
+  test("a request hidden behind a longer one that contains its words still counts as unread", () => {
+    const first = { ...approval, sessionID: "ses_parser", summary: "shell rm -rf /safe" };
+    const both = live(run(), [first, { ...approval, id: "per_2", summary: "shell rm -rf /" }]);
+    const readable = new ReadableRequests();
+    readable.drew("status", [statusRow(both, 200, NOW)], both.pending, NOW);
+    const narrow = render(both, { ...view, member: "parser" }, { width: 90, height: 24 }, NOW);
+    readable.drew("panel", [...narrow.panes.flatMap((pane) => pane.lines), ...narrow.footer], both.pending, NOW);
+    expect(both.pending.map((ask) => [ask.id, readable.state(ask.id, NOW + 60_000)])).toEqual([["per_1", "readable"], ["per_2", "unread"]]);
+  });
+
+  test("a joined conversation that left no longer asks through the swarm", () => {
+    const joined = (state: UiMember["state"]) => live(run({ members: [member("bench", { joined: true, state })] }), [approval]);
+    expect(joined("working").pending).toHaveLength(1);
+    expect(joined("killed").pending).toEqual([]);
   });
 
   test("shift+k asks to remove the selected worker", () => {

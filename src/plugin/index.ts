@@ -22238,6 +22238,7 @@ async function releaseLeftBehind(setupState: PluginSetupState, ctx: unknown, ses
   // Its person may have picked another agent meanwhile.
   const stuck = agentOf(await requireHostSessionFn(ctx, "get")({ sessionID })) === "worker";
   if (stuck) await releaseConversation(ctx, setupState, sessionID, last.joinedFrom);
+  else unregisterBoundSessionID(setupState, sessionID);
   for (const { run, name } of left) markMemberReleased(run.runDir, name);
   return stuck ? last.run : null;
 }

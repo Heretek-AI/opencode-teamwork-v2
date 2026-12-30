@@ -313,6 +313,7 @@ export class AgentView {
     const { session } = this.#ctx.client;
     switch (effect.type) {
       case "open":
+        if (effect.why !== undefined) this.#toast(effect.why);
         this.#openSession(effect.id);
         return;
       case "focus-chat":

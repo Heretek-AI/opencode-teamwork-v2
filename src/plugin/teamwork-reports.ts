@@ -197,11 +197,15 @@ export function createTeamworkReports(deps: ReportDeps, retryMs = RETRY_MS): Tea
       text,
     ].join("\n");
     await persist(`handing over ${name}'s report`, () => deps.prompt(parentID, report));
-    settle(runDir, record, turn);
-    if (orchestrator === null) return;
-    // Only now: marked working without a watcher, a later message could not restart it.
-    setState(runDir, specialistName(orchestrator), "working");
-    follow(runDir, orchestrator.sessionID);
+    try {
+      if (orchestrator === null) return;
+      // Only now: marked working without a watcher, a later message could not restart it.
+      setState(runDir, specialistName(orchestrator), "working");
+      follow(runDir, orchestrator.sessionID);
+    } finally {
+      // Last: a process that stops before this still finds one of the two reports.
+      settle(runDir, record, turn);
+    }
   };
 
   const watch = (key: string, by: 1 | -1): void => {

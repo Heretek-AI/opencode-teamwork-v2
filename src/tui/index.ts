@@ -566,7 +566,7 @@ class Teamwork {
           }
           const elsewhere = this.#elsewhere(live);
           const line = statusRow(elsewhere, Math.max(20, width() - 4), this.#now[0]());
-          this.#readable.drew("status", [[line]], elsewhere.pending, Date.now());
+          this.#readable.drew("status", [line], elsewhere.pending, Date.now());
           const row = this.#draw.line(line);
           setProp(row, "onMouseDown", () => this.#open("board"));
           return row;
@@ -605,7 +605,7 @@ class Teamwork {
       if (live === null) return this.#draw.line({ segs: [{ text: "No swarm in this conversation.", tone: "muted" }] });
       const view = this.#view[0]();
       const screen = render(live, view, this.#size[0](), this.#now[0](), this.#documentText(live, view) ?? this.#failure[0]());
-      this.#readable.drew("panel", [...screen.panes.map((pane) => pane.lines), screen.footer], live.pending, Date.now());
+      this.#readable.drew("panel", [...screen.panes.flatMap((pane) => pane.lines), ...screen.footer], live.pending, Date.now());
       return this.#screen(screen);
     });
     return root;

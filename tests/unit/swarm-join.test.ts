@@ -165,6 +165,21 @@ describe("/swarm join and leave when the host fails", () => {
     host.cleanup();
   });
 
+  test("a removed conversation whose person already picked another agent is free again", async () => {
+    const run = otherSwarm();
+    const host = start();
+    await host.swarm("join");
+    host.fail.switchAgent = true;
+    await host.tools.get("swarm_kill")?.execute({ runId: run.runId, name: "joined-1" }, { agent: "coordinator", sessionID: "ses_owner" });
+    host.fail.switchAgent = false;
+    host.agents.set(HELPER, "build");
+    await host.swarm("leave");
+    expect(host.agents.get(HELPER)).toBe("build");
+    const created = await host.tools.get("run_create")?.execute({ goal: "a run of its own" }, { agent: "coordinator", sessionID: HELPER });
+    expect(JSON.stringify(created)).not.toContain("ERROR");
+    host.cleanup();
+  });
+
   test("removing a member that left does not touch its conversation", async () => {
     const run = otherSwarm();
     const host = start();
