@@ -152,7 +152,7 @@ In the OpenCode terminal, `/swarm <task>` makes the current conversation the coo
 | `/agentview`, `alt+l` | Open the Agent View |
 | `/detach` | Exit and leave workers running on the background server |
 
-`ctrl+r` and `ctrl+k` replace OpenCode's own bindings only while a run has something to review or approve. The board shows its other keys at the bottom.
+`ctrl+r` and `ctrl+k` replace OpenCode's own bindings only while a run has something to review or approve. The board shows its other keys at the bottom. No key approves a command that was not fully on screen: if it is cut off, the key shows more of it or opens the worker's conversation instead.
 
 A joined conversation gets the `worker` agent and its permissions until it leaves. Removing it from the board makes it leave; its history is never deleted.
 

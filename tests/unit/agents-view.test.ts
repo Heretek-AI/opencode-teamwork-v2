@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import {
-  APPROVAL_ARM_MS, digestOf, initialAgentsView, listAgents, noteRequest, pressAgents, pressSearch, renderAgents, shownAgents,
-  type Agent, type AgentKey, type AgentRequest, type AgentsInput, type AgentSession, type AgentsView,
+  digestOf, initialAgentsView, listAgents, pressAgents, pressSearch, renderAgents, seenRequest, shownAgents,
+  type Agent, type AgentKey, type AgentRequest, type AgentsInput, type AgentSession, type AgentsView, type SeenRequest,
 } from "../../src/tui/agents.ts";
-import { widthOf } from "../../src/tui/model.ts";
+import { APPROVAL_ARM_MS, widthOf } from "../../src/tui/model.ts";
 
 const NOW = Date.parse("2026-12-30T12:00:00.000Z");
 const MINUTE = 60_000;
@@ -21,7 +21,21 @@ const request = (id: string, sessionID: string, kind: AgentRequest["kind"] = "ap
 const agents = (input: Partial<AgentsInput> & { active?: string[] }): Agent[] =>
   listAgents({ sessions: [], requests: [], workers: [], pinned: [], marked: [], open: null, ...input, running: (id) => input.active?.includes(id) ?? false }, NOW);
 const view = (extra: Partial<AgentsView> = {}): AgentsView => ({ ...initialAgentsView(null), ...extra });
-const press = (list: Agent[], state: AgentsView, key: AgentKey, now = NOW) => pressAgents(list, state, key, now, 0);
+const press = (list: Agent[], state: AgentsView, key: AgentKey, now = NOW) => pressAgents(list, state, key, now, { hidden: 0, seen: null });
+/** A person who looks at each drawing: `press` answers what was on screen since `since`. */
+function reader(size = { width: 60, height: 20 }) {
+  let seen: SeenRequest | null = null;
+  let hidden = 0;
+  return {
+    look: (list: Agent[], state: AgentsView, now: number) => {
+      const screen = renderAgents(list, state, size, true, null, now);
+      seen = seenRequest(seen, screen.request, now);
+      hidden = screen.hidden;
+      return screen.lines.map((line) => line.segs.map((seg) => seg.text).join("")).join("\n");
+    },
+    press: (list: Agent[], state: AgentsView, key: AgentKey, now: number) => pressAgents(list, state, key, now, { hidden, seen }),
+  };
+}
 const text = (list: Agent[], state: AgentsView, width = 60, height = 14): string[] =>
   renderAgents(list, state, { width, height }, true, null, NOW).lines.map((line) => line.segs.map((seg) => seg.text).join(""));
 
@@ -82,23 +96,67 @@ describe("workers", () => {
   });
 });
 
+describe("requests of unlisted workers", () => {
+  test("still claim attention for their owner", () => {
+    const list = agents({ sessions: [session("lead", DAY)], workers: [{ sessionID: "gone", owner: "lead", name: "gone" }], requests: [request("r1", "gone")] });
+    expect(list.map((agent) => [agent.id, agent.section])).toEqual([["lead", "Needs you"]]);
+  });
+});
+
 describe("keys", () => {
   test("a key answers only the request on screen", () => {
     const requests = [{ ...request("later", "a"), at: NOW - 1 }, { ...request("first", "a", "question"), at: NOW - MINUTE }];
     const list = agents({ sessions: [session("a", MINUTE)], requests, active: ["a"] });
-    const ready = noteRequest(list, view({ selected: "a" }), NOW - MINUTE);
-    expect(press(list, ready, "1").effect).toMatchObject({ type: "notice" });
+    const person = reader();
+    const open = view({ selected: "a", dock: "open" });
+    person.look(list, open, NOW - MINUTE);
+    expect(person.press(list, open, "1", NOW).effect).toMatchObject({ type: "notice" });
   });
 
   test("a held key does not approve the request that takes the place of an answered one", () => {
     const both = agents({ sessions: [session("a", MINUTE)], requests: [request("r1", "a"), request("r2", "a")], active: ["a"] });
-    const ready = noteRequest(both, view({ selected: "a" }), NOW - MINUTE);
-    expect(press(both, ready, "1").effect).toMatchObject({ type: "reply", request: { id: "r1" } });
     const next = agents({ sessions: [session("a", MINUTE)], requests: [request("r2", "a")], active: ["a"] });
-    const held = press(next, ready, "1");
-    expect(held.effect).toBeUndefined();
-    expect(press(next, held.view, "1", NOW + 1).effect).toBeUndefined();
-    expect(press(next, held.view, "1", NOW + APPROVAL_ARM_MS).effect).toMatchObject({ type: "reply", request: { id: "r2" } });
+    const person = reader();
+    const open = view({ selected: "a", dock: "open" });
+    person.look(both, open, NOW - MINUTE);
+    expect(person.press(both, open, "1", NOW).effect).toMatchObject({ type: "reply", request: { id: "r1" } });
+    expect(person.press(next, open, "1", NOW).effect).toBeUndefined();
+    person.look(next, open, NOW);
+    expect(person.press(next, open, "1", NOW + APPROVAL_ARM_MS - 1).effect).toBeUndefined();
+    expect(person.press(next, open, "1", NOW + APPROVAL_ARM_MS).effect).toMatchObject({ type: "reply", request: { id: "r2" } });
+  });
+
+  test("a command is approved only after its whole text was on screen", () => {
+    const list = agents({ sessions: [session("a", MINUTE)], requests: [request("r1", "a")], active: ["a"] });
+    const person = reader();
+    const closed = view({ selected: "a" });
+    expect(person.look(list, closed, NOW - MINUTE)).not.toContain("shell r1");
+    const opened = person.press(list, closed, "1", NOW);
+    expect(opened.effect).toBeUndefined();
+    expect(person.look(list, opened.view, NOW)).toContain("shell r1");
+    expect(person.press(list, opened.view, "1", NOW + 1).effect).toBeUndefined();
+    const help = { ...opened.view, help: true };
+    expect(person.look(list, help, NOW + 5_000)).not.toContain("shell r1");
+    person.look(list, opened.view, NOW + 9_000);
+    expect(person.press(list, opened.view, "1", NOW + 9_001).effect).toBeUndefined();
+    expect(person.press(list, opened.view, "1", NOW + 9_000 + APPROVAL_ARM_MS).effect).toMatchObject({ type: "reply", decision: "once" });
+  });
+
+  test("a command that never fits the panel is answered in the chat", () => {
+    const long = { ...request("r1", "a"), summary: `shell ${"echo harmless && ".repeat(30)}DANGER` };
+    const list = agents({ sessions: [session("a", MINUTE)], requests: [long], active: ["a"] });
+    const person = reader({ width: 40, height: 12 });
+    let state = view({ selected: "a" });
+    for (const dock of ["open", "tall"]) {
+      expect(person.look(list, state, NOW - MINUTE)).not.toContain("DANGER");
+      state = person.press(list, state, "1", NOW).view;
+      expect(state.dock).toBe(dock as AgentsView["dock"]);
+    }
+    person.look(list, state, NOW - MINUTE);
+    expect(person.press(list, state, "1", NOW).effect).toMatchObject({ type: "notice" });
+    const roomy = reader({ width: 40, height: 60 });
+    expect(roomy.look(list, state, NOW - MINUTE)).toContain("DANGER");
+    expect(roomy.press(list, state, "1", NOW).effect).toMatchObject({ type: "reply" });
   });
 
   test("a list that could not be refreshed says so", () => {
@@ -110,15 +168,14 @@ describe("keys", () => {
 
   const asking = agents({ sessions: [session("a", MINUTE), session("b", 2 * MINUTE)], requests: [request("r1", "a")], active: ["a"] });
 
-  test("an approval needs a row the person chose and had time to read", () => {
-    const first = press(asking, view(), "1");
+  test("the same rule holds for denying, and for a row nobody chose yet", () => {
+    const person = reader();
+    const first = person.press(asking, view(), "2", NOW - MINUTE);
     expect(first.effect).toBeUndefined();
-    expect(first.view.selected).toBe("a");
-    expect(press(asking, first.view, "1", NOW + APPROVAL_ARM_MS - 1).effect).toBeUndefined();
-    expect(press(asking, first.view, "1", NOW + APPROVAL_ARM_MS).effect).toMatchObject({ type: "reply", decision: "once" });
-    expect(press(asking, first.view, "2", NOW + APPROVAL_ARM_MS).effect).toMatchObject({ type: "reply", decision: "reject" });
-    const fresh = agents({ sessions: [session("a", MINUTE)], requests: [{ ...request("r2", "a"), at: NOW + 10 }], active: ["a"] });
-    expect(press(fresh, view({ selected: "a" }), "1", NOW + 20).effect).toBeUndefined();
+    expect(first.view).toMatchObject({ selected: "a", dock: "open" });
+    person.look(asking, first.view, NOW);
+    expect(person.press(asking, first.view, "2", NOW + APPROVAL_ARM_MS - 1).effect).toBeUndefined();
+    expect(person.press(asking, first.view, "2", NOW + APPROVAL_ARM_MS).effect).toMatchObject({ type: "reply", decision: "reject" });
   });
 
   test("a question opens where it was asked", () => {
@@ -140,22 +197,22 @@ describe("keys", () => {
     const list = agents({ sessions: [...Array.from({ length: 30 }, (_, index) => session(`s${index}`, index)), session("api", 40, { location: { directory: "/work/api" } })] });
     expect(shownAgents(list, view())).toHaveLength(10);
     let state = press(list, view(), "/").view;
-    for (const key of ["w", ":", "a", "p", "i"]) state = pressSearch(list, state, key, NOW).view;
+    for (const key of ["w", ":", "a", "p", "i"]) state = pressSearch(list, state, key).view;
     expect(shownAgents(list, state).map((agent) => agent.id)).toEqual(["api"]);
-    expect(pressSearch(list, state, "backspace", NOW).view.search).toBe("w:ap");
-    state = pressSearch(list, state, "return", NOW).view;
+    expect(pressSearch(list, state, "backspace").view.search).toBe("w:ap");
+    state = pressSearch(list, state, "return").view;
     expect(state.searching).toBe(false);
     expect(press(list, state, "escape").view.search).toBe("");
     expect(press(list, view(), "escape").effect).toEqual({ type: "focus-chat" });
   });
 
   test("space opens the digest, grows it only when something is cut, then closes it", () => {
-    const open = pressAgents(asking, view(), "space", NOW, 0).view;
+    const open = pressAgents(asking, view(), "space", NOW, { hidden: 0, seen: null }).view;
     expect(open.dock).toBe("open");
-    expect(pressAgents(asking, open, "space", NOW, 0).view.dock).toBe("closed");
-    const tall = pressAgents(asking, open, "space", NOW, 5).view;
+    expect(pressAgents(asking, open, "space", NOW, { hidden: 0, seen: null }).view.dock).toBe("closed");
+    const tall = pressAgents(asking, open, "space", NOW, { hidden: 5, seen: null }).view;
     expect(tall.dock).toBe("tall");
-    expect(pressAgents(asking, tall, "space", NOW, 5).view.dock).toBe("closed");
+    expect(pressAgents(asking, tall, "space", NOW, { hidden: 5, seen: null }).view.dock).toBe("closed");
   });
 
   test("nothing listed, nothing done", () => {

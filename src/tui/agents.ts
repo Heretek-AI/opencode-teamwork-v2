@@ -3,7 +3,7 @@
  * person, beside the open chat. Plain data like `model.ts`; `index.ts` reads
  * the host and draws the result.
  */
-import { ago, clean, fit, hints, moved, oneLine, spread, step, truncate, widthOf, windowed, wrap } from "./model.js";
+import { ago, APPROVAL_ARM_MS, clean, fit, hints, moved, oneLine, spread, step, truncate, widthOf, windowed, wrap } from "./model.js";
 import type { Line, Seg } from "./model.js";
 
 const DAY_MS = 86_400_000;
@@ -11,8 +11,6 @@ const REQUEST_MAX_AGE_MS = 7 * DAY_MS;
 const RECENT_MAX_AGE_MS = 3 * DAY_MS;
 const RECENT_ROWS = 10;
 const OLDER_ROWS = 20;
-/** A key still held down from moving must not approve what just came under it. */
-export const APPROVAL_ARM_MS = 400;
 export const UNDO_MS = 8_000;
 
 export type Section = "Pinned" | "Needs you" | "Working" | "Unread" | "Recent" | "Older";
@@ -80,10 +78,6 @@ export interface AgentsView {
   searching: boolean;
   older: number;
   help: boolean;
-  /** The request on screen for the selected conversation. */
-  request: string | null;
-  /** When the selection or that request last changed, for {@link APPROVAL_ARM_MS}. */
-  since: number;
 }
 
 export type AgentsEffect =
@@ -112,7 +106,7 @@ export interface Digest {
 }
 
 export function initialAgentsView(selected: string | null): AgentsView {
-  return { selected, dock: "closed", search: "", searching: false, older: OLDER_ROWS, help: false, request: null, since: 0 };
+  return { selected, dock: "closed", search: "", searching: false, older: OLDER_ROWS, help: false };
 }
 
 // ---------------------------------------------------------------------------
@@ -171,7 +165,8 @@ export function listAgents(input: AgentsInput, now: number): Agent[] {
         })),
         running,
       };
-      const asked = Math.max(0, ...asking.map((request) => byID.get(request.sessionID)?.time.updated ?? 0));
+      // An asker beyond the host's list still waits right now.
+      const asked = Math.max(0, ...asking.map((request) => byID.get(request.sessionID)?.time.updated ?? now));
       return { ...agent, section: sectionOf(agent, asked, now) };
     })
     .toSorted((a, b) => SECTIONS.indexOf(a.section) - SECTIONS.indexOf(b.section) || b.updated - a.updated);
@@ -267,6 +262,16 @@ function listLines(agents: readonly Agent[], view: AgentsView, focused: boolean,
   return windowed(lines, height, { start: Math.max(0, focus - 1), end: focus + 1 });
 }
 
+function requestLines(agent: Agent, width: number): Line[] {
+  const [request] = agent.requests;
+  if (request === undefined) return [];
+  const from = request.from === null ? "" : `@${request.from} `;
+  return [
+    ...wrap(from + oneLine(request.summary), width).map((text): Line => ({ segs: [{ text, tone: "warning" }] })),
+    { segs: fit([{ text: request.kind === "approval" ? "1 allow once   2 deny" : "enter to answer", tone: "muted" }], width) },
+  ];
+}
+
 function digestLines(agent: Agent, digest: Digest | null, width: number): Line[] {
   const block = (label: string, text: string | null, tone: Seg["tone"]): Line[] =>
     text === null || text === ""
@@ -275,10 +280,7 @@ function digestLines(agent: Agent, digest: Digest | null, width: number): Line[]
   const unit = digest?.steps === 1 ? "step" : "steps";
   const steps = digest === null ? "" : ` · ${digest.steps} ${unit}`;
   return [
-    ...agent.requests.slice(0, 1).flatMap((request) => [
-      { segs: fit([{ text: request.from === null ? "" : `@${request.from} `, tone: "warning", bold: true }, { text: oneLine(request.summary), tone: "warning" }], width) },
-      { segs: fit([{ text: request.kind === "approval" ? "1 allow once   2 deny" : "enter to answer", tone: "muted" }], width) },
-    ]),
+    ...requestLines(agent, width),
     ...block("You", digest?.prompt ?? null, undefined),
     ...block(agent.working ? "Now" : "Result", digest?.latest ?? (digest === null ? "Loading…" : null), undefined),
     { segs: fit([{ text: `${agent.workspace}${steps}`, tone: "faint" }], width) },
@@ -308,16 +310,24 @@ const HELP: ReadonlyArray<[string, string]> = [
   ["esc", "back to the chat"],
 ];
 
-/** Tells the approval keys which request is on screen, and since when. */
-export function noteRequest(agents: readonly Agent[], view: AgentsView, now: number): AgentsView {
-  const request = selectedAgent(shownAgents(agents, view), view)?.requests[0]?.id ?? null;
-  return request === view.request ? view : { ...view, request, since: now };
+/** The request whose whole text is on screen, and since when. */
+export interface SeenRequest {
+  id: string;
+  since: number;
+}
+
+/** After each drawing: the same request keeps its time, any other starts anew. */
+export function seenRequest(before: SeenRequest | null, id: string | null, now: number): SeenRequest | null {
+  if (id === null || before?.id === id) return id === null ? null : before;
+  return { id, since: now };
 }
 
 export interface AgentsScreen {
   lines: Line[];
   /** Rows of the digest that did not fit, so space can offer more. */
   hidden: number;
+  /** The request whose whole text these lines show. */
+  request: string | null;
 }
 
 function footOf(view: AgentsView, focused: boolean, width: number): Line {
@@ -357,7 +367,7 @@ export function renderAgents(
   if (view.help) {
     const key = Math.max(...HELP.map(([keys]) => widthOf(keys)));
     const help = HELP.map(([keys, what]): Line => ({ segs: fit([{ text: keys.padEnd(key + 2) }, { text: what, tone: "muted" }], width) }));
-    return { lines: [head, ...search, ...fill(help.slice(0, room), room), foot], hidden: 0 };
+    return { lines: [head, ...search, ...fill(help.slice(0, room), room), foot], hidden: 0, request: null };
   }
   const selected = selectedAgent(shownAgents(agents, view), view);
   const content = selected === null ? [] : digestLines(selected, digest, width);
@@ -366,7 +376,9 @@ export function renderAgents(
   const rule: Line[] = dock === 0 ? [] : [{ segs: [{ text: "─".repeat(width), tone: "faint" }] }];
   // The workspace row stays, whatever is cut.
   const kept = content.length <= dock ? content : [...content.slice(0, Math.max(0, dock - 1)), ...content.slice(-1)];
-  return { lines: [head, ...search, ...list, ...rule, ...kept.slice(0, dock), foot], hidden: content.length - dock };
+  const asked = selected === null ? 0 : requestLines(selected, width).length;
+  const whole = content.length <= dock || asked < dock;
+  return { lines: [head, ...search, ...list, ...rule, ...kept.slice(0, dock), foot], hidden: content.length - dock, request: whole ? (selected?.requests[0]?.id ?? null) : null };
 }
 
 // ---------------------------------------------------------------------------
@@ -382,26 +394,26 @@ export type AgentKey = (typeof AGENT_KEYS)[number];
 /** Typed into the search line; the host has no plain "any character" binding. */
 export const SEARCH_KEYS = [..."abcdefghijklmnopqrstuvwxyz0123456789-_.:/", "space", "backspace", "return", "escape", "down", "up"] as const;
 
-export function pressSearch(agents: readonly Agent[], view: AgentsView, key: string, now: number): AgentsResult {
-  const typed = (search: string): AgentsResult => ({ view: { ...view, search, selected: null, since: now } });
+export function pressSearch(agents: readonly Agent[], view: AgentsView, key: string): AgentsResult {
+  const typed = (search: string): AgentsResult => ({ view: { ...view, search, selected: null } });
   switch (key) {
     case "escape":
-      return { view: { ...view, search: "", searching: false, since: now } };
+      return { view: { ...view, search: "", searching: false } };
     case "return":
-      return { view: { ...view, searching: false, since: now } };
+      return { view: { ...view, searching: false } };
     case "backspace":
       return typed(view.search.slice(0, -1));
     case "space":
       return typed(`${view.search} `);
     case "down":
     case "up":
-      return move(agents, view, key, now);
+      return move(agents, view, key);
     default:
       return typed(view.search + key);
   }
 }
 
-function move(agents: readonly Agent[], view: AgentsView, key: string, now: number): AgentsResult {
+function move(agents: readonly Agent[], view: AgentsView, key: string): AgentsResult {
   const by = step(key, 10);
   const shown = shownAgents(agents, view);
   const from = selectedAgent(shown, view);
@@ -409,17 +421,26 @@ function move(agents: readonly Agent[], view: AgentsView, key: string, now: numb
   const index = moved(shown.indexOf(from), shown.length, by);
   const next = shown[index] ?? from;
   const older = index === shown.length - 1 && next.section === "Older" ? view.older + OLDER_ROWS : view.older;
-  return { view: { ...view, selected: next.id, older, since: next.id === view.selected ? view.since : now } };
+  return { view: { ...view, selected: next.id, older } };
 }
 
-function answer(agent: Agent, view: AgentsView, decision: "once" | "reject", now: number): AgentsResult {
-  // The one on screen, never a later one behind it.
+/** What the last drawing showed. */
+export interface Drawn {
+  hidden: number;
+  seen: SeenRequest | null;
+}
+
+/** Only what the person has had time to read; before that the key shows more of it. */
+function answer(agent: Agent, view: AgentsView, decision: "once" | "reject", now: number, { hidden, seen }: Drawn): AgentsResult {
   const [request] = agent.requests;
   if (request?.kind === "question") return { view, effect: { type: "notice", message: "It asks a question. Press enter to answer it." } };
   if (request === undefined) return { view, effect: { type: "notice", message: "Nothing here waits for an approval." } };
-  // Only what the person has had time to see: the row they chose, with this request on it.
-  if (view.selected !== agent.id || view.request !== request.id) return { view: { ...view, selected: agent.id, request: request.id, since: now } };
-  if (now - Math.max(view.since, request.at) < APPROVAL_ARM_MS) return { view };
+  if (seen === null) {
+    const dock = cycleDock(view, hidden);
+    if (dock !== "closed") return { view: { ...view, selected: agent.id, dock } };
+    return { view, effect: { type: "notice", message: "The request does not fit here. Press enter to read and answer it in the chat." } };
+  }
+  if (seen.id !== request.id || now - seen.since < APPROVAL_ARM_MS) return { view };
   return { view, effect: { type: "reply", request, decision } };
 }
 
@@ -428,7 +449,7 @@ function cycleDock(view: AgentsView, hidden: number): AgentsView["dock"] {
   return view.dock === "open" && hidden > 0 ? "tall" : "closed";
 }
 
-export function pressAgents(agents: readonly Agent[], view: AgentsView, key: AgentKey, now: number, hidden: number): AgentsResult {
+export function pressAgents(agents: readonly Agent[], view: AgentsView, key: AgentKey, now: number, drawn: Drawn): AgentsResult {
   if (view.help) return { view: { ...view, help: false } };
   const agent = selectedAgent(shownAgents(agents, view), view);
   switch (key) {
@@ -441,26 +462,26 @@ export function pressAgents(agents: readonly Agent[], view: AgentsView, key: Age
     case "?":
       return { view: { ...view, help: true } };
     case "escape":
-      return view.search === "" ? { view, effect: { type: "focus-chat" } } : { view: { ...view, search: "", since: now } };
+      return view.search === "" ? { view, effect: { type: "focus-chat" } } : { view: { ...view, search: "" } };
     case "q":
       return { view, effect: { type: "focus-chat" } };
     case "space":
-      return { view: { ...view, dock: cycleDock(view, hidden) } };
+      return { view: { ...view, dock: cycleDock(view, drawn.hidden) } };
     default:
-      return agent === null ? { view } : pressAgent(agents, agent, view, key, now);
+      return agent === null ? { view } : pressAgent(agents, agent, view, key, now, drawn);
   }
 }
 
 /** Keys that act on the selected conversation. */
-function pressAgent(agents: readonly Agent[], agent: Agent, view: AgentsView, key: AgentKey, now: number): AgentsResult {
+function pressAgent(agents: readonly Agent[], agent: Agent, view: AgentsView, key: AgentKey, now: number, drawn: Drawn): AgentsResult {
   const { id, title } = agent;
   switch (key) {
     case "return":
       return { view: { ...view, selected: id }, effect: { type: "open", id: agent.requests[0]?.kind === "question" ? agent.requests[0].sessionID : id } };
     case "1":
-      return answer(agent, view, "once", now);
+      return answer(agent, view, "once", now, drawn);
     case "2":
-      return answer(agent, view, "reject", now);
+      return answer(agent, view, "reject", now, drawn);
     case "p":
       return { view: { ...view, selected: id }, effect: { type: "pin", id } };
     case "u":
@@ -472,11 +493,11 @@ function pressAgent(agents: readonly Agent[], agent: Agent, view: AgentsView, ke
     case "f2":
       return { view, effect: { type: "rename", id, title } };
     case "f3":
-      return { view: { ...view, since: now }, effect: { type: "archive", id, title } };
+      return { view, effect: { type: "archive", id, title } };
     case "f4":
       return { view, effect: { type: "delete", id, title } };
     default:
-      return move(agents, view, key, now);
+      return move(agents, view, key);
   }
 }
 

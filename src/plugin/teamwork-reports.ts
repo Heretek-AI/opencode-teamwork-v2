@@ -12,6 +12,7 @@ import {
   appendBoardMessage,
   doneMessage,
   loadMembers,
+  claimRunDelivery,
   hostedElsewhere,
   loadRunConversation,
   loadRunDelivery,
@@ -135,12 +136,20 @@ export function createTeamworkReports(deps: ReportDeps, retryMs = RETRY_MS): Tea
     }
   };
 
-  /** Nobody waits for this report any more, unless a message restarted the specialist meanwhile. */
-  const settle = (runDir: string, record: TeamworkSessionRecord): void => {
-    const name = specialistName(record);
-    if (stateOf(runDir, name) === "working") return;
+  const pendingTurn = (runDir: string, sessionID: string): number => {
     try {
-      updateRunDelivery(runDir, { settled: record.sessionID });
+      return loadRunDelivery(runDir)?.reports[sessionID]?.turn ?? 0;
+    } catch (error) {
+      deps.warn(`the report of ${sessionID} may arrive again after a restart: ${errorText(error)}`);
+      return -1; // Settles nothing; the report itself still goes out.
+    }
+  };
+
+  /** Nobody waits for the report of this turn any more. */
+  const settle = (runDir: string, record: TeamworkSessionRecord, turn: number): void => {
+    const name = specialistName(record);
+    try {
+      updateRunDelivery(runDir, { settled: { sessionID: record.sessionID, turn } });
     } catch (error) {
       deps.warn(`${name}'s report may arrive again after a restart: ${errorText(error)}`);
     }
@@ -149,16 +158,19 @@ export function createTeamworkReports(deps: ReportDeps, retryMs = RETRY_MS): Tea
   const deliver = async (runDir: string, record: TeamworkSessionRecord, cutOff: boolean): Promise<void> => {
     const name = specialistName(record);
     // Several reports may have steered one turn; its first watcher speaks for all.
-    if (stateOf(runDir, name) !== "working") return;
+    const state = stateOf(runDir, name);
+    const turn = pendingTurn(runDir, record.sessionID);
+    if (state === "killed") settle(runDir, record, turn);
+    if (state !== "working") return;
     const current = loadTeamworkSessionMap(runDir)?.sessions[record.sessionID];
     if (current === undefined || current.retired) {
       setState(runDir, name, "stopped");
-      settle(runDir, record);
+      settle(runDir, record, turn);
       return;
     }
     if (record.role === "orchestrator" && othersWorking(runDir, name)) {
       setState(runDir, name, "waiting");
-      settle(runDir, record);
+      settle(runDir, record, turn);
       return;
     }
     setState(runDir, name, "stopped");
@@ -175,7 +187,7 @@ export function createTeamworkReports(deps: ReportDeps, retryMs = RETRY_MS): Tea
     const parentID = orchestrator?.sessionID ?? loadRunConversation(runDir)?.sessionID ?? null;
     const phase = loadTeamworkProgress(runDir)?.phase;
     if (parentID === null || (orchestrator !== null && phase !== undefined && FINISHED.has(phase))) {
-      settle(runDir, record);
+      settle(runDir, record, turn);
       return;
     }
     const report = [
@@ -185,7 +197,7 @@ export function createTeamworkReports(deps: ReportDeps, retryMs = RETRY_MS): Tea
       text,
     ].join("\n");
     await persist(`handing over ${name}'s report`, () => deps.prompt(parentID, report));
-    settle(runDir, record);
+    settle(runDir, record, turn);
     if (orchestrator === null) return;
     // Only now: marked working without a watcher, a later message could not restart it.
     setState(runDir, specialistName(orchestrator), "working");
@@ -242,9 +254,20 @@ export function createTeamworkReports(deps: ReportDeps, retryMs = RETRY_MS): Tea
         const key = `${runDir}\0${sessionID}`;
         if (record === undefined || hostedElsewhere(host) || (watched.get(key) ?? 0) > 0) continue;
         const name = specialistName(record);
+        try {
+          if (!claimRunDelivery(runDir, "reports", sessionID, host)) continue;
+          if (stateOf(runDir, name) === "killed") {
+            settle(runDir, record, host.turn ?? 0);
+            continue;
+          }
+          // The old process may have stopped in the middle of the hand-over.
+          setState(runDir, name, "working");
+        } catch (error) {
+          // The others still wait for theirs.
+          deps.warn(`${name} was not picked up after the restart: ${errorText(error)}`);
+          continue;
+        }
         watch(key, 1);
-        // The old process may have stopped in the middle of the hand-over.
-        setState(runDir, name, "working");
         persist(`checking on ${name} after the restart`, () => deps.cutOff(sessionID))
           .catch((error: unknown) => {
             // Its report says what can be read; without one the orchestrator would wait forever.
@@ -258,7 +281,7 @@ export function createTeamworkReports(deps: ReportDeps, retryMs = RETRY_MS): Tea
     },
     leave: (runDir, record) => {
       setState(runDir, specialistName(record), "stopped");
-      settle(runDir, record);
+      settle(runDir, record, pendingTurn(runDir, record.sessionID));
     },
   };
 }

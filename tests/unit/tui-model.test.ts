@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { UiMember, UiPost, UiRun } from "../../src/plugin/ui-contract.ts";
 import {
-  clean, directMessage, initialView, liveState, press, render, screenText, selectedPost, statusRow, toLive, truncate, widthOf, wrap,
+  APPROVAL_ARM_MS, clean, directMessage, initialView, liveState, press, ReadableRequests, render, screenText, selectedPost, statusRow, toLive, truncate, widthOf, wrap,
   type Key, type Live, type View,
 } from "../../src/tui/model.ts";
 
@@ -134,9 +134,36 @@ describe("workers", () => {
 
   test("shows who needs approval and approves or denies only them", () => {
     expect(screenText(render(state, view, SIZE, NOW))).toContain("bench");
-    expect(keys(state, view, "shift+a").effect).toEqual({ type: "approve", pending: [{ ...approval, member: "bench" }] });
+    expect(keys(state, view, "shift+a").effect).toEqual({ type: "approve", pending: { ...approval, member: "bench" } });
     expect(keys(state, view, "shift+d").effect).toEqual({ type: "deny", pending: { ...approval, member: "bench" } });
     expect(keys(state, { ...view, member: "parser" }, "shift+a").effect?.type).toBe("notice");
+  });
+
+  test("approves one request at a time, the one shown first", () => {
+    const two = live(run(), [approval, { ...approval, id: "per_2", summary: "shell rm -rf build" }]);
+    expect(keys(two, view, "shift+a").effect).toEqual({ type: "approve", pending: { ...approval, member: "bench" } });
+  });
+
+  test("a request can be approved only once all of it could be read", () => {
+    const long = live(run(), [{ ...approval, summary: `shell ${"echo harmless && ".repeat(8)}rm -rf build` }]);
+    const [ask] = long.pending;
+    if (ask === undefined) throw new Error("nothing pending");
+    const readable = new ReadableRequests();
+    const draw = (width: number, at: number): void => readable.drew("status", [[statusRow(long, width, NOW)]], long.pending, at);
+    draw(100, NOW);
+    expect(readable.state(ask.id, NOW + 60_000)).toBe("unread");
+    draw(300, NOW);
+    draw(300, NOW + 100);
+    expect(readable.state(ask.id, NOW + APPROVAL_ARM_MS - 1)).toBe("just shown");
+    expect(readable.state(ask.id, NOW + APPROVAL_ARM_MS)).toBe("readable");
+    draw(100, NOW + 1_000);
+    expect(readable.state(ask.id, NOW + 60_000)).toBe("unread");
+    // The details beside the worker list wrap it, so there it is whole.
+    const { panes } = render(long, view, { width: 120, height: 30 }, NOW);
+    readable.drew("panel", panes.map((pane) => pane.lines), long.pending, NOW);
+    expect(readable.state(ask.id, NOW + 60_000)).toBe("readable");
+    readable.gone("panel");
+    expect(readable.state(ask.id, NOW + 60_000)).toBe("unread");
   });
 
   test("shift+k asks to remove the selected worker", () => {

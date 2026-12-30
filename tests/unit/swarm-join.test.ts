@@ -164,4 +164,38 @@ describe("/swarm join and leave when the host fails", () => {
     expect(await host.swarm("leave")).toBeUndefined();
     host.cleanup();
   });
+
+  test("removing a member that left does not touch its conversation", async () => {
+    const run = otherSwarm();
+    const host = start();
+    let interrupts = 0;
+    host.ctx.session.interrupt = async () => {
+      interrupts += 1;
+      return {};
+    };
+    await host.swarm("join");
+    await host.swarm("leave");
+    host.agents.set(HELPER, "build");
+    await host.tools.get("swarm_kill")?.execute({ runId: run.runId, name: "joined-1" }, { agent: "coordinator", sessionID: "ses_owner" });
+    expect(host.agents.get(HELPER)).toBe("build");
+    expect(interrupts).toBe(0);
+    host.cleanup();
+  });
+
+  test("a stuck conversation returns to the agent it had before the swarm that kept it", async () => {
+    const first = otherSwarm();
+    const host = start();
+    await host.swarm("join");
+    await host.swarm("leave");
+    appendBoardMessage(first.runDir, { from: "coordinator", text: "[done] @coordinator All done", kind: "done" });
+    host.agents.set(HELPER, "build");
+    const second = otherSwarm();
+    expect(await host.swarm("join")).toMatchObject({ runId: second.runId });
+    host.fail.switchAgent = true;
+    await host.tools.get("swarm_kill")?.execute({ runId: second.runId, name: "joined-1" }, { agent: "coordinator", sessionID: "ses_owner" });
+    host.fail.switchAgent = false;
+    expect(await host.swarm("leave")).toMatchObject({ ok: true, runId: second.runId });
+    expect(host.agents.get(HELPER)).toBe("build");
+    host.cleanup();
+  });
 });

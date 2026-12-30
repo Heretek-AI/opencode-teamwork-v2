@@ -250,6 +250,62 @@ describe("specialist reports", () => {
     expect(next.prompts.map((prompt) => prompt.sessionID)).toEqual(["ses_orchestrator-1", "ses_person"]);
   });
 
+  test("a removed specialist does not keep the others from being picked up", async () => {
+    const { run, reportsOf, add } = team();
+    add("orchestrator", "orchestrator-1");
+    add("implementer", "implementer-1");
+    add("implementer", "implementer-2");
+    core.markMemberKilled(run.runDir, "implementer-1");
+    restartHost();
+    const next = fakeSessions();
+    next.start("ses_orchestrator-1");
+    next.replies.set("ses_implementer-2", "Wrote the store.");
+    reportsOf(next).recover(run.runDir);
+    await settle();
+    expect(next.prompts.map((prompt) => prompt.sessionID)).toEqual(["ses_orchestrator-1"]);
+    expect(next.prompts[0]?.text).toContain("implementer-2");
+    expect(Object.keys(core.loadRunDelivery(run.runDir)?.reports ?? {})).toEqual(["ses_orchestrator-1"]);
+  });
+
+  test("a report that arrives does not settle the next one of the same specialist", async () => {
+    const { run, reportsOf, add } = team();
+    add("orchestrator", "orchestrator-1");
+    add("implementer", "implementer-1");
+    restartHost();
+    const host = fakeSessions();
+    host.start("ses_orchestrator-1");
+    host.start("ses_implementer-1");
+    const arrivals: Array<() => void> = [];
+    const prompt = async () => await new Promise<void>((resolve) => arrivals.push(resolve));
+    host.deps.prompt = prompt;
+    const reports = reportsOf(host);
+    reports.recover(run.runDir);
+    await host.finish("ses_implementer-1");
+    host.start("ses_implementer-1");
+    reports.resumed(run.runDir, "ses_implementer-1");
+    await host.finish("ses_implementer-1");
+    expect(arrivals).toHaveLength(2);
+    const pending = () => Object.keys(core.loadRunDelivery(run.runDir)?.reports ?? {});
+    arrivals[0]?.();
+    await settle();
+    expect(pending()).toContain("ses_implementer-1");
+    arrivals[1]?.();
+    await settle();
+    expect(pending()).not.toContain("ses_implementer-1");
+  });
+
+  test("only the first host takes over what a stopped one left", () => {
+    const { run, add } = team();
+    add("orchestrator", "orchestrator-1");
+    core.updateRunDelivery(run.runDir, { post: { name: "parser", newest: 3, read: 2, wakes: true } });
+    const gone = { pid: 2 ** 22 + 1, stamp: "long ago" };
+    hand(run.runDir, gone);
+    expect(core.claimRunDelivery(run.runDir, "reports", "ses_orchestrator-1", gone)).toBe(true);
+    expect(core.claimRunDelivery(run.runDir, "reports", "ses_orchestrator-1", gone)).toBe(false);
+    expect(core.claimRunDelivery(run.runDir, "posts", "parser", gone)).toBe(false);
+    expect(core.claimRunDelivery(run.runDir, "posts", "nobody", gone)).toBe(false);
+  });
+
   /** Rewrites who delivers, as if another process had. */
   function hand(runDir: string, host: { pid: number; stamp: string | null }): void {
     const file = join(runDir, "delivery.json");
@@ -466,6 +522,23 @@ describe("board mentions wake idle members", () => {
     await settle();
     expect(host.prompts).toHaveLength(MAX_WAKES);
     expect(host.warnings.join()).toContain(`${MAX_WAKES} times`);
+  });
+});
+
+describe("a member this process already knew", () => {
+  test("still gets the posts another host left behind", async () => {
+    const run = swarm("parser", "bench");
+    const host = fakeSessions();
+    const deps = { ...host.deps, specialists: { canResume: () => false, resumed: () => {} } };
+    wakeMentioned(deps, run.runDir, run.runId, core.appendBoardMessage(run.runDir, { from: "bench", text: "@parser first" }));
+    await settle();
+    await host.finish("ses_parser");
+    const second = core.appendBoardMessage(run.runDir, { from: "bench", text: "@parser second" });
+    core.updateRunDelivery(run.runDir, { post: { name: "parser", newest: second.seq, read: 0, wakes: true } });
+    recoverWakes(deps, run.runDir, run.runId);
+    await settle();
+    expect(host.prompts).toHaveLength(2);
+    expect(host.prompts[1]?.text).toContain("@parser second");
   });
 });
 

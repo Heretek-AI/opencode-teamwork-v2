@@ -253,7 +253,7 @@ import {
   type UpdateMemberPatch,
   type WakesMemberOptions,
   type WorkspaceMode,
-} from "../core/index.js"; import { loadRunConversation, teamworkRequestRevision, teamworkRequiredGates, teamworkRouteById, teamworkRunDirsForWorkspace, writeRunConversation } from "../core/index.js"; import type { RunConversationMode, RunHandle } from "../core/index.js"; import { buildUiRun, createUiBridge, registerUiRpc } from "./ui-bridge.js"; import { createTeamworkReports, specialistName } from "./teamwork-reports.js"; import { shared } from "./shared.js"; import { noteRead, recoverWakes, wakeMentioned } from "./mention-wake.js"; import type { WakeDeps } from "./mention-wake.js"; import type { TeamworkReports } from "./teamwork-reports.js";
+} from "../core/index.js"; import { loadRunConversation, markMemberReleased, teamworkRequestRevision, teamworkRequiredGates, teamworkRouteById, teamworkRunDirsForWorkspace, writeRunConversation } from "../core/index.js"; import type { RunConversationMode, RunHandle } from "../core/index.js"; import { buildUiRun, createUiBridge, registerUiRpc } from "./ui-bridge.js"; import { createTeamworkReports, specialistName } from "./teamwork-reports.js"; import { shared } from "./shared.js"; import { noteRead, recoverWakes, wakeMentioned } from "./mention-wake.js"; import type { WakeDeps } from "./mention-wake.js"; import type { TeamworkReports } from "./teamwork-reports.js";
 
 export interface PingInput {
   message?: string;
@@ -7568,7 +7568,7 @@ async function stopSwarmMemberForKill(
 ): Promise<SwarmKillStopOutcome> {
   const outcomeDetails: string[] = [];
   const sid = marked.sessionID === null ? null : marked.sessionID.trim();
-  if (sid === null) return { recName: rec.name, outcomeDetails, targetInterrupted: false };
+  if (sid === null || marked.released === true) return { recName: rec.name, outcomeDetails, targetInterrupted: false };
   const targetInterrupted = await interruptSwarmMemberForKill(sid, prefix, isTarget, interruptFn, outcomeDetails);
   await waitSwarmMemberForKill(sid, prefix, waitFn, outcomeDetails);
   return { recName: rec.name, outcomeDetails, targetInterrupted };
@@ -10233,9 +10233,12 @@ async function cleanupKilledSubtreeMembers(
       workspaceRemovedByTarget,
     });
     const sid = stopped.sessionID === null ? null : stopped.sessionID.trim();
-    if (sid !== null && stopped.joinedFrom !== undefined) {
+    if (stopped.released === true) {
+      // It left long ago and is its person's own again.
+    } else if (sid !== null && stopped.joinedFrom !== undefined) {
       try {
         await releaseConversation(ctx, setupState, sid, stopped.joinedFrom);
+        markMemberReleased(runDir, rec.name);
       } catch (error) {
         details.push(`${prefix}its conversation stays on the worker agent until someone types /swarm leave there: ${detailText(error)}`);
       }
@@ -22225,16 +22228,18 @@ async function releaseConversation(ctx: unknown, setupState: PluginSetupState, s
 
 /** A conversation removed from a swarm while the host refused to switch its agent back. */
 async function releaseLeftBehind(setupState: PluginSetupState, ctx: unknown, sessionID: string): Promise<RunHandle | null> {
-  if (agentOf(await requireHostSessionFn(ctx, "get")({ sessionID })) !== "worker") return null;
-  for (const run of listRunsDetailed(resolveCwd(ctx)).runs) {
-    const member = loadMembers(run.runDir).members.findLast(
-      (entry) => entry.sessionID === sessionID && entry.state === "killed" && entry.joinedFrom !== undefined,
-    );
-    if (member?.joinedFrom === undefined) continue;
-    await releaseConversation(ctx, setupState, sessionID, member.joinedFrom);
-    return run;
-  }
-  return null;
+  const left = listRunsDetailed(resolveCwd(ctx)).runs.flatMap((run) =>
+    loadMembers(run.runDir)
+      .members.filter((entry) => entry.sessionID === sessionID && entry.state === "killed" && entry.released !== true)
+      .flatMap(({ name, joinedFrom }) => (joinedFrom === undefined ? [] : [{ run, name, joinedFrom }])),
+  );
+  const last = left.at(-1);
+  if (last === undefined) return null;
+  // Its person may have picked another agent meanwhile.
+  const stuck = agentOf(await requireHostSessionFn(ctx, "get")({ sessionID })) === "worker";
+  if (stuck) await releaseConversation(ctx, setupState, sessionID, last.joinedFrom);
+  for (const { run, name } of left) markMemberReleased(run.runDir, name);
+  return stuck ? last.run : null;
 }
 
 /** The agent goes back first: when the host refuses, the conversation is still a member and can leave again. */
@@ -22242,11 +22247,11 @@ async function letGo(setupState: PluginSetupState, ctx: unknown, run: RunHandle,
   await releaseConversation(ctx, setupState, sessionID, member.joinedFrom ?? "build");
   // A post after the coordinator's last word would open a finished swarm again.
   if (buildUiRun(run).finished) {
-    updateMember(run.runDir, member.name, { state: "killed" });
+    markMemberReleased(run.runDir, member.name);
     return;
   }
   const bye = appendBoardMessage(run.runDir, { from: member.name, text: `@coordinator @${member.name} left the swarm. ${why}` });
-  updateMember(run.runDir, member.name, { state: "killed" });
+  markMemberReleased(run.runDir, member.name);
   wakeMentioned({ ...sessionActivity(ctx), specialists: teamworkReports(ctx) }, run.runDir, run.runId, bye);
 }
 

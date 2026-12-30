@@ -10,6 +10,7 @@ All notable changes documented here (Keep a Changelog, Semver).
 - `/swarm <task>` turns the current conversation into the coordinator.
 - Iterative route for one self-contained change.
 - Agent View (`/agentview`, `alt+l`): your conversations beside the chat, sorted by who needs you, with approvals, search, pins, archive and stop.
+- Approval keys (`ctrl+k`, `/workers`, Agent View) work only once the whole command was on screen, and approve one request at a time.
 - `/swarm join` makes another conversation a worker of a running swarm, and `/swarm leave` takes it out again.
 - Tests that run `/swarm` and `/teamwork` on the real OpenCode server (`tests/e2e/live-agents.test.ts`).
 

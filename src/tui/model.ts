@@ -32,6 +32,38 @@ export interface Screen {
   footer: Line[];
 }
 
+/** Whether a person can read all of `text` on these lines, wrapped or not. */
+export function showsWhole(lines: readonly Line[], text: string): boolean {
+  const flat = (value: string): string => clean(value).replaceAll(/\s+/g, "");
+  const wanted = flat(text);
+  return wanted !== "" && flat(lines.flatMap((line) => line.segs.map((seg) => seg.text)).join("")).includes(wanted);
+}
+
+/** How long a request must be readable before a key approves it, so a key pressed for something else does not. */
+export const APPROVAL_ARM_MS = 400;
+
+/** The requests whose whole text each part of the screen shows, and since when. */
+export class ReadableRequests {
+  readonly #surfaces = new Map<string, ReadonlyMap<string, number>>();
+
+  /** After each drawing; `blocks` are read separately, such as panes side by side. */
+  drew(surface: string, blocks: ReadonlyArray<readonly Line[]>, pending: readonly Pending[], now: number): void {
+    const before = this.#surfaces.get(surface);
+    const whole = pending.filter((ask) => blocks.some((lines) => showsWhole(lines, ask.summary)));
+    this.#surfaces.set(surface, new Map(whole.map((ask) => [ask.id, before?.get(ask.id) ?? now])));
+  }
+
+  gone(surface: string): void {
+    this.#surfaces.delete(surface);
+  }
+
+  state(id: string, now: number): "unread" | "just shown" | "readable" {
+    const since = [...this.#surfaces.values()].flatMap((shown) => shown.get(id) ?? []);
+    if (since.length === 0) return "unread";
+    return now - Math.min(...since) < APPROVAL_ARM_MS ? "just shown" : "readable";
+  }
+}
+
 export type LiveState = "active" | "waiting" | "stopped" | "done" | "error" | "killed";
 
 /** A pending permission request or question raised by a member. */
@@ -81,7 +113,7 @@ export type Effect =
   | { type: "open-session"; sessionID: string }
   | { type: "message"; member: string }
   | { type: "kill"; member: string; joined: boolean }
-  | { type: "approve"; pending: Pending[] }
+  | { type: "approve"; pending: Pending }
   | { type: "deny"; pending: Pending }
   | { type: "approve-request" }
   | { type: "revise-request" }
@@ -979,7 +1011,7 @@ function pressWorkers(live: Live, view: View, key: Key): Result {
     case "shift+a":
       return approval === undefined
         ? { view, effect: { type: "notice", message: "This worker isn't waiting for approval." } }
-        : { view, effect: { type: "approve", pending: member?.pending.filter((ask) => ask.kind === "approval") ?? [] } };
+        : { view, effect: { type: "approve", pending: approval } };
     case "shift+d":
       return approval === undefined
         ? { view, effect: { type: "notice", message: "This worker isn't waiting for approval." } }

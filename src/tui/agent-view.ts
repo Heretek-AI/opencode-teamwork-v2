@@ -10,16 +10,16 @@ import {
   digestOf,
   initialAgentsView,
   listAgents,
-  noteRequest,
   pressAgents,
   pressSearch,
   renderAgents,
+  seenRequest,
   SEARCH_KEYS,
   selectedAgent,
   shownAgents,
   UNDO_MS,
 } from "./agents.js";
-import type { Agent, AgentRequest, AgentsEffect, AgentsResult, AgentsView, AgentSession, AgentWorker, Digest } from "./agents.js";
+import type { Agent, AgentRequest, AgentsEffect, AgentsResult, AgentsView, AgentSession, AgentWorker, Digest, Drawn } from "./agents.js";
 import { Draw, messageOf } from "./context.js";
 import type { HostContext, Location, PanelInput, UiRpcClient } from "./context.js";
 import { clean } from "./model.js";
@@ -58,7 +58,7 @@ export class AgentView {
   /** When each request was first listed, so a key pressed before it appeared does not answer it. */
   readonly #firstSeen = new Map<string, number>();
   #panel: PanelInput | null = null;
-  #hidden = 0;
+  #drawn: Drawn = { hidden: 0, seen: null };
   #shown = 0;
   #timer: ReturnType<typeof setTimeout> | undefined;
   #loading = false;
@@ -105,14 +105,14 @@ export class AgentView {
       enabled: () => !searching(),
       commands: AGENT_KEYS.map((key) => ({
         bind: key,
-        run: () => this.#apply((agents, view) => pressAgents(agents, view, key, Date.now(), this.#hidden)),
+        run: () => this.#apply((agents, view) => pressAgents(agents, view, key, Date.now(), this.#drawn)),
       })),
     }));
     keymap.layer(() => ({
       mode: MODE,
       priority: 1_000,
       enabled: searching,
-      commands: SEARCH_KEYS.map((key) => ({ bind: key, run: () => this.#apply((agents, view) => pressSearch(agents, view, key, Date.now())) })),
+      commands: SEARCH_KEYS.map((key) => ({ bind: key, run: () => this.#apply((agents, view) => pressSearch(agents, view, key)) })),
     }));
     return () => {
       clearTimeout(this.#timer);
@@ -226,7 +226,6 @@ export class AgentView {
     ]);
     const workers = [...this.#workers.values()].flat();
     this.#snapshot[1]({ sessions: await this.#withOwners(list.data, running, workers), running, requests: requests.flat(), workers });
-    this.#view[1](noteRequest(untrack(() => this.#agents()), untrack(this.#view[0]), Date.now()));
     await this.#loadDigest();
   }
 
@@ -292,9 +291,7 @@ export class AgentView {
   #apply(change: (agents: Agent[], view: AgentsView) => AgentsResult): void {
     const before = untrack(this.#view[0]);
     this.#now[1](Date.now());
-    const agents = untrack(() => this.#agents());
-    const { view: changed, effect } = change(agents, before);
-    const view = noteRequest(agents, changed, Date.now());
+    const { view, effect } = change(untrack(() => this.#agents()), before);
     this.#view[1](view);
     if (view.dock !== "closed" && (view.selected !== before.selected || view.dock !== before.dock)) {
       this.#loadDigest().catch((error: unknown) => this.#failure[1](messageOf(error)));
@@ -413,6 +410,7 @@ export class AgentView {
     this.#poll();
     onCleanup(() => {
       this.#shown -= 1;
+      this.#drawn = { hidden: 0, seen: null };
     });
     createEffect(() => {
       if (focused()) onCleanup(this.#ctx.keymap.mode.push(MODE));
@@ -425,7 +423,7 @@ export class AgentView {
     });
     setProp(root, "onMouseScroll", (event: { scroll?: { direction?: string } }) => {
       const key = event.scroll?.direction === "up" ? "k" : "j";
-      this.#apply((agents, view) => pressAgents(agents, view, key, Date.now(), this.#hidden));
+      this.#apply((agents, view) => pressAgents(agents, view, key, Date.now(), this.#drawn));
     });
     insert(root, () => {
       const failure = this.#failure[0]();
@@ -436,7 +434,7 @@ export class AgentView {
       const current = selectedAgent(shownAgents(agents, view), view);
       const inner = { width: Math.max(10, size().width - 2), height: size().height };
       const screen = renderAgents(agents, view, inner, focused(), loaded?.id === current?.id ? (loaded?.digest ?? null) : null, this.#now[0](), failure);
-      this.#hidden = screen.hidden;
+      this.#drawn = { hidden: screen.hidden, seen: seenRequest(this.#drawn.seen, screen.request, Date.now()) };
       return screen.lines.map((line) => {
         const row = this.#draw.line(line);
         const { hit } = line;
@@ -450,7 +448,7 @@ export class AgentView {
   /** First click selects, a click on the selected row opens it. */
   #click(id: string): void {
     this.#apply((agents, view) =>
-      view.selected === id ? pressAgents(agents, view, "return", Date.now(), this.#hidden) : { view: { ...view, selected: id, since: Date.now() } },
+      view.selected === id ? pressAgents(agents, view, "return", Date.now(), this.#drawn) : { view: { ...view, selected: id } },
     );
   }
 }

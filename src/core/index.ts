@@ -6373,6 +6373,8 @@ export interface MemberRecord {
    * ran before. Such a member is let go, never deleted, when it leaves.
    */
   joinedFrom?: string;
+  /** Set once such a conversation runs its own agent again. */
+  released?: true;
   createdAt: string;
   updatedAt: string;
   killedAt?: string;
@@ -6835,6 +6837,11 @@ function applyStoredMemberOptionalFields(raw: Record<string, unknown>, member: M
   if (joinedFromRaw !== undefined) {
     if (typeof joinedFromRaw !== "string" || !isAgentName(joinedFromRaw)) failInvalidMember(`${what}.joinedFrom must be an agent name`);
     member.joinedFrom = joinedFromRaw;
+  }
+  const releasedRaw = ownField(raw, "released");
+  if (releasedRaw !== undefined) {
+    if (releasedRaw !== true) failInvalidMember(`${what}.released must be true`);
+    member.released = true;
   }
   const killedAtRaw = ownField(raw, "killedAt");
   if (killedAtRaw !== undefined) {
@@ -7714,6 +7721,21 @@ export function markMemberKilled(
     member.killedAt = now;
     member.updatedAt = now;
     return { value: cloneMember(member), changed: true };
+  }, options);
+}
+
+/** A joined conversation runs its own agent again: it left, and nothing may touch it on this member's account. */
+export function markMemberReleased(runDir: string, name: string, options?: MembersOptions): void {
+  const dir = assertContainedRunDir(runDir, options);
+  const now = resolveCreatedAt(options);
+  mutateMembers(dir, (registry) => {
+    const member = registry.members[requireMemberIndex(registry, name)] as MemberRecord;
+    if (member.released === true) return { value: undefined, changed: false };
+    member.state = "killed";
+    member.killedAt ??= now;
+    member.released = true;
+    member.updatedAt = now;
+    return { value: undefined, changed: true };
   }, options);
 }
 
@@ -17504,6 +17526,12 @@ export interface PostDelivery {
   host: HostProcess;
 }
 
+/** Which of a session's turns still has to be reported, and who does it. */
+export interface ReportDelivery extends HostProcess {
+  /** Grows with every turn; a report that arrives must not settle the one after it. */
+  turn?: number;
+}
+
 /**
  * What the plugin still has to hand over in a run, and which host process does
  * it. Reports and wake-ups are watched in memory; after a restart the next
@@ -17513,7 +17541,7 @@ export interface RunDelivery {
   version: 1;
   posts: Record<string, PostDelivery>;
   /** Sessions whose report nobody has received yet. */
-  reports: Record<string, HostProcess>;
+  reports: Record<string, ReportDelivery>;
 }
 
 export interface RunDeliveryChange {
@@ -17521,8 +17549,8 @@ export interface RunDeliveryChange {
   post?: { name: string; newest: number; read: number; wakes: boolean };
   /** This process reports for the session. */
   pending?: string;
-  /** Its report arrived, or nobody waits for it any more. */
-  settled?: string;
+  /** The report of this turn arrived, or nobody waits for it any more. */
+  settled?: { sessionID: string; turn: number };
 }
 
 const RUN_DELIVERY_FILE = "delivery.json";
@@ -17562,6 +17590,10 @@ function isHostProcess(raw: unknown): raw is HostProcess {
   return Number.isSafeInteger(pid) && Number(pid) > 0 && (stamp === null || typeof stamp === "string");
 }
 
+function isReportDelivery(raw: unknown): raw is ReportDelivery {
+  return isHostProcess(raw) && ((raw as ReportDelivery).turn === undefined || Number.isSafeInteger((raw as ReportDelivery).turn));
+}
+
 function isPostDelivery(raw: unknown): raw is PostDelivery {
   const { newest, read, host } = (raw ?? {}) as Partial<PostDelivery>;
   return Number.isSafeInteger(newest) && Number.isSafeInteger(read) && isHostProcess(host);
@@ -17573,7 +17605,7 @@ function isRecordOf<T>(raw: unknown, holds: (value: unknown) => value is T): raw
 
 function parseRunDelivery(raw: unknown): RunDelivery | null {
   const { version, posts, reports } = (raw ?? {}) as Partial<RunDelivery>;
-  if (version !== 1 || !isRecordOf(posts, isPostDelivery) || !isRecordOf(reports, isHostProcess)) return null;
+  if (version !== 1 || !isRecordOf(posts, isPostDelivery) || !isRecordOf(reports, isReportDelivery)) return null;
   return { version, posts, reports };
 }
 
@@ -17605,10 +17637,28 @@ export function updateRunDelivery(runDir: string, change: RunDeliveryChange, opt
         host: post.wakes || known === undefined ? thisProcess() : known.host,
       };
     }
-    if (pending !== undefined) next.reports[pending] = thisProcess();
-    if (settled !== undefined) delete next.reports[settled];
+    if (pending !== undefined) next.reports[pending] = { ...thisProcess(), turn: Math.max(Date.now(), (next.reports[pending]?.turn ?? 0) + 1) };
+    if (settled !== undefined && (next.reports[settled.sessionID]?.turn ?? 0) === settled.turn) delete next.reports[settled.sessionID];
     if (JSON.stringify(previous) !== JSON.stringify(next)) writeJsonAtomic(join(dir, RUN_DELIVERY_FILE), next);
     return next;
+  });
+}
+
+/**
+ * Takes over what a stopped host process left behind. Several hosts can start
+ * at once, so only the first that still finds the process it read gets it.
+ */
+export function claimRunDelivery(runDir: string, kind: "posts" | "reports", key: string, from: HostProcess, options?: StoreOptions): boolean {
+  const dir = assertContainedRunDir(runDir, options);
+  return withBoardLock(dir, () => {
+    const delivery = loadRunDelivery(dir, options);
+    const entry = delivery?.[kind][key];
+    if (delivery === null || entry === undefined) return false;
+    const owner = "host" in entry ? entry.host : entry;
+    if (owner.pid !== from.pid || owner.stamp !== from.stamp) return false;
+    Object.assign(owner, thisProcess());
+    writeJsonAtomic(join(dir, RUN_DELIVERY_FILE), delivery);
+    return true;
   });
 }
 

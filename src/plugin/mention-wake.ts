@@ -4,7 +4,7 @@
  * Members parked in board_wait wake on their own; everyone else gets the posts
  * they have not read yet as a new message once their current turn ends.
  */
-import { hostedElsewhere, loadMembers, loadRunConversation, loadRunDelivery, mentionsMember, readBoard, updateRunDelivery } from "../core/index.js";
+import { claimRunDelivery, hostedElsewhere, loadMembers, loadRunConversation, loadRunDelivery, mentionsMember, readBoard, updateRunDelivery } from "../core/index.js";
 import type { BoardMessage, MemberRecord } from "../core/index.js";
 import { shared } from "./shared.js";
 import type { TeamworkReports } from "./teamwork-reports.js";
@@ -158,9 +158,11 @@ export function wakeMentioned(deps: WakeDeps, runDir: string, runId: string, mes
 /** Deliver what a stopped host process had not handed over yet. */
 export function recoverWakes(deps: WakeDeps, runDir: string, runId: string): void {
   for (const [name, post] of Object.entries(loadRunDelivery(runDir)?.posts ?? {})) {
-    if (post.newest <= post.read || hostedElsewhere(post.host)) continue;
+    if (post.newest <= post.read || hostedElsewhere(post.host) || !claimRunDelivery(runDir, "posts", name, post.host)) continue;
     const target = targetFor(runDir, name);
-    save(runDir, name, target, true);
+    // This process may have known the member before the other one got more posts.
+    target.newest = Math.max(target.newest, post.newest);
+    target.read = Math.max(target.read, post.read);
     wake(deps, runDir, runId, name, target);
   }
 }

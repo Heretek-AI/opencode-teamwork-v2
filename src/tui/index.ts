@@ -18,6 +18,7 @@ import {
   initialView,
   KEYS,
   press,
+  ReadableRequests,
   render,
   selectedArtifact,
   statusRow,
@@ -52,6 +53,7 @@ class Teamwork {
   /** Post count at which the status row was dismissed, per run. */
   readonly #dismissed = createSignal<ReadonlyMap<string, number>>(new Map());
   readonly #seen = new Map<string, string>();
+  readonly #readable = new ReadableRequests();
   #timer: ReturnType<typeof setTimeout> | undefined;
   #polling = false;
   #pollAgain = false;
@@ -253,17 +255,27 @@ class Teamwork {
     });
   }
 
-  #reply(pending: readonly Pending[], decision: "once" | "reject", message?: string): void {
+  /** Approves only what the person could read here; otherwise its own conversation shows all of it. */
+  #approve(pending: Pending): void {
+    const state = this.#readable.state(pending.id, Date.now());
+    if (state === "just shown") return;
+    if (state === "readable") {
+      this.#reply(pending, "once");
+      return;
+    }
+    this.#toast(`Read what @${pending.member} asks first: it does not fit on the previous screen.`);
+    this.#perform({ type: "open-session", sessionID: pending.sessionID });
+  }
+
+  #reply(entry: Pending, decision: "once" | "reject", message?: string): void {
     this.#run(async () => {
-      for (const entry of pending) {
-        await this.#ctx.client.permission.reply({
-          sessionID: entry.sessionID,
-          requestID: entry.id,
-          decision,
-          ...(message === undefined ? {} : { message }),
-        });
-        this.#toast(`${decision === "once" ? "Approved" : "Denied"} @${entry.member}: ${entry.summary}`, decision === "once" ? "success" : "warning");
-      }
+      await this.#ctx.client.permission.reply({
+        sessionID: entry.sessionID,
+        requestID: entry.id,
+        decision,
+        ...(message === undefined ? {} : { message }),
+      });
+      this.#toast(`${decision === "once" ? "Approved" : "Denied"} @${entry.member}: ${entry.summary}`, decision === "once" ? "success" : "warning");
     });
   }
 
@@ -320,7 +332,7 @@ class Teamwork {
         this.#ctx.ui.router.navigate({ type: "session", sessionID: effect.sessionID });
         return;
       case "approve":
-        this.#reply(effect.pending, "once");
+        this.#approve(effect.pending);
         return;
       case "deny":
         this.#run(async () => {
@@ -330,7 +342,7 @@ class Teamwork {
             placeholder: "What should it do instead? (optional)",
           });
           if (reason === undefined) return;
-          this.#reply([effect.pending], "reject", reason.trim() === "" ? undefined : reason.trim());
+          this.#reply(effect.pending, "reject", reason.trim() === "" ? undefined : reason.trim());
         });
         return;
       case "message":
@@ -498,7 +510,7 @@ class Teamwork {
 
   #approveFirst(): void {
     const next = untrack(() => this.#firstPending());
-    if (next?.kind === "approval") this.#reply([next], "once");
+    if (next?.kind === "approval") this.#approve(next);
   }
 
   #key(key: (typeof KEYS)[number]): void {
@@ -548,8 +560,14 @@ class Teamwork {
         });
         insert(root, () => {
           const live = this.#live();
-          if (live === null || !this.#statusVisible(live)) return null;
-          const row = this.#draw.line(statusRow(this.#elsewhere(live), Math.max(20, width() - 4), this.#now[0]()));
+          if (live === null || !this.#statusVisible(live)) {
+            this.#readable.gone("status");
+            return null;
+          }
+          const elsewhere = this.#elsewhere(live);
+          const line = statusRow(elsewhere, Math.max(20, width() - 4), this.#now[0]());
+          this.#readable.drew("status", [[line]], elsewhere.pending, Date.now());
+          const row = this.#draw.line(line);
           setProp(row, "onMouseDown", () => this.#open("board"));
           return row;
         });
@@ -575,6 +593,7 @@ class Teamwork {
     onCleanup(() => {
       release();
       this.#rememberSeen();
+      this.#readable.gone("panel");
     });
     const root = this.#draw.box({ flexGrow: 1, width: "100%", height: "100%", flexDirection: "column", backgroundColor: this.#ctx.theme.background.base });
     setProp(root, "onSizeChange", () => {
@@ -585,7 +604,9 @@ class Teamwork {
       const live = this.#live();
       if (live === null) return this.#draw.line({ segs: [{ text: "No swarm in this conversation.", tone: "muted" }] });
       const view = this.#view[0]();
-      return this.#screen(render(live, view, this.#size[0](), this.#now[0](), this.#documentText(live, view) ?? this.#failure[0]()));
+      const screen = render(live, view, this.#size[0](), this.#now[0](), this.#documentText(live, view) ?? this.#failure[0]());
+      this.#readable.drew("panel", [...screen.panes.map((pane) => pane.lines), screen.footer], live.pending, Date.now());
+      return this.#screen(screen);
     });
     return root;
   }
