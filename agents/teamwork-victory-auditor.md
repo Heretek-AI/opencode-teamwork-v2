@@ -25,6 +25,10 @@ permissions:
   - action: "grep"
     resource: "*"
     effect: allow
+  # Runs the product from a clean folder, as a person would.
+  - action: "external_directory"
+    resource: "*"
+    effect: allow
   - action: "teamwork_board_read"
     resource: "*"
     effect: allow

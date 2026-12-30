@@ -3,7 +3,7 @@
  * Each assertion is about what an agent did, never about what it claimed.
  */
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { Glob } from "bun";
 import { listAgents, type AgentSession } from "../../src/tui/agents.ts";
@@ -159,6 +159,26 @@ describe("/teamwork on a real host", () => {
     expect(progress["phase"]).toBe("completed");
     expect(progress["finalAudit"]).toMatchObject({ gate: "victory_auditor", verdict: "PASS" });
   }, 120_000);
+});
+
+describe("a project outside the conversation's folder", () => {
+  test("the Sentinel can check its files and cannot change them", async () => {
+    let file = "";
+    const live = (host = await startLiveHost((turn) => {
+      if (called(turn, "read").length === 0) return { tool: "read", args: { path: file } };
+      if (called(turn, "write").length === 0) return { tool: "write", args: { path: file, content: "changed" } };
+      return { text: "Checked." };
+    }));
+    const other = join(live.dataHome, "..", "elsewhere");
+    mkdirSync(other);
+    file = join(other, "notes.ts");
+    writeFileSync(file, "export const built = true;\n");
+    await live.command(await live.createSession(), "teamwork", "Build notes");
+    await live.until("the Sentinel tried both", () => live.turns.some((t) => called(t, "write").length === 1));
+    expect(live.turns.at(-1)?.agent).toBe("sentinel");
+    expect(live.turns.at(-1)?.calls[0]?.result).toContain("built = true");
+    expect(readFileSync(file, "utf8")).toContain("built = true");
+  }, 60_000);
 });
 
 describe("a restart of the background service", () => {

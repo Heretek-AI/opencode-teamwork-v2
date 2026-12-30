@@ -25,6 +25,10 @@ permissions:
   - action: "grep"
     resource: "*"
     effect: allow
+  # The project it checks is usually not the folder of its conversation.
+  - action: "external_directory"
+    resource: "*"
+    effect: allow
   - action: "teamwork_board_read"
     resource: "*"
     effect: allow
