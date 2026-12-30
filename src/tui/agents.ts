@@ -220,26 +220,38 @@ function agentLine(agent: Agent, width: number, now: number): Seg[] {
   return spread([markOf(agent), { text: agent.title, bold: agent.unread }], right, width);
 }
 
+function selectedTone(focused: boolean): "strong" | "quiet" {
+  return focused ? "strong" : "quiet";
+}
+
+function sectionTitle(agents: readonly Agent[], view: AgentsView, section: Section, width: number): Line {
+  const total = agents.filter((entry) => entry.section === section && matches(entry, view.search)).length;
+  return { segs: fit([{ text: section, tone: "muted", bold: true }, { text: ` ${total}`, tone: "faint" }], width) };
+}
+
+function emptyList(view: AgentsView, width: number): Line {
+  return { segs: fit([{ text: view.search === "" ? "No conversations yet. Press n to start one." : "Nothing matches.", tone: "muted" }], width) };
+}
+
 function listLines(agents: readonly Agent[], view: AgentsView, focused: boolean, width: number, height: number, now: number): Line[] {
   const shown = shownAgents(agents, view);
   const selected = selectedAgent(shown, view);
-  if (selected === null) return [{ segs: fit([{ text: view.search === "" ? "No conversations yet. Press n to start one." : "Nothing matches.", tone: "muted" }], width) }];
+  if (selected === null) return [emptyList(view, width)];
   const lines: Line[] = [];
   let focus = 0;
   let section: Section | null = null;
   for (const agent of shown) {
     if (agent.section !== section) {
       section = agent.section;
-      const total = agents.filter((entry) => entry.section === section && matches(entry, view.search)).length;
       if (lines.length > 0) lines.push({ segs: [] });
-      lines.push({ segs: fit([{ text: section, tone: "muted", bold: true }, { text: ` ${total}`, tone: "faint" }], width) });
+      lines.push(sectionTitle(agents, view, section, width));
     }
     const chosen = agent.id === selected.id;
     if (chosen) focus = lines.length;
     lines.push({
       segs: agentLine(agent, width, now),
       hit: agent.id,
-      ...(chosen ? { selected: focused ? ("strong" as const) : ("quiet" as const) } : {}),
+      ...(chosen ? { selected: selectedTone(focused) } : {}),
     });
   }
   const older = agents.filter((agent) => agent.section === "Older").length;
@@ -253,7 +265,8 @@ function digestLines(agent: Agent, digest: Digest | null, width: number): Line[]
     text === null || text === ""
       ? []
       : [{ segs: [{ text: label, tone: "muted" }] }, ...wrap(text, width).map((row): Line => ({ segs: [{ text: row, ...(tone === undefined ? {} : { tone }) }] }))];
-  const steps = digest === null ? "" : ` · ${digest.steps} step${digest.steps === 1 ? "" : "s"}`;
+  const unit = digest?.steps === 1 ? "step" : "steps";
+  const steps = digest === null ? "" : ` · ${digest.steps} ${unit}`;
   return [
     ...agent.requests.slice(0, 1).flatMap((request) => [
       { segs: fit([{ text: request.from === null ? "" : `@${request.from} `, tone: "warning", bold: true }, { text: oneLine(request.summary), tone: "warning" }], width) },
@@ -294,6 +307,17 @@ export interface AgentsScreen {
   hidden: number;
 }
 
+function footOf(view: AgentsView, focused: boolean, width: number): Line {
+  if (view.searching) return hints([["enter", "keep"], ["esc", "clear"]], width);
+  if (focused) return hints([["enter", "open"], ["space", "digest"], ["/", "search"], ["?", "keys"], ["esc", "chat"]], width);
+  return hints([["alt+l", "to the list"], ["alt+h", "hide"]], width);
+}
+
+function searchLines(view: AgentsView, width: number): Line[] {
+  if (!view.searching && view.search === "") return [];
+  return [{ segs: fit([{ text: "/", tone: "accent" }, { text: view.search }, { text: view.searching ? "▏" : "", tone: "accent" }], width) }];
+}
+
 /** Exactly `height` rows of `width` columns, chrome included. */
 export function renderAgents(
   agents: readonly Agent[],
@@ -312,16 +336,8 @@ export function renderAgents(
       width,
     ),
   };
-  const search: Line[] =
-    view.searching || view.search !== "" ? [{ segs: fit([{ text: "/", tone: "accent" }, { text: view.search }, { text: view.searching ? "▏" : "", tone: "accent" }], width) }] : [];
-  const foot = hints(
-    view.searching
-      ? [["enter", "keep"], ["esc", "clear"]]
-      : focused
-        ? [["enter", "open"], ["space", "digest"], ["/", "search"], ["?", "keys"], ["esc", "chat"]]
-        : [["alt+l", "to the list"], ["alt+h", "hide"]],
-    width,
-  );
+  const search = searchLines(view, width);
+  const foot = footOf(view, focused, width);
   const room = Math.max(1, height - 2 - search.length);
   const fill = (lines: Line[], rows: number): Line[] => [...lines, ...Array.from({ length: Math.max(0, rows - lines.length) }, (): Line => ({ segs: [] }))];
   if (view.help) {
@@ -465,7 +481,7 @@ function partText(part: unknown): string | null {
   if (type === "text" && typeof text === "string" && text.trim() !== "") return clean(text).trim();
   if (type !== "tool" || typeof name !== "string") return null;
   const input = typeof state?.input === "object" && state.input !== null ? Object.values(state.input).find((value) => typeof value === "string") : undefined;
-  return oneLine(`${name}${typeof input === "string" ? ` ${input}` : ""}`);
+  return oneLine(typeof input === "string" ? `${name} ${input}` : name);
 }
 
 /** The person's last prompt and what came of it: an answer, or the step it is on. */

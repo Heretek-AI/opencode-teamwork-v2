@@ -316,7 +316,9 @@ export class AgentView {
         });
         return;
       case "unread":
-        this.#run(() => this.#marks[1]((draft) => void draft.unread.push(effect.id)));
+        this.#run(() => this.#marks[1]((draft) => {
+          draft.unread.push(effect.id);
+        }));
         return;
       case "stop":
         this.#run(() => Promise.all(effect.ids.map((sessionID) => session.interrupt({ sessionID }))));
