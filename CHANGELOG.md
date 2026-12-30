@@ -19,13 +19,21 @@ All notable changes documented here (Keep a Changelog, Semver).
 - `/teamwork` interviews you in your own conversation instead of a separate one.
 - A gate verdict counts only from a live session of its role; a passing test gate or final audit also needs a command run in that session. A General milestone needs `test_writer`, `reviewer`, `challenger` and `auditor`, and every route needs the final audit.
 - The Sentinel can record approval only after you have answered the draft, and cannot change the request while approving it. The approve key approves the draft you read, not a newer one.
-- A board post that mentions an idle member starts a new turn for it.
+- A board post that mentions an idle member starts a new turn for it. `@all` does not restart a `/teamwork` specialist that has already reported.
+- `teamwork_plan` needs only milestones and workstreams with their `ownedPaths`; the rest comes from the approved request. A refused call names everything to correct at once.
+- Swarm evidence notes go into the run directory instead of your project.
 
 ### Fixed
 
 - `/teamwork` specialists never ran, because the plugin and model were not loaded in the run's workspace.
 - Specialist reports now reach the orchestrator, and the orchestrator's reach your conversation; runs used to stop after the first hand-off.
 - Finished sessions are recognised as idle after their first turn.
+- The Test Writer could not save tests: it now writes the files of its own plan track, and only those.
+- The shell guard for the verifier, Test Writer and Success Auditor refused harmless multi-line checks and let `… | sh` through, because it took OpenCode's list of commands for a list of words.
+- The Sentinel can post on its own run's board, and `@sentinel` reaches it.
+- A specialist's result no longer appears on the board twice.
+- A verifier or monitor can report under any member name; before, a verifier called `checker` could not post at all.
+- One stall gives at most three alerts; each alert used to restart the count.
 - Worker reports and board mentions still arrive when the OpenCode server restarts, and an interrupted worker no longer looks busy forever.
 
 ## [1.5.0] - 2026-12-29 — `/teamwork` Sentinel pipeline port

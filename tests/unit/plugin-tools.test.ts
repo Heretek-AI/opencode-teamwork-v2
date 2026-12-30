@@ -2256,6 +2256,20 @@ describe("#1136 swarm_add/swarm_model accept model selector strings", () => {
 });
 
 describe("#1137 swarm_add standing-role/shard names and role coordinator", () => {
+  test("a verifier reports under whatever name the coordinator gave it, and nobody else can", async () => {
+    const projectDir = freshProjectDir("checker");
+    const harness = setupPlugin(projectDir);
+    const run = core.createRun(projectDir, { goal: "names" });
+    parseJson(await addMemberViaTool(harness, run.runDir, run.runId, { name: "checker", brief: "check it", role: "verifier" }));
+    const checker = core.getMember(run.runDir, "checker");
+    const report = (from: string, ctx: Record<string, unknown>) =>
+      tool(harness, "board_post").execute({ runId: run.runId, from, kind: "done", text: "[done] PASS" }, ctx);
+    const checkerCtx = { agent: checker.agent, sessionID: checker.sessionID };
+    expect(parseJson(await report("checker", checkerCtx))["from"]).toBe("checker");
+    expect(textOf(await report("tester", checkerCtx))).toStartWith("ERROR:");
+    expect(textOf(await report("checker", { agent: "verifier", sessionID: "ses_other" }))).toStartWith("ERROR:");
+  });
+
   test("refuses unusable standing-role/shard names and coordinator role with zero side effects", async () => {
     const projectDir = freshProjectDir("1137");
     const harness = setupPlugin(projectDir);
@@ -3959,6 +3973,28 @@ describe("P2 plugin-monitor regressions (#560, #603)", () => {
       expect(outcome.reason).toBeUndefined();
       expect(outcome.report?.stalled).toBe(false);
     }
+  }, 10_000);
+
+  test("one stall is reported at most three times although each alert sets the coordinator to work", async () => {
+    const { tools } = createCaptured(async () => ({ tokens: { input: 1, output: 1, reasoning: 0 }, outcome: "succeeded" }));
+    const run = createRun(projectDir, { goal: "p2-stall-cap" });
+    addMember(run.runDir, { name: "checker" });
+    updateMember(run.runDir, "checker", { state: "waiting" });
+    const wait = toolByName(tools, "monitor_wait").execute;
+    const slices = async (count: number): Promise<void> => {
+      for (let slice = 0; slice < count; slice += 1) {
+        updateMember(run.runDir, "coordinator", { state: slice % 2 === 0 ? "waiting" : "working" });
+        await wait({ runId: run.runId, timeoutMs: 0 }, monitorCtx);
+      }
+    };
+    appendBoardMessage(run.runDir, { from: "coordinator", text: "@checker run the tests" });
+    await slices(24);
+    expect(stallPosts(run.runDir)).toHaveLength(3);
+
+    // Something happened since, so this is another stall.
+    appendBoardMessage(run.runDir, { from: "coordinator", text: "@checker are you there?" });
+    await slices(2);
+    expect(stallPosts(run.runDir)).toHaveLength(4);
   }, 10_000);
 
   test("queued [stall] alert still delivers after several working monitor slices (#603)", async () => {

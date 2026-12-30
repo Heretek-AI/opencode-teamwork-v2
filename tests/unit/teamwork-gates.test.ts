@@ -224,6 +224,14 @@ describe("/teamwork adversarial verification gates and integrity modes", () => {
     }
   });
 
+  test("a call with fields it does not take names all of them and the ones it takes", async () => {
+    const host = makeHost();
+    const { cleanup, runId, gate } = await setupRun(host);
+    const refusal = textOf(await gate.execute({ runId, op: "complete", gate: "victory_auditor", milestoneId: "m1", mode: "development" }, { agent: "build" }));
+    expect(refusal).toContain("unexpected input field: gate, milestoneId, mode (this call takes runId, op)");
+    cleanup();
+  });
+
   test("gate failure blocks milestone advance; every General gate must pass and evidence is recorded", async () => {
     const host = makeHost();
     const { cleanup, runId, gate } = await setupRun(host);

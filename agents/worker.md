@@ -133,16 +133,14 @@ summaries.
    the `#seq` of the brief you satisfy, plus `#seq` references to evidence
    (files changed, commands run + verbatim results). Every
    report must cite an on-disk evidence artifact existing at posting time —
-   even read-only tasks: land a small evidence note (e.g. `evidence.md`:
-   done-test, commands, verbatim outputs) and cite its path. A `[done]` post
+   even read-only tasks: land a small evidence note (done-test,
+   commands, verbatim outputs) at your brief's path, outside the project. A `[done]` post
    without a verifiable artifact is `completed-no-artifacts` and rejected
    (#112).
-3. If blocked, post `@coordinator [blocked] <what you need by #seq>` rather
-   than guessing past the brief. Push only when the coordinator asks.
+3. If blocked, post `@coordinator [blocked] <what you need by #seq>`; never guess. Push only when the coordinator asks.
 4. Worker states are `waiting|working|stopped|killed|error`. `working`: in a
    turn — executing the brief or posting (`teamwork_board_post` and a
-   `board_wait` wake set it); post nothing while working except a genuine
-   blocker. `waiting` (parked): asleep in `teamwork_board_wait` — a
+   `board_wait` wake set it); post nothing while working except a blocker. `waiting` (parked): asleep in `teamwork_board_wait` — a
    `timeout` re-call keeps you parked, a wake flips you to `working`.
    Monitor stall checks read the registry: a stall needs every live
    non-monitor member (coordinator included) `waiting|stopped|error` or

@@ -140,11 +140,32 @@ function wake(deps: WakeDeps, runDir: string, runId: string, name: string, targe
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
+/**
+ * A specialist that handed in its report is done. An announcement to @all
+ * would start it again only to answer "no action needed", and that answer
+ * goes to the orchestrator as one more report. Its own name still wakes it.
+ */
+function isNews(deps: WakeDeps, runDir: string, name: string, message: BoardMessage, target: Target): boolean {
+  if (target.running || target.newest > target.read) return true;
+  if (mentionsMember(message.mentions.filter((mention) => mention !== "all"), name)) return true;
+  const member = memberNamed(runDir, name);
+  return member?.state !== "stopped" || member.sessionID == null || !deps.specialists.canResume(runDir, member.sessionID);
+}
+
 /** Wake the members a post addresses. Returns at once; delivery runs on its own. */
 export function wakeMentioned(deps: WakeDeps, runDir: string, runId: string, message: BoardMessage, alreadyResumed: readonly string[] = []): void {
   for (const name of addressed(runDir, message)) {
     if (alreadyResumed.includes(name)) continue;
     const target = targetFor(runDir, name);
+    if (!isNews(deps, runDir, name, message, target)) {
+      target.newest = message.seq;
+      try {
+        noteRead(runDir, name, message.seq);
+      } catch (error) {
+        deps.warn(`@${name} may get post #${message.seq} after a restart: ${errorText(error)}`);
+      }
+      continue;
+    }
     target.newest = Math.max(target.newest, message.seq);
     try {
       save(runDir, name, target, true);

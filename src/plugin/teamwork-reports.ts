@@ -19,6 +19,8 @@ import {
   loadTeamworkProgress,
   loadTeamworkSessionMap,
   MAX_BOARD_TEXT_BYTES,
+  readBoard,
+  readBoardTimes,
   updateMember,
   updateRunDelivery,
 } from "../core/index.js";
@@ -92,8 +94,20 @@ function supervisorOf(runDir: string, record: TeamworkSessionRecord): TeamworkSe
   return activeOrchestrator(runDir);
 }
 
+/** The Sentinel is on the board as `coordinator`. It waits for the orchestrator, never the other way round. */
 function othersWorking(runDir: string, orchestrator: string): boolean {
-  return loadMembers(runDir).members.some((member) => member.name !== orchestrator && member.state === "working");
+  return loadMembers(runDir).members.some(
+    (member) => member.name !== orchestrator && member.name !== "coordinator" && member.state === "working",
+  );
+}
+
+/** Whether it already told the board it is done in the turn that began at `turn`. */
+function postedDone(runDir: string, name: string, turn: number): boolean {
+  if (turn <= 0) return false;
+  const times = readBoardTimes(runDir);
+  return readBoard(runDir).some(
+    (post) => post.from === name && post.kind === "done" && Date.parse(times.get(post.seq) ?? "") >= turn,
+  );
 }
 
 export function createTeamworkReports(deps: ReportDeps, retryMs = RETRY_MS): TeamworkReports {
@@ -178,7 +192,7 @@ export function createTeamworkReports(deps: ReportDeps, retryMs = RETRY_MS): Tea
       ? "OpenCode restarted in the middle of its turn, which did not continue. Message it to go on."
       : await reportText(name, record.sessionID);
     try {
-      appendBoardMessage(runDir, doneMessage(quoteMentions(text), name));
+      if (cutOff || !postedDone(runDir, name, turn)) appendBoardMessage(runDir, doneMessage(quoteMentions(text), name));
     } catch (error) {
       deps.warn(`${name}'s report is missing from the board: ${errorText(error)}`);
     }

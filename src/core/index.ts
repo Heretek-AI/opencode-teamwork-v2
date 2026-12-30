@@ -5630,7 +5630,7 @@ function appendUnderLock(
   const effectiveChannel =
     validated.channel ??
     (authorRecord !== undefined && authorRecord.channels.length > 0 ? authorRecord.channels[0]! : "main");
-  resolveRegistryTrailingHyphenMentions(registry, validated.mentions); assertOpenBoardChannel(registry, effectiveChannel); assertAddressedBoardChannels(registry, validated.channels); assertAddressedBoardMentions(registry, validated.mentions, validated.allowInactiveMentions);
+  resolveRegistryTrailingHyphenMentions(registry, validated.mentions); resolveSentinelMentions(registry, validated.mentions); assertOpenBoardChannel(registry, effectiveChannel); assertAddressedBoardChannels(registry, validated.channels); assertAddressedBoardMentions(registry, validated.mentions, validated.allowInactiveMentions);
   // #306 + #572: appendable must imply readable, but the whole-board
   // validation (same parser/fail-closed semantics as readBoard; torn
   // unterminated tail after valid lines still heals below, garbage-only
@@ -10746,9 +10746,31 @@ function ownField(record: object, key: string): unknown {
 }
 
 function requireKeys(code: RunErrorCode, record: Record<string, unknown>, keys: readonly string[], what: string): void {
-  for (const key of keys) {
-    if (!hasKey(record, key)) fail(code, `${what} is missing required key "${key}"`);
+  const missing = keys.filter((key) => !hasKey(record, key));
+  if (missing.length > 0) fail(code, `${what} ${missingKeysText(missing)}`);
+}
+
+function missingKeysText(missing: readonly string[]): string {
+  return `is missing required key ${missing.map((key) => `"${key}"`).join(", ")}`;
+}
+
+/** Everything wrong with the keys of one object, or null. Naming one key per call costs a model one call per key. */
+function closedKeysProblem(
+  record: Record<string, unknown>,
+  required: readonly string[],
+  optional: readonly string[],
+  what: string,
+): string | null {
+  const missing = required.filter((key) => !hasKey(record, key));
+  const allowed = new Set([...required, ...optional]);
+  const unknown = Object.keys(record).filter((key) => !allowed.has(key)).sort(compareCodeUnits);
+  const problems: string[] = [];
+  if (missing.length > 0) problems.push(missingKeysText(missing));
+  if (unknown.length > 0) {
+    const shown = unknown.slice(0, 20).map((key) => boundedEcho(key)).join(", ");
+    problems.push(`has unknown key ${shown} (known: ${[...allowed].join(", ")})`);
   }
+  return problems.length === 0 ? null : `${what} ${problems.join(" and ")}`;
 }
 
 /**
@@ -10774,11 +10796,8 @@ function requireClosedKeys(
   optional: readonly string[],
   what: string,
 ): void {
-  requireKeys(code, record, required, what);
-  const allowed = new Set([...required, ...optional]);
-  for (const key of Object.keys(record).sort(compareCodeUnits)) {
-    if (!allowed.has(key)) fail(code, `${what} has unknown key ${boundedEcho(key)}`);
-  }
+  const problem = closedKeysProblem(record, required, optional, what);
+  if (problem !== null) fail(code, problem);
 }
 
 function requireString(code: RunErrorCode, value: unknown, what: string, nonEmpty = false): string {
@@ -13746,6 +13765,28 @@ function resolveRegistryTrailingHyphenMentions(registry: MembersFile, mentions: 
   }
 }
 
+/**
+ * In a /teamwork run the person's conversation is on the board as
+ * `coordinator`, while the team and every panel call it the Sentinel.
+ */
+function isSentinelName(registry: MembersFile, name: string): boolean {
+  return (
+    (name === "sentinel" || name === "sentinel-1") &&
+    registry.members.some((member) => member.role.startsWith("teamwork-")) &&
+    !registry.members.some((member) => member.name === name)
+  );
+}
+
+function resolveSentinelMentions(registry: MembersFile, mentions: string[]): void {
+  const resolved = mentions.map((name) => (isSentinelName(registry, name) ? "coordinator" : name));
+  mentions.splice(0, mentions.length, ...new Set(resolved));
+}
+
+/** The name under which a member posts: its own, or the board's name for the Sentinel. */
+export function boardAuthorName(runDir: string, name: string): string {
+  return isSentinelName(loadMembers(runDir), name) ? "coordinator" : name;
+}
+
 // ---------------------------------------------------------------------------
 // R3 P3 core-git helpers (appended at EOF to keep doc-cited line anchors stable)
 // ---------------------------------------------------------------------------
@@ -16064,10 +16105,42 @@ export function approveTeamworkRequest(
   return writeTeamworkRequest(runDir, approved, options);
 }
 
+const TEAMWORK_MILESTONE_KEYS = ["id", "title", "description", "state", "workerTracks", "dependsOn"] as const;
+const TEAMWORK_WORKSTREAM_KEYS = ["trackId", "role", "title", "milestoneId", "active"] as const;
+const TEAMWORK_PLAN_KEYS = [
+  "version",
+  "runId",
+  "route",
+  "executionPath",
+  "integrityMode",
+  "goal",
+  "workspace",
+  "milestones",
+  "workstreams",
+  "ownership",
+  "dependencyGraph",
+  "activeGeneration",
+  "updatedAt",
+] as const;
+
+/** The keys of the plan and of every entry in it, so one answer names everything to correct. */
+function requirePlanKeys(code: RunErrorCode, plan: Record<string, unknown>): void {
+  const problems = [closedKeysProblem(plan, TEAMWORK_PLAN_KEYS, [], "teamwork plan")];
+  for (const [field, keys] of [["milestones", TEAMWORK_MILESTONE_KEYS], ["workstreams", TEAMWORK_WORKSTREAM_KEYS]] as const) {
+    const entries = plan[field];
+    if (!Array.isArray(entries)) continue;
+    entries.slice(0, TEAMWORK_MAX_WORKSTREAMS).forEach((entry: unknown, index) => {
+      if (isRecord(entry)) problems.push(closedKeysProblem(entry, keys, [], `teamwork plan.${field}[${index}]`));
+    });
+  }
+  const found = problems.filter((problem) => problem !== null);
+  if (found.length > 0) fail(code, found.join("; "));
+}
+
 function validateTeamworkMilestone(raw: unknown, what: string): TeamworkMilestone {
   const code: RunErrorCode = "invalid_plan";
   if (!isRecord(raw)) fail(code, `${what} must be an object`);
-  requireExactKeys(code, raw, ["id", "title", "description", "state", "workerTracks", "dependsOn"], what);
+  requireExactKeys(code, raw, TEAMWORK_MILESTONE_KEYS, what);
   const id = requireId(code, raw["id"], `${what}.id`);
   const title = teamworkText(code, raw["title"], `${what}.title`, true, 1024);
   const description = teamworkText(code, raw["description"], `${what}.description`, false, 4096);
@@ -16086,7 +16159,7 @@ function validateTeamworkMilestone(raw: unknown, what: string): TeamworkMileston
 function validateTeamworkWorkstream(raw: unknown, what: string): TeamworkWorkstream {
   const code: RunErrorCode = "invalid_plan";
   if (!isRecord(raw)) fail(code, `${what} must be an object`);
-  requireExactKeys(code, raw, ["trackId", "role", "title", "milestoneId", "active"], what);
+  requireExactKeys(code, raw, TEAMWORK_WORKSTREAM_KEYS, what);
   const trackId = requireId(code, raw["trackId"], `${what}.trackId`);
   const role = requireEnum(code, raw["role"], TEAMWORK_ROLES, `${what}.role`);
   const title = teamworkText(code, raw["title"], `${what}.title`, true, 1024);
@@ -16218,26 +16291,7 @@ function validatePlanDependencyGraph(
 export function validateTeamworkPlan(plan: unknown): TeamworkProjectPlan {
   const code: RunErrorCode = "invalid_plan";
   if (!isRecord(plan)) fail(code, "teamwork plan must be an object");
-  requireExactKeys(
-    code,
-    plan,
-    [
-      "version",
-      "runId",
-      "route",
-      "executionPath",
-      "integrityMode",
-      "goal",
-      "workspace",
-      "milestones",
-      "workstreams",
-      "ownership",
-      "dependencyGraph",
-      "activeGeneration",
-      "updatedAt",
-    ],
-    "teamwork plan",
-  );
+  requirePlanKeys(code, plan);
   if (plan["version"] !== 1) fail(code, "teamwork plan.version must be 1");
   const runId = requireId(code, plan["runId"], "teamwork plan.runId");
   const route = requireEnum(code, plan["route"], TEAMWORK_ROUTE_IDS, "teamwork plan.route");

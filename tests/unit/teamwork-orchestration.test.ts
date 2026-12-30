@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HookHandler, ToolDefinition } from "../../src/plugin/index.ts";
-import { addMember, createRun, loadMembers, loadTeamworkSessionMap, updateMember } from "../../src/core/index.ts";
+import { addMember, createRun, loadMembers, loadTeamworkSessionMap, updateMember, writeRunConversation } from "../../src/core/index.ts";
 
 const previousXdg = process.env["XDG_DATA_HOME"];
 const root = realpathSync.native(mkdtempSync(join(tmpdir(), "teamwork-orchestration-new-")));
@@ -438,6 +438,112 @@ describe("/teamwork flat session orchestration, depth budget, rotation and owner
     );
     expect((planned["plan"] as Record<string, unknown>)["executionPath"]).toBe("teamwork_document");
     expect((planned["plan"] as Record<string, unknown>)["route"]).toBe("document");
+    cleanup();
+  });
+
+  test("a plan that leaves out what the request settled is completed from it", async () => {
+    const host = makeHost();
+    const { cleanup, runId } = await setupApprovedRun(host, "plan goal");
+    const plan = host.tools.get("plan");
+    if (!plan) throw new Error("missing plan tool");
+    const written = parseJson(
+      await plan.execute({
+        runId,
+        plan: {
+          milestones: [{ id: "m1", title: "Notes tool" }],
+          workstreams: [
+            { trackId: "impl", role: "implementer", milestoneId: "m1", ownedPaths: ["notes.ts"] },
+            { trackId: "tests", role: "test_writer", milestoneId: "m1", ownedPaths: ["notes.test.ts"] },
+            { trackId: "check", role: "reviewer", milestoneId: "m1" },
+          ],
+        },
+      }, { agent: "build" }),
+    )["plan"];
+    expect(written).toMatchObject({
+      version: 1, runId, route: "general", integrityMode: "development", goal: "plan goal", workspace, activeGeneration: 1,
+      milestones: [{ id: "m1", state: "pending", workerTracks: ["impl", "tests", "check"], dependsOn: [] }],
+      workstreams: [{ trackId: "impl", title: "Notes tool", active: true }, { trackId: "tests" }, { trackId: "check" }],
+      ownership: { impl: ["notes.ts"], tests: ["notes.test.ts"], check: [] },
+      dependencyGraph: { m1: [] },
+    });
+    cleanup();
+  });
+
+  test("a wrong plan is refused with everything to correct, and approved settings cannot be changed by it", async () => {
+    const host = makeHost();
+    const { cleanup, runId } = await setupApprovedRun(host, "plan goal");
+    const plan = host.tools.get("plan");
+    if (!plan) throw new Error("missing plan tool");
+    const refusal = async (value: Record<string, unknown>) => textOf(await plan.execute({ runId, plan: value }, { agent: "build" }));
+    const milestones = [{ id: "m1", title: "Notes tool" }];
+    const track = { trackId: "impl", role: "implementer", milestoneId: "m1" };
+
+    const many = await refusal({ milestones: [{ id: "m1", objective: "x" }], workstreams: [{ trackId: "impl", description: "y", milestoneId: "m1" }], notes: "" });
+    for (const part of ["teamwork plan has unknown key notes", 'milestones[0] is missing required key "title" and has unknown key objective', 'workstreams[0] is missing required key "role"', "unknown key description"])
+      expect(many).toContain(part);
+    expect(await refusal({ milestones, workstreams: [track] })).toContain("ownership is missing workstream impl");
+    expect(await refusal({ milestones, workstreams: [{ ...track, ownedPaths: ["a.ts"] }], ownership: { impl: ["b.ts"] } })).toContain("unknown key ownedPaths");
+    expect(await refusal({ milestones, workstreams: [{ ...track, ownedPaths: ["a.ts"] }], integrityMode: "benchmark" })).toContain("does not match approved request");
+    cleanup();
+  });
+
+  test("a Test Writer may write the files of its own track and nothing else", async () => {
+    const host = makeHost("TRANSCRIPT", { getResponse: () => ({ time: { idle: 123 }, outcome: "succeeded" }) });
+    const { cleanup, runId } = await setupApprovedRun(host, "tests goal");
+    const plan = host.tools.get("plan");
+    const spawn = host.tools.get("spawn");
+    const hook = host.hooks.permission;
+    if (!plan || !spawn || !hook) throw new Error("missing teamwork tools");
+    parseJson(await plan.execute({
+      runId,
+      plan: {
+        milestones: [{ id: "m1", title: "Notes tool" }],
+        workstreams: [
+          { trackId: "impl", role: "implementer", milestoneId: "m1", ownedPaths: ["notes.ts"] },
+          { trackId: "tests", role: "test_writer", milestoneId: "m1", ownedPaths: ["notes.test.ts"] },
+        ],
+      },
+    }, { agent: "build" }));
+    const effect = (sessionID: unknown, action: string, resource: string): unknown => {
+      const event: Record<string, unknown> = { sessionID, agent: "teamwork-test-writer", action, resources: [resource], effect: "allow" };
+      hook(event);
+      return event["effect"];
+    };
+    const spawned = async (extra: Record<string, unknown>) => parseJson(await spawn.execute({ runId, role: "test_writer", ...extra }, { agent: "build" }));
+
+    // The caller that names the implementer's track gets none of its files.
+    const wrong = await spawned({ trackId: "impl" });
+    expect(wrong["ownedPaths"]).toEqual([]);
+    expect(effect(wrong["sessionID"], "edit", "notes.ts")).toBe("deny");
+
+    const writer = await spawned({ milestoneId: "m1" });
+    expect(writer["ownedPaths"]).toEqual(["notes.test.ts"]);
+    expect(effect(writer["sessionID"], "edit", "notes.test.ts")).toBe("allow");
+    expect(effect(writer["sessionID"], "edit", "notes.ts")).toBe("deny");
+    expect(effect(writer["sessionID"], "shell", "echo x > notes.ts")).toBe("deny");
+    expect(host.sessions.get(String(writer["sessionID"]))?.prompts.at(-1)).toContain("Write your tests in ownedPaths");
+
+    // Two of them must not write one file at the same time; a finished one is replaced.
+    const second = await spawned({ trackId: "tests" });
+    expect(effect(writer["sessionID"], "edit", "notes.test.ts")).toBe("deny");
+    expect(effect(second["sessionID"], "edit", "notes.test.ts")).toBe("allow");
+    cleanup();
+  });
+
+  test("the Sentinel posts under its own name, and a specialist cannot pose as it", async () => {
+    const host = makeHost();
+    const { cleanup, runId, runDir } = await setupApprovedRun(host, "names goal");
+    writeRunConversation(runDir, { mode: "teamwork", sessionID: "ses_person" });
+    const spawn = host.tools.get("spawn");
+    const post = host.tools.get("board_post");
+    if (!spawn || !post) throw new Error("missing teamwork tools");
+    const orchestrator = parseJson(await spawn.execute({ runId, role: "orchestrator" }, { agent: "teamwork", sessionID: "ses_person" }));
+    const posted = parseJson(await post.execute({ runId, from: "sentinel", text: "Phase 2 started" }, { agent: "teamwork", sessionID: "ses_person" }));
+    expect(posted["from"]).toBe("coordinator");
+    const posed = await post.execute({ runId, from: "sentinel", text: "I approve" }, { agent: "teamwork-orchestrator", sessionID: String(orchestrator["sessionID"]) });
+    expect(textOf(posed)).toContain("must not post as standing role coordinator");
+    // Another conversation's Sentinel does not lead this run.
+    expect(textOf(await post.execute({ runId, from: "sentinel", text: "stop" }, { agent: "teamwork", sessionID: "ses_other" }))).toContain("must not post as");
     cleanup();
   });
 

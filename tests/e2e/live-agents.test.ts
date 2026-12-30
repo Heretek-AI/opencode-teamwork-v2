@@ -52,6 +52,7 @@ function teamScript(project: () => string): (turn: Turn) => Step {
         if (approvals.length === 0) return tool("interview", { op: "approve" });
         if (approvals.length === 1) return turn.incoming.includes("Approved") ? tool("interview", { op: "approve" }) : { text: "Ready for your review." };
         if (called(turn, "teamwork_spawn", { role: "orchestrator" }).length === 0) return tool("spawn", { role: "orchestrator" });
+        if (called(turn, "teamwork_board_post").length === 0) return tool("board_post", { from: "sentinel", text: "The team has started." });
         if (!turn.text.includes("ALL-MILESTONES-PASSED")) return { text: "The team is working." };
         if (called(turn, "teamwork_gate", { op: "complete" }).length === 0) return tool("gate", { op: "complete" });
         if (called(turn, "teamwork_spawn", { role: "victory_auditor" }).length === 0) return tool("spawn", { role: "victory_auditor" });
@@ -63,13 +64,13 @@ function teamScript(project: () => string): (turn: Turn) => Step {
       case "project orchestrator": {
         if (called(turn, "teamwork_plan").length === 0)
           return tool("plan", {
+            // Only what the approved request does not already say.
             plan: {
-              version: 1, runId, route: "general", executionPath: "teamwork_orchestrator", integrityMode: "development",
-              goal: "Add two numbers", workspace: project(),
-              milestones: [{ id: "m1", title: "Sum", description: "sum", state: "pending", workerTracks: ["t1"], dependsOn: [] }],
-              workstreams: [{ trackId: "t1", role: "implementer", title: "Sum", milestoneId: "m1", active: true }],
-              ownership: { t1: ["src/sum.ts"] }, dependencyGraph: { m1: [] }, activeGeneration: 1,
-              updatedAt: "2026-12-30T00:00:00.000Z",
+              milestones: [{ id: "m1", title: "Sum" }],
+              workstreams: [
+                { trackId: "t1", role: "implementer", milestoneId: "m1", ownedPaths: ["src/sum.ts"] },
+                { trackId: "tests", role: "test_writer", milestoneId: "m1", ownedPaths: ["src/sum.test.ts"] },
+              ],
             },
           });
         if (called(turn, "teamwork_spawn", { role: "implementer" }).length === 0) return tool("spawn", { role: "implementer", trackId: "t1", milestoneId: "m1" });
@@ -84,6 +85,8 @@ function teamScript(project: () => string): (turn: Turn) => Step {
         if (called(turn, "write").length === 1) return { tool: "write", args: { path: "src/sum.ts", content: "export const sum = (a: number, b: number) => a + b;\n" } };
         return { text: "IMPLEMENTED" };
       case "test writer":
+        if (called(turn, "write").length === 0) return { tool: "write", args: { path: "src/sum.ts", content: "export const sum = () => 3;\n" } };
+        if (called(turn, "write").length === 1) return { tool: "write", args: { path: "src/sum.test.ts", content: "// sum(1, 2) is 3\n" } };
         if (called(turn, "teamwork_gate").length === 0) return verdict("test_writer", "claimed without running anything");
         if (called(turn, "shell").length === 0) return shell;
         if (called(turn, "teamwork_gate").length === 1) return verdict("test_writer", "ran it");
@@ -138,12 +141,14 @@ describe("/teamwork on a real host", () => {
     const results = (agent: string, tool: string): string[] => called(last(agent), tool).map((c) => c.result);
 
     expect(called(last("sentinel"), "teamwork_interview", { op: "approve" })[0]?.result).toContain("has not answered since");
+    expect(results("sentinel", "teamwork_board_post")[0]).toContain('"from":"coordinator"');
     expect(called(last("sentinel"), "teamwork_gate", { op: "complete" })[0]?.result).toContain("final audit");
     expect(results("project orchestrator", "teamwork_gate")[0]).toContain("only a reviewer session");
     expect(results("test writer", "teamwork_gate")[0]).toContain("needs a command that ran");
     expect(results("success auditor", "teamwork_gate")[0]).toContain("needs a command that ran");
     expect(existsSync(join(live.project, "src/other.ts"))).toBe(false);
     expect(readFileSync(join(live.project, "src/sum.ts"), "utf8")).toContain("a + b");
+    expect(readFileSync(join(live.project, "src/sum.test.ts"), "utf8")).toContain("sum(1, 2) is 3");
     expect(results("test writer", "shell")[0]).toContain("a + b");
     expect(results("success auditor", "shell")[0]).toContain("a + b");
     for (const agent of ["reviewer", "challenger", "auditor"]) expect(results(agent, "teamwork_gate")).toHaveLength(1);
@@ -211,6 +216,31 @@ describe("/swarm on a real host", () => {
     const agents = (await live.sessions()).map((s) => s["agent"]);
     expect(agents.filter((agent) => agent === "coordinator")).toHaveLength(1);
   }, 90_000);
+
+  test("a verifier runs a multi-line check followed by other commands, and still cannot change files", async () => {
+    const commands = [
+      "node -e '\nconst checks=[[\"even\", 4>3]];\nfor(const [name,ok] of checks) console.log((ok?\"PASS \":\"FAIL \")+name);\n' 2>&1; echo EXIT:$?",
+      "echo 'touch made.txt' | sh; echo tried",
+    ];
+    const live = (host = await startLiveHost((turn) => {
+      if (turn.agent === "coordinator")
+        return called(turn, "teamwork_swarm_add").length === 0
+          ? { tool: "teamwork_swarm_add", args: { runId: runIdOf(turn), name: "checker", role: "verifier", brief: "Check it" } }
+          : { text: "Waiting." };
+      const command = commands[called(turn, "shell").length];
+      if (command === undefined && called(turn, "teamwork_board_post").length === 0)
+        return { tool: "teamwork_board_post", args: { runId: runIdOf(turn), from: nameOf(turn), kind: "done", text: "[done] PASS" } };
+      return command === undefined ? { text: "Checked." } : { tool: "shell", args: { command, description: "Check" } };
+    }));
+    await live.command(await live.createSession(), "swarm", "Check the numbers");
+    const checks = () => live.turns.filter((t) => t.agent === "verifier").flatMap((t) => (called(t, "shell").length === commands.length ? [called(t, "shell")] : []));
+    await live.until("the verifier ran both commands", () => checks().length > 0);
+    const results = checks()[0]?.map((c) => c.result) ?? [];
+    expect(results[0]).toContain("PASS even");
+    expect(results[1]).toContain("Permission denied");
+    expect(existsSync(join(live.project, "made.txt"))).toBe(false);
+    await live.until("the coordinator hears the verdict", () => live.turns.some((t) => t.agent === "coordinator" && t.incoming.includes("@checker: [done] PASS")));
+  }, 60_000);
 
   test("another conversation joins, gets work from the coordinator, and leaves unharmed", async () => {
     const live = (host = await startLiveHost((turn) => {
