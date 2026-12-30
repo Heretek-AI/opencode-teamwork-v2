@@ -534,6 +534,14 @@ describe("#1348 opt-in auto-resume for stopped bound members", () => {
       const rolledBack = getMember(fx.runDir, "alpha");
       expect(rolledBack.state).toBe("stopped");
       expect(rolledBack.autoResumeCount ?? 0).toBe(0);
+      // #1436: nothing was resumed, so the next mention is tried at once.
+      const again = boardPostResult(
+        await toolByName(fx.tools, "board_post").execute(
+          { runId: fx.runId, from: "coordinator", text: "@alpha retry again" },
+          { agent: "coordinator", sessionID: "ses_coord_auto" },
+        ),
+      );
+      expect(String(again["autoResumeSkipped"])).toContain("prompt failed");
     } finally {
       fx.cleanup();
     }
@@ -828,6 +836,55 @@ describe("#1345/#1347 feature-detected native fork and host quota", () => {
       expect(String(fx2.prompts[0]?.["text"] ?? "")).toContain("resume source context");
     } finally {
       fx2.cleanup();
+    }
+  });
+
+  test("#1436: a native fork that fails is reported, and the copied context says so", async () => {
+    const fx = setupAutoResumeFixture("fork-failed", {
+      session: {
+        fork: async () => { throw new Error("fork is broken"); },
+        context: async () => [{ role: "user", content: "hello source context" }],
+      },
+    });
+    const warn = console.warn;
+    const warnings: string[] = [];
+    console.warn = (...parts: unknown[]) => { warnings.push(parts.map(String).join(" ")); };
+    try {
+      addMember(fx.runDir, { name: "alpha", role: "worker" });
+      bindMemberSession(fx.runDir, "alpha", "ses_source3", "worker", { role: "worker" });
+      const text = resultText(await toolByName(fx.tools, "swarm_add").execute(
+        { runId: fx.runId, name: "beta", brief: "work beta", fork: { fromMember: "alpha" } },
+        { agent: "coordinator" },
+      ));
+      const parsed = JSON.parse(text) as { forkMode?: unknown; members: Array<Record<string, unknown>> };
+      expect(parsed.forkMode).toBe("context-injection");
+      expect(String(parsed.members[0]?.["forkNote"])).toContain("fork is broken");
+      expect(warnings.some((line) => line.includes("fork is broken"))).toBe(true);
+    } finally {
+      console.warn = warn;
+      fx.cleanup();
+    }
+  });
+
+  test("#1436: fork {fromMember: \"coordinator\"} means the caller, like fork: \"coordinator\"", async () => {
+    const asked: unknown[] = [];
+    const fx = setupAutoResumeFixture("fork-coordinator", {
+      session: {
+        context: async (arg?: unknown) => {
+          asked.push((arg as Record<string, unknown>)["sessionID"]);
+          return [{ role: "user", content: "coordinator context" }];
+        },
+      },
+    });
+    try {
+      const text = resultText(await toolByName(fx.tools, "swarm_add").execute(
+        { runId: fx.runId, name: "beta", brief: "work beta", fork: { fromMember: "coordinator" } },
+        { agent: "coordinator", sessionID: "ses_coord_fork" },
+      ));
+      expect(text).not.toStartWith("ERROR:");
+      expect(asked).toContain("ses_coord_fork");
+    } finally {
+      fx.cleanup();
     }
   });
 

@@ -76,6 +76,7 @@ import {
   WORKFLOW_TIER_PATTERN,
   boundedEcho,
   channelsFromText,
+  doorbellText,
   enqueueControlRequest,
   isAllChannelMember, isReservedMemberName,
   isValidRunId,
@@ -4242,18 +4243,6 @@ function parseWakeText(rest: string[]): WakeTextParse {
   return { ok: true, text };
 }
 
-function wakeDoorbellText(canonical: string, text: string | undefined): string {
-  if (text === undefined) return `@${canonical} wake`;
-  if (
-    text === `@${canonical}` ||
-    text.startsWith(`@${canonical} `) ||
-    text.startsWith(`@${canonical}\t`)
-  ) {
-    return text;
-  }
-  return `@${canonical} ${text}`;
-}
-
 async function runWake(args: string[], io: ResolvedIO): Promise<number> {
   const runId = args[0];
   const member = args[1];
@@ -4304,7 +4293,7 @@ async function runWake(args: string[], io: ResolvedIO): Promise<number> {
   );
   if (dispatched.handled) return dispatched.code;
   if (!offlineParsed.offline) emitControlFallbackNote(io, runDir, dispatched.timedOut);
-  const doorbell = wakeDoorbellText(canonical, text);
+  const doorbell = doorbellText(canonical, text);
   await appendAndPrint(core, runDir, "coordinator", doorbell, projectDir, io.env, io);
   return 0;
 }

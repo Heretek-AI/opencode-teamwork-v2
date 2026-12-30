@@ -3902,6 +3902,26 @@ export function mentionsFromText(text: string): string[] {
   return out;
 }
 
+/** The text without its `@all` mentions, by the same rule as {@link mentionsFromText}. */
+export function withoutAllMentions(text: string): string {
+  return text.replace(
+    /(^|[^\p{L}\p{Decimal_Number}._%+\-@])@+all-*(?![\p{L}\p{Decimal_Number}_-])(?!\.\p{L})/giu,
+    "$1",
+  );
+}
+
+/** The post that wakes `member`: the text itself when it already mentions them, else with `@member` in front. */
+export function doorbellText(member: string, text: string | undefined): string {
+  if (text === undefined) return `@${member} wake`;
+  const wanted = trimHyphensEnd(member.toLowerCase());
+  return mentionsFromText(text).includes(wanted) ? text : `@${member} ${text}`;
+}
+
+/** Channels a post addresses. `@#all` and `@#here` are not channels, so they do not count. */
+export function addressedChannels(text: string): string[] {
+  return channelsFromText(text).filter((channel) => channel !== "all" && channel !== "here");
+}
+
 /**
  * `@#channel` targets found in free text, normalized lowercase,
  * de-duplicated in first-seen order. Member `@mentions` are excluded.
@@ -4234,11 +4254,7 @@ function collectTextBoardMentions(text: string, mentions: string[]): void {
 }
 
 function collectTextBoardChannels(text: string, channels: string[]): void {
-  for (const channel of channelsFromText(text)) {
-    if (channel !== "all" && channel !== "here" && CHANNEL_PATTERN.test(channel)) {
-      addBoardChannelWithinCap(channels, channel);
-    }
-  }
+  for (const channel of addressedChannels(text)) addBoardChannelWithinCap(channels, channel);
 }
 
 function collectMentionsAndChannels(input: BoardMessageInput): { mentions: string[]; channels: string[] } {

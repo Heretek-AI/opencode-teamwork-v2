@@ -184,7 +184,10 @@ import {
   isReservedMemberName,
   isValidRunId,
   listMembers,
+  addressedChannels,
   discardControlRequest,
+  doorbellText,
+  withoutAllMentions,
   listPendingControlRequests,
   listPendingSessionRemovals,
   listRunsDetailed,
@@ -794,18 +797,6 @@ function allWakeBreakerFor(
 }
 
 /**
- * Strip standalone `@all` tokens from free text (#488 #13) using the same
- * boundary rule as core `mentionsFromText`, keeping every other mention,
- * `@#channel` address and surrounding text untouched.
- */
-function stripAllMentionsFromText(text: string): string {
-  return text.replace(
-    /(^|[^a-z0-9._%+\-@])@+all(?![a-z0-9_-])(?!\.[a-z])/gi,
-    "$1",
-  );
-}
-
-/**
  * True when `message` wakes `targetKey` only through its `@all` doorbell
  * (#372 classification, channel/any-post aware per #488 #13). The message
  * with `@all` removed is re-tested through core `wakesMember` with the same
@@ -824,7 +815,7 @@ function isAllOnlyWake(
     return trimmed.replace(/^@+/, "").toLowerCase() !== "all";
   });
   const withoutAll = {
-    text: stripAllMentionsFromText(message.text),
+    text: withoutAllMentions(message.text),
     mentions,
     from: message.from,
     channel: message.channel,
@@ -2751,7 +2742,11 @@ function resolveExplicitForkSession(
   return forkSessionID;
 }
 
-function resolveMemberForkSession(fromMember: string, runDir: string): string {
+function resolveMemberForkSession(fromMember: string, runDir: string, callCtx: unknown): string {
+  // Same meaning as `fork: "coordinator"`: the caller, who need not be bound as a member.
+  if (fromMember.trim().replace(/^@+/, "").toLowerCase() === "coordinator") {
+    return resolveForkRosterSource("coordinator", runDir, callCtx);
+  }
   let sourceMember: MemberRecord | null = null;
   try {
     sourceMember = getMember(runDir, fromMember);
@@ -2783,7 +2778,7 @@ function resolveForkSource(
     return resolveExplicitForkSession(forkSessionID, runDir, callCtx);
   }
   if (fromMember !== undefined && fromMember.trim() !== "") {
-    return resolveMemberForkSession(fromMember, runDir);
+    return resolveMemberForkSession(fromMember, runDir, callCtx);
   }
   return callSessionID(callCtx) ?? "";
 }
@@ -2798,18 +2793,13 @@ async function tryNativeSessionFork(
   ctx: unknown,
   sourceSessionID: string,
   createArgs: Record<string, unknown>,
-): Promise<string | null> {
-  const session = safeGet(ctx, "session");
-  const forkFn = safeGet(session, "fork");
-  if (typeof forkFn !== "function") return null;
+): Promise<{ sessionID: string } | { failure: string }> {
   try {
-    const result = await (forkFn as (arg?: unknown) => unknown).call(session, {
-      ...createArgs,
-      sessionID: sourceSessionID,
-    });
-    return createdSessionID(result);
-  } catch {
-    return null;
+    const result = await requireHostSessionFn(ctx, "fork")({ ...createArgs, sessionID: sourceSessionID });
+    const sessionID = createdSessionID(result);
+    return sessionID === null ? { failure: "session.fork returned no session id" } : { sessionID };
+  } catch (error) {
+    return { failure: detailText(error) };
   }
 }
 
@@ -9115,15 +9105,18 @@ async function createSwarmHostSession(
   roleAgent: string,
   wsPath: string,
   memberName: string,
-): Promise<{ sessionID: string; forkMode?: "native" | "context-injection" }> {
+): Promise<{ sessionID: string; forkMode?: "native" | "context-injection"; forkNote?: string }> {
   const createArgs: Record<string, unknown> = {
     agent: roleAgent,
     location: { directory: wsPath },
     ...(plan.effectiveModelRef !== undefined ? { model: plan.effectiveModelRef } : {}),
   };
+  let forkNote: string | undefined;
   if (state.forkRequested && state.nativeForkCandidate && state.forkSourceSessionID !== null) {
-    const forkedID = await tryNativeSessionFork(state.ctx, state.forkSourceSessionID, createArgs);
-    if (forkedID !== null) return { sessionID: forkedID, forkMode: "native" };
+    const forked = await tryNativeSessionFork(state.ctx, state.forkSourceSessionID, createArgs);
+    if ("sessionID" in forked) return { sessionID: forked.sessionID, forkMode: "native" };
+    forkNote = `the host could not fork the session (${boundedEcho(forked.failure)}); its recent messages were copied instead`;
+    loudSignal(state.ctx, "warn", `[teamwork] WARN: swarm_add ${memberName}: ${forkNote}`);
     if (state.forkPrefix === "") {
       state.forkPrefix = await fetchForkPrefix(state.forkSourceSessionID, state.ctx);
     }
@@ -9134,7 +9127,7 @@ async function createSwarmHostSession(
     const createdID = createdSessionID(created);
     if (createdID === null) throw new Error("session.create returned no session id");
     return state.forkRequested
-      ? { sessionID: createdID, forkMode: "context-injection" }
+      ? { sessionID: createdID, forkMode: "context-injection", ...(forkNote !== undefined ? { forkNote } : {}) }
       : { sessionID: createdID };
   } catch (error) {
     throw new InputError(
@@ -9321,6 +9314,7 @@ async function addNewSwarmMember(
       // when no model was resolvable and the host default applies.
       ...(plan.effectiveModelRef !== undefined ? { model: plan.effectiveModelRef } : {}),
       ...(createdSession.forkMode !== undefined ? { forkMode: createdSession.forkMode } : {}),
+      ...(createdSession.forkNote !== undefined ? { forkNote: createdSession.forkNote } : {}),
     };
   } catch (error) {
     if (workflowSlot !== null) {
@@ -19554,7 +19548,7 @@ function assertBoardPostMentionAndChannelCaps(
       `${prefix}mentions must contain at most ${MAX_BOARD_MENTIONS} distinct entries`,
     );
   }
-  const channelCount = channelsFromText(text).length;
+  const channelCount = addressedChannels(text).length;
   if (channelCount > MAX_BOARD_CHANNELS) {
     throw new InputError(
       `${prefix}message channels must contain at most ${MAX_BOARD_CHANNELS} distinct entries`,
@@ -19749,7 +19743,7 @@ async function resolveUnboundModelPlan(
     if (args.effort !== undefined) {
       planModelRef = await applyEffortVariant(
         args.ctx,
-        effortBaseRef(existing.model, true),
+        effortBaseRef(existing.model, args.modelRef !== undefined),
         args.effort,
         "swarm_add",
       );
@@ -20163,9 +20157,8 @@ async function rollbackAutoResumeReservation(
       updateMember(runDir, reservation.name, {
         state: "stopped",
         autoResumeCount: reservation.reservedCount - 1,
-        ...(reservation.priorLastAutoResumeAt !== undefined
-          ? { lastAutoResumeAt: reservation.priorLastAutoResumeAt }
-          : {}),
+        // 0 on the first resume: nothing was resumed, so no cooldown applies.
+        lastAutoResumeAt: reservation.priorLastAutoResumeAt ?? 0,
       });
     } catch {
       // A concurrent kill/removal owns the member now; keep its state.
@@ -20359,18 +20352,6 @@ function controlRequestTools(req: ControlRequest): string[] {
   }
 }
 
-function controlDoorbellText(canonical: string, text: string | undefined): string {
-  if (text === undefined) return `@${canonical} wake`;
-  if (
-    text === `@${canonical}` ||
-    text.startsWith(`@${canonical} `) ||
-    text.startsWith(`@${canonical}\t`)
-  ) {
-    return text;
-  }
-  return `@${canonical} ${text}`;
-}
-
 async function invokeControlRegisteredTool(
   deps: ControlPollerDeps,
   toolName: string,
@@ -20404,7 +20385,7 @@ async function executeControlRequest(
   if (target.state === "killed") throw new InputError(`cannot wake killed member: ${target.name}`);
   const textRaw = req.args["text"];
   const text = typeof textRaw === "string" && textRaw.trim() !== "" ? textRaw : undefined;
-  const doorbell = controlDoorbellText(target.name, text);
+  const doorbell = doorbellText(target.name, text);
   const shouldPrompt =
     target.sessionID !== null && (target.state === "stopped" || target.state === "working");
   if (shouldPrompt) {
