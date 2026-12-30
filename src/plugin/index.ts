@@ -261,7 +261,7 @@ import {
   type UpdateMemberPatch,
   type WakesMemberOptions,
   type WorkspaceMode,
-} from "../core/index.js"; import { boardAuthorName, loadRunConversation, markMemberReleased, teamworkRequestRevision, teamworkRequiredGates, teamworkRouteById, teamworkRunDirsForWorkspace, writeRunConversation } from "../core/index.js"; import type { RunConversationMode, RunHandle } from "../core/index.js"; import { buildUiRun, createUiBridge, registerUiRpc } from "./ui-bridge.js"; import { completeTeamworkPlan, TEAMWORK_PLAN_SCHEMA } from "./teamwork-plan.js"; import { clearSessionBackground, createTeamworkReports, decrementSessionBackground, noteSessionIdle, sessionBackgroundCount, specialistName, waitSessionBackground } from "./teamwork-reports.js"; import { shared } from "./shared.js"; import { noteRead, recoverWakes, wakeMentioned } from "./mention-wake.js"; import type { WakeDeps } from "./mention-wake.js"; import type { TeamworkReports } from "./teamwork-reports.js";
+} from "../core/index.js"; import { boardAuthorName, loadRunConversation, markMemberReleased, teamworkRequestRevision, teamworkRequiredGates, teamworkRouteById, teamworkRunDirsForWorkspace, writeRunConversation } from "../core/index.js"; import type { RunConversationMode, RunHandle } from "../core/index.js"; import { buildUiRun, createUiBridge, registerUiRpc } from "./ui-bridge.js"; import { completeTeamworkPlan, TEAMWORK_PLAN_SCHEMA } from "./teamwork-plan.js"; import { clearSessionBackground, createTeamworkReports, decrementSessionBackground, noteSessionIdle, sessionBackgroundCount, sessionBackgroundJobs, specialistName, waitSessionBackground } from "./teamwork-reports.js"; import { shared } from "./shared.js"; import { noteRead, recoverWakes, wakeMentioned } from "./mention-wake.js"; import type { WakeDeps } from "./mention-wake.js"; import type { TeamworkReports } from "./teamwork-reports.js";
 
 export interface PingInput {
   message?: string;
@@ -19162,6 +19162,15 @@ function lifecycleJobInfo(event: unknown): unknown {
   return nested ?? safeGet(event, "info");
 }
 
+/** What the host's background jobs run: a shell command, else the job's title. */
+function backgroundJobNames(jobs: unknown): string[] {
+  if (!Array.isArray(jobs)) return [];
+  return jobs.flatMap((job: unknown) => {
+    const name = [safeGet(job, "command"), safeGet(job, "title")].find((value) => typeof value === "string" && value.trim() !== "");
+    return typeof name === "string" ? [boundedEcho(name.replaceAll("`", "'").replace(/\s+/g, " ").trim())] : [];
+  });
+}
+
 /** A cancelled background job clears itself once the session is no longer busy. */
 function scheduleBackgroundGraceClear(hostCtx: unknown, sessionID: string, cleanupCalled: () => boolean): void {
   const timer = setTimeout(() => {
@@ -19304,7 +19313,7 @@ function registerSessionLifecycleHooks(
         if (sessionID === null) return;
         const background = safeGet(event, "background");
         const count = Array.isArray(background) ? background.length : 0;
-        const hasBackground = noteSessionIdle(sessionID, count);
+        const hasBackground = noteSessionIdle(sessionID, count, backgroundJobNames(background));
         if (!hasBackground) resumeUnwatchedTeamworkSession(setupState, hostCtx, sessionID, undefined, cleanupCalled);
       } catch (error) {
         loudSignal(hostCtx, "warn", `[teamwork] WARN: experimental.idle hook failed: ${detailText(error)}`);
@@ -23213,7 +23222,14 @@ function teamworkReports(ctx: unknown): TeamworkReports {
     cutOff: async (sessionID) => parseSessionGet(await requireHostSessionFn(ctx, "get")({ sessionID })).cutOff,
     lastReply: async (sessionID) => extractLastAssistantText(await requireHostSessionFn(ctx, "context")({ sessionID })),
     waitBackground: (sessionID) => waitSessionBackground(sessionID),
-  });
+    backgroundJobs: (sessionID) => sessionBackgroundJobs(sessionID),
+  }, undefined, backgroundWaitMs());
+}
+
+/** Undefined keeps the default; the live tests cannot wait minutes. */
+function backgroundWaitMs(): number | undefined {
+  const parsed = Number(process.env["TEAMWORK_BACKGROUND_WAIT_MS"]);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
 }
 
 /** Follow a specialist whose turn was started outside the watchers (direct prompt, background completion). */

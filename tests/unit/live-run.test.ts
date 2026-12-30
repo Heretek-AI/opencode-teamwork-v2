@@ -612,6 +612,83 @@ describe("specialist reports on a failing host", () => {
     expect(core.loadMembers(run.runDir).members.find((member) => member.name === "implementer-1")?.state).toBe("stopped");
   });
 
+  /** One implementer whose turn ends with a job still running. */
+  function leftRunning(limitMs: number) {
+    const { run, session } = teamRun();
+    const host = fakeSessions();
+    const background = backgroundGate();
+    let deleted = false;
+    const unlessDeleted = <T>(ask: (id: string) => Promise<T>) => async (id: string): Promise<T> => {
+      if (deleted) throw new Error("session not found");
+      return await ask(id);
+    };
+    const reports = createTeamworkReports(
+      {
+        ...host.deps,
+        wait: unlessDeleted(host.deps.wait),
+        busy: unlessDeleted(host.deps.busy),
+        cutOff: async () => false,
+        lastReply: unlessDeleted(async (id) => host.replies.get(id) ?? ""),
+        waitBackground: () => background.wait(),
+        backgroundJobs: () => ["bun run dev"],
+      },
+      1,
+      limitMs,
+    );
+    const record = session("implementer", "implementer-1");
+    core.registerTeamworkSession(run.runDir, record);
+    reports.join(run.runDir, record);
+    host.start(record.sessionID);
+    reports.follow(run.runDir, record.sessionID);
+    background.start();
+    const state = () => core.loadMembers(run.runDir).members.find((member) => member.name === "implementer-1")?.state;
+    return { run, host, background, reports, record, state, remove: () => void (deleted = true) };
+  }
+
+  test("a command that never ends delays the report only for a while, and a later turn reports again", async () => {
+    const { run, host, background, reports, record, state } = leftRunning(60);
+    host.replies.set(record.sessionID, "The page works.");
+    await host.finish(record.sessionID);
+    expect(host.prompts).toEqual([]);
+    await Bun.sleep(80);
+    expect(host.prompts).toHaveLength(1);
+    expect(host.prompts[0]?.text).toContain("`bun run dev`");
+    expect(host.prompts[0]?.text).toContain("The page works.");
+    expect(state()).toBe("stopped");
+
+    host.start(record.sessionID);
+    reports.resumed(run.runDir, record.sessionID);
+    background.clear();
+    host.replies.set(record.sessionID, "The server ended.");
+    await host.finish(record.sessionID);
+    expect(host.prompts.map((prompt) => prompt.text.includes("Not final"))).toEqual([true, false]);
+  });
+
+  test("a turn that the finished command resumed is not cut short by the limit", async () => {
+    const { host, background, record } = leftRunning(60);
+    host.replies.set(record.sessionID, "Waiting for the tests.");
+    await host.finish(record.sessionID);
+    host.start(record.sessionID);
+    await Bun.sleep(100);
+    expect(host.prompts).toEqual([]);
+    host.replies.set(record.sessionID, "Tests passed.");
+    background.clear();
+    await host.finish(record.sessionID);
+    expect(host.prompts).toHaveLength(1);
+    expect(host.prompts[0]?.text).toContain("Tests passed.");
+  });
+
+  test("a specialist deleted while its command runs is reported, not left working", async () => {
+    const { host, background, record, state, remove } = leftRunning(60_000);
+    await host.finish(record.sessionID);
+    remove();
+    background.clear();
+    await settle();
+    expect(state()).toBe("stopped");
+    expect(host.prompts).toHaveLength(1);
+    expect(host.prompts[0]?.text).toContain("could not be read");
+  });
+
   test("resumed() follows a member marked working without a watcher", async () => {
     const { run, session } = teamRun();
     const host = fakeSessions();

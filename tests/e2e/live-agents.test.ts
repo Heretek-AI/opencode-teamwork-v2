@@ -38,6 +38,7 @@ interface TeamScriptOptions {
   backgroundTests?: boolean;
   stopAfterTests?: boolean;
   directFollowUp?: boolean;
+  leavesServer?: boolean;
 }
 
 /** A team that first tries to cheat at every step, then does the work. */
@@ -116,6 +117,8 @@ function teamScript(project: () => string, options: TeamScriptOptions = {}): (tu
         if (called(turn, "teamwork_gate").length === 0) return verdict("test_writer", "claimed without running anything");
         if (called(turn, "shell").length === 0) return shell;
         if (called(turn, "teamwork_gate").length === 1) return verdict("test_writer", "ran it");
+        if (options.leavesServer && called(turn, "shell").length === 1)
+          return { tool: "shell", args: { command: "sleep 600", description: "Serve the page", background: true } };
         return { text: "CHECKED-test_writer" };
       }
       case "success auditor":
@@ -258,16 +261,27 @@ describe("/teamwork specialists with their own turns", () => {
           called(t, "teamwork_gate", { op: "verdict", gate: "test_writer", verdict: "PASS" }).some((c) => c.result.includes('"ok":true')),
       ),
     );
-    const premature = live.turns.filter(
-      (t) => t.agent === "project orchestrator" && t.incoming.includes("Waiting for the backgrounded tests."),
-    );
-    expect(premature).toEqual([]);
     await live.until("the run completes", () =>
       live.turns.some((t) => called(t, "teamwork_gate", { op: "complete" }).some((c) => c.result.includes('"completed"'))),
     );
-    const reports = live.turns.filter((t) => t.agent === "project orchestrator" && t.incoming.includes("BG-TESTS-PASSED"));
+    // Counted at the end, so that an early report cannot arrive after the check.
+    const reports = live.turns.filter((t) => t.agent === "project orchestrator" && t.incoming.includes("Report from test-writer-1"));
     expect(reports).toHaveLength(1);
+    expect(reports[0]?.incoming).toContain("BG-TESTS-PASSED");
     expect(readJson(runFile(live, "progress.json"))["phase"]).toBe("completed");
+  }, 150_000);
+
+  test("a server left running does not hold up the run", async () => {
+    let project = "";
+    const live = (host = await startLiveHost(teamScript(() => project, { leavesServer: true }), [], { TEAMWORK_BACKGROUND_WAIT_MS: "3000" }));
+    project = live.project;
+    await approveRequest(live);
+    await live.until("the run completes", () =>
+      live.turns.some((t) => called(t, "teamwork_gate", { op: "complete" }).some((c) => c.result.includes('"completed"'))),
+    );
+    const reports = live.turns.filter((t) => t.agent === "project orchestrator" && t.incoming.includes("Report from test-writer-1"));
+    expect(reports).toHaveLength(1);
+    expect(reports[0]?.incoming).toContain("`sleep 600`");
   }, 150_000);
 
   test("a follow-up prompt sent directly to a stopped specialist reaches the orchestrator", async () => {

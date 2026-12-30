@@ -126,8 +126,8 @@ async function listeningAt(server: ChildProcess, output: () => string): Promise<
   throw new Error(`opencode serve did not start:\n${output()}`);
 }
 
-/** The permissions a person gets without any setting, except that shell commands matching `ask` ask. */
-export async function startLiveHost(script: Script, ask: readonly string[] = []): Promise<LiveHost> {
+/** The permissions a person gets without any setting, except that shell commands matching `ask` ask; `settings` are environment variables of the host. */
+export async function startLiveHost(script: Script, ask: readonly string[] = [], settings: Record<string, string> = {}): Promise<LiveHost> {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "teamwork-live-")));
   const project = join(root, "project");
   const plugin = join(project, ".opencode/plugins/teamwork");
@@ -174,6 +174,7 @@ export async function startLiveHost(script: Script, ask: readonly string[] = [])
     OPENCODE_DISABLE_AUTOUPDATE: "1",
     NO_PROXY: "127.0.0.1,localhost",
     GIT_CONFIG_GLOBAL: "/dev/null",
+    ...settings,
   };
   // The model is a machine-wide setting; the person's own machine has one too.
   mkdirSync(join(root, "config/opencode"), { recursive: true });
