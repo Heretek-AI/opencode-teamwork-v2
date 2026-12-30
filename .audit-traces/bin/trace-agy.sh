@@ -285,6 +285,9 @@ RUN_BASE="$(date -u +%Y%m%dT%H%M%SZ)-$$"
 BUNDLE="$(mktemp -d "$AUDIT_ROOT/$TEAM_ID/${RUN_BASE}-XXXXXX")" || exit 1
 RUN_ID="${BUNDLE##*/}"
 mkdir -p "$BUNDLE/state-snapshot" "$BUNDLE/agent-traces" || exit 1
+# Removed only once MANIFEST.sha256 covers the bundle, so a run that is killed
+# at any point, SIGKILL included, says so itself (#1402).
+echo "# INCOMPLETE: this run did not finish; do not use the bundle as evidence" >"$BUNDLE/INCOMPLETE.txt" || exit 1
 RAW_DIR="$(mktemp -d /tmp/trace-agy.XXXXXX)" || exit 1
 trap 'rm -rf "$RAW_DIR"' EXIT
 # Staged INCOMPLETE markers for sibling sort failures (#661 P3) whose
@@ -1432,7 +1435,7 @@ PYEOF
 }
 
 manifest_expected_count() { # bundle files the MANIFEST must list (recipe excludes MANIFEST.sha256 + .MANIFEST.tmp)
-  (cd "$BUNDLE" && find . -type f ! -name MANIFEST.sha256 ! -name .MANIFEST.tmp -print0 2>/dev/null | tr -cd '\000' | wc -c) | awk '{print $1 + 0}'
+  (cd "$BUNDLE" && find . -type f ! -name MANIFEST.sha256 ! -name .MANIFEST.tmp ! -path ./INCOMPLETE.txt -print0 2>/dev/null | tr -cd '\000' | wc -c) | awk '{print $1 + 0}'
 }
 
 finish_manifest() {
@@ -1451,7 +1454,7 @@ finish_manifest() {
     (
       set -o pipefail
       cd "$BUNDLE" || exit 1
-      find . -type f ! -name MANIFEST.sha256 ! -name .MANIFEST.tmp -print0 | sort -z | xargs -0 sha256sum >".MANIFEST.tmp"
+      find . -type f ! -name MANIFEST.sha256 ! -name .MANIFEST.tmp ! -path ./INCOMPLETE.txt -print0 | sort -z | xargs -0 sha256sum >".MANIFEST.tmp"
       inner_rc=$?
       mv ".MANIFEST.tmp" MANIFEST.sha256 || exit 1
       exit "$inner_rc"
@@ -1469,6 +1472,7 @@ finish_manifest() {
     '' | *[!0-9]*) manifest_lines=0 ;;
     esac
     if [ "$gen_rc" -eq 0 ] && [ "$expected" = "$manifest_lines" ]; then
+      rm -f "$BUNDLE/INCOMPLETE.txt"
       if [ "$mismatch" -eq 0 ]; then
         return 0
       fi

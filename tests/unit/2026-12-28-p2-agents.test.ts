@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
-// #1308: all five shipped agent prompts misstated the teamwork_board_read
+// #1308: all five swarm agent prompts misstated the teamwork_board_read
 // `sinceSeq` default as 0. Ground truth is the shipped plugin schema
 // description in src/plugin/index.ts ("Without since/sinceSeq the most
 // recent `limit` messages are returned; with one, the oldest `limit`

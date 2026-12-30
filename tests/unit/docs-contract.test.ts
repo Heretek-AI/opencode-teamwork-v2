@@ -563,6 +563,44 @@ describe("agents frontmatter contract", () => {
     ).toThrow(/unquoted plain scalar contains ': '/);
   });
 
+  test("every shipped agent has exactly the permissions listed here, in order (#1401)", () => {
+    const base = ["deny *", "allow read", "ask read *.env", "ask read *.env.*", "allow read *.env.example"];
+    const allow = (...actions: string[]): string[] => actions.map((action) => `allow ${action}`);
+    const deny = (...actions: string[]): string[] => actions.map((action) => `deny ${action}`);
+    const search = allow("glob", "grep");
+    const board = allow("teamwork_board_read", "teamwork_board_post", "teamwork_board_wait");
+    // The tools themselves decide which role may record, spawn, plan or rotate.
+    const pipeline = allow("teamwork_status", "teamwork_gate", "teamwork_rotate", "teamwork_spawn", "teamwork_interview", "teamwork_plan");
+    const readOnly = [...base, ...search, ...board, ...pipeline, ...deny("edit", "shell", "subagent")];
+    const builder = [...base, ...search, ...allow("edit", "shell", "external_directory"), ...board, "allow teamwork_status", "deny subagent"];
+    const expected: Record<(typeof AGENT_FILES)[number], string[]> = {
+      "coordinator.md": [],
+      "worker.md": [...base, ...search, ...allow("edit", "shell", "external_directory"), ...board, "allow teamwork_swarm_channel", "deny subagent"],
+      "narrator.md": [...base, "allow teamwork_board_read", "deny teamwork_board_wait", ...allow("teamwork_view_write", "teamwork_swarm_channel"), ...deny("edit", "shell", "subagent", "teamwork_board_post")],
+      "monitor.md": [...base, ...allow("teamwork_board_read", "teamwork_board_wait", "teamwork_board_post", "teamwork_monitor_wait", "teamwork_swarm_channel"), ...deny("edit", "shell", "subagent")],
+      "verifier.md": [...base, ...search, ...allow("shell", "external_directory"), ...board, ...allow("teamwork_swarm_status", "teamwork_swarm_channel"), ...deny("edit", "subagent")],
+      "teamwork.md": [...base, ...search, "allow external_directory", ...board, ...allow("teamwork_status", "teamwork_gate", "teamwork_rotate", "teamwork_start", "teamwork_spawn", "teamwork_interview", "teamwork_plan", "question"), ...deny("edit", "shell", "subagent")],
+      "teamwork-interviewer.md": readOnly,
+      "teamwork-orchestrator.md": readOnly,
+      "teamwork-spec-miner.md": readOnly,
+      "teamwork-spec-reviewer.md": readOnly,
+      "teamwork-test-writer.md": [...base, ...search, ...allow("shell", "external_directory"), ...board, ...allow("teamwork_status", "teamwork_gate", "edit"), "deny subagent"],
+      "teamwork-implementer.md": builder,
+      "teamwork-reviewer.md": readOnly,
+      "teamwork-challenger.md": readOnly,
+      "teamwork-critic.md": readOnly,
+      "teamwork-auditor.md": readOnly,
+      "teamwork-victory-auditor.md": [...base, ...search, "allow external_directory", ...board, ...pipeline, "deny edit", "allow shell", "deny subagent"],
+      "teamwork-dependency.md": readOnly,
+      "teamwork-explorer.md": readOnly,
+      "teamwork-worker.md": builder,
+    };
+    for (const file of AGENT_FILES) {
+      const rules = parseAgentFrontmatter(readRepo(`agents/${file}`), `agents/${file}`).permissions;
+      expect(rules.map((rule) => `${rule.effect} ${rule.action}${rule.resource === "*" ? "" : ` ${rule.resource}`}`), file).toEqual(expected[file]);
+    }
+  });
+
   test("all shipped agents carry strict frontmatter with expected keys, modes and permissions", () => {
     const expectedKeys: Record<(typeof AGENT_FILES)[number], string[]> = {
       "coordinator.md": ["description", "mode", "name"],

@@ -43,7 +43,7 @@ nothing under the old layout exists anymore; do not resurrect it.
 ```sh
 bun run check      # typecheck + lint + unit suite
 bun test tests/e2e/live-agents.test.ts   # real host, scripted model, no account; also a CI job; OPENCODE_BIN picks the binary
-bun run test:e2e   # the above + real-model tests (tests/e2e/runtime.test.ts; bundled plugin, no mocked loader) + direct-import scaffold smoke (tests/e2e/e2e.test.ts, not host coverage)
+bun run test:e2e   # the above + real-model tests (tests/e2e/runtime.test.ts; bundled plugin, no mocked loader)
 ```
 
 E2E quirks: `plugin list` truncates on first background contact with a fresh

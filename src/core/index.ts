@@ -6353,7 +6353,7 @@ export interface MemberRecord {
    * budget, not a remaining balance, and not a host-reported quota: the
    * host exposes no per-model remaining-allowance surface). The monitor
    * warns when the member's cumulative session tokens (session.get
-   * extraction, cache-excluded per GT §8) reach it. Absent = unknown, no
+   * extraction, cached tokens included) reach it. Absent = unknown, no
    * warning. Distinct from {@link assertModelAvailable}'s caller-supplied
    * *remaining* number (see its doc).
    */

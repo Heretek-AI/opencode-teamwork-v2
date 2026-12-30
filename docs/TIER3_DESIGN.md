@@ -452,8 +452,8 @@ any dynamic-code sink, gated or not).
 - `parallel(items, fn)`: `Promise.all`; first failure ⇒ `interrupt` all
   in-flight siblings (PROVEN), `wait` them, rethrow. `pipeline`: sequential.
 - `with_budget(fn, {max_tokens?, max_agents?, max_seconds?|timeout?})`:
-  counters from `session.get().tokens` — `total = input+output+reasoning`
-  (**cache excluded**, per GT §8 live-stream semantics, not the SKILL text);
+  counters from `session.get().tokens` — `total = input+output+reasoning+cache`
+  (cache reads and writes count, as in agy's `_add_tokens`; #1406);
   checked after each completed agent/turn and against wall-clock via racing
   `wait` promises; breach ⇒ interrupt in-flight, throw `BudgetExceeded`
   (script-visible class). `tokens_used()` reads the same counters.

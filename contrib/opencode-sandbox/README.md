@@ -111,18 +111,18 @@ OPENCODE_SANDBOX_MAGPIE_KEY=<key> ./contrib/opencode-sandbox/run.sh \
 Built-in checks in `suite_runner.py`:
 
 - `t0-plugin-load` — `opencode debug agents --standalone --log-level debug
-  --print-logs` lists the five agents (modes pinned, no bogus `README`
-  agent), logs `loading plugin`/`teamwork.js`, `[teamwork] registered 19
+  --print-logs` lists the five swarm agents (modes pinned, no bogus `README`
+  agent), logs `loading plugin`/`teamwork.js`, `[teamwork] registered 26
   tools`, and both hook registrations (`permission hook (evaluate)` + `tool
   hook (execute.before)`), with no `failed to load plugin` or degraded WARN.
 - `t0-plugin-only-agents` — plugin copied alone (no `.opencode/agents`
-  directory) still exposes all five agents through `agent.transform`; proves
+  directory) still exposes all five swarm agents through `agent.transform`; proves
   installing the plugin alone installs the agents.
 - `t0-cli-doctor` — staged `opencode-teamwork doctor` exits 0.
 
 ### Tier 1 — Deterministic contract/tools matrix (offline mock)
 
-`scenarios/t1-*.json` covers all 19 `teamwork_*` tools, swarm lifecycle,
+`scenarios/t1-*.json` covers all 26 `teamwork_*` tools, swarm lifecycle,
 `share` workspaces, swarm controls/title/channels/model/prompt/status/kill,
 tool-body denials, declarative workflows, and CLI lifecycle/doctor. The mock
 backend is required for Tier 1; running Tier 1 with `--backend magpie` marks

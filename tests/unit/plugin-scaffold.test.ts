@@ -2,12 +2,53 @@ import { describe, expect, test } from "bun:test";
 import { VERSION } from "../../src/core/index.ts";
 import plugin from "../../src/plugin/index.ts";
 
+/** Runs setup against a host that records what it registers. */
+function load() {
+  const tools: Array<{
+    name: string;
+    options?: { namespace?: unknown; codemode?: unknown };
+    execute: (input: Record<string, unknown>) => Promise<{ content: Array<{ type: string; text: string }>; metadata?: Record<string, unknown> }>;
+  }> = [];
+  const namespaceCalls: Array<{ name?: unknown; description?: unknown }> = [];
+  type HookHandler = (event: Record<string, unknown>) => void;
+  // #647: mirror the real host ToolDomain/permission registrar shapes:
+  // `permission.hook("evaluate", handler)` and
+  // `tool.hook("execute.before", handler)`; there is no `tool.execute`.
+  const permissionHookNames: string[] = [];
+  const permissionHandlers: HookHandler[] = [];
+  const toolHookNames: string[] = [];
+  const toolHandlers: HookHandler[] = [];
+  const ctx = {
+    location: { directory: import.meta.dir },
+    tool: {
+      transform: (fn: (editor: { namespace: (ns: never) => void; add: (t: never) => void }) => void) =>
+        fn({
+          namespace: (ns: never) => namespaceCalls.push(ns as never),
+          add: (tool: never) => tools.push(tool as never),
+        }),
+      hook: (name: string, handler: HookHandler) => {
+        toolHookNames.push(name);
+        toolHandlers.push(handler);
+      },
+    },
+    permission: {
+      hook: (name: string, handler: HookHandler) => {
+        permissionHookNames.push(name);
+        permissionHandlers.push(handler);
+      },
+    },
+  };
+  const cleanup = plugin.setup(ctx as unknown as Parameters<typeof plugin.setup>[0]);
+  return { tools, namespaceCalls, permissionHookNames, permissionHandlers, toolHookNames, toolHandlers, cleanup };
+}
+
 /**
- * M2 scaffold E2E: proves the plugin module loads under bun and exposes the
+ * Direct-import smoke test, run by `bun run check` (it used to sit unrun in
+ * `tests/e2e/` and had gone red, #1400): proves the plugin module loads under bun and exposes the
  * §9 `{ id, setup }` shape, and that setup actually registers + executes its
  * tools under a direct import. This file is NOT real-runtime coverage: it
  * never loads through the OpenCode host loader. Real-runtime coverage lives
- * in `runtime.test.ts` (installed `opencode` binary, bundled plugin) —
+ * in `tests/e2e/` (installed `opencode` binary, bundled plugin) —
  * do not count this scaffold toward host e2e coverage (#223).
  *
  * #416/#647 retarget: this scaffold asserts HOST-VISIBLE behavior only — the
@@ -23,7 +64,7 @@ import plugin from "../../src/plugin/index.ts";
  * effect/denied there (GROUND_TRUTH §9), so its deny is not claimed as
  * enforcement here.
  */
-describe("e2e scaffold (M2 placeholder, real runtime in runtime.test.ts)", () => {
+describe("plugin module loaded directly (real host coverage is in tests/e2e)", () => {
   test("plugin loads with id/setup and core VERSION is present", () => {
     expect(plugin.id).toBe("opencode-teamwork");
     expect(typeof plugin.setup).toBe("function");
@@ -31,43 +72,8 @@ describe("e2e scaffold (M2 placeholder, real runtime in runtime.test.ts)", () =>
     expect(VERSION.length).toBeGreaterThan(0);
   });
 
-  test("setup registers all 26 tools (set + namespace/codemode), ping executes, hooks register + permission denies (#416/#647)", async () => {
-    const tools: Array<{
-      name: string;
-      options?: { namespace?: unknown; codemode?: unknown };
-      execute: (input: Record<string, unknown>) => Promise<{ content: Array<{ type: string; text: string }> }>;
-    }> = [];
-    const namespaceCalls: Array<{ name?: unknown; description?: unknown }> = [];
-    type HookHandler = (event: Record<string, unknown>) => void;
-    // #647: mirror the real host ToolDomain/permission registrar shapes:
-    // `permission.hook("evaluate", handler)` and
-    // `tool.hook("execute.before", handler)`; there is no `tool.execute`.
-    const permissionHookNames: string[] = [];
-    const permissionHandlers: HookHandler[] = [];
-    const toolHookNames: string[] = [];
-    const toolHandlers: HookHandler[] = [];
-    const ctx = {
-      location: { directory: import.meta.dir },
-      tool: {
-        transform: (fn: (editor: { namespace: (ns: never) => void; add: (t: never) => void }) => void) =>
-          fn({
-            namespace: (ns: never) => namespaceCalls.push(ns as never),
-            add: (tool: never) => tools.push(tool as never),
-          }),
-        hook: (name: string, handler: HookHandler) => {
-          toolHookNames.push(name);
-          toolHandlers.push(handler);
-        },
-      },
-      permission: {
-        hook: (name: string, handler: HookHandler) => {
-          permissionHookNames.push(name);
-          permissionHandlers.push(handler);
-        },
-      },
-    };
-    plugin.setup(ctx as unknown as Parameters<typeof plugin.setup>[0]);
-
+  test("setup registers all 26 tools (set + namespace/codemode) and ping executes (#416)", async () => {
+    const { tools, namespaceCalls, cleanup } = load();
     expect(namespaceCalls).toEqual([{ name: "teamwork", description: expect.any(String) }]);
     const registeredNames = tools.map((tool) => tool.name);
     expect(new Set(registeredNames).size).toBe(registeredNames.length);
@@ -107,10 +113,15 @@ describe("e2e scaffold (M2 placeholder, real runtime in runtime.test.ts)", () =>
 
     const ping = tools.find((tool) => tool.name === "ping");
     if (!ping) throw new Error("ping tool not registered by scaffold setup");
-    expect(await ping.execute({ message: "scaffold" })).toEqual({
-      content: [{ type: "text", text: "pong:scaffold" }],
-    });
+    const pong = await ping.execute({ message: "scaffold" });
+    expect(pong.content).toEqual([{ type: "text", text: "pong:scaffold" }]);
+    expect(pong.metadata?.["cliPath"]).toBeString();
 
+    cleanup();
+  });
+
+  test("setup registers both hooks and the permission hook denies (#647)", () => {
+    const { permissionHookNames, permissionHandlers, toolHookNames, toolHandlers, cleanup } = load();
     // #647: host-visible hook registration happens under the canonical SHORT
     // names on the real host registrar shapes (never the long aliases).
     expect(permissionHookNames).toEqual(["evaluate"]);
@@ -140,5 +151,6 @@ describe("e2e scaffold (M2 placeholder, real runtime in runtime.test.ts)", () =>
     expect(() => {
       before({ tool: "teamwork_view_write", agent: "alice", effect: "allow" });
     }).not.toThrow();
+    cleanup();
   });
 });

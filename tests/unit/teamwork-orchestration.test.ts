@@ -530,6 +530,57 @@ describe("/teamwork flat session orchestration, depth budget, rotation and owner
     cleanup();
   });
 
+  test("a plan that gives a track a linked folder is refused with the real one to name", async () => {
+    const host = makeHost();
+    const { cleanup, runId } = await setupApprovedRun(host, "linked plan");
+    const plan = host.tools.get("plan");
+    if (!plan) throw new Error("missing plan tool");
+    mkdirSync(join(workspace, "packages", "a"), { recursive: true });
+    symlinkSync(join(workspace, "packages", "a"), join(workspace, "linked-a"));
+    const outcome = async (ownedPaths: string[]) =>
+      textOf(await plan.execute({ runId, plan: { milestones: [{ id: "m1", title: "A" }], workstreams: [{ trackId: "impl", role: "implementer", milestoneId: "m1", ownedPaths }] } }, { agent: "build" }));
+    expect(await outcome(["linked-a/x.ts"])).toMatch(/^ERROR: .*goes through a symbolic link; own .*packages\/a\/x\.ts.* instead/);
+    expect(await outcome(["packages/a", "not-made-yet/x.ts"])).not.toContain("ERROR");
+    rmSync(join(workspace, "linked-a"));
+    cleanup();
+  });
+
+  test("a link inside an owned folder does not open files outside it", async () => {
+    const host = makeHost("TRANSCRIPT", { getResponse: () => ({ time: { idle: 123 }, outcome: "succeeded" }) });
+    const { cleanup, runId } = await setupApprovedRun(host, "link goal");
+    const plan = host.tools.get("plan");
+    const spawn = host.tools.get("spawn");
+    const hook = host.hooks.permission;
+    if (!plan || !spawn || !hook) throw new Error("missing teamwork tools");
+    parseJson(await plan.execute({
+      runId,
+      plan: { milestones: [{ id: "m1", title: "Notes tool" }], workstreams: [{ trackId: "impl", role: "implementer", milestoneId: "m1", ownedPaths: ["src/a"] }] },
+    }, { agent: "build" }));
+    const worker = parseJson(await spawn.execute({ runId, role: "implementer", trackId: "impl" }, { agent: "build" }));
+    const effect = (resource: string): unknown => {
+      const event: Record<string, unknown> = { sessionID: worker["sessionID"], agent: "teamwork-implementer", action: "edit", resources: [resource], effect: "allow" };
+      hook(event);
+      return event["effect"];
+    };
+    const outside = mkdtempSync(join(tmpdir(), "teamwork-outside-"));
+    try {
+      mkdirSync(join(workspace, "src", "a"), { recursive: true });
+      mkdirSync(join(workspace, "src", "b"), { recursive: true });
+      expect(effect("src/a/new/file.ts")).toBe("allow");
+      symlinkSync(outside, join(workspace, "src", "a", "away"));
+      symlinkSync(join(workspace, "src", "b"), join(workspace, "src", "a", "sibling"));
+      symlinkSync(join(outside, "not-there-yet"), join(workspace, "src", "a", "broken"));
+      symlinkSync(join(workspace, "src", "a"), join(workspace, "same"));
+      expect(effect("src/a/away/x.ts")).toBe("deny");
+      expect(effect("src/a/sibling/x.ts")).toBe("deny");
+      expect(effect("src/a/broken")).toBe("deny");
+      expect(effect("same/x.ts")).toBe("allow");
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+      cleanup();
+    }
+  });
+
   test("gates that judge the tests wait until the Test Writer has reported", async () => {
     const host = makeHost();
     const { cleanup, runId, runDir } = await setupApprovedRun(host, "order goal");
