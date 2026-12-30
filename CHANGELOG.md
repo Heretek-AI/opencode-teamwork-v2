@@ -9,6 +9,7 @@ All notable changes documented here (Keep a Changelog, Semver).
 - A `/teamwork` milestone that is dropped from the plan and added again no longer keeps its old gate verdicts.
 - `/teamwork` in a folder that already has files works there. It used to point the team at a new empty folder under `~/teamwork_projects` until somebody said otherwise.
 - Saying that every shortcut is off limits gives the strictest integrity mode. The interview never explained what `true` meant, so a real model sent the opposite and got the loosest one.
+- The reviewer, challenger and auditor of a `/teamwork` run may open the run's own folder, where the raw logs they judge are kept. Every other folder outside the project stays closed to them.
 - A package name such as `@opentui/core` in a board post is no longer taken for a mention, and a post with several unknown names is refused once with all of them.
 
 ## [1.5.0] - 2026-12-30 — `/teamwork` Sentinel pipeline, `./tui`, `/swarm`, and Agent View
