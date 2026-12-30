@@ -154,6 +154,35 @@ describe("specialist reports", () => {
     expect(host.warnings).toEqual([]);
   });
 
+  test("a specialist that told the board it is done is not quoted there a second time", async () => {
+    const { run, host, reports, add } = team();
+    add("orchestrator", "orchestrator-1");
+    add("implementer", "implementer-1");
+    const done = () => core.readBoard(run.runDir).filter((post) => post.from === "implementer-1" && post.kind === "done").length;
+    core.appendBoardMessage(run.runDir, core.doneMessage("Wrote the store.", "implementer-1"));
+    host.replies.set("ses_implementer-1", "Wrote the store, all of it.");
+    await host.finish("ses_implementer-1");
+    expect(done()).toBe(1);
+    expect(host.prompts.at(-1)?.text).toContain("all of it");
+
+    // Its next turn is new work, so the post of the last one does not count.
+    host.start("ses_implementer-1");
+    reports.resumed(run.runDir, "ses_implementer-1");
+    await host.finish("ses_implementer-1");
+    expect(done()).toBe(2);
+  });
+
+  test("an orchestrator does not wait for the Sentinel, which waits for it", async () => {
+    const { run, host, add } = team();
+    add("orchestrator", "orchestrator-1");
+    if (!core.loadMembers(run.runDir).members.some((member) => member.name === "coordinator"))
+      core.addMember(run.runDir, { name: "coordinator", role: "coordinator", sessionID: "ses_person", agent: "teamwork" });
+    core.updateMember(run.runDir, "coordinator", { state: "working" });
+    host.replies.set("ses_orchestrator-1", "All milestones passed.");
+    await host.finish("ses_orchestrator-1");
+    expect(host.prompts.map((prompt) => prompt.sessionID)).toEqual(["ses_person"]);
+  });
+
   test("the final audit goes to the person's conversation, a rejected one back to the team", async () => {
     const { run, host, add } = team();
     add("orchestrator", "orchestrator-1");
@@ -551,6 +580,43 @@ describe("a member this process already knew", () => {
     await settle();
     expect(host.prompts).toHaveLength(2);
     expect(host.prompts[1]?.text).toContain("@parser second");
+  });
+  test("a finished specialist wakes for its own name, not for an announcement to everyone", async () => {
+    const { run, session } = teamRun();
+    const host = fakeSessions();
+    const specialists = createTeamworkReports({ ...host.deps, cutOff: async () => false, lastReply: async () => "Done." }, 1);
+    const deps = { ...host.deps, specialists };
+    for (const name of ["orchestrator-1", "implementer-1", "reviewer-1"]) {
+      const record = session(name === "orchestrator-1" ? "orchestrator" : name === "reviewer-1" ? "reviewer" : "implementer", name);
+      core.registerTeamworkSession(run.runDir, record);
+      specialists.join(run.runDir, record);
+    }
+    core.updateMember(run.runDir, "implementer-1", { state: "stopped" });
+    const post = (text: string) => wakeMentioned(deps, run.runDir, run.runId, core.appendBoardMessage(run.runDir, { from: "orchestrator-1", text }));
+    post("@all the store format changed");
+    await settle();
+    // The reviewer still works, so it has to know.
+    expect(host.prompts.map((prompt) => prompt.sessionID).sort()).toEqual(["ses_person", "ses_reviewer-1"]);
+    restartHost();
+    recoverWakes(deps, run.runDir, run.runId);
+    await settle();
+    expect(host.prompts.map((prompt) => prompt.sessionID)).not.toContain("ses_implementer-1");
+    wakeMentioned(deps, run.runDir, run.runId, core.appendBoardMessage(run.runDir, { from: "orchestrator-1", text: "@implementer-1 fix the empty list", allowInactiveMentions: ["implementer-1"] }));
+    await settle();
+    expect(host.prompts.at(-1)?.sessionID).toBe("ses_implementer-1");
+    expect(host.prompts.at(-1)?.text).not.toContain("format changed");
+  });
+
+  test("@sentinel reaches the person's conversation in a /teamwork run, and nobody in a swarm", async () => {
+    const { run, session } = teamRun();
+    const record = session("orchestrator", "orchestrator-1");
+    core.registerTeamworkSession(run.runDir, record);
+    core.addMember(run.runDir, { name: "orchestrator-1", role: record.agentId, sessionID: record.sessionID, agent: record.agentId });
+    const post = (text: string) => core.appendBoardMessage(run.runDir, { from: "orchestrator-1", text }).mentions;
+    expect(post("@sentinel all milestones passed")).toEqual(["coordinator"]);
+    expect(post("@coordinator and @sentinel-1: ready")).toEqual(["coordinator"]);
+    const other = swarm("parser");
+    expect(() => core.appendBoardMessage(other.runDir, { from: "parser", text: "@sentinel hello" })).toThrow("addressed nobody");
   });
 });
 

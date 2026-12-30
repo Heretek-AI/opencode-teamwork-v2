@@ -1170,17 +1170,34 @@ describe("verifier shell mutation guard unwraps wrappers and control constructs"
   }
 });
 
-describe("verifier shell mutation guard joins multi-resource commands", () => {
-  test("denies split sed -i resources", () => {
-    expect(shellResourcesEffect(["sed", "-i", "s/a/b/", "x.ts"])).toBe("deny");
+// OpenCode 2.6.7 lists the simple commands of a line, e.g. `a && b | c` as ["a", "b", "c"], never the words of one.
+describe("verifier shell mutation guard reads each resource as one command", () => {
+  test("denies sed -i among other commands", () => {
+    expect(shellResourcesEffect(["git status", "sed -i s/a/b/ x.ts"])).toBe("deny");
+  });
+
+  test("allows a multi-line script next to other commands", () => {
+    const script = "bun -e '\nconst checks=[[\"even=6\", (n)=>n>1]];\nfor(const [name,ok] of checks) console.log((ok(2)?\"PASS \":\"FAIL \")+name);\nconsole.log(`${checks.length} checks`);\n' 2>&1";
+    expect(shellResourcesEffect([script])).toBe("allow");
+    expect(shellResourcesEffect([script, "echo EXIT:$?", "git status --porcelain"])).toBe("allow");
+  });
+
+  test("denies a shell that gets its script from a pipe, which arrives without the pipe", () => {
+    expect(shellResourcesEffect(["echo 'sed -i s/a/b/ x.ts'", "sh"])).toBe("deny");
+    expect(shellResourcesEffect(["cat fix.txt", "/bin/bash -s"])).toBe("deny");
+    expect(shellResourcesEffect(["echo ok", "bash run-tests.sh"])).toBe("allow");
+  });
+
+  test("knows a variable that an earlier command set", () => {
+    expect(shellResourcesEffect(["CMD='sed -i s/a/b/ x.ts'", "eval \"$CMD\""])).toBe("deny");
   });
 
   test("denies a mutation in one of several resource parts", () => {
     expect(shellResourcesEffect(["bun test", "eslint --fix src/"])).toBe("deny");
   });
 
-  test("allows split benign resources", () => {
-    expect(shellResourcesEffect(["bun", "test"])).toBe("allow");
+  test("allows several harmless commands", () => {
+    expect(shellResourcesEffect(["bun test 2>&1", "tail -3"])).toBe("allow");
   });
 });
 
@@ -1682,7 +1699,7 @@ describe("#820 verifierShellMutation fails closed on non-string array elements",
         },
         { label: "all-string benign array", resources: ["bun test"], expected: "allow" },
         { label: "all-string benign string", resources: "bun test", expected: "allow" },
-        { label: "all-string mutation array", resources: ["sed", "-i", "s/a/b/", "x.ts"], expected: "deny" },
+        { label: "all-string mutation array", resources: ["git status", "sed -i s/a/b/ x.ts"], expected: "deny" },
       ];
       for (const item of cases) {
         const event: Record<string, unknown> = {
@@ -2076,7 +2093,7 @@ describe("#828 verifierShellMutation closes perl/builtin/here-string/time/find/a
         ["perl -0i", 'perl -0i -pe "s/a/b/" src/index.ts'],
         ["builtin eval", "builtin eval 'echo MUTATED > be.txt'"],
         ["bash here-string", "bash <<< 'sed -i s/a/b/ f'"],
-        ["array-split bash -c", ["bash", "-c", "env", "sed", "-i", "s/a/b/", "f"]],
+        ["bash -c among other commands", ["echo ok", "bash -c 'env sed -i s/a/b/ f'"]],
         ["find -delete", "find . -name '*.tmp' -delete"],
         ["find -fprintf", "find . -fprintf out.txt '%p\\n'"],
         ["time -o", "/usr/bin/time -o out.txt echo ok"],

@@ -126,7 +126,7 @@ async function listeningAt(server: ChildProcess, output: () => string): Promise<
   throw new Error(`opencode serve did not start:\n${output()}`);
 }
 
-/** Everything is allowed, except shell commands that match `ask`. */
+/** The permissions a person gets without any setting, except that shell commands matching `ask` ask. */
 export async function startLiveHost(script: Script, ask: readonly string[] = []): Promise<LiveHost> {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "teamwork-live-")));
   const project = join(root, "project");
@@ -153,7 +153,7 @@ export async function startLiveHost(script: Script, ask: readonly string[] = [])
     JSON.stringify({
       model: "scripted/scripted",
       experimental: { subagent_depth: 2 },
-      permissions: [{ action: "*", resource: "*", effect: "allow" }, ...ask.map((resource) => ({ action: "shell", resource, effect: "ask" }))],
+      permissions: [...ask.map((resource) => ({ action: "shell", resource, effect: "ask" }))],
       providers: {
         scripted: {
           package: "@opencode/ai/providers/openai-compatible",

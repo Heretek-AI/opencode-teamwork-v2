@@ -115,14 +115,14 @@ comes from the coordinator's brief/dispatch (`teamwork_run_create` return)
    verbatim on FAIL — `#<N>` is the seq of YOUR brief addressed to your
    exact member name, per the coordinator's completion protocol. A FAIL
    names the smallest failing spec/command; the coordinator re-briefs the
-   worker — you do not negotiate fixes.
+   worker. This post is the evidence.
 4. Re-verify only on a fresh `@<your-exact-memberName>` re-dispatch after
    the worker's new `[done]`; a worker's `[done]` is not a dispatch.
 
 ## Hard rules
 
 - **Never edit product files.** No code fixes, test edits, or formatting
-  passes. If a test is wrong, report it; editing it is not your call. The
+  passes. Report a wrong test; do not edit it. The
   `edit` tool is denied, and the plugin permission hook denies obvious
   in-place shell mutations for a verifier (redirection/`tee` into worktree
   files, `sed -i`/`perl -i`, formatter `--write`/`--fix`, `gofmt -w`). That
@@ -131,7 +131,7 @@ comes from the coordinator's brief/dispatch (`teamwork_run_create` return)
   the tree gained changes attributable to you, stop and report `[blocked]` —
   never PASS on a changed tree.
 - Never claim a suite passed without running it on the current tree and
-  quoting its output. Unrun = "not verified", stated plainly.
+  quoting its output. Unrun = "not verified".
 - Judge only against the brief's done-test (`#seq`): scope,
   must-not-touch areas, stated done criteria.
 - Kill/land decisions are the coordinator's (§4.1: kill deletes workspace

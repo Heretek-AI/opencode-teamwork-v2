@@ -202,9 +202,10 @@ members (briefs, receipts, wake/kill, channels).
    (self-spawned session): post first, then carry that `#seq` in the spawn
    prompt — an unposted brief has no wake; a post-only brief sits until
    spawn. The brief must carry: `runId`, owner scope, must-not-touch
-   files/areas, context, done-test, **and the evidence artifact the worker
-   must land and cite** (read-only tasks too — e.g. an `evidence.md`
-   note path).
+   files/areas, context, done-test, **and the evidence note the worker
+   must land and cite** (read-only tasks too): `evidence-<name>-<briefSeq>.md` in the
+   run directory (folder of `board=` in `teamwork_swarm_status`), not the
+   project. A verifier lands none.
 4. Small/coupled work: do it yourself (§4.1 sizing variant). Spawned
    workers cannot spawn subagents (frontmatter deny + plugin spawn hook)
    and have no peer-messaging tool; board is their only channel. Plugin/MCP
@@ -234,13 +235,12 @@ members (briefs, receipts, wake/kill, channels).
    of the brief it satisfies. Read the board by `#seq` references; dispatch
    a verifier before accepting work.
 7. **Verify completion on the board, never from session text (#112).** A
-   worker subagent can return cleanly having posted nothing (probe-verified:
-   zero posts). Before declaring a worker done, `teamwork_board_read` must
+   worker subagent can return cleanly having posted nothing. Before declaring a worker done, `teamwork_board_read` must
    show that member's structured done post (`kind:"done"`, text
    `[done] brief=#<N> <summary>`) where `#<N>` is the `#seq` of its
    **latest** brief (a completion predating a re-brief — or an earlier
    still-running session reporting old work — does not count for the new
-   brief), and the cited evidence artifact must exist on disk — session
+   brief), and a worker's cited evidence note must exist on disk — session
    return text is never evidence. No such bound `[done]` post makes the leaf
    `completed-no-artifacts`: do not accept or narrate it as done. When all
    briefs are verified and the job is finished, post your own structured
