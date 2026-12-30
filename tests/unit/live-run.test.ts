@@ -621,6 +621,8 @@ describe("a member this process already knew", () => {
     const say = (text: string) => core.appendBoardMessage(other.runDir, { from: "parser", text }).mentions;
     expect(say("[done] uses @opentui/core and `@types/node`, see @bench/")).toEqual(["bench"]);
     expect(say("@bench/parser: your turn")).toEqual(["bench"]);
+    const toAll = { from: "parser", text: "uses `@all/core`", mentions: ["all"] };
+    expect(core.appendBoardMessage(other.runDir, toAll).mentions).toEqual(["all"]);
     expect(() => say("@nobody and @noone/x, @noone, look")).toThrow("@nobody, @noone addressed nobody (unknown member)");
   });
 });

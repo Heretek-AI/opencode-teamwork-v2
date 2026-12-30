@@ -4151,7 +4151,9 @@ interface ValidatedBoardInput {
   from: string;
   text: string;
   kind: BoardMessageKind;
+  /** Explicit entries first, then names found in the text. */
   mentions: string[];
+  explicitMentions: number;
   channel?: string;
   channels: string[];
   allowInactiveMentions: string[];
@@ -4257,7 +4259,7 @@ function collectTextBoardChannels(text: string, channels: string[]): void {
   for (const channel of addressedChannels(text)) addBoardChannelWithinCap(channels, channel);
 }
 
-function collectMentionsAndChannels(input: BoardMessageInput): { mentions: string[]; channels: string[] } {
+function collectMentionsAndChannels(input: BoardMessageInput): { mentions: string[]; explicitMentions: number; channels: string[] } {
   const mentions: string[] = [];
   const channels: string[] = [];
   // Own-property only: inherited prototype fields are never caller input.
@@ -4266,9 +4268,10 @@ function collectMentionsAndChannels(input: BoardMessageInput): { mentions: strin
     fail("invalid_board_message", "message text must be a non-empty string");
   }
   collectExplicitBoardMentions(input, mentions, channels);
+  const explicitMentions = mentions.length;
   collectTextBoardMentions(text, mentions);
   collectTextBoardChannels(text, channels);
-  return { mentions, channels };
+  return { mentions, explicitMentions, channels };
 }
 
 function collectAllowInactiveMentions(raw: unknown): string[] {
@@ -4310,7 +4313,7 @@ function validateBoardInput(input: BoardMessageInput): ValidatedBoardInput {
   const rawChannel = ownField(input, "channel");
   const channel =
     rawChannel === undefined ? undefined : requireChannelName(rawChannel, "message channel");
-  const { mentions, channels } = collectMentionsAndChannels(input);
+  const { mentions, explicitMentions, channels } = collectMentionsAndChannels(input);
   const allowInactiveMentions = collectAllowInactiveMentions(ownField(input, "allowInactiveMentions"));
   // #312: kind "done" is a structured completion signal, not a free-form
   // label — core refuses shapeless done posts so direct core callers
@@ -4331,6 +4334,7 @@ function validateBoardInput(input: BoardMessageInput): ValidatedBoardInput {
     text,
     kind,
     mentions,
+    explicitMentions,
     ...(channel !== undefined ? { channel } : {}),
     channels,
     allowInactiveMentions,
@@ -5646,7 +5650,7 @@ function appendUnderLock(
   const effectiveChannel =
     validated.channel ??
     (authorRecord !== undefined && authorRecord.channels.length > 0 ? authorRecord.channels[0]! : "main");
-  resolveRegistryTrailingHyphenMentions(registry, validated.mentions); dropPackageScopes(registry, validated.text, validated.mentions); resolveSentinelMentions(dirname(boardPath), registry, validated.mentions); assertOpenBoardChannel(registry, effectiveChannel); assertAddressedBoardChannels(registry, validated.channels); assertAddressedBoardMentions(registry, validated.mentions, validated.allowInactiveMentions);
+  resolveRegistryTrailingHyphenMentions(registry, validated.mentions); dropPackageScopes(registry, validated); resolveSentinelMentions(dirname(boardPath), registry, validated.mentions); assertOpenBoardChannel(registry, effectiveChannel); assertAddressedBoardChannels(registry, validated.channels); assertAddressedBoardMentions(registry, validated.mentions, validated.allowInactiveMentions);
   // #306 + #572: appendable must imply readable, but the whole-board
   // validation (same parser/fail-closed semantics as readBoard; torn
   // unterminated tail after valid lines still heals below, garbage-only
@@ -13862,11 +13866,12 @@ function resolveRegistryTrailingHyphenMentions(registry: MembersFile, mentions: 
   }
 }
 
-/** `@scope/name` is a package, not somebody, unless a member has that name or the scope also stands alone in the text. */
-function dropPackageScopes(registry: MembersFile, text: string, mentions: string[]): void {
+/** `@scope/name` in the text is a package, not somebody, unless it is a member, stands alone elsewhere, or was addressed explicitly. */
+function dropPackageScopes(registry: MembersFile, { text, mentions, explicitMentions }: ValidatedBoardInput): void {
   const alone = mentionsFromText(text.replace(/@([\w-]+)\/(?=\w)/g, " "));
   const people = mentions.filter(
-    (name) =>
+    (name, index) =>
+      index < explicitMentions ||
       alone.includes(name) ||
       SYSTEM_BOARD_AUTHORS.has(name) ||
       registry.members.some((member) => member.name === name || isShardMemberFor(name, member.name)) ||

@@ -20745,7 +20745,8 @@ function loadTeamworkArtifactsOrThrow(runDir: string): {
 }
 
 const SHORTCUTS_HELP =
-  "true = the team may NOT do this. None true is development (loosest), some is demo, all four is benchmark (strictest).";
+  "true = the team may NOT do this. None true is development (loosest), some is demo, all four is benchmark (strictest). " +
+  "The request's own words can only make it stricter: \"from scratch\" is at least demo, and benchmark with externalDelegation true; forbidding delegation is benchmark.";
 
 /** Whether a folder already has a project in it: anything but hidden files and OpenCode's own settings. */
 function holdsProject(folder: string): boolean {
@@ -20771,7 +20772,20 @@ function teamworkProjectWorkspaceFromInput(
   // Two projects can have folders of the same name; the second gets its own.
   const runsHere = dirname(resolveRunDir(cwd, "x"));
   const taken = teamworkRunDirsForWorkspace(dir).some((runDir) => dirname(runDir) !== runsHere);
-  return taken ? `${dir}_${createHash("sha256").update(cwd).digest("hex").slice(0, 8)}` : dir;
+  return taken ? ownProjectDir(dir, cwd) : dir;
+}
+
+function ownProjectDir(dir: string, cwd: string): string {
+  return `${dir}_${createHash("sha256").update(cwd).digest("hex").slice(0, 8)}`;
+}
+
+/** Whether the plugin would have picked this workspace itself; any other one was somebody's choice. */
+function isDefaultTeamworkWorkspace(ctx: unknown, request: TeamworkRequestArtifact): boolean {
+  const cwd = resolveCwd(ctx);
+  if (request.existingProject) return request.projectWorkspace === cwd;
+  const projectName = basename(cwd) === "" ? sanitizeTeamworkProjectName(request.goal) : basename(cwd);
+  const dir = defaultTeamworkProjectDir(projectName, homedir());
+  return request.projectWorkspace === dir || request.projectWorkspace === ownProjectDir(dir, cwd);
 }
 
 interface StartTeamworkArgs {
@@ -21344,9 +21358,9 @@ function applyInterviewDraft(
   const shortcuts = optionalShortcuts(record) ?? existing.shortcuts;
   const scope = optionalString(record, "scope") ?? existing.scope;
   const existingProject = optionalBooleanField(record, "existingProject") ?? existing.existingProject;
-  // Learning only now that the project exists, or that it is a new one, moves the run, too.
+  // Learning only now that the project exists, or that it is a new one, moves the run, too, unless its folder was chosen.
   const found =
-    existingProject === existing.existingProject
+    existingProject === existing.existingProject || !isDefaultTeamworkWorkspace(ctx, existing)
       ? existing.projectWorkspace
       : teamworkProjectWorkspaceFromInput(ctx, { existingProject }, existing.goal);
   const projectWorkspace = optionalString(record, "projectWorkspace") ?? found;

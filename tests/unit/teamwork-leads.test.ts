@@ -210,6 +210,13 @@ describe("starting a /teamwork run (#1436)", () => {
     expect(kept["projectWorkspace"]).toBe(dir);
     const moved = (await h.json("interview", { runId: run["runId"], op: "draft", existingProject: false }))["request"] as Json;
     expect(String(moved["projectWorkspace"])).toStartWith(elsewhere);
+    const back = (await h.json("interview", { runId: run["runId"], op: "draft", existingProject: true }))["request"] as Json;
+    expect(back["projectWorkspace"]).toBe(dir);
+    // A folder that was chosen stays, whatever else is answered.
+    const chosen = join(root, `chosen-${process.pid}`);
+    const picked = await h.json("start", { goal: "g", existingProject: true, projectWorkspace: chosen });
+    const answered = (await h.json("interview", { runId: picked["runId"], op: "draft", existingProject: false }))["request"] as Json;
+    expect(answered["projectWorkspace"]).toBe(chosen);
     h.cleanup();
   });
 
