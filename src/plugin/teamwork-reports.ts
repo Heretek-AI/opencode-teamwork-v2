@@ -33,6 +33,8 @@ const RETRY_MS = 5_000;
 const ATTEMPTS = 4;
 /** How long a report waits for a command its specialist left running. A server would hold it forever. */
 const BACKGROUND_WAIT_MS = 120_000;
+/** A longer timer fires at once. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
 const FINISHED: ReadonlySet<string> = new Set(["completed", "failed", "aborted"]);
 
 export interface ReportDeps {
@@ -191,7 +193,7 @@ function postedDone(runDir: string, name: string, turn: number): boolean {
 async function endsWithin(job: Promise<void>, limitMs: number): Promise<boolean> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<false>((resolve) => {
-    timer = setTimeout(() => resolve(false), limitMs);
+    timer = setTimeout(() => resolve(false), Math.min(limitMs, MAX_TIMER_MS));
   });
   try {
     return await Promise.race([job.then(() => true as const), late]);

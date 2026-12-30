@@ -664,6 +664,13 @@ describe("specialist reports on a failing host", () => {
     expect(host.prompts.map((prompt) => prompt.text.includes("Not final"))).toEqual([true, false]);
   });
 
+  test("a limit longer than a timer can hold does not report at once", async () => {
+    const { host, record } = leftRunning(2 ** 31);
+    await host.finish(record.sessionID);
+    await settle();
+    expect(host.prompts).toEqual([]);
+  });
+
   test("a turn that the finished command resumed is not cut short by the limit", async () => {
     const { host, background, record } = leftRunning(60);
     host.replies.set(record.sessionID, "Waiting for the tests.");
