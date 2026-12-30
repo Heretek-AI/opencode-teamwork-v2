@@ -2272,7 +2272,8 @@ describe("#878 hookSpawnDepthDenial includes inherited workflow nesting depth", 
           record["status"] === "failed" &&
           typeof errorValue === "object" &&
           errorValue !== null &&
-          String((errorValue as Record<string, unknown>)["name"] ?? "") === "ToolError"
+          String((errorValue as Record<string, unknown>)["name"] ?? "") === "ToolError" &&
+          (errorValue as Record<string, unknown>)["denied"] === true
         ) {
           return true;
         }

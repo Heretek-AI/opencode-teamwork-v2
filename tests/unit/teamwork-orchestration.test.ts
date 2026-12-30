@@ -530,6 +530,21 @@ describe("/teamwork flat session orchestration, depth budget, rotation and owner
     cleanup();
   });
 
+  test("a plan that gives a track a linked folder is refused with the real one to name", async () => {
+    const host = makeHost();
+    const { cleanup, runId } = await setupApprovedRun(host, "linked plan");
+    const plan = host.tools.get("plan");
+    if (!plan) throw new Error("missing plan tool");
+    mkdirSync(join(workspace, "packages", "a"), { recursive: true });
+    symlinkSync(join(workspace, "packages", "a"), join(workspace, "linked-a"));
+    const outcome = async (ownedPaths: string[]) =>
+      textOf(await plan.execute({ runId, plan: { milestones: [{ id: "m1", title: "A" }], workstreams: [{ trackId: "impl", role: "implementer", milestoneId: "m1", ownedPaths }] } }, { agent: "build" }));
+    expect(await outcome(["linked-a/x.ts"])).toMatch(/^ERROR: .*goes through a symbolic link; own .*packages\/a\/x\.ts.* instead/);
+    expect(await outcome(["packages/a", "not-made-yet/x.ts"])).not.toContain("ERROR");
+    rmSync(join(workspace, "linked-a"));
+    cleanup();
+  });
+
   test("a link inside an owned folder does not open files outside it", async () => {
     const host = makeHost("TRANSCRIPT", { getResponse: () => ({ time: { idle: 123 }, outcome: "succeeded" }) });
     const { cleanup, runId } = await setupApprovedRun(host, "link goal");

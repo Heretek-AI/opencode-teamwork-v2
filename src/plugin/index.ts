@@ -21243,6 +21243,22 @@ function applyPlanToProgress(
   };
 }
 
+/** Edits are judged by where they land, so a track that owned a link could never write its own files. */
+function assertOwnedPathsNotLinked(plan: unknown): void {
+  if (!isRecord(plan) || typeof plan["workspace"] !== "string" || !isRecord(plan["ownership"])) return;
+  const root = realTeamworkPath(plan["workspace"]);
+  if (root === null) return;
+  const problems: string[] = [];
+  for (const owned of Object.values(plan["ownership"]).flat()) {
+    if (typeof owned !== "string") continue;
+    const real = realTeamworkPath(resolvePath(root, owned));
+    if (real === resolvePath(root, owned)) continue;
+    const target = real !== null && isPathInsideRoot(root, real) ? `own ${boundedEcho(relative(root, real))} instead` : "it does not lead to a place inside the workspace";
+    problems.push(`${boundedEcho(owned)} goes through a symbolic link; ${target}`);
+  }
+  if (problems.length > 0) throw new InputError(`teamwork plan ownedPaths: ${problems.join("; ")}`);
+}
+
 function teamworkPlanTool(ctx: unknown, input: unknown): ToolResult {
   const record = requireInputObject(input);
   assertAllowedKeys(record, ["runId", "plan"]);
@@ -21250,7 +21266,9 @@ function teamworkPlanTool(ctx: unknown, input: unknown): ToolResult {
   const planInput = requireObjectField(record, "plan");
   const runDir = runDirFor(ctx, runId);
   const loaded = loadTeamworkProgress(runDir);
-  const plan = writeTeamworkPlan(runDir, completeTeamworkPlan(planInput, runId, loadTeamworkRequest(runDir), loaded));
+  const completed = completeTeamworkPlan(planInput, runId, loadTeamworkRequest(runDir), loaded);
+  assertOwnedPathsNotLinked(completed);
+  const plan = writeTeamworkPlan(runDir, completed);
   const progress =
     loaded === undefined
       ? createTeamworkProgress({ runId, phase: "executing", plan })

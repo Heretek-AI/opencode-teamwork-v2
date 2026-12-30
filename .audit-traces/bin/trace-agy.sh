@@ -1435,7 +1435,7 @@ PYEOF
 }
 
 manifest_expected_count() { # bundle files the MANIFEST must list (recipe excludes MANIFEST.sha256 + .MANIFEST.tmp)
-  (cd "$BUNDLE" && find . -type f ! -name MANIFEST.sha256 ! -name .MANIFEST.tmp ! -name INCOMPLETE.txt -print0 2>/dev/null | tr -cd '\000' | wc -c) | awk '{print $1 + 0}'
+  (cd "$BUNDLE" && find . -type f ! -name MANIFEST.sha256 ! -name .MANIFEST.tmp ! -path ./INCOMPLETE.txt -print0 2>/dev/null | tr -cd '\000' | wc -c) | awk '{print $1 + 0}'
 }
 
 finish_manifest() {
@@ -1454,7 +1454,7 @@ finish_manifest() {
     (
       set -o pipefail
       cd "$BUNDLE" || exit 1
-      find . -type f ! -name MANIFEST.sha256 ! -name .MANIFEST.tmp ! -name INCOMPLETE.txt -print0 | sort -z | xargs -0 sha256sum >".MANIFEST.tmp"
+      find . -type f ! -name MANIFEST.sha256 ! -name .MANIFEST.tmp ! -path ./INCOMPLETE.txt -print0 | sort -z | xargs -0 sha256sum >".MANIFEST.tmp"
       inner_rc=$?
       mv ".MANIFEST.tmp" MANIFEST.sha256 || exit 1
       exit "$inner_rc"

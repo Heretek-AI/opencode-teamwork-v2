@@ -355,10 +355,13 @@ describe("trace lifecycle, completeness markers and safety", () => {
       expect(existsSync(join(bundle, "MANIFEST.sha256"))).toBe(false);
       expect(readIfExists(join(bundle, "INCOMPLETE.txt"))).toContain("did not finish");
     });
-    withTraceFixture(RESULT_STUB, (fixture) => {
+    withTraceFixture(`echo captured > INCOMPLETE.txt\n${RESULT_STUB}`, (fixture) => {
       const bundle = requireBundle(runHarness(fixture, { agyArgs: ["--model", LOCKED_MODEL, "--print=ping"] }));
       expect(existsSync(join(bundle, "INCOMPLETE.txt"))).toBe(false);
       expectManifestStrict(bundle);
+      // A captured file that happens to have the marker's name is still evidence.
+      expect(allFiles(bundle).filter((file) => file.endsWith("/INCOMPLETE.txt"))).not.toEqual([]);
+      expect(readIfExists(join(bundle, "MANIFEST.sha256"))).toContain("/INCOMPLETE.txt");
     });
   });
 

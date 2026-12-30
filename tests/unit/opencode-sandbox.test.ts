@@ -64,10 +64,22 @@ const EXPECTED_TOOLS = [
   "teamwork_gate",
   "teamwork_status",
 ];
-test("the sandbox boot check expects the number of tools the plugin really logs (#1419)", () => {
+test("the sandbox boot check expects the number of tools the plugin really registers (#1419)", async () => {
+  const names = new Set<string>();
+  const { default: plugin } = await import("../../src/plugin/index.ts");
+  const cleanup = plugin.setup({
+    location: { directory: REPO_ROOT },
+    tool: {
+      transform: (register: (editor: unknown) => void) => register({ namespace: () => undefined, add: (tool: { name: string }) => names.add(tool.name) }),
+      hook: () => ({ dispose: () => undefined }),
+    },
+    permission: { hook: () => ({ dispose: () => undefined }) },
+  } as unknown as Parameters<typeof plugin.setup>[0]);
+  cleanup();
+  expect(names.size).toBeGreaterThan(0);
   const runner = readFileSync(join(SANDBOX_DIR, "suite_runner.py"), "utf8");
   const counts = [...runner.matchAll(/registered (\d+) tools/g)].map((match) => Number(match[1]));
-  expect(counts).toEqual([EXPECTED_TOOLS.length, EXPECTED_TOOLS.length]);
+  expect(counts).toEqual([names.size, names.size]);
 });
 
 const REQUIRED_ASSERTION_KEYS = [
