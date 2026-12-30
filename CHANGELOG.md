@@ -4,8 +4,13 @@ All notable changes documented here (Keep a Changelog, Semver).
 
 ## [Unreleased]
 
+### Added
+
+- A `/teamwork` run that nothing moves any more is woken with its saved state. After three wake-ups without progress the board says it is stalled, and the Sentinel, if its conversation still exists, is asked to tell you why.
+
 ### Fixed
 
+- A specialist that ends its turn while a command still runs in the background reports when the command has finished, or after two minutes with a note that names the command.
 - A `/teamwork` milestone that is dropped from the plan and added again no longer keeps its old gate verdicts.
 - `/teamwork` in a folder that already has files works there. It used to point the team at a new empty folder under `~/teamwork_projects` until somebody said otherwise. Hidden files and `opencode.json` alone do not count as a project: name the folder in the interview then.
 - Saying that every shortcut is off limits gives the strictest integrity mode. The interview never explained what `true` meant, so a real model sent the opposite and got the loosest one.

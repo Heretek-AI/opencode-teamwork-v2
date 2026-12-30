@@ -434,7 +434,7 @@ function progressText(live: Live): string {
   }
   const passed = teamwork.milestones.filter((milestone) => milestone.state === "passed").length;
   const milestones = teamwork.milestones.length === 0 ? "" : ` · ${passed}/${teamwork.milestones.length} milestones`;
-  return `${teamwork.phase.replaceAll("_", " ")}${milestones}`;
+  return `${teamwork.stalled === true ? "stalled, needs you · " : ""}${teamwork.phase.replaceAll("_", " ")}${milestones}`;
 }
 
 // ---------------------------------------------------------------------------

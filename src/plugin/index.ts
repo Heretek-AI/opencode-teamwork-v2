@@ -262,7 +262,7 @@ import {
   type UpdateMemberPatch,
   type WakesMemberOptions,
   type WorkspaceMode,
-} from "../core/index.js"; import { boardAuthorName, loadRunConversation, markMemberReleased, teamworkRequestRevision, teamworkRequiredGates, teamworkRouteById, teamworkRunDirsForWorkspace, writeRunConversation } from "../core/index.js"; import type { RunConversationMode, RunHandle } from "../core/index.js"; import { buildUiRun, createUiBridge, registerUiRpc } from "./ui-bridge.js"; import { completeTeamworkPlan, TEAMWORK_PLAN_SCHEMA } from "./teamwork-plan.js"; import { clearSessionBackground, createTeamworkReports, decrementSessionBackground, noteSessionIdle, sessionBackgroundCount, sessionBackgroundJobs, specialistName, waitSessionBackground } from "./teamwork-reports.js"; import { shared } from "./shared.js"; import { noteRead, recoverWakes, wakeMentioned } from "./mention-wake.js"; import type { WakeDeps } from "./mention-wake.js"; import type { TeamworkReports } from "./teamwork-reports.js";
+} from "../core/index.js"; import { boardAuthorName, loadRunConversation, markMemberReleased, teamworkRequestRevision, teamworkRequiredGates, teamworkRouteById, teamworkRunDirsForWorkspace, writeRunConversation } from "../core/index.js"; import type { RunConversationMode, RunHandle } from "../core/index.js"; import { buildUiRun, createUiBridge, registerUiRpc } from "./ui-bridge.js"; import { completeTeamworkPlan, TEAMWORK_PLAN_SCHEMA } from "./teamwork-plan.js"; import { clearSessionBackground, createTeamworkReports, decrementSessionBackground, noteSessionIdle, sessionBackgroundCount, sessionBackgroundJobs, sessionBackgroundSince, specialistName, waitSessionBackground } from "./teamwork-reports.js"; import { shared } from "./shared.js"; import { checkStalls, STALL_QUIET_MS } from "./stall-check.js"; import { noteRead, recoverWakes, wakeMentioned } from "./mention-wake.js"; import type { WakeDeps } from "./mention-wake.js"; import type { TeamworkReports } from "./teamwork-reports.js";
 
 export interface PingInput {
   message?: string;
@@ -23188,18 +23188,62 @@ function startUiBridge(
 /** The background service first continues interrupted turns itself; let it. */
 const RECOVERY_DELAY_MS = 10_000;
 
+/** Runs started in this directory, and those whose team works in it. */
+function runDirsHere(ctx: unknown): Set<string> {
+  const projectDir = resolveCwd(ctx);
+  return new Set([...listRunsDetailed(projectDir).runs.map((run) => run.runDir), ...teamworkRunDirsForWorkspace(projectDir)]);
+}
+
+/** Undefined without a value, and at most what a timer can hold; the live tests cannot wait as long as a person's run. */
+function positiveMsFromEnv(name: string): number | undefined {
+  const parsed = Number(process.env[name]);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? Math.min(parsed, 2 ** 31 - 1) : undefined;
+}
+
+/** Keep looking for runs that nothing can move; returns how to stop. */
+function startStallCheck(ctx: unknown): () => void {
+  const quietMs = positiveMsFromEnv("TEAMWORK_STALL_QUIET_MS") ?? STALL_QUIET_MS;
+  let stopped = false;
+  const deps = {
+    stopped: () => stopped,
+    ...sessionActivity(ctx),
+    reports: teamworkReports(ctx),
+    backgroundSince: sessionBackgroundSince,
+    session: async (sessionID: string) => {
+      const { busy, outcome, cutOff } = parseSessionGet(await requireHostSessionFn(ctx, "get")({ sessionID }));
+      return { busy: busy === true, interrupted: outcome === "interrupted", cutOff };
+    },
+  };
+  let warned = false;
+  const timer = setInterval(() => {
+    let runDirs: Set<string>;
+    try {
+      runDirs = runDirsHere(ctx);
+    } catch (error) {
+      if (!warned) deps.warn(`cannot look for stalled runs: ${detailText(error)}`);
+      warned = true;
+      return;
+    }
+    void checkStalls(deps, runDirs, quietMs);
+  }, quietMs / 2);
+  timer.unref();
+  return () => {
+    stopped = true;
+    clearInterval(timer);
+  };
+}
+
 /** Take over the reports and wake-ups that the previous host process still owed. */
 function recoverDeliveries(ctx: unknown): void {
   const deps = { ...sessionActivity(ctx), specialists: teamworkReports(ctx) };
-  let runDirs: string[];
+  let runDirs: Set<string>;
   try {
-    const projectDir = resolveCwd(ctx);
-    runDirs = [...listRunsDetailed(projectDir).runs.map((run) => run.runDir), ...teamworkRunDirsForWorkspace(projectDir)];
+    runDirs = runDirsHere(ctx);
   } catch (error) {
     deps.warn(`cannot look for reports from before a restart: ${detailText(error)}`);
     return;
   }
-  for (const runDir of new Set(runDirs)) {
+  for (const runDir of runDirs) {
     try {
       deps.specialists.recover(runDir);
       recoverWakes(deps, runDir, basename(runDir));
@@ -23258,13 +23302,7 @@ function teamworkReports(ctx: unknown): TeamworkReports {
     lastReply: async (sessionID) => extractLastAssistantText(await requireHostSessionFn(ctx, "context")({ sessionID })),
     waitBackground: (sessionID) => waitSessionBackground(sessionID),
     backgroundJobs: (sessionID) => sessionBackgroundJobs(sessionID),
-  }, undefined, backgroundWaitMs());
-}
-
-/** Undefined keeps the default; the live tests cannot wait minutes. */
-function backgroundWaitMs(): number | undefined {
-  const parsed = Number(process.env["TEAMWORK_BACKGROUND_WAIT_MS"]);
-  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+  }, undefined, positiveMsFromEnv("TEAMWORK_BACKGROUND_WAIT_MS"));
 }
 
 /** Follow a specialist whose turn was started outside the watchers (direct prompt, background completion). */
@@ -24073,6 +24111,7 @@ const plugin = {
     const recovery = setTimeout(() => recoverDeliveries(hostCtx), RECOVERY_DELAY_MS);
     recovery.unref();
     retainRegistrationDispose("report recovery", () => clearTimeout(recovery));
+    retainRegistrationDispose("stall check", startStallCheck(hostCtx));
     // #657 P3: retry durable pending session removals queued by direct
     // swarm_add discards before this process loaded. Fire-and-forget
     // (setup is synchronous); failures stay queued and surface loudly.

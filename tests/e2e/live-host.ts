@@ -95,6 +95,8 @@ export interface LiveHost {
   command(sessionID: string, name: string, text: string): Promise<void>;
   say(sessionID: string, text: string): Promise<void>;
   sessions(): Promise<Json[]>;
+  /** Delete a conversation, as a person can. */
+  remove(sessionID: string): Promise<void>;
   /** What the host answers on a GET path. */
   read(path: string): Promise<unknown>;
   until(what: string, ready: () => boolean | Promise<boolean>, timeoutMs?: number): Promise<void>;
@@ -230,6 +232,9 @@ export async function startLiveHost(script: Script, ask: readonly string[] = [],
     },
     say: async (sessionID, text) => {
       await call("POST", `/api/session/${sessionID}/prompt`, { text });
+    },
+    remove: async (sessionID) => {
+      await call("DELETE", `/api/session/${sessionID}`);
     },
     sessions: async () => (data(await call("GET", "/api/session?limit=200")) as unknown[]).filter(isObject),
     read: async (path) => data(await call("GET", path)),

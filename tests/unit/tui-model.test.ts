@@ -50,6 +50,15 @@ describe("live state", () => {
   });
 });
 
+describe("board of a /teamwork run", () => {
+  test("says when the run needs the person", () => {
+    const teamwork = { phase: "verifying", route: "general", integrityMode: "development", approved: true, generation: 1, milestones: [], workspace: "/w" };
+    const board = (value: UiRun) => screenText(render(live(value), initialView("board"), SIZE, NOW));
+    expect(board(run({ mode: "teamwork", teamwork }))).not.toContain("stalled");
+    expect(board(run({ mode: "teamwork", teamwork: { ...teamwork, stalled: true } }))).toContain("stalled, needs you · verifying");
+  });
+});
+
 describe("status row", () => {
   test("a waiting worker beats everything else, and its keys survive a narrow terminal", () => {
     const waiting = live(run(), [approval]);

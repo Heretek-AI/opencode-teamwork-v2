@@ -17922,7 +17922,24 @@ export interface RunDelivery {
   posts: Record<string, PostDelivery>;
   /** Sessions whose report nobody has received yet. */
   reports: Record<string, ReportDelivery>;
+  /** Set once nothing could move the run any more. */
+  stall?: RunStall;
 }
+
+/** How often a run that nothing could move was woken without a change. */
+export interface RunStall {
+  /** The saved progress it stopped at; any later progress ends the stall. */
+  key: string;
+  attempts: number;
+  /** Milliseconds since the epoch of the last attempt. */
+  at: number;
+  /** What of the last attempt did not get out, so that only this is repeated. */
+  undelivered?: StallNotice[];
+}
+
+/** A stall is told to an agent or the person, and, once waking did not help, to the board. */
+export type StallNotice = "message" | "post";
+const STALL_NOTICES: readonly StallNotice[] = ["message", "post"];
 
 export interface RunDeliveryChange {
   /** A member's cursors, which only move forward. `wakes`: this process delivers the posts between them. */
@@ -17983,10 +18000,16 @@ function isRecordOf<T>(raw: unknown, holds: (value: unknown) => value is T): raw
   return typeof raw === "object" && raw !== null && !Array.isArray(raw) && Object.values(raw).every(holds);
 }
 
+function isRunStall(raw: unknown): raw is RunStall {
+  const { key, attempts, at } = (raw ?? {}) as Partial<RunStall>;
+  return typeof key === "string" && Number.isSafeInteger(attempts) && Number.isSafeInteger(at);
+}
+
 function parseRunDelivery(raw: unknown): RunDelivery | null {
-  const { version, posts, reports } = (raw ?? {}) as Partial<RunDelivery>;
+  const { version, posts, reports, stall } = (raw ?? {}) as Partial<RunDelivery>;
   if (version !== 1 || !isRecordOf(posts, isPostDelivery) || !isRecordOf(reports, isReportDelivery)) return null;
-  return { version, posts, reports };
+  if (stall !== undefined && !isRunStall(stall)) return null;
+  return { version, posts, reports, ...(stall === undefined ? {} : { stall }) };
 }
 
 /** Null for runs in which nobody was ever watched. */
@@ -18007,7 +18030,7 @@ export function updateRunDelivery(runDir: string, change: RunDeliveryChange, opt
   const dir = assertContainedRunDir(runDir, options);
   return withBoardLock(dir, () => {
     const previous = loadRunDelivery(dir, options);
-    const next: RunDelivery = { version: 1, posts: { ...previous?.posts }, reports: { ...previous?.reports } };
+    const next: RunDelivery = { version: 1, posts: { ...previous?.posts }, reports: { ...previous?.reports }, ...(previous?.stall === undefined ? {} : { stall: previous.stall }) };
     const { post, pending, settled } = change;
     if (post !== undefined) {
       const known = next.posts[post.name];
@@ -18043,6 +18066,64 @@ export function claimRunDelivery(runDir: string, kind: "posts" | "reports", key:
     Object.assign(owner, thisProcess());
     writeJsonAtomic(join(dir, RUN_DELIVERY_FILE), delivery);
     return true;
+  });
+}
+
+const RUN_WATCH_FILE = "watch.json";
+
+/**
+ * Whether another live host process was looking after this run first; if not,
+ * this one does from now on. In a file of its own: writing it is no progress.
+ */
+export function watchedElsewhere(runDir: string, options?: StoreOptions): boolean {
+  const dir = assertContainedRunDir(runDir, options);
+  return withBoardLock(dir, () => {
+    let watcher: unknown;
+    try {
+      watcher = readJsonFile(join(dir, RUN_WATCH_FILE));
+    } catch (error) {
+      if (!(error instanceof RunError)) throw error; // missing or damaged: written again below
+    }
+    if (isHostProcess(watcher)) {
+      if (watcher.pid === process.pid && watcher.stamp === thisProcess().stamp) return false;
+      if (hostedElsewhere(watcher)) return true;
+    }
+    writeJsonAtomic(join(dir, RUN_WATCH_FILE), thisProcess());
+    return false;
+  });
+}
+
+/** Part of the last attempt did not get out; the next one repeats that part. */
+export function refundStallAttempt(runDir: string, key: string, undelivered: StallNotice[], options?: StoreOptions): void {
+  const dir = assertContainedRunDir(runDir, options);
+  withBoardLock(dir, () => {
+    const delivery = loadRunDelivery(dir, options);
+    if (delivery?.stall?.key !== key) return;
+    delivery.stall.undelivered = undelivered;
+    writeJsonAtomic(join(dir, RUN_DELIVERY_FILE), delivery);
+  });
+}
+
+/**
+ * Counts one more attempt to move a run that stopped at `key`, and returns its
+ * number and what to send: the same number again while part of it did not get
+ * out, and then only that part. Null when
+ * it is too early for the next one, each waiting twice as long as the one
+ * before, or when `limit` attempts were made. Under the run's lock, so that of
+ * several hosts only one acts.
+ */
+export function claimStallAttempt(runDir: string, key: string, waitMs: number, limit: number, options?: StoreOptions): { attempt: number; send: readonly StallNotice[] } | null {
+  const dir = assertContainedRunDir(runDir, options);
+  return withBoardLock(dir, () => {
+    const delivery: RunDelivery = loadRunDelivery(dir, options) ?? { version: 1, posts: {}, reports: {} };
+    const known: RunStall = delivery.stall?.key === key ? delivery.stall : { key, attempts: 0, at: 0 };
+    const left = STALL_NOTICES.filter((notice) => known.undelivered?.includes(notice));
+    const again = left.length > 0;
+    if ((known.attempts >= limit && !again) || Date.now() - known.at < waitMs * 2 ** known.attempts) return null;
+    const attempt = again ? known.attempts : known.attempts + 1;
+    delivery.stall = { key, attempts: attempt, at: Date.now() };
+    writeJsonAtomic(join(dir, RUN_DELIVERY_FILE), delivery);
+    return { attempt, send: again ? left : STALL_NOTICES };
   });
 }
 

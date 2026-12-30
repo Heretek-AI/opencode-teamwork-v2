@@ -158,6 +158,8 @@ A joined conversation gets the `worker` agent and its permissions until it leave
 
 When the OpenCode server restarts, the background service continues the turns it interrupted, and about ten seconds later the plugin picks up the reports and board mentions that were still on their way. With `--standalone` or `opencode serve` the host does not continue them; the orchestrator is told which specialist was cut off.
 
+A `/teamwork` run that nothing moves any more, for example because an agent ended its turn without taking the next step, is noticed within about 45 seconds: the plugin wakes the agent that has the next step with the saved state of the run. After three wake-ups without progress the board says "stalled, needs you" and the Sentinel tells you what it is stuck on. A run whose Sentinel or orchestrator you interrupted stays stopped, and so does one that has not changed for a day.
+
 #### Agent View
 
 A list of your conversations beside the chat: pinned, waiting for you, working, unread, recent (three days), older. Swarm workers and subagents show through the conversation they work for. `alt+l` and `alt+h` step between list only, list beside chat, chat beside list, and chat only (Antigravity's `alt+[` and `alt+]` work too where the terminal sends them). Below 108 columns the list takes the whole screen.
@@ -269,6 +271,7 @@ For untrusted repositories, run workers in isolated OpenCode profiles or the con
 | `src/plugin/index.ts` | OpenCode v2 plugin `{id, setup}`; 26 teamwork tools under namespace `teamwork`, 20 embedded agent registrations, `/teamwork` command, `/teamwork` permission confinement |
 | `src/plugin/ui-contract.ts`, `ui-bridge.ts` | What the terminal half may ask the server half, and the server's answers |
 | `src/plugin/teamwork-reports.ts`, `mention-wake.ts` | Deliver specialist reports, and wake idle members that a post mentions |
+| `src/plugin/stall-check.ts` | Wake a `/teamwork` run that nothing moves any more, and tell the person when that does not help |
 | `src/tui/` | Terminal half: `model.ts` renders and handles keys without a host, `index.ts` connects it to OpenCode |
 | `src/cli/index.ts` | `doctor` / `status` (incl. member sublines + advisory `incomplete=`) / `run create` / `board` / `post` / `wake` / `add` / `monitor` / `kill` / `land` / `tiers` / `workflow` (live-plugin control queue; `--offline` on cooperative verbs) |
 | `agents/` | `coordinator` (primary), `worker`, `narrator`, `monitor`, `verifier`, and 15 `/teamwork` role definitions (`teamwork` Sentinel, interviewer, orchestrator, specialists, gates, legacy opt-ins) |

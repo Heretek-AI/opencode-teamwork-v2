@@ -57,6 +57,7 @@ export interface ReportDeps {
 interface BackgroundEntry {
   count: number;
   jobs: readonly string[];
+  since: number;
   wait: Promise<void>;
   settle: () => void;
 }
@@ -75,6 +76,8 @@ export function noteSessionIdle(sessionID: string, backgroundCount: number, jobs
   if (backgroundCount > 0) {
     const existing = entries.get(sessionID);
     if (existing !== undefined) {
+      // A command started beside an old one is as young as if it ran alone.
+      if (backgroundCount > existing.count || jobs.some((job) => !existing.jobs.includes(job))) existing.since = Date.now();
       existing.count = backgroundCount;
       existing.jobs = jobs;
       return true;
@@ -83,7 +86,7 @@ export function noteSessionIdle(sessionID: string, backgroundCount: number, jobs
     const wait = new Promise<void>((resolve) => {
       settle = resolve;
     });
-    entries.set(sessionID, { count: backgroundCount, jobs, wait, settle });
+    entries.set(sessionID, { count: backgroundCount, jobs, since: Date.now(), wait, settle });
     return true;
   }
   clearSessionBackground(sessionID);
@@ -115,6 +118,11 @@ export function sessionBackgroundCount(sessionID: string): number {
 /** The commands or titles of the background jobs the host last reported for a session. */
 export function sessionBackgroundJobs(sessionID: string): readonly string[] {
   return backgroundEntries().get(sessionID)?.jobs ?? [];
+}
+
+/** Since when a session has had background work; null without any. */
+export function sessionBackgroundSince(sessionID: string): number | null {
+  return backgroundEntries().get(sessionID)?.since ?? null;
 }
 
 /** Wait for a session's background work to clear, or null when there is none. */
@@ -157,7 +165,7 @@ function setState(runDir: string, name: string, state: MemberState): void {
   updateMember(runDir, name, { state });
 }
 
-function activeOrchestrator(runDir: string): TeamworkSessionRecord | null {
+export function activeOrchestrator(runDir: string): TeamworkSessionRecord | null {
   return (
     Object.values(loadTeamworkSessionMap(runDir)?.sessions ?? {})
       .filter((session) => session.role === "orchestrator" && !session.retired)
