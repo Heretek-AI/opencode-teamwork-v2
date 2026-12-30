@@ -31,6 +31,10 @@ const REPORT_CHARS = Math.min(12_000, Math.floor(MAX_BOARD_TEXT_BYTES / 4));
 const RETRY_MS = 5_000;
 /** Tries for one step of a hand-off; a host that fails longer than this needs the person. */
 const ATTEMPTS = 4;
+/** How long a report waits for a command its specialist left running. A server would hold it forever. */
+const BACKGROUND_WAIT_MS = 120_000;
+/** A longer timer fires at once. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
 const FINISHED: ReadonlySet<string> = new Set(["completed", "failed", "aborted"]);
 
 export interface ReportDeps {
@@ -43,6 +47,79 @@ export interface ReportDeps {
   lastReply: (sessionID: string) => Promise<string>;
   prompt: (sessionID: string, text: string) => Promise<void>;
   warn: (message: string) => void;
+  /** Waits for the host to report no background jobs left, or null when it has none. */
+  waitBackground?: (sessionID: string) => Promise<void> | null;
+  /** What those jobs run, for the report of a specialist whose command outlasts the wait. */
+  backgroundJobs?: (sessionID: string) => readonly string[];
+}
+
+/** Background work the host says a session still has pending after its turn ended. */
+interface BackgroundEntry {
+  count: number;
+  jobs: readonly string[];
+  wait: Promise<void>;
+  settle: () => void;
+}
+
+function backgroundEntries(): Map<string, BackgroundEntry> {
+  return shared("background", () => new Map<string, BackgroundEntry>());
+}
+
+/**
+ * Record what `experimental.idle` says about a session's background jobs.
+ * Returns true while jobs are still running; never replaces a pending wait,
+ * so every watcher awaiting it wakes when the host finally reports none.
+ */
+export function noteSessionIdle(sessionID: string, backgroundCount: number, jobs: readonly string[] = []): boolean {
+  const entries = backgroundEntries();
+  if (backgroundCount > 0) {
+    const existing = entries.get(sessionID);
+    if (existing !== undefined) {
+      existing.count = backgroundCount;
+      existing.jobs = jobs;
+      return true;
+    }
+    let settle = (): void => {};
+    const wait = new Promise<void>((resolve) => {
+      settle = resolve;
+    });
+    entries.set(sessionID, { count: backgroundCount, jobs, wait, settle });
+    return true;
+  }
+  clearSessionBackground(sessionID);
+  return false;
+}
+
+/** No background job can hold this session open any more (failed, interrupted, deleted, retired). */
+export function clearSessionBackground(sessionID: string): void {
+  const entries = backgroundEntries();
+  const entry = entries.get(sessionID);
+  if (entry === undefined) return;
+  entries.delete(sessionID);
+  entry.settle();
+}
+
+/** A background job was cancelled; returns how many are left for the caller's grace check. */
+export function decrementSessionBackground(sessionID: string): number {
+  const entry = backgroundEntries().get(sessionID);
+  if (entry === undefined) return 0;
+  entry.count = Math.max(0, entry.count - 1);
+  return entry.count;
+}
+
+/** How many background jobs the host last reported for a session (0 when none is tracked). */
+export function sessionBackgroundCount(sessionID: string): number {
+  return backgroundEntries().get(sessionID)?.count ?? 0;
+}
+
+/** The commands or titles of the background jobs the host last reported for a session. */
+export function sessionBackgroundJobs(sessionID: string): readonly string[] {
+  return backgroundEntries().get(sessionID)?.jobs ?? [];
+}
+
+/** Wait for a session's background work to clear, or null when there is none. */
+export function waitSessionBackground(sessionID: string): Promise<void> | null {
+  return backgroundEntries().get(sessionID)?.wait ?? null;
 }
 
 export interface TeamworkReports {
@@ -50,6 +127,8 @@ export interface TeamworkReports {
   join: (runDir: string, record: TeamworkSessionRecord) => void;
   /** Report this session upwards once its current turn ends. */
   follow: (runDir: string, sessionID: string) => void;
+  /** Whether a watcher is currently waiting on this session's turn. */
+  isFollowing: (runDir: string, sessionID: string) => boolean;
   /** Whether this session is a specialist that can still take a message. */
   canResume: (runDir: string, sessionID: string) => boolean;
   /** A message restarted this specialist, so its next reply is a new report. */
@@ -110,24 +189,25 @@ function postedDone(runDir: string, name: string, turn: number): boolean {
   );
 }
 
-export function createTeamworkReports(deps: ReportDeps, retryMs = RETRY_MS): TeamworkReports {
+/** Whether the job ended within the limit. */
+async function endsWithin(job: Promise<void>, limitMs: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<false>((resolve) => {
+    timer = setTimeout(() => resolve(false), Math.min(limitMs, MAX_TIMER_MS));
+  });
+  try {
+    return await Promise.race([job.then(() => true as const), late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function createTeamworkReports(deps: ReportDeps, retryMs = RETRY_MS, backgroundWaitMs = BACKGROUND_WAIT_MS): TeamworkReports {
   /** Watchers per session, over every instance of the plugin in this process. */
   const watched = shared("watched", () => new Map<string, number>());
+  /** Watchers still awaiting the session's turn, not those already handing over its report. */
+  const following = shared("following", () => new Map<string, number>());
   const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
-
-  const untilIdle = async (sessionID: string): Promise<void> => {
-    for (;;) {
-      try {
-        await deps.wait(sessionID);
-        return;
-      } catch (error) {
-        // The host bounds every wait; a long turn is not a failure.
-        if ((await deps.busy(sessionID)) !== true) return;
-        deps.warn(`still waiting for ${sessionID}: ${errorText(error)}`);
-        await new Promise((resolve) => setTimeout(resolve, retryMs));
-      }
-    }
-  };
 
   const persist = async <T>(what: string, work: () => Promise<T>): Promise<T> => {
     for (let attempt = 1; ; attempt++) {
@@ -141,6 +221,36 @@ export function createTeamworkReports(deps: ReportDeps, retryMs = RETRY_MS): Tea
     }
   };
 
+  /** A session that cannot be asked, such as a deleted one, runs nothing; its report says what is known. */
+  const isBusy = async (sessionID: string): Promise<boolean> => {
+    try {
+      return (await persist(`checking on ${sessionID}`, () => deps.busy(sessionID))) === true;
+    } catch (error) {
+      deps.warn(`cannot tell whether ${sessionID} still works: ${errorText(error)}`);
+      return false;
+    }
+  };
+
+  /** Resolves once the turn is over; true when a command it started outlasted the wait. */
+  const untilIdle = async (sessionID: string): Promise<boolean> => {
+    for (;;) {
+      try {
+        await deps.wait(sessionID);
+      } catch (error) {
+        // The host bounds every wait; a long turn is not a failure.
+        if (await isBusy(sessionID)) {
+          deps.warn(`still waiting for ${sessionID}: ${errorText(error)}`);
+          await new Promise((resolve) => setTimeout(resolve, retryMs));
+          continue;
+        }
+      }
+      const background = deps.waitBackground?.(sessionID) ?? null;
+      if (background === null) return false;
+      // The host clears a job only after the turn it resumed, which may be running by now.
+      if (!(await endsWithin(background, backgroundWaitMs)) && !(await isBusy(sessionID))) return true;
+    }
+  };
+
   const reportText = async (name: string, sessionID: string): Promise<string> => {
     try {
       const reply = (await persist(`reading ${name}'s reply`, () => deps.lastReply(sessionID))).trim().slice(0, REPORT_CHARS);
@@ -148,6 +258,11 @@ export function createTeamworkReports(deps: ReportDeps, retryMs = RETRY_MS): Tea
     } catch (error) {
       return `Finished its turn, but its reply could not be read (${errorText(error)}). Check its files before relying on its work, or ask it again.`;
     }
+  };
+
+  const stillRunningNote = (sessionID: string): string => {
+    const jobs = (deps.backgroundJobs?.(sessionID) ?? []).map((job) => `\`${job}\``).join(", ");
+    return `Not final: it left ${jobs === "" ? "a command" : jobs} running in the background. When that ends, it goes on and reports again. Wait for that only if its work depends on the outcome; a server never ends.`;
   };
 
   const pendingTurn = (runDir: string, sessionID: string): number => {
@@ -169,7 +284,7 @@ export function createTeamworkReports(deps: ReportDeps, retryMs = RETRY_MS): Tea
     }
   };
 
-  const deliver = async (runDir: string, record: TeamworkSessionRecord, cutOff: boolean): Promise<void> => {
+  const deliver = async (runDir: string, record: TeamworkSessionRecord, cutOff: boolean, stillRunning: boolean): Promise<void> => {
     const name = specialistName(record);
     // Several reports may have steered one turn; its first watcher speaks for all.
     const state = stateOf(runDir, name);
@@ -188,9 +303,10 @@ export function createTeamworkReports(deps: ReportDeps, retryMs = RETRY_MS): Tea
       return;
     }
     setState(runDir, name, "stopped");
-    const text = cutOff
+    const reply = cutOff
       ? "OpenCode restarted in the middle of its turn, which did not continue. Message it to go on."
       : await reportText(name, record.sessionID);
+    const text = stillRunning ? `${stillRunningNote(record.sessionID)}\n\n${reply}` : reply;
     try {
       if (cutOff || !postedDone(runDir, name, turn)) appendBoardMessage(runDir, doneMessage(quoteMentions(text), name));
     } catch (error) {
@@ -226,19 +342,36 @@ export function createTeamworkReports(deps: ReportDeps, retryMs = RETRY_MS): Tea
     watched.set(key, (watched.get(key) ?? 0) + by);
   };
 
+  const followingKey = (runDir: string, sessionID: string): string => `${runDir}\0${sessionID}`;
+
   const follow = (runDir: string, sessionID: string, cutOff = false): void => {
     const record = loadTeamworkSessionMap(runDir)?.sessions[sessionID];
     if (record === undefined || record.role === "sentinel") return;
     const key = `${runDir}\0${sessionID}`;
     watch(key, 1);
+    following.set(key, (following.get(key) ?? 0) + 1);
+    let active = true;
+    const stopFollowing = (): void => {
+      if (!active) return;
+      active = false;
+      const left = (following.get(key) ?? 0) - 1;
+      if (left > 0) following.set(key, left);
+      else following.delete(key);
+    };
     try {
       updateRunDelivery(runDir, { pending: sessionID });
     } catch (error) {
       deps.warn(`a restart would lose ${specialistName(record)}'s report: ${errorText(error)}`);
     }
     untilIdle(sessionID)
-      .then(() => deliver(runDir, record, cutOff))
-      .catch((error: unknown) => deps.warn(`report from ${specialistName(record)} was not delivered: ${errorText(error)}`))
+      .then((stillRunning) => {
+        stopFollowing();
+        return deliver(runDir, record, cutOff, stillRunning);
+      })
+      .catch((error: unknown) => {
+        stopFollowing();
+        deps.warn(`report from ${specialistName(record)} was not delivered: ${errorText(error)}`);
+      })
       .finally(() => watch(key, -1));
   };
 
@@ -255,15 +388,21 @@ export function createTeamworkReports(deps: ReportDeps, retryMs = RETRY_MS): Tea
       setState(runDir, specialistName(record), "working");
     },
     follow: (runDir, sessionID) => follow(runDir, sessionID),
+    isFollowing: (runDir, sessionID) => (following.get(followingKey(runDir, sessionID)) ?? 0) > 0,
     canResume: (runDir, sessionID) => {
       const record = loadTeamworkSessionMap(runDir)?.sessions[sessionID];
       return record !== undefined && record.role !== "sentinel" && !record.retired;
     },
     resumed: (runDir, sessionID) => {
       const record = loadTeamworkSessionMap(runDir)?.sessions[sessionID];
-      if (record === undefined || record.role === "sentinel") return;
-      if (stateOf(runDir, specialistName(record)) === "working") return;
-      setState(runDir, specialistName(record), "working");
+      if (record === undefined || record.role === "sentinel" || record.retired) return;
+      const phase = loadTeamworkProgress(runDir)?.phase;
+      if (phase !== undefined && FINISHED.has(phase)) return;
+      const name = specialistName(record);
+      const state = stateOf(runDir, name);
+      if (state === "killed") return;
+      if (state === "working" && (following.get(followingKey(runDir, sessionID)) ?? 0) > 0) return;
+      if (state !== "working") setState(runDir, name, "working");
       follow(runDir, sessionID);
     },
     recover: (runDir) => {
@@ -298,6 +437,7 @@ export function createTeamworkReports(deps: ReportDeps, retryMs = RETRY_MS): Tea
       }
     },
     leave: (runDir, record) => {
+      clearSessionBackground(record.sessionID);
       setState(runDir, specialistName(record), "stopped");
       settle(runDir, record, pendingTurn(runDir, record.sessionID));
     },
