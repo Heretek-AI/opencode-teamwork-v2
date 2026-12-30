@@ -35,6 +35,8 @@ All notable changes documented here (Keep a Changelog, Semver).
 - Isolated workers cannot reach an MCP server whose name OpenCode rewrites, one added after start-up, or any server while the run's records cannot be read.
 - Commits a `share` worker left on a second branch count as unlanded.
 - One unusable command-line request no longer blocks the rest, a very long answer is shortened instead of lost, and a relative `--script-path` is read from the folder you are in.
+- Workflows refuse what they used to take silently: an unknown `$` operator, a second phase name, and half an agent or token in a budget. `agentMany.mode` may be an expression.
+- When one parallel workflow item fails, tool calls and `trajectory` reads of the others stop too.
 - Files, agents and skills attached to `/teamwork` or `/swarm` reach the agent.
 - "Do not use teamwork_swe" no longer selects that route, "fix the math in the invoice" is not a proof, and "do not delegate to juniors" does not switch on benchmark mode.
 - Token totals and budgets count cached tokens, as Antigravity's do. Budgets sized on the old numbers run out sooner.

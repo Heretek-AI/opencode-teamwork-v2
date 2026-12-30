@@ -6105,6 +6105,9 @@ function optionalWorkflowBudgetLimit(limits: Record<string, unknown>, key: strin
   if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
     throw new WorkflowError(`with_budget limits.${key} must be a non-negative finite number`);
   }
+  if ((key === "max_agents" || key === "max_tokens") && !Number.isSafeInteger(value)) {
+    throw new WorkflowError(`with_budget limits.${key} must be a whole number`);
+  }
   return value;
 }
 
@@ -6667,8 +6670,13 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     if (rt.callerSessionID === null) throw new WorkflowError("trajectory() requires the caller sessionID (none in this execute context)");
     const contextFn = wfSessionFn(rt, "context");
     let raw: unknown;
-    try { raw = await contextFn({ sessionID: rt.callerSessionID }); }
-    catch (error) { throw new WorkflowError(`trajectory context step failed: ${detailText(error)}`); }
+    const callerSessionID = rt.callerSessionID;
+    try {
+      raw = await raceWorkflowCancellation(record, () => contextFn({ sessionID: callerSessionID }));
+    } catch (error) {
+      if (record.cancelled || record.settled || budgetScopeCancelled() || parallelScopeCancelled()) throw error;
+      throw new WorkflowError(`trajectory context step failed: ${detailText(error)}`);
+    }
     if (!Array.isArray(raw)) throw new WorkflowError("trajectory: session.context did not return an array");
     const typeSet = types === undefined ? undefined : new Set(types.map((entry) => entry.toLowerCase()));
     const toolSet = tools === undefined ? undefined : new Set(tools);
@@ -6779,6 +6787,27 @@ function traceWorkflowStepOutcome(record: WorkflowRecord, trace: unknown[], valu
 
 function formatTemplateValue(value: unknown): string {
   return typeof value === "string" ? value : boundedEcho(toolResultText(value));
+}
+
+const WORKFLOW_OPERATORS: readonly string[] = [
+  "$args", "$result", "$var", "$get", "$template", "$agent", "$call", "$tokens_used", "$trajectory", "$sleep",
+];
+
+/** `$` keys that belong to JSON Schema, so they are data and the schema check judges them. */
+const JSON_SCHEMA_DOLLAR_KEYS: ReadonlySet<string> = new Set([
+  "$schema", "$id", "$anchor", "$ref", "$defs", "$comment", "$vocabulary",
+  "$dynamicRef", "$dynamicAnchor", "$recursiveRef", "$recursiveAnchor",
+]);
+
+/** A misspelt operator, or a real one next to other keys, must not end up as plain data. */
+function assertNoStrayOperator(keys: readonly string[]): void {
+  const stray = keys.find((key) => key.startsWith("$") && !JSON_SCHEMA_DOLLAR_KEYS.has(key));
+  if (stray === undefined) return;
+  throw new WorkflowError(
+    WORKFLOW_OPERATORS.includes(stray)
+      ? `workflow expression: ${stray} must be the only key of its object`
+      : `workflow expression: unknown operator ${boundedEcho(stray)} (allowed: ${WORKFLOW_OPERATORS.join(", ")}); pass data with such keys through args`,
+  );
 }
 
 async function runWorkflowSpec(
@@ -6949,6 +6978,7 @@ async function runWorkflowSpec(
       const outcome = await evalTaggedExpression(keys[0] as string, expr, depth);
       if (outcome.matched) return outcome.value;
     }
+    assertNoStrayOperator(keys);
     // Plain object literal: evaluate each value into a null-prototype record
     // (#699) so a JSON "__proto__" key becomes an own data field (rejected by
     // closed-shape/allowlist validators) instead of mutating the prototype.
@@ -6964,6 +6994,9 @@ async function runWorkflowSpec(
   }
 
   async function runStepPhase(body: unknown): Promise<WorkflowStepOutcome> {
+    if (Array.isArray(body) && body.length !== 1) {
+      throw new WorkflowError(`phase step takes one name (got ${body.length})`);
+    }
     const name = await evalExpr(Array.isArray(body) ? body[0] : body);
     primitives.phase(name);
     return { value: name, returned: false };
@@ -7013,7 +7046,7 @@ async function runWorkflowSpec(
       );
     }
     const modeRaw = ownRead(body, "mode");
-    const mode = modeRaw === undefined ? "parallel" : modeRaw;
+    const mode = modeRaw === undefined ? "parallel" : await evalExpr(modeRaw);
     if (mode !== "parallel" && mode !== "pipeline") throw new WorkflowError('agentMany.mode must be "parallel" or "pipeline"');
     const runOne = (item: unknown, index: number): Promise<unknown> => runAgentManyItem(body, item, index);
     const value =
@@ -8244,7 +8277,8 @@ function boardWaitPollAborted(state: BoardWaitState): ToolResult | null {
   if (
     activeWorkflow?.cancelled === true ||
     activeWorkflow?.settled === true ||
-    budgetScopeCancelled()
+    budgetScopeCancelled() ||
+    parallelScopeCancelled()
   ) {
     return boardWaitEmptyOutcome(state, "aborted");
   }
@@ -8634,6 +8668,7 @@ async function parseSwarmAddFields(
 function swarmAddWorkflowTripped(activeWorkflow: WorkflowRecord | undefined): boolean {
   return (
     budgetScopeCancelled() ||
+    parallelScopeCancelled() ||
     (activeWorkflow !== undefined && (activeWorkflow.cancelled || activeWorkflow.settled))
   );
 }
@@ -8646,6 +8681,9 @@ function throwSwarmAddWorkflowTripped(activeWorkflow: WorkflowRecord | undefined
     throw new BudgetExceeded(
       "workflow budget exceeded: max_seconds deadline passed in this with_budget scope (scope cancelled)",
     );
+  }
+  if (parallelScopeCancelled()) {
+    throw new WorkflowError("workflow parallel item cancelled after sibling failure");
   }
   throw new WorkflowError("workflow settled before session creation completed");
 }
@@ -12847,7 +12885,12 @@ function checkedWorkflowToolText(name: string, bareName: string, toolText: strin
 function monitorCallAborted(callCtx: unknown): boolean {
   if (callAborted(callCtx)) return true;
   const activeWorkflow = currentWorkflowRecord();
-  return activeWorkflow?.cancelled === true || activeWorkflow?.settled === true || budgetScopeCancelled();
+  return (
+    activeWorkflow?.cancelled === true ||
+    activeWorkflow?.settled === true ||
+    budgetScopeCancelled() ||
+    parallelScopeCancelled()
+  );
 }
 
 function sleepMs(ms: number, signal?: AbortSignal): Promise<void> {
@@ -23679,6 +23722,9 @@ function assertWorkflowToolCallActive(activeWorkflow: WorkflowRecord | undefined
   }
   if (activeWorkflow?.settled) {
     throw new WorkflowError("workflow settled");
+  }
+  if (activeWorkflow !== undefined && parallelScopeCancelled()) {
+    throw new WorkflowError("workflow parallel item cancelled after sibling failure");
   }
 }
 
