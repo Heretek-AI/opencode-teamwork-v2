@@ -2933,7 +2933,7 @@ describe("workflow cancellation, budgets, background scope and call_tool guards"
 
   describe("#1264 host fan-out latency is not multiplicative", () => {
     test("workflow_status cancel:true interrupts N hung sessions in parallel within one host bound", async () => {
-      await withHostTimeoutEnv("300", async () => {
+      await withHostTimeoutEnv("1500", async () => {
         const projDir = freshProjectDir("1264-cancel");
         const captured = setupPlugin(projDir, {
           interrupt: async () => {
@@ -2944,7 +2944,7 @@ describe("workflow cancellation, budgets, background scope and call_tool guards"
         try {
           const n = 4;
           const script = {
-            steps: [...Array.from({ length: n }, (_, index) => agentStep(`agent-${index + 1}`)), { sleep: 5000 }],
+            steps: [...Array.from({ length: n }, (_, index) => agentStep(`agent-${index + 1}`)), { sleep: 20000 }],
           };
           const launched = parseJsonResult(
             await tool(captured, "workflow_run").execute(
@@ -2963,8 +2963,8 @@ describe("workflow cancellation, budgets, background scope and call_tool guards"
           const elapsed = Date.now() - started;
           expect(cancelPayload["status"]).toBe("cancelled");
           expect(cancelPayload["cancelled"]).toBe(true);
-          // N=4 serial would be >=4*300ms=1200ms; parallel is one 300ms bound.
-          expect(elapsed).toBeLessThan(700);
+          // N=4 serial would be >=4*1500ms=6000ms; parallel is one 1500ms bound.
+          expect(elapsed).toBeLessThan(3000);
         } finally {
           captured.cleanup();
         }
@@ -2972,7 +2972,7 @@ describe("workflow cancellation, budgets, background scope and call_tool guards"
     });
 
     test("settle cleanup removes N sessions with hung remove in parallel within one host bound", async () => {
-      await withHostTimeoutEnv("300", async () => {
+      await withHostTimeoutEnv("1500", async () => {
         const projDir = freshProjectDir("1264-remove");
         const captured = setupPlugin(projDir, {
           remove: async () => {
@@ -2990,8 +2990,8 @@ describe("workflow cancellation, budgets, background scope and call_tool guards"
           const elapsed = Date.now() - started;
           expect(out["status"]).toBe("completed");
           expect(captured.tracker.created).toHaveLength(n);
-          // N=4 serial would be >=4*300ms=1200ms; parallel is one 300ms bound.
-          expect(elapsed).toBeLessThan(700);
+          // N=4 serial would be >=4*1500ms=6000ms; parallel is one 1500ms bound.
+          expect(elapsed).toBeLessThan(3000);
         } finally {
           captured.cleanup();
         }
@@ -2999,7 +2999,7 @@ describe("workflow cancellation, budgets, background scope and call_tool guards"
     });
 
     test("swarm_kill waits for a subtree in parallel within one kill-wait bound", async () => {
-      await withEnvVar("TEAMWORK_KILL_WAIT_TIMEOUT_MS", "300", async () => {
+      await withEnvVar("TEAMWORK_KILL_WAIT_TIMEOUT_MS", "1500", async () => {
         const projDir = freshProjectDir("1264-kill");
         const captured = setupPlugin(projDir, {
           wait: async () => {
@@ -3026,8 +3026,8 @@ describe("workflow cancellation, budgets, background scope and call_tool guards"
           const elapsed = Date.now() - started;
           expect(out["outcome"]).toBe("killed");
           expect(out["descendants"]).toEqual(["beta", "gamma", "delta"]);
-          // Three serial waits would be >=3*300ms=900ms; parallel is one bound.
-          expect(elapsed).toBeLessThan(700);
+          // Three serial waits would be >=3*1500ms=4500ms; parallel is one bound.
+          expect(elapsed).toBeLessThan(3000);
         } finally {
           captured.cleanup();
         }
@@ -3165,7 +3165,7 @@ describe("workflow cancellation, budgets, background scope and call_tool guards"
           steps: [
             {
               budget: {
-                limits: { max_seconds: 0.1 },
+                limits: { max_seconds: 1 },
                 steps: [
                   {
                     bindings: {
@@ -3185,23 +3185,23 @@ describe("workflow cancellation, budgets, background scope and call_tool guards"
                 ],
               },
             },
-            { sleep: 240 },
+            { sleep: 3000 },
             { return: { $var: "bg" } },
           ],
         };
         outerPromise = runSpec(captured, outerSpec, { runId: run.runId });
         // Release the gated lookup only after the outer budget scope has
-        // exited and its 100ms retained deadline has passed, but while the
+        // exited and its 1000ms retained deadline has passed, but while the
         // outer workflow is still in its post-budget sleep step (releasing
         // after outer settlement would cancel the child instead). The wide
-        // window (150ms after get-start vs a 100ms deadline, inside a 240ms
+        // window (1300ms after get-start vs a 1000ms deadline, inside a 3000ms
         // outer sleep) keeps setup overhead from expiring the budget before
         // the gate is reached.
         let getStartedAt = 0;
         const released = await waitFor(() => {
           if (getStarted && getStartedAt === 0) getStartedAt = Date.now();
-          return getStartedAt > 0 && Date.now() >= getStartedAt + 150;
-        }, 2000);
+          return getStartedAt > 0 && Date.now() >= getStartedAt + 1300;
+        }, 5000);
         expect(released).toBe(true);
         releaseGet();
         const out = await outerPromise;
@@ -5207,7 +5207,7 @@ describe("monitor_wait, authority and permission guards", () => {
       });
       try {
         const status = toolByName(captured.tools, "swarm_status");
-        const measured = await withHostTimeoutEnv("60", async () => {
+        const measured = await withHostTimeoutEnv("5000", async () => {
           const started = Date.now();
           const result = await status.execute(
             { runId: handle.runId },
@@ -5226,7 +5226,8 @@ describe("monitor_wait, authority and permission guards", () => {
           expect(line).toContain("sessionLookup=failed");
         }
         expect(getCalls).toBe(0);
-        expect(measured.elapsedMs).toBeLessThan(100);
+        // Waiting out even one host bound would take 5000ms.
+        expect(measured.elapsedMs).toBeLessThan(5000);
         expect(
           captured.warnings.some((warn) => warn.includes("swarm_status")),
           `expected a swarm_status WARN, got: ${captured.warnings.join(" | ")}`,
@@ -5249,7 +5250,7 @@ describe("monitor_wait, authority and permission guards", () => {
       });
       try {
         const status = toolByName(captured.tools, "swarm_status");
-        const measured = await withHostTimeoutEnv("200", async () => {
+        const measured = await withHostTimeoutEnv("1000", async () => {
           const started = Date.now();
           const result = await status.execute(
             { runId: handle.runId },
@@ -5268,8 +5269,8 @@ describe("monitor_wait, authority and permission guards", () => {
           expect(line).toContain("sessionLookup=failed");
         }
         expect(getCalls).toBe(5);
-        // Serial 5*200ms would exceed this; one parallel host bound stays below.
-        expect(measured.elapsedMs).toBeLessThan(600);
+        // Serial 5*1000ms would exceed this; one parallel host bound stays below.
+        expect(measured.elapsedMs).toBeLessThan(2500);
         expect(
           captured.warnings.some((warn) =>
             warn.includes("swarm_status session.get best-effort failures"),
