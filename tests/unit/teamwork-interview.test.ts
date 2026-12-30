@@ -168,11 +168,7 @@ describe("/teamwork slash command registration and degraded fallback", () => {
 
   test("the Sentinel can record approval only after the person answers the draft", async () => {
     const fake = makeContext({ sessionCreate: async () => ({ id: "ses_sentinel_approval" }) });
-    const draft = {
-      type: "assistant",
-      content: [{ type: "tool", name: "teamwork_interview", state: { status: "completed", input: { op: "draft" } } }],
-    };
-    let transcript: unknown[] = [{ type: "user" }, draft];
+    let transcript: unknown[] = [{ type: "user" }];
     (fake.ctx["session"] as Record<string, unknown>)["context"] = async () => transcript;
     const cleanup = plugin.setup(fake.ctx as never);
     const result = (await fake.commands.get("teamwork")?.execute?.({
@@ -184,12 +180,30 @@ describe("/teamwork slash command registration and degraded fallback", () => {
     if (!interview) throw new Error("missing interview");
     const runId = String(result["runId"]);
     const caller = { sessionID: "ses_sentinel_approval" };
+    const approve = async (extra: Record<string, unknown> = {}) => textOf(await interview.execute({ runId, op: "approve", ...extra }, caller));
+    const draft = (input: Record<string, unknown>, text = "{}") => ({
+      type: "assistant",
+      content: [{ type: "tool", name: "teamwork_interview", state: { status: "completed", input: { op: "draft", ...input }, content: [{ type: "text", text }] } }],
+    });
     parseJsonResult(
       await interview.execute({ runId, op: "draft", acceptanceCriteria: ["1+1 prints 2"], projectWorkspace: projectDir }, caller),
     );
-    expect(textOf(await interview.execute({ runId, op: "approve" }, caller))).toContain("has not answered since");
-    transcript = [...transcript, { type: "user" }];
-    expect(parseJsonResult(await interview.execute({ runId, op: "approve" }, caller))["approved"]).toBe(true);
+    const refused: unknown[][] = [
+      [{ type: "user" }],
+      [{ type: "user" }, draft({ runId })],
+      [draft({ runId: "another-run" }), { type: "user" }],
+      [draft({ runId }, "ERROR: scope must be a string"), { type: "user" }],
+      // Redrafted elsewhere after the person answered this draft.
+      [draft({ runId }), { type: "user", time: { created: Date.now() - 60_000 } }],
+    ];
+    for (const messages of refused) {
+      transcript = messages;
+      expect(await approve()).toContain("has not answered since");
+    }
+    transcript = [draft({ runId }), { type: "user", time: { created: Date.now() } }];
+    expect(await approve({ acceptanceCriteria: ["prints anything"] })).toContain("cannot change acceptanceCriteria");
+    expect(await approve({ revision: "older" })).toContain("changed after you opened it");
+    expect(JSON.parse(await approve())).toMatchObject({ approved: true, request: { acceptanceCriteria: ["1+1 prints 2"] } });
     cleanup();
   });
 });

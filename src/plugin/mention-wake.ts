@@ -4,7 +4,7 @@
  * Members parked in board_wait wake on their own; everyone else gets the posts
  * they have not read yet as a new message once their current turn ends.
  */
-import { loadMembers, loadRunConversation, readBoard } from "../core/index.js";
+import { loadMembers, loadRunConversation, mentionsMember, readBoard } from "../core/index.js";
 import type { BoardMessage, MemberRecord } from "../core/index.js";
 import { shared } from "./shared.js";
 import type { TeamworkReports } from "./teamwork-reports.js";
@@ -27,7 +27,7 @@ interface Target {
   newest: number;
   wakes: number;
   running: boolean;
-  /** Newest post it read in a wait, for the coordinator, which has no receipt. */
+  /** Newest post it was woken with, or that the coordinator read in a wait. */
   read: number;
 }
 
@@ -53,10 +53,8 @@ function memberNamed(runDir: string, name: string): Pick<MemberRecord, "state" |
 }
 
 function addressed(runDir: string, message: BoardMessage): string[] {
-  const names = message.mentions.includes("all")
-    ? ["coordinator", ...loadMembers(runDir).members.map((member) => member.name)]
-    : message.mentions;
-  return [...new Set(names)].filter((name) => name !== message.from);
+  const names = new Set(["coordinator", ...loadMembers(runDir).members.map((member) => member.name)]);
+  return [...names].filter((name) => name !== message.from && mentionsMember(message.mentions, name));
 }
 
 function wakeText(runId: string, name: string, posts: readonly BoardMessage[]): string {
@@ -83,7 +81,7 @@ export function wakeMentioned(deps: WakeDeps, runDir: string, runId: string, mes
   };
 
   const drain = async (name: string, target: Target): Promise<void> => {
-    let delivered = 0;
+    let delivered = target.read;
     while (delivered < target.newest) {
       const before = memberNamed(runDir, name);
       if (before?.sessionID == null) return;
@@ -95,7 +93,7 @@ export function wakeMentioned(deps: WakeDeps, runDir: string, runId: string, mes
       const from = Math.max(delivered, member.lastReadSeq, target.read);
       delivered = target.newest;
       const unread = readBoard(runDir).filter(
-        (post) => post.seq > from && post.seq <= delivered && post.from !== name && (post.mentions.includes(name) || post.mentions.includes("all")),
+        (post) => post.seq > from && post.seq <= delivered && post.from !== name && mentionsMember(post.mentions, name),
       );
       if (unread.length === 0) continue;
       if (target.wakes >= MAX_WAKES) {
@@ -104,6 +102,7 @@ export function wakeMentioned(deps: WakeDeps, runDir: string, runId: string, mes
       }
       target.wakes += 1;
       await deps.prompt(member.sessionID, wakeText(runId, name, unread));
+      noteRead(runDir, name, delivered);
       deps.specialists.resumed(runDir, member.sessionID);
     }
   };

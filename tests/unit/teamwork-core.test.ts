@@ -1,8 +1,8 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   TEAMWORK_MAX_REPAIR_ITERATIONS,
   approveTeamworkRequest,
@@ -37,6 +37,7 @@ import {
   loadTeamworkSessionMap,
   type RunErrorCode,
   type TeamworkProjectPlan,
+  teamworkRunDirsForWorkspace,
 } from "../../src/core/index.ts";
 
 const previousXdg = process.env["XDG_DATA_HOME"];
@@ -476,6 +477,23 @@ describe("teamwork core request, approval gate, plan ownership and artifacts", (
     expect(progress?.activeMilestone).toBe("m2");
   });
 
+  test("an unreadable project directory is reported and hides no other run", () => {
+    const { runDir } = makeApprovedRun("workspace discovery");
+    const workspaceDir = loadTeamworkRequest(runDir)?.projectWorkspace ?? "";
+    const locked = join(dirname(dirname(runDir)), "locked-project");
+    mkdirSync(locked);
+    chmodSync(locked, 0o000);
+    const unreadable: string[] = [];
+    try {
+      expect(teamworkRunDirsForWorkspace(workspaceDir, undefined, (dir) => void unreadable.push(dir))).toContain(runDir);
+    } finally {
+      chmodSync(locked, 0o700);
+      rmSync(locked, { recursive: true });
+    }
+    // Permissions do not stop root.
+    expect(unreadable).toEqual(process.getuid?.() === 0 ? [] : [locked]);
+  });
+
   test("gate passes require a shared tree hash and are invalidated by later failures", () => {
     const { runId, runDir } = makeApprovedRun("gate freshness");
     writeTeamworkPlan(runDir, makePlan(runId, { goal: "gate freshness" }));
@@ -487,6 +505,8 @@ describe("teamwork core request, approval gate, plan ownership and artifacts", (
       treeHash: "tree-old",
     });
     expect(first.milestonePassed).toBe(false);
+    passRemainingGates(runDir, "tree-old");
+    // Every required gate has passed now, so only the different tree can refuse it.
     const mismatched = recordTeamworkGateVerdict(runDir, {
       milestoneId: "m1",
       gate: "reviewer",

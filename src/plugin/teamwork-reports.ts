@@ -21,7 +21,9 @@ import {
 import type { MemberState, TeamworkSessionRecord } from "../core/index.js";
 
 const REPORT_CHARS = Math.min(12_000, Math.floor(MAX_BOARD_TEXT_BYTES / 4));
-const WAIT_RETRY_MS = 5_000;
+const RETRY_MS = 5_000;
+/** Tries for one step of a hand-off; a host that fails longer than this needs the person. */
+const ATTEMPTS = 4;
 const FINISHED: ReadonlySet<string> = new Set(["completed", "failed", "aborted"]);
 
 export interface ReportDeps {
@@ -85,7 +87,7 @@ function othersWorking(runDir: string, orchestrator: string): boolean {
   return loadMembers(runDir).members.some((member) => member.name !== orchestrator && member.state === "working");
 }
 
-export function createTeamworkReports(deps: ReportDeps): TeamworkReports {
+export function createTeamworkReports(deps: ReportDeps, retryMs = RETRY_MS): TeamworkReports {
   const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
   const untilIdle = async (sessionID: string): Promise<void> => {
@@ -97,8 +99,29 @@ export function createTeamworkReports(deps: ReportDeps): TeamworkReports {
         // The host bounds every wait; a long turn is not a failure.
         if ((await deps.busy(sessionID)) !== true) return;
         deps.warn(`still waiting for ${sessionID}: ${errorText(error)}`);
-        await new Promise((resolve) => setTimeout(resolve, WAIT_RETRY_MS));
+        await new Promise((resolve) => setTimeout(resolve, retryMs));
       }
+    }
+  };
+
+  const persist = async <T>(what: string, work: () => Promise<T>): Promise<T> => {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await work();
+      } catch (error) {
+        if (attempt === ATTEMPTS) throw error;
+        deps.warn(`${what} failed, trying again: ${errorText(error)}`);
+        await new Promise((resolve) => setTimeout(resolve, retryMs));
+      }
+    }
+  };
+
+  const reportText = async (name: string, sessionID: string): Promise<string> => {
+    try {
+      const reply = (await persist(`reading ${name}'s reply`, () => deps.lastReply(sessionID))).trim().slice(0, REPORT_CHARS);
+      return reply === "" ? "Stopped without a reply. Check its conversation before relying on its work." : reply;
+    } catch (error) {
+      return `Finished its turn, but its reply could not be read (${errorText(error)}). Check its files before relying on its work, or ask it again.`;
     }
   };
 
@@ -116,8 +139,7 @@ export function createTeamworkReports(deps: ReportDeps): TeamworkReports {
       return;
     }
     setState(runDir, name, "stopped");
-    const reply = (await deps.lastReply(record.sessionID)).trim().slice(0, REPORT_CHARS);
-    const text = reply === "" ? "Stopped without a reply. Check its conversation before relying on its work." : reply;
+    const text = await reportText(name, record.sessionID);
     try {
       appendBoardMessage(runDir, doneMessage(quoteMentions(text), name));
     } catch (error) {
@@ -128,17 +150,17 @@ export function createTeamworkReports(deps: ReportDeps): TeamworkReports {
     const parentID = orchestrator?.sessionID ?? loadRunConversation(runDir)?.sessionID ?? null;
     const phase = loadTeamworkProgress(runDir)?.phase;
     if (parentID === null || (orchestrator !== null && phase !== undefined && FINISHED.has(phase))) return;
-    if (orchestrator !== null) setState(runDir, specialistName(orchestrator), "working");
-    await deps.prompt(
-      parentID,
-      [
-        record.milestoneId === null ? `Report from ${name}` : `Report from ${name} on ${record.milestoneId}`,
-        "This is what the specialist claims. Check it against the files, gates and command output, then take the next step of the plan.",
-        "",
-        text,
-      ].join("\n"),
-    );
-    if (orchestrator !== null) follow(runDir, orchestrator.sessionID);
+    const report = [
+      record.milestoneId === null ? `Report from ${name}` : `Report from ${name} on ${record.milestoneId}`,
+      "This is what the specialist claims. Check it against the files, gates and command output, then take the next step of the plan.",
+      "",
+      text,
+    ].join("\n");
+    await persist(`handing over ${name}'s report`, () => deps.prompt(parentID, report));
+    if (orchestrator === null) return;
+    // Only now: marked working without a watcher, a later message could not restart it.
+    setState(runDir, specialistName(orchestrator), "working");
+    follow(runDir, orchestrator.sessionID);
   };
 
   const follow = (runDir: string, sessionID: string): void => {

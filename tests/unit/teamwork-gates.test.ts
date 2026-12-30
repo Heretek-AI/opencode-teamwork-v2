@@ -91,7 +91,9 @@ function planFor(input: {
   route?: string;
   executionPath?: string;
   integrityMode: string;
+  milestones?: string[];
 }): Record<string, unknown> {
+  const milestones = input.milestones ?? ["m1"];
   return {
     version: 1,
     runId: input.runId,
@@ -100,14 +102,14 @@ function planFor(input: {
     integrityMode: input.integrityMode,
     goal: "gate run goal",
     workspace,
-    milestones: [
-      { id: "m1", title: "Milestone one", description: "first", state: "pending", workerTracks: ["t1"], dependsOn: [] },
-    ],
+    milestones: milestones.map((id, index) => ({
+      id, title: `Milestone ${id}`, description: "work", state: "pending", workerTracks: index === 0 ? ["t1"] : [], dependsOn: [],
+    })),
     workstreams: [
       { trackId: "t1", role: "implementer", title: "Track one", milestoneId: "m1", active: true },
     ],
     ownership: { t1: ["src/a.ts"] },
-    dependencyGraph: { m1: [] },
+    dependencyGraph: Object.fromEntries(milestones.map((id) => [id, []])),
     activeGeneration: 1,
     updatedAt: "2026-12-29T00:00:00.000Z",
   };
@@ -115,7 +117,7 @@ function planFor(input: {
 
 async function setupRun(
   host: ReturnType<typeof makeHost>,
-  options: { shortcuts?: Record<string, boolean>; route?: string; integrityMode?: string } = {},
+  options: { shortcuts?: Record<string, boolean>; route?: string; integrityMode?: string; milestones?: string[] } = {},
 ) {
   const cleanup = plugin.setup(host.ctx as never);
   const start = host.tools.get("start");
@@ -147,6 +149,7 @@ async function setupRun(
           route: options.route ?? "general",
           executionPath: options.route === "document" ? "teamwork_document" : "teamwork_orchestrator",
           integrityMode,
+          ...(options.milestones === undefined ? {} : { milestones: options.milestones }),
         }),
       },
       { agent: "build" },
@@ -443,6 +446,23 @@ describe("/teamwork adversarial verification gates and integrity modes", () => {
     cleanup();
   });
 
+  test("a verdict without a milestone counts for the one its session was given", async () => {
+    const host = makeHost();
+    const { cleanup, runId, gate } = await setupRun(host, { milestones: ["m1", "m2"] });
+    const spawn = host.tools.get("spawn");
+    const status = host.tools.get("status");
+    if (!spawn || !status) throw new Error("missing teamwork tools");
+    const reviewer = parseJson(await spawn.execute({ runId, role: "reviewer", milestoneId: "m2" }, { agent: "build" }));
+    parseJson(
+      await gate.execute({ runId, op: "verdict", gate: "reviewer", verdict: "PASS", evidence: "read the diff" }, { sessionID: reviewer["sessionID"] }),
+    );
+    expect(parseJson(await status.execute({ runId }, { agent: "build" }))).toMatchObject({
+      requiredGates: ["test_writer", "reviewer", "challenger", "auditor"],
+      gateVerdicts: [{ gate: "reviewer", milestoneId: "m2" }],
+    });
+    cleanup();
+  });
+
   test("a passing test gate needs a command that ran in the tester's session", async () => {
     const host = makeHost();
     const { cleanup, runId, gate } = await setupRun(host);
@@ -476,6 +496,12 @@ describe("/teamwork adversarial verification gates and integrity modes", () => {
     const spawned = parseJson(await spawn.execute({ runId, role: "interviewer" }, { agent: "build" }));
     const refused = textOf(await interview.execute({ runId, op: "approve" }, { sessionID: spawned["sessionID"] }));
     expect(refused).toContain("only the person can");
+
+    const approved = await setupRun(makeHost());
+    const reviewer = parseJson(await spawn.execute({ runId: approved.runId, role: "reviewer", milestoneId: "m1" }, { agent: "build" }));
+    const foreign = textOf(await interview.execute({ runId, op: "approve" }, { sessionID: reviewer["sessionID"] }));
+    expect(foreign).toContain(`belongs to run ${approved.runId}`);
+    approved.cleanup();
     cleanup();
   });
 });

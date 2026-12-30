@@ -26,7 +26,10 @@ export interface UiMember {
 }
 
 export interface UiPost {
-  seq: number;
+  /** Stays the same while posts scroll out of the snapshot. */
+  id: string;
+  /** Board number, the one agents write as `#12`; null for a gate verdict. */
+  seq: number | null;
   from: string;
   to: string[];
   channel: string;
@@ -91,8 +94,15 @@ export type UiActionInput =
   | { action: "start"; sessionID: string; text: string }
   | { action: "message"; sessionID: string; member: string; text: string }
   | { action: "kill"; sessionID: string; member: string }
-  | { action: "approve"; sessionID: string }
+  /** `revision` comes with the artifact the person read, so a newer draft is not approved unseen. */
+  | { action: "approve"; sessionID: string; revision: string }
   | { action: "revise"; sessionID: string; text: string };
+
+export interface UiArtifactText {
+  text: string;
+  /** Request the artifact belonged to when it was read; empty for a swarm. */
+  revision: string;
+}
 
 export interface UiActionResult {
   ok: boolean;
@@ -116,7 +126,7 @@ export const UI_RPC = {
     },
     artifact: {
       input: object({ sessionID: text, id: text }, ["sessionID", "id"]),
-      output: object({ text }, ["text"]),
+      output: object({ text, revision: text }, ["text", "revision"]),
     },
     act: {
       input: object(
@@ -124,6 +134,7 @@ export const UI_RPC = {
           action: { type: "string", enum: ["start", "message", "kill", "approve", "revise"] },
           sessionID: text,
           member: text,
+          revision: text,
           text,
         },
         ["action", "sessionID"],

@@ -13489,6 +13489,11 @@ function isShardMemberFor(mention: string, memberName: string): boolean {
   return memberName.startsWith(`${mention}-`);
 }
 
+/** Whether a post's mentions address this member: by name, by the name of its shard group, or `@all`. */
+export function mentionsMember(mentions: readonly string[], memberName: string): boolean {
+  return mentions.some((mention) => mention === "all" || mention === memberName || isShardMemberFor(mention, memberName));
+}
+
 /**
  * #1113: agy 1.6.4 `board.CheckMemberMentions` refuses directly addressed
  * unknown, inactive, or killed member names before the post lands. Mentions
@@ -15971,6 +15976,11 @@ export function writeTeamworkRequest(
   return validated;
 }
 
+/** Identifies exactly this draft, so an approval can name what the person read. */
+export function teamworkRequestRevision(request: TeamworkRequestArtifact): string {
+  return createHash("sha256").update(canonicalJson(request)).digest("hex").slice(0, 24);
+}
+
 /** Explicit single-confirmation approval: records timestamp + token, immutable after. */
 export function approveTeamworkRequest(
   runDir: string,
@@ -17476,25 +17486,36 @@ export function readBoardTimes(runDir: string, options?: StoreOptions): Map<numb
  * Specialist sessions work inside that workspace, which is usually another
  * project than the one that started the run, so the project key alone cannot
  * find the run from there. A damaged run is skipped: it belongs to some other
- * project's listing, which reports it.
+ * project's listing, which reports it. An unreadable directory is skipped too,
+ * and handed to `onUnreadable` because the wanted run may be inside.
  */
-export function teamworkRunDirsForWorkspace(workspaceDir: string, options?: StoreOptions): string[] {
+export function teamworkRunDirsForWorkspace(
+  workspaceDir: string,
+  options?: StoreOptions,
+  onUnreadable?: (dir: string, error: unknown) => void,
+): string[] {
   const root = storeRootPath(options);
   const wanted = canonicalIfExists(workspaceDir);
   const found: Array<{ runDir: string; createdAt: string }> = [];
-  const directories = (dir: string): string[] =>
-    readdirSync(dir, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory() && ID_PATTERN.test(entry.name))
-      .map((entry) => join(dir, entry.name));
+  const directories = (dir: string): string[] => {
+    try {
+      return readdirSync(dir, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory() && ID_PATTERN.test(entry.name))
+        .map((entry) => join(dir, entry.name));
+    } catch (error) {
+      onUnreadable?.(dir, error);
+      return [];
+    }
+  };
   if (!pathExistsLstat(root)) return [];
   for (const runDir of directories(root).flatMap(directories)) {
-    if (!pathExistsLstat(join(runDir, "teamwork", "request.json"))) continue;
     try {
+      if (!pathExistsLstat(join(runDir, "teamwork", "request.json"))) continue;
       const request = loadTeamworkRequest(runDir, options);
       if (request === undefined || canonicalIfExists(request.projectWorkspace) !== wanted) continue;
       found.push({ runDir, createdAt: request.createdAt });
     } catch (error) {
-      if (!(error instanceof RunError)) throw error;
+      if (!(error instanceof RunError)) onUnreadable?.(runDir, error);
     }
   }
   return found.toSorted((a, b) => b.createdAt.localeCompare(a.createdAt)).map((entry) => entry.runDir);

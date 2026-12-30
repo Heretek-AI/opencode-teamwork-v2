@@ -39,9 +39,10 @@ function fakeSessions() {
     const { promise, resolve } = Promise.withResolvers<void>();
     running.set(sessionID, { done: promise, finish: resolve });
   };
-  return {
+  const host = {
     prompts,
     warnings,
+    refuse: false,
     replies: new Map<string, string>(),
     start,
     finish: async (sessionID: string) => {
@@ -54,12 +55,14 @@ function fakeSessions() {
       wait: async (sessionID: string) => await running.get(sessionID)?.done,
       busy: async (sessionID: string): Promise<boolean | null> => running.has(sessionID),
       prompt: async (sessionID: string, text: string) => {
+        if (host.refuse) throw new Error("overloaded");
         prompts.push({ sessionID, text });
         start(sessionID);
       },
       warn: (message: string) => void warnings.push(message),
     },
   };
+  return host;
 }
 
 function swarm(...members: string[]) {
@@ -108,7 +111,7 @@ describe("specialist reports", () => {
   function team() {
     const { run, session } = teamRun();
     const host = fakeSessions();
-    const reports = createTeamworkReports({ ...host.deps, lastReply: async (id) => host.replies.get(id) ?? "" });
+    const reports = createTeamworkReports({ ...host.deps, lastReply: async (id) => host.replies.get(id) ?? "" }, 1);
     const add = (role: TeamworkRole, name: string) => {
       const record = session(role, name);
       core.registerTeamworkSession(run.runDir, record);
@@ -173,6 +176,65 @@ describe("specialist reports", () => {
   });
 });
 
+describe("specialist reports on a failing host", () => {
+  function pair(broken: { reads?: number; prompts?: number }) {
+    const { run, session } = teamRun();
+    const host = fakeSessions();
+    const failing = { reads: broken.reads ?? 0, prompts: broken.prompts ?? 0 };
+    const reports = createTeamworkReports(
+      {
+        ...host.deps,
+        lastReply: async () => {
+          if (failing.reads-- > 0) throw new Error("read refused");
+          return "Wrote the store.";
+        },
+        prompt: async (id, text) => {
+          if (failing.prompts-- > 0) throw new Error("prompt refused");
+          await host.deps.prompt(id, text);
+        },
+      },
+      1,
+    );
+    for (const [role, name] of [["orchestrator", "orchestrator-1"], ["implementer", "implementer-1"]] as const) {
+      const record = session(role, name);
+      core.registerTeamworkSession(run.runDir, record);
+      reports.join(run.runDir, record);
+      host.start(record.sessionID);
+      reports.follow(run.runDir, record.sessionID);
+    }
+    const finishBoth = async () => {
+      await host.finish("ses_orchestrator-1");
+      await host.finish("ses_implementer-1");
+    };
+    return { run, host, reports, finishBoth };
+  }
+
+  test("a report survives a reply or a prompt that fails at first", async () => {
+    const { host, finishBoth } = pair({ reads: 2, prompts: 2 });
+    await finishBoth();
+    expect(host.prompts.map((prompt) => prompt.sessionID)).toEqual(["ses_orchestrator-1"]);
+    expect(host.prompts[0]?.text).toContain("Wrote the store.");
+  });
+
+  test("a reply that cannot be read is reported as such", async () => {
+    const { host, finishBoth } = pair({ reads: 99 });
+    await finishBoth();
+    expect(host.prompts[0]).toMatchObject({ sessionID: "ses_orchestrator-1" });
+    expect(host.prompts[0]?.text).toContain("could not be read (read refused)");
+  });
+
+  test("an orchestrator that could not be prompted can still be resumed by a message", async () => {
+    const { run, host, reports, finishBoth } = pair({ prompts: 4 });
+    await finishBoth();
+    expect(host.prompts).toEqual([]);
+    expect(host.warnings.at(-1)).toContain("prompt refused");
+    host.start("ses_orchestrator-1");
+    reports.resumed(run.runDir, "ses_orchestrator-1");
+    await host.finish("ses_orchestrator-1");
+    expect(host.prompts.map((prompt) => prompt.sessionID)).toEqual(["ses_person"]);
+  });
+});
+
 describe("board mentions wake idle members", () => {
   const say = (run: { runDir: string }, from: string, text: string) => core.appendBoardMessage(run.runDir, { from, text });
   const wake = (host: ReturnType<typeof fakeSessions>) => ({ ...host.deps, specialists: { canResume: () => false, resumed: () => {} } });
@@ -216,6 +278,32 @@ describe("board mentions wake idle members", () => {
     wakeMentioned(wake(host), run.runDir, run.runId, post);
     await settle();
     expect(host.prompts).toEqual([]);
+  });
+
+  test("a group mention wakes every member of the group", async () => {
+    const run = swarm("parser-1", "parser-2", "bench");
+    const host = fakeSessions();
+    wakeMentioned(wake(host), run.runDir, run.runId, say(run, "bench", "@parser rebase please"));
+    await settle();
+    expect(host.prompts.map((prompt) => prompt.sessionID)).toEqual(["ses_parser-1", "ses_parser-2"]);
+  });
+
+  test("a post is delivered once, and again only when the host refused it", async () => {
+    const run = swarm("parser", "bench");
+    const host = fakeSessions();
+    host.refuse = true;
+    wakeMentioned(wake(host), run.runDir, run.runId, say(run, "bench", "@parser first"));
+    await settle();
+    expect(host.warnings.join()).toContain("overloaded");
+    host.refuse = false;
+    wakeMentioned(wake(host), run.runDir, run.runId, say(run, "bench", "@parser second"));
+    await settle();
+    await host.finish("ses_parser");
+    expect(host.prompts[0]?.text).toContain("@parser first");
+    wakeMentioned(wake(host), run.runDir, run.runId, say(run, "bench", "@parser third"));
+    await settle();
+    expect(host.prompts).toHaveLength(2);
+    expect(host.prompts[1]?.text).not.toContain("@parser second");
   });
 
   test("two members answering each other stop after the limit, with a warning", async () => {
@@ -284,17 +372,44 @@ describe("terminal UI bridge", () => {
     expect((await ui.act({ action: "message", sessionID: "ses_person", member: "nobody", text: "x" })).message).toContain("No @nobody");
   });
 
-  test("approving tells the conversation to continue, once", async () => {
+  test("approving names the draft that was read, and tells the conversation to continue once", async () => {
     const { run } = teamRun(false);
-    const { ui, host } = bridge(() => {
+    const { ui, host, calls } = bridge(() => {
       core.approveTeamworkRequest(run.runDir);
+      core.transitionTeamworkPhase(run.runDir, "executing");
       return "{}";
     });
-    expect(ui.snapshot({ sessionID: "ses_person" }).run?.artifacts.some((file) => file.needsReview)).toBe(true);
-    expect((await ui.act({ action: "approve", sessionID: "ses_person" })).ok).toBe(true);
+    const waiting = () => ui.snapshot({ sessionID: "ses_person" }).run?.artifacts.some((file) => file.needsReview);
+    const { revision } = ui.artifact({ sessionID: "ses_person", id: "teamwork/prompt_draft.md" });
+    const approve = () => ui.act({ action: "approve", sessionID: "ses_person", revision });
+    expect(waiting()).toBe(true);
+    host.refuse = true;
+    expect(await approve()).toMatchObject({ ok: false, message: expect.stringContaining("Approve again") });
+    expect(waiting()).toBe(true);
+    host.refuse = false;
+    expect((await approve()).ok).toBe(true);
+    expect(calls).toEqual([{ name: "interview", input: { runId: run.runId, op: "approve", revision } }]);
     expect(host.prompts).toHaveLength(1);
-    expect((await ui.act({ action: "approve", sessionID: "ses_person" })).message).toContain("already approved");
+    expect(waiting()).toBe(false);
+    expect((await approve()).message).toContain("already approved");
     expect(host.prompts).toHaveLength(1);
+  });
+
+  test("gate verdicts join the feed without renumbering the board", () => {
+    const { run } = teamRun();
+    const { ui } = bridge();
+    core.appendBoardMessage(run.runDir, { from: "coordinator", text: "first" });
+    const progress = core.loadTeamworkProgress(run.runDir);
+    if (progress === undefined) throw new Error("missing progress");
+    core.writeTeamworkProgress(run.runDir, {
+      ...progress,
+      gateVerdicts: [{ milestoneId: "m1", gate: "reviewer", verdict: "PASS", mode: "development", evidence: "read it", at: "2026-01-01T00:00:00.000Z" }],
+    });
+    const posts = ui.snapshot({ sessionID: "ses_person" }).run?.posts.map(({ id, seq }) => ({ id, seq }));
+    expect(posts).toEqual([
+      { id: "gate-2026-01-01T00:00:00.000Z-reviewer-m1", seq: null },
+      { id: "post-1", seq: 1 },
+    ]);
   });
 
   test("artifacts are limited to known files and never follow a link", () => {

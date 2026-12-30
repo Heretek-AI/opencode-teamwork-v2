@@ -17,15 +17,18 @@ import {
   loadTeamworkSessionMap,
   readBoard,
   readBoardTimes,
+  teamworkRequestRevision,
   teamworkRunDirsForWorkspace,
 } from "../core/index.js";
 import type { BoardMessage, MemberRecord, RunHandle } from "../core/index.js";
+import { shared } from "./shared.js";
 import { specialistName } from "./teamwork-reports.js";
 import { UI_MAX_ARTIFACT_CHARS, UI_MAX_POST_CHARS, UI_MAX_POSTS, UI_RPC } from "./ui-contract.js";
 import type {
   UiActionInput,
   UiActionResult,
   UiArtifact,
+  UiArtifactText,
   UiMember,
   UiPost,
   UiRun,
@@ -76,7 +79,7 @@ export interface UiBridgeDeps {
 
 export interface UiBridge {
   snapshot: (input: UiSnapshotInput) => UiSnapshot;
-  artifact: (input: { sessionID: string; id: string }) => { text: string };
+  artifact: (input: { sessionID: string; id: string }) => UiArtifactText;
   act: (input: UiActionInput) => Promise<UiActionResult>;
 }
 
@@ -111,6 +114,7 @@ function boardPosts(runDir: string): { posts: UiPost[]; count: number; finished:
     count: board.length,
     finished: lastReal?.from === "coordinator" && lastReal.kind === "done",
     posts: board.slice(-UI_MAX_POSTS).map((message) => ({
+      id: `post-${message.seq}`,
       seq: message.seq,
       from: message.from,
       to: recipientsOf(message),
@@ -187,7 +191,8 @@ function teamworkDetails(runDir: string): { teamwork: UiTeamwork; gates: UiPost[
   if (request === undefined || progress === undefined) return null;
   const plan = loadTeamworkPlan(runDir);
   const gates: UiPost[] = progress.gateVerdicts.map((record) => ({
-    seq: 0,
+    id: `gate-${record.at}-${record.gate}-${record.milestoneId}`,
+    seq: null,
     from: roleLabel(record.gate),
     to: [record.milestoneId],
     channel: "gates",
@@ -198,7 +203,8 @@ function teamworkDetails(runDir: string): { teamwork: UiTeamwork; gates: UiPost[
   if (progress.finalAudit !== null) {
     const audit = progress.finalAudit;
     gates.push({
-      seq: 0,
+      id: `audit-${audit.at}`,
+      seq: null,
       from: roleLabel(audit.gate),
       to: ["final audit"],
       channel: "gates",
@@ -241,12 +247,13 @@ function artifactsOf(runDir: string, awaitingApproval: boolean): UiArtifact[] {
   return found;
 }
 
-/** Merge gate verdicts into the board feed by time and give the feed one numbering. */
 function mergeFeed(posts: UiPost[], gates: UiPost[]): UiPost[] {
-  if (gates.length === 0) return posts;
-  return [...posts, ...gates]
-    .sort((a, b) => (a.at ?? "").localeCompare(b.at ?? ""))
-    .map((post, index) => ({ ...post, seq: index + 1 }));
+  return gates.length === 0 ? posts : [...posts, ...gates].sort((a, b) => (a.at ?? "").localeCompare(b.at ?? ""));
+}
+
+/** Approved runs whose conversation has not been told to start yet. */
+function unannounced(): Set<string> {
+  return shared("unannouncedApprovals", () => new Set<string>());
 }
 
 export function buildUiRun(run: RunHandle): UiRun {
@@ -269,7 +276,7 @@ export function buildUiRun(run: RunHandle): UiRun {
     postCount: board.count + (details?.gates.length ?? 0),
     members: details === null ? swarmMembers(run.runDir, conversationID, board.posts) : teamworkMembers(run.runDir, finished, posts),
     posts,
-    artifacts: artifactsOf(run.runDir, phase === "awaiting_approval"),
+    artifacts: artifactsOf(run.runDir, phase === "awaiting_approval" || unannounced().has(run.runId)),
     teamwork: details?.teamwork ?? null,
   };
 }
@@ -360,20 +367,36 @@ export function createUiBridge(deps: UiBridgeDeps): UiBridge {
     return await callTool("swarm_kill", { runId: run.runId, name }, "coordinator", `Removed @${name}`);
   };
 
-  const review = async (sessionID: string, feedback: string | null): Promise<UiActionResult> => {
+  const reviewed = (sessionID: string): { runId: string; approved: boolean; conversationID: string } => {
     const run = requireRun(sessionID);
     if (run.teamwork === null) throw new Error("Nothing in this conversation needs review.");
-    if (run.teamwork.approved) throw new Error("The request is already approved.");
     if (run.conversationID === null) throw new Error("This run has no conversation to notify; approve it with teamwork_interview.");
-    if (feedback !== null) {
-      await deps.prompt(run.conversationID, `Please revise the request before I approve it: ${feedback}`);
-      return { ok: true, message: "Sent your changes" };
+    return { runId: run.runId, approved: run.teamwork.approved, conversationID: run.conversationID };
+  };
+
+  const revise = async (sessionID: string, feedback: string): Promise<UiActionResult> => {
+    const { approved, conversationID } = reviewed(sessionID);
+    if (approved) throw new Error("The request is already approved.");
+    await deps.prompt(conversationID, `Please revise the request before I approve it: ${feedback}`);
+    return { ok: true, message: "Sent your changes" };
+  };
+
+  const approve = async (sessionID: string, revision: string): Promise<UiActionResult> => {
+    const { runId, approved, conversationID } = reviewed(sessionID);
+    if (!approved) {
+      const result = await callTool("interview", { runId, op: "approve", revision }, "teamwork", "Request approved");
+      if (!result.ok) return result;
+      unannounced().add(runId);
+    } else if (!unannounced().has(runId)) {
+      throw new Error("The request is already approved.");
     }
-    const result = await callTool("interview", { runId: run.runId, op: "approve" }, "teamwork", "Request approved");
-    if (result.ok) {
-      await deps.prompt(run.conversationID, "I approved the request artifact. Start Phase 2 and work through the milestones without asking me again.");
+    try {
+      await deps.prompt(conversationID, "I approved the request artifact. Start Phase 2 and work through the milestones without asking me again.");
+    } catch (error) {
+      throw new Error(`Approved, but the conversation did not get the message to start. Approve again to resend it. (${error instanceof Error ? error.message : String(error)})`);
     }
-    return result;
+    unannounced().delete(runId);
+    return { ok: true, message: "Request approved" };
   };
 
   const act = async (input: UiActionInput): Promise<UiActionResult> => {
@@ -388,9 +411,9 @@ export function createUiBridge(deps: UiBridgeDeps): UiBridge {
       case "kill":
         return await kill(input.sessionID, input.member);
       case "approve":
-        return await review(input.sessionID, null);
+        return await approve(input.sessionID, input.revision);
       case "revise":
-        return await review(input.sessionID, input.text);
+        return await revise(input.sessionID, input.text);
     }
   };
 
@@ -398,14 +421,18 @@ export function createUiBridge(deps: UiBridgeDeps): UiBridge {
     snapshot: (input) => {
       const run = findRun(input.sessionID);
       if (run === null) return { version: "none", unchanged: input.version === "none", run: null };
-      const version = versionOf(run.runDir);
+      const version = unannounced().has(run.runId) ? `${versionOf(run.runDir)}+` : versionOf(run.runDir);
       if (version === input.version) return { version, unchanged: true, run: null };
       // `title` lives in run.json, which the cached listing may predate.
       listing = null;
       const fresh = findRun(input.sessionID) ?? run;
       return { version, unchanged: false, run: buildUiRun(fresh) };
     },
-    artifact: (input) => ({ text: readArtifact(requireRun(input.sessionID).runDir, input.id) }),
+    artifact: (input) => {
+      const { runDir } = requireRun(input.sessionID);
+      const request = loadTeamworkRequest(runDir);
+      return { text: readArtifact(runDir, input.id), revision: request === undefined ? "" : teamworkRequestRevision(request) };
+    },
     act: async (input) => {
       try {
         return await act(input);

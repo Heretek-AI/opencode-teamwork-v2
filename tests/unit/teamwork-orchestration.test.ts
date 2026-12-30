@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HookHandler, ToolDefinition } from "../../src/plugin/index.ts";
-import { loadTeamworkSessionMap } from "../../src/core/index.ts";
+import { addMember, createRun, loadMembers, loadTeamworkSessionMap, updateMember } from "../../src/core/index.ts";
 
 const previousXdg = process.env["XDG_DATA_HOME"];
 const root = realpathSync.native(mkdtempSync(join(tmpdir(), "teamwork-orchestration-new-")));
@@ -553,6 +553,78 @@ describe("/teamwork flat session orchestration, depth budget, rotation and owner
     const first = parseJson(await firstPromise);
     expect(first["role"]).toBe("implementer");
     expect([...host.sessions.values()].filter((session) => session.agent === "teamwork-implementer")).toHaveLength(1);
+    cleanup();
+  });
+
+  test("parallel spawns of one role get different names", async () => {
+    const createGate = Promise.withResolvers<void>();
+    const host = makeHost("TRANSCRIPT", { createGate: createGate.promise });
+    const { cleanup, runId, runDir } = await setupApprovedRun(host, "parallel spawn goal");
+    const spawn = host.tools.get("spawn");
+    if (!spawn) throw new Error("missing spawn tool");
+    const spawning = ["t1", "t2"].map((trackId) => spawn.execute({ runId, role: "implementer", trackId, milestoneId: "m1" }, { agent: "build" }));
+    createGate.resolve();
+    for (const result of await Promise.all(spawning)) parseJson(result);
+    expect(loadMembers(runDir).members.map((entry) => entry.name).sort()).toEqual(["coordinator", "implementer-1", "implementer-2"]);
+    cleanup();
+  });
+
+  test("a specialist that cannot join the run is retired, and its namesake keeps working", async () => {
+    const host = makeHost();
+    const { cleanup, runId, runDir } = await setupApprovedRun(host, "join failure goal");
+    const spawn = host.tools.get("spawn");
+    if (!spawn) throw new Error("missing spawn tool");
+    addMember(runDir, { name: "reviewer-1", role: "worker", sessionID: "ses_namesake", agent: "worker" });
+    updateMember(runDir, "reviewer-1", { state: "working" });
+    expect(textOf(await spawn.execute({ runId, role: "reviewer", milestoneId: "m1" }, { agent: "build" }))).toContain("registration failed");
+    const [session] = Object.values(loadTeamworkSessionMap(runDir)?.sessions ?? {});
+    expect(session?.retired).toBe(true);
+    expect([...host.sessions.values()].map((entry) => entry.removed)).toEqual([true]);
+    expect(loadMembers(runDir).members.find((entry) => entry.name === "reviewer-1")).toMatchObject({ sessionID: "ses_namesake", state: "working" });
+    cleanup();
+  });
+
+  test("a swarm worker cannot use teamwork_spawn, the Orchestrator can", async () => {
+    const host = makeHost();
+    const { cleanup, runId } = await setupApprovedRun(host, "spawn guard goal");
+    const spawn = host.tools.get("spawn");
+    const { permission, toolBefore } = host.hooks;
+    if (!spawn || !permission || !toolBefore) throw new Error("missing spawn tool or hooks");
+    const orchestrator = parseJson(await spawn.execute({ runId, role: "orchestrator" }, { agent: "build" }));
+    const swarm = createRun(projectDir, { goal: "a swarm" });
+    addMember(swarm.runDir, { name: "parser", role: "worker", sessionID: "ses_swarm_worker", agent: "general" });
+    const denied = async (hook: HookHandler, sessionID: unknown) => {
+      const event: Record<string, unknown> = { sessionID, agent: "general", action: "teamwork_spawn", tool: "teamwork_spawn", resources: ["*"], effect: "allow", input: {} };
+      try {
+        await hook(event);
+      } catch {
+        return true;
+      }
+      return event["denied"] === true || event["effect"] === "deny";
+    };
+    for (const hook of [permission, toolBefore]) {
+      expect(await denied(hook, "ses_swarm_worker")).toBe(true);
+      expect(await denied(hook, orchestrator["sessionID"])).toBe(false);
+    }
+    cleanup();
+  });
+
+  test("installing the plugin into a workspace never writes through a link", async () => {
+    const host = makeHost();
+    const linked = join(root, "linked-workspace");
+    const target = join(linked, ".opencode", "plugins", "opencode-teamwork");
+    const outside = join(root, "outside.txt");
+    mkdirSync(target, { recursive: true });
+    writeFileSync(outside, "keep me");
+    symlinkSync(outside, join(target, "index.js"));
+    host.ctx["agent"] = { list: async () => [{ id: "build" }] };
+    const cleanup = plugin.setup(host.ctx as never);
+    const start = host.tools.get("start");
+    const spawn = host.tools.get("spawn");
+    if (!start || !spawn) throw new Error("missing teamwork tools");
+    const started = parseJson(await start.execute({ goal: "linked", projectWorkspace: linked, acceptanceCriteria: ["x"] }, { agent: "build" }));
+    expect(textOf(await spawn.execute({ runId: started["runId"], role: "interviewer" }, { agent: "build" }))).toStartWith("ERROR:");
+    expect(readFileSync(outside, "utf8")).toBe("keep me");
     cleanup();
   });
 

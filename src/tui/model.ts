@@ -61,16 +61,16 @@ export interface View {
   pane: "roster" | "posts" | "message";
   member: string | null;
   /** Selected post; ignored while following. */
-  post: number | null;
+  post: string | null;
   follow: boolean;
   filter: string | null;
   messageOpen: boolean;
   zoom: boolean;
   details: boolean;
-  expanded: readonly number[];
+  expanded: readonly string[];
   scroll: number;
   /** Posts after this number are new since the board was last closed. */
-  seen: number | null;
+  seen: string | null;
   artifact: string | null;
   documentFocused: boolean;
   documentScroll: number;
@@ -97,7 +97,7 @@ export interface Result {
   effect?: Effect;
 }
 
-export function initialView(screen: ScreenName, seen: number | null = null): View {
+export function initialView(screen: ScreenName, seen: string | null = null): View {
   return {
     screen,
     pane: "posts",
@@ -321,11 +321,11 @@ export function visiblePosts(run: UiRun, filter: string | null): UiPost[] {
   return filter === null ? run.posts : run.posts.filter((post) => post.from === filter);
 }
 
-/** A post is shown under its last visible neighbour when it scrolled out of the snapshot. */
+/** When the chosen post scrolled out of the snapshot, the oldest one left stands in. */
 export function selectedPost(run: UiRun, view: View): UiPost | null {
   const posts = visiblePosts(run, view.filter);
   if (view.follow || view.post === null) return posts.at(-1) ?? null;
-  return posts.find((post) => post.seq >= (view.post ?? 0)) ?? posts.at(-1) ?? null;
+  return posts.find((post) => post.id === view.post) ?? posts[0] ?? null;
 }
 
 export function selectedMember(live: Live, view: View): LiveMember | null {
@@ -511,7 +511,7 @@ function postHeading(post: UiPost, width: number, now: number): Seg[] {
   const channel = post.channel === "main" || post.kind === "gate" ? "" : `#${post.channel} `;
   return spread(
     [{ text: `@${post.from}`, tone: "accent", bold: true }, ...POST_KIND[post.kind], ...to],
-    [{ text: `${channel}${ago(post.at, now)} #${post.seq}`, tone: "faint" }],
+    [{ text: `${channel}${ago(post.at, now)}${post.seq === null ? "" : ` #${post.seq}`}`, tone: "faint" }],
     width,
   );
 }
@@ -530,7 +530,9 @@ function postsLines(live: Live, view: View, size: Size, now: number): Line[] {
   }
   const { seen } = view;
   // The divider separates what was read from what is new, so both must be shown.
-  const firstNew = seen === null || (posts[0]?.seq ?? 0) > seen ? undefined : posts.find((post) => post.seq > seen);
+  const all = live.run.posts;
+  const read = new Set(all.slice(0, all.findIndex((post) => post.id === seen) + 1));
+  const firstNew = read.size === 0 ? undefined : posts.find((post) => !read.has(post));
   const chosen = selectedPost(live.run, view);
   const selected: Line["selected"] & string = view.pane === "posts" ? "strong" : "quiet";
   const lines: Line[] = [];
@@ -541,8 +543,8 @@ function postsLines(live: Live, view: View, size: Size, now: number): Line[] {
       lines.push({ segs: [{ text: `${rule} New ${rule}`, tone: "warning" }] });
     }
     const start = lines.length;
-    const mark = { hit: String(post.seq), ...(post === chosen ? { selected } : {}) } as const;
-    lines.push(...postRows(post, view.expanded.includes(post.seq), size.width, now).map((segs) => ({ ...mark, segs })));
+    const mark = { hit: post.id, ...(post === chosen ? { selected } : {}) } as const;
+    lines.push(...postRows(post, view.expanded.includes(post.id), size.width, now).map((segs) => ({ ...mark, segs })));
     if (post === chosen) focus = { start, end: lines.length };
   }
   return windowed(lines, size.height, focus);
@@ -868,7 +870,7 @@ function movePost(live: Live, view: View, by: Step): View {
   const next = moved(posts.indexOf(chosen), posts.length, by);
   const post = posts[next] ?? chosen;
   // Reaching for older posts pauses; G resumes, like a pager.
-  return { ...view, post: post.seq, follow: by === "last", scroll: 0 };
+  return { ...view, post: post.id, follow: by === "last", scroll: 0 };
 }
 
 function moveMember(live: Live, view: View, by: Step): View {
@@ -919,8 +921,8 @@ function enterPane(view: View, post: UiPost | null, size: Size): View {
   return { ...view, messageOpen: true, scroll: 0, ...(size.width < 70 || view.zoom ? { pane: "message" } : {}) };
 }
 
-function toggleExpanded(view: View, seq: number): View {
-  return { ...view, expanded: view.expanded.includes(seq) ? view.expanded.filter((other) => other !== seq) : [...view.expanded, seq] };
+function toggleExpanded(view: View, id: string): View {
+  return { ...view, expanded: view.expanded.includes(id) ? view.expanded.filter((other) => other !== id) : [...view.expanded, id] };
 }
 
 function pressBoard(live: Live, view: View, key: Key, size: Size): Result {
@@ -936,13 +938,13 @@ function pressBoard(live: Live, view: View, key: Key, size: Size): Result {
     case "return":
       return { view: enterPane(view, post, size) };
     case "space":
-      return { view: view.pane === "posts" && post !== null ? toggleExpanded(view, post.seq) : view };
+      return { view: view.pane === "posts" && post !== null ? toggleExpanded(view, post.id) : view };
     case "[":
       return { view: movePost(live, view, -1) };
     case "]":
       return { view: movePost(live, view, 1) };
     case "f":
-      return { view: view.follow ? { ...view, follow: false, post: post?.seq ?? null } : { ...view, follow: true, scroll: 0 } };
+      return { view: view.follow ? { ...view, follow: false, post: post?.id ?? null } : { ...view, follow: true, scroll: 0 } };
     case "p":
       return { view: { ...view, filter: view.filter === null ? pointedAt(live, view, post) : null } };
     case "z":
@@ -1044,10 +1046,9 @@ export function click(live: Live, view: View, pane: PaneId, hit: string | undefi
     case "roster":
       return { view: { ...view, pane, ...(hit === undefined ? {} : { member: hit }) } };
     case "posts": {
-      const seq = Number(hit);
       if (hit === undefined) return { view: { ...view, pane } };
-      if (view.pane === "posts" && selectedPost(live.run, view)?.seq === seq) return pressBoard(live, view, "return", size);
-      return { view: { ...view, pane, post: seq, follow: false, scroll: 0 } };
+      if (view.pane === "posts" && selectedPost(live.run, view)?.id === hit) return pressBoard(live, view, "return", size);
+      return { view: { ...view, pane, post: hit, follow: false, scroll: 0 } };
     }
     case "message":
       return { view: { ...view, pane } };

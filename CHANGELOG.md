@@ -15,7 +15,7 @@ All notable changes documented here (Keep a Changelog, Semver).
 
 - `/teamwork` interviews you in your own conversation instead of a separate one.
 - A gate verdict counts only from a live session of its role; a passing test gate or final audit also needs a command run in that session. A General milestone needs `test_writer`, `reviewer`, `challenger` and `auditor`, and every route needs the final audit.
-- The Sentinel can record approval only after you have answered the draft.
+- The Sentinel can record approval only after you have answered the draft, and cannot change the request while approving it. The approve key approves the draft you read, not a newer one.
 - A board post that mentions an idle member starts a new turn for it.
 
 ### Fixed

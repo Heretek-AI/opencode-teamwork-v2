@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { UiMember, UiPost, UiRun } from "../../src/plugin/ui-contract.ts";
 import {
-  clean, directMessage, initialView, liveState, press, render, screenText, statusRow, toLive, truncate, widthOf, wrap,
+  clean, directMessage, initialView, liveState, press, render, screenText, selectedPost, statusRow, toLive, truncate, widthOf, wrap,
   type Key, type Live, type View,
 } from "../../src/tui/model.ts";
 
@@ -13,7 +13,7 @@ const member = (name: string, extra: Partial<UiMember> = {}): UiMember => ({
   lastPostSeq: null, lastPostAt: null, parked: false, ...extra,
 });
 const post = (seq: number, from: string, text: string, extra: Partial<UiPost> = {}): UiPost => ({
-  seq, from, to: [], channel: "main", kind: "message", text, at: "2026-12-30T11:59:00.000Z", ...extra,
+  id: `post-${seq}`, seq, from, to: [], channel: "main", kind: "message", text, at: "2026-12-30T11:59:00.000Z", ...extra,
 });
 const run = (extra: Partial<UiRun> = {}): UiRun => ({
   runId: "run-1", mode: "swarm", title: "Speed up the parser", conversationID: "ses_coordinator", finished: false,
@@ -84,10 +84,23 @@ describe("board", () => {
 
   test("following shows the newest post; moving up pauses, shift+g resumes", () => {
     const paused = keys(live(), initialView("board"), "k").view;
-    expect(paused).toMatchObject({ follow: false, post: 2 });
+    expect(paused).toMatchObject({ follow: false, post: "post-2" });
     const grown = live(run({ posts: [...run().posts, post(4, "parser", "Done")], postCount: 4 }));
-    expect(keys(grown, paused, "return").view).toMatchObject({ messageOpen: true, post: 2 });
-    expect(keys(grown, paused, "shift+g").view).toMatchObject({ follow: true, post: 4 });
+    expect(keys(grown, paused, "return").view).toMatchObject({ messageOpen: true, post: "post-2" });
+    expect(keys(grown, paused, "shift+g").view).toMatchObject({ follow: true, post: "post-4" });
+  });
+
+  test("the chosen post and the New divider survive posts scrolling away and gates without a number", () => {
+    const gate = post(0, "reviewer", "PASS on m1", { id: "gate-1", seq: null, kind: "gate", channel: "gates" });
+    const before = run({ posts: [post(400, "parser", "old"), post(401, "bench", "chosen"), gate] });
+    const view = { ...keys(live(before), initialView("board", "gate-1"), "k").view };
+    expect(view.post).toBe("post-401");
+    const after = live(run({ posts: [post(401, "bench", "chosen"), gate, post(402, "parser", "fresh")] }));
+    expect(selectedPost(after.run, view)?.text).toBe("chosen");
+    const text = screenText(render(after, view, SIZE, NOW, null));
+    expect(text.indexOf(" New ")).toBeGreaterThan(text.indexOf("PASS on m1"));
+    expect(text.indexOf(" New ")).toBeLessThan(text.indexOf("fresh"));
+    expect(text).not.toContain("#null");
   });
 
   test("p shows one author, escape backs out one step at a time, then closes", () => {

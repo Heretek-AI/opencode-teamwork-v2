@@ -7,7 +7,7 @@ import { createElement, insert, setProp } from "@opentui/solid";
 import type { Child, HostElement } from "@opentui/solid";
 import { createSignal, onCleanup, untrack } from "solid-js";
 import { UI_RPC } from "../plugin/ui-contract.js";
-import type { UiActionInput, UiActionResult, UiRun, UiSnapshot, UiSnapshotInput } from "../plugin/ui-contract.js";
+import type { UiActionInput, UiActionResult, UiArtifactText, UiRun, UiSnapshot, UiSnapshotInput } from "../plugin/ui-contract.js";
 import {
   clean,
   click,
@@ -39,7 +39,7 @@ interface PermissionRequest {
 }
 interface UiRpcClient {
   snapshot(input: UiSnapshotInput, options: { location?: Location }): Promise<UiSnapshot>;
-  artifact(input: { sessionID: string; id: string }, options: { location?: Location }): Promise<{ text: string }>;
+  artifact(input: { sessionID: string; id: string }, options: { location?: Location }): Promise<UiArtifactText>;
   act(input: UiActionInput, options: { location?: Location }): Promise<UiActionResult>;
 }
 interface Command {
@@ -127,10 +127,10 @@ class Teamwork {
   readonly #view = createSignal<View>(initialView("board"));
   readonly #size = createSignal<Size>({ width: 100, height: 30 });
   readonly #now = createSignal(Date.now());
-  readonly #document = createSignal<{ key: string; text: string } | null>(null);
+  readonly #document = createSignal<(UiArtifactText & { key: string }) | null>(null);
   /** Post count at which the status row was dismissed, per run. */
   readonly #dismissed = createSignal<ReadonlyMap<string, number>>(new Map());
-  readonly #seen = new Map<string, number>();
+  readonly #seen = new Map<string, string>();
   #timer: ReturnType<typeof setTimeout> | undefined;
   #polling = false;
   #pollAgain = false;
@@ -280,15 +280,19 @@ class Teamwork {
     if (artifact === null) return;
     const key = `${tracked.run.runId}/${artifact.id}@${artifact.updatedAt}`;
     if (untrack(this.#document[0])?.key === key) return;
-    const { text } = await this.#rpc.artifact({ sessionID: tracked.sessionID, id: artifact.id }, { location: tracked.location });
-    this.#document[1]({ key, text });
+    const loaded = await this.#rpc.artifact({ sessionID: tracked.sessionID, id: artifact.id }, { location: tracked.location });
+    this.#document[1]({ key, ...loaded });
   }
 
-  #documentText(live: Live, view: View): string | null {
+  #shownDocument(live: Live, view: View): UiArtifactText | null {
     const artifact = selectedArtifact(live.run, view);
     const loaded = this.#document[0]();
     if (artifact === null || loaded === null) return null;
-    return loaded.key.startsWith(`${live.run.runId}/${artifact.id}@`) ? loaded.text : null;
+    return loaded.key.startsWith(`${live.run.runId}/${artifact.id}@`) ? loaded : null;
+  }
+
+  #documentText(live: Live, view: View): string | null {
+    return this.#shownDocument(live, view)?.text ?? null;
   }
 
   // --- actions -----------------------------------------------------------
@@ -366,7 +370,8 @@ class Teamwork {
 
   #rememberSeen(): void {
     const run = untrack(this.#tracked[0])?.run;
-    if (run != null) this.#seen.set(run.runId, run.posts.at(-1)?.seq ?? 0);
+    const newest = run?.posts.at(-1);
+    if (run != null && newest !== undefined) this.#seen.set(run.runId, newest.id);
   }
 
   #apply(result: Result): void {
@@ -423,11 +428,18 @@ class Teamwork {
           if (sure === true) await this.#act({ action: "kill", sessionID, member: effect.member });
         });
         return;
-      case "approve-request":
+      case "approve-request": {
+        const live = untrack(() => this.#live());
+        const read = live === null ? null : untrack(() => this.#shownDocument(live, this.#view[0]()));
+        if (read === null) {
+          this.#toast("The request is still loading. Read it, then approve it.");
+          return;
+        }
         this.#run(async () => {
-          if (await this.#act({ action: "approve", sessionID })) this.#close();
+          if (await this.#act({ action: "approve", sessionID, revision: read.revision })) this.#close();
         });
         return;
+      }
       case "revise-request":
         this.#run(async () => {
           const text = await this.#ctx.ui.dialog.prompt({ title: "Request changes", placeholder: "What should change?" });
@@ -522,8 +534,12 @@ class Teamwork {
             const typed = input.plainText;
             input.setText("");
             this.#run(async () => {
-              const sent = await this.#act({ action: "message", sessionID, ...direct });
-              if (!sent && input.plainText === "") input.setText?.(typed);
+              let sent = false;
+              try {
+                sent = await this.#act({ action: "message", sessionID, ...direct });
+              } finally {
+                if (!sent && input.plainText === "") input.setText?.(typed);
+              }
             });
           },
         },
