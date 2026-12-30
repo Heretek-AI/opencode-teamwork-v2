@@ -184,6 +184,10 @@ import {
   isReservedMemberName,
   isValidRunId,
   listMembers,
+  TEAMWORK_MAX_EVIDENCE_BYTES,
+  TEAMWORK_MAX_ID_CHARS,
+  TEAMWORK_MAX_LINE_BYTES,
+  TEAMWORK_MAX_REQUEST_BYTES,
   addressedChannels,
   discardControlRequest,
   doorbellText,
@@ -1037,6 +1041,8 @@ interface PluginSetupState {
   mcpServerNamesByProject: Map<string, string[]>;
   /** Config files already reported as unreadable by the worker MCP check. */
   mcpConfigFailuresReported: Set<string>;
+  /** Set once cleanup has run; tools the host still holds then refuse to work. */
+  unloaded: boolean;
   /** Control-queue problems already reported and not yet recovered. */
   controlFailuresReported: Set<string>;
   /** /teamwork sessionID -> role/ownership registry (H15 enforcement, H14 flat sessions). */
@@ -1071,6 +1077,7 @@ function createSetupState(): PluginSetupState {
     controlPollers: new Map(),
     mcpServerNamesByProject: new Map(),
     mcpConfigFailuresReported: new Set(),
+    unloaded: false,
     controlFailuresReported: new Set(),
     teamworkSessions: new Map(),
     teamworkPendingWorkers: new Map(),
@@ -11834,6 +11841,12 @@ function registerTools(
   const addAndRegister = (def: ToolDefinition): void => {
     const executeOriginal = def.execute;
     const trackedExecute: ToolDefinition["execute"] = async (input, callCtx) => {
+      // The host may keep a definition after unloading the plugin; its state is gone by then.
+      if (setupState.unloaded) {
+        return guard(() => {
+          throw new InputError(`${def.name}: this copy of the teamwork plugin was unloaded; reload the plugin and retry`);
+        });
+      }
       maybeEnsureControlPollerForToolInput(setupState, ctx, def.name, input);
       return executeOriginal(input, callCtx);
     };
@@ -11911,6 +11924,7 @@ function registerTools(
         assertNotDeniedByFrontmatter("run_create", callCtx, SWARM_SUBAGENT_ROLES);
         assertNotBoundMemberSession(setupState, "run_create", callCtx, resolveCwd(ctx));
         const goal = optionalString(record, "goal");
+        if (goal?.trim() === "") throw new InputError("goal must not be blank: leave it out, or say what the run is for");
         const isolateWorkers = optionalBooleanField(record, "isolateWorkers");
         const handle = createRun(resolveCwd(ctx), {
           ...(goal === undefined ? {} : { goal }),
@@ -12621,7 +12635,7 @@ function registerTools(
       type: "object",
       properties: {
         goal: { type: "string", minLength: 1, maxLength: MAX_GOAL_BYTES, description: "Task goal text." },
-        rawRequest: { type: "string", maxLength: MAX_GOAL_BYTES, description: "Raw request text preserved verbatim (defaults to goal); a leading [skip-interview] bracket is parsed." },
+        rawRequest: { type: "string", maxLength: TEAMWORK_MAX_REQUEST_BYTES, description: "Raw request text preserved verbatim (defaults to goal); a leading [skip-interview] bracket is parsed." },
         projectWorkspace: { type: "string", minLength: 1, description: "Explicit absolute project workspace path (defaults to ~/teamwork_projects/<sanitized-project-name>)." },
         existingProject: { type: "boolean", description: "The project already exists: work in the current folder unless projectWorkspace names another (default false)." },
         shortcuts: {
@@ -12635,11 +12649,11 @@ function registerTools(
           additionalProperties: false,
           description: "Off-limits shortcuts (H04 a-d booleans); maps none->development, some->demo, all->benchmark.",
         },
-        route: { type: "string", minLength: 1, description: "Optional explicit route id/typeName (legacy routes require explicit TypeName opt-in)." },
+        route: { type: "string", minLength: 1, maxLength: TEAMWORK_MAX_ID_CHARS, description: "Optional explicit route id/typeName (legacy routes require explicit TypeName opt-in)." },
         skipInterview: { type: "boolean", description: "Bypass the interview to a minimal prompt using the request's own words. Refused unless the person wrote [skip-interview] in this conversation." },
-        scope: { type: "string" },
-        objectives: { type: "array", items: { type: "string", minLength: 1 }, maxItems: 64 },
-        acceptanceCriteria: { type: "array", items: { type: "string", minLength: 1 }, maxItems: 64 },
+        scope: { type: "string", maxLength: TEAMWORK_MAX_LINE_BYTES },
+        objectives: { type: "array", items: { type: "string", minLength: 1, maxLength: TEAMWORK_MAX_LINE_BYTES }, maxItems: 64 },
+        acceptanceCriteria: { type: "array", items: { type: "string", minLength: 1, maxLength: TEAMWORK_MAX_LINE_BYTES }, maxItems: 64 },
       },
       required: ["goal"],
       additionalProperties: false,
@@ -12657,9 +12671,9 @@ function registerTools(
       properties: {
         runId: runIdSchema(),
         op: { type: "string", enum: ["draft", "approve", "skip"], description: "Interview operation (default draft)." },
-        scope: { type: "string" },
-        objectives: { type: "array", items: { type: "string", minLength: 1 }, maxItems: 64 },
-        acceptanceCriteria: { type: "array", items: { type: "string", minLength: 1 }, maxItems: 64 },
+        scope: { type: "string", maxLength: TEAMWORK_MAX_LINE_BYTES },
+        objectives: { type: "array", items: { type: "string", minLength: 1, maxLength: TEAMWORK_MAX_LINE_BYTES }, maxItems: 64 },
+        acceptanceCriteria: { type: "array", items: { type: "string", minLength: 1, maxLength: TEAMWORK_MAX_LINE_BYTES }, maxItems: 64 },
         shortcuts: {
           type: "object",
           properties: {
@@ -12672,7 +12686,7 @@ function registerTools(
         },
         projectWorkspace: { type: "string", minLength: 1 },
         existingProject: { type: "boolean" },
-        route: { type: "string", minLength: 1 },
+        route: { type: "string", minLength: 1, maxLength: TEAMWORK_MAX_ID_CHARS },
         revision: { type: "string", minLength: 1, description: "Set by the terminal UI: approve only this revision of the draft." },
       },
       required: ["runId"],
@@ -12712,8 +12726,8 @@ function registerTools(
       properties: {
         runId: runIdSchema(),
         role: { type: "string", enum: [...TEAMWORK_ROLES], description: "Verified /teamwork role." },
-        trackId: { type: "string", minLength: 1, maxLength: 40, description: "Plan workstream trackId for worker roles (required for implementer/worker)." },
-        milestoneId: { type: "string", minLength: 1, maxLength: 40 },
+        trackId: { type: "string", minLength: 1, maxLength: TEAMWORK_MAX_ID_CHARS, description: "Plan workstream trackId for worker roles (required for implementer/worker)." },
+        milestoneId: { type: "string", minLength: 1, maxLength: TEAMWORK_MAX_ID_CHARS },
         depth: { type: "integer", minimum: 1, maximum: TEAMWORK_MAX_DEPTH, description: "Explicit spawn tier (default caller depth + 1; max 3)." },
         generation: { type: "integer", minimum: 1, description: "Orchestrator generation (default progress.generation)." },
         brief: { type: "string", maxLength: MAX_GOAL_BYTES, description: "Optional role brief appended after artifacts." },
@@ -12750,12 +12764,12 @@ function registerTools(
         op: { type: "string", enum: ["verdict", "final_audit", "complete"], description: "verdict (default) and final_audit take gate, verdict and evidence; complete takes only runId." },
         gate: { type: "string", enum: ["test_writer", "reviewer", "challenger", "critic", "auditor", "victory_auditor", "dependency", "final_gate"] },
         verdict: { type: "string", enum: ["PASS", "FAIL", "INTEGRITY VIOLATION", "VICTORY CONFIRMED", "VICTORY REJECTED"] },
-        evidence: { type: "string", minLength: 1, maxLength: MAX_GOAL_BYTES, description: "Verbatim command output / review evidence." },
-        milestoneId: { type: "string", minLength: 1, maxLength: 40, description: "op verdict only; the final audit covers the whole run." },
+        evidence: { type: "string", minLength: 1, maxLength: TEAMWORK_MAX_EVIDENCE_BYTES, description: "Verbatim command output / review evidence." },
+        milestoneId: { type: "string", minLength: 1, maxLength: TEAMWORK_MAX_ID_CHARS, description: "op verdict only; the final audit covers the whole run." },
         treeHash: { type: "string", minLength: 1, maxLength: 256, description: "op verdict only." },
         mode: { type: "string", enum: ["development", "demo", "benchmark"], description: "Default: the approved integrity mode." },
       },
-      required: ["runId", "op"],
+      required: ["runId"],
       additionalProperties: false,
     },
     options: { namespace: "teamwork", codemode: false },
@@ -19925,42 +19939,103 @@ function applyEmbeddedAgentDefinition(
   }
 }
 
+/** What is left to report when a host accepts a `transform` callback and never calls it. */
+interface TransformWatch {
+  /** The callback ran, or the registration failed and was reported. */
+  settled: () => void;
+}
+
+/** Warn when an accepted `transform` callback has not run in time, or by unload. */
+function watchTransform(
+  hostCtx: unknown,
+  notes: string[],
+  label: string,
+  retainDispose: (label: string, dispose: () => unknown) => void,
+): TransformWatch {
+  let open = true;
+  let warned = false;
+  const report = (when: string): void => {
+    const detail = `${label} callback never fired ${when}`;
+    notes.push(detail);
+    if (!warned) loudSignal(hostCtx, "warn", `[teamwork] WARN: ${detail}`);
+    warned = true;
+  };
+  const waitMs = transformWatchdogMs();
+  const timer = setTimeout(() => {
+    if (open) report(`within ${waitMs}ms`);
+  }, waitMs);
+  timer.unref();
+  retainDispose(`${label} watch`, () => {
+    clearTimeout(timer);
+    if (open && !warned) report("before unload");
+    open = false;
+  });
+  return {
+    settled: () => {
+      open = false;
+      clearTimeout(timer);
+    },
+  };
+}
+
+interface EmbeddedAgentOutcome {
+  added: number;
+  existing: number;
+}
+
 /**
- * Register the five shipped agents through the host's `agent.transform` API so
- * installing the plugin alone makes `coordinator`/`worker`/`narrator`/
- * `monitor`/`verifier` available (no manual `.opencode/agents` copy required).
- * Existing agent ids (user config or installed Markdown files) take precedence
- * and are never overwritten. Failure degrades loudly without breaking tools.
+ * Register the shipped agents through the host's `agent.transform` API, so
+ * installing the plugin alone makes all of them available (no manual
+ * `.opencode/agents` copy required). Existing agent ids (user config or
+ * installed Markdown files) take precedence and are never overwritten.
+ * Failure degrades loudly without breaking tools.
  */
-function applyEmbeddedDefinitions(
+async function applyEmbeddedDefinitions(
   editor: unknown,
   cleanupCalled: () => boolean,
   reportDegraded: (message: string) => void,
-): void {
+): Promise<EmbeddedAgentOutcome> {
+  const outcome: EmbeddedAgentOutcome = { added: 0, existing: 0 };
   const update = safeGet(editor, "update");
   if (typeof update !== "function") {
     reportDegraded("editor.update unavailable");
-    return;
+    return outcome;
   }
   const get = safeGet(editor, "get");
+  const present = (id: string): boolean | undefined => {
+    if (typeof get !== "function") return undefined;
+    const agent = (get as (id: string) => unknown).call(editor, id);
+    return agent !== undefined && agent !== null;
+  };
+  const pending: Promise<void>[] = [];
   for (const definition of EMBEDDED_AGENT_DEFINITIONS) {
-    if (cleanupCalled()) return;
+    if (cleanupCalled()) return outcome;
+    const failed = (error: unknown): void => reportDegraded(`${definition.id}: ${errorMessage(error)}`);
+    const accept = (result: unknown): void => {
+      if (result === false || present(definition.id) === false) failed("the host refused the definition");
+      else outcome.added += 1;
+    };
     try {
-      if (typeof get === "function") {
-        const existing = (get as (id: string) => unknown).call(editor, definition.id);
-        if (existing !== undefined && existing !== null) continue;
+      if (present(definition.id) === true) {
+        outcome.existing += 1;
+        continue;
       }
-      (update as (id: string, fn: (agent: Record<string, unknown>) => void) => unknown).call(
+      // Every update starts here, in the same turn: the host's editor is only open during the callback.
+      const result = (update as (id: string, fn: (agent: Record<string, unknown>) => void) => unknown).call(
         editor,
         definition.id,
         (agent: Record<string, unknown>) => {
           if (isRecord(agent)) applyEmbeddedAgentDefinition(agent, definition);
         },
       );
+      if (isThenableValue(result)) pending.push(Promise.resolve(result).then(accept).catch(failed));
+      else accept(result);
     } catch (error) {
-      reportDegraded(`${definition.id}: ${errorMessage(error)}`);
+      failed(error);
     }
   }
+  await Promise.all(pending);
+  return outcome;
 }
 
 function registerEmbeddedAgents(
@@ -19969,20 +20044,24 @@ function registerEmbeddedAgents(
   cleanupCalled: () => boolean,
   retainDispose: (label: string, dispose: () => unknown) => void,
 ): void {
-  const agentObj = safeGet(hostCtx, "agent");
-  const transform = safeGet(agentObj, "transform");
-  if (typeof transform !== "function") return;
-  const failures: string[] = [];
+  const reported = new Set<string>();
   const reportDegraded = (message: string): void => {
+    if (cleanupCalled() || reported.has(message)) return;
     const detail = `agent registration degraded: ${message}`;
     notes.push(detail);
-    failures.push(detail);
+    // One line is enough to act on; the notes keep the rest.
+    if (reported.size === 0) loudSignal(hostCtx, "warn", `[teamwork] WARN: ${detail}`);
+    reported.add(message);
   };
-  const reportFailureOnce = (): void => {
-    if (failures.length === 0) return;
-    loudSignal(hostCtx, "warn", `[teamwork] WARN: ${failures[0]}`);
-    failures.length = 0;
-  };
+  const agentObj = safeGet(hostCtx, "agent");
+  const transform = safeGet(agentObj, "transform");
+  if (typeof transform !== "function") {
+    const detail = "agent registration skipped: host exposes no agent.transform API, so only agents installed as files exist";
+    notes.push(detail);
+    loudSignal(hostCtx, "warn", `[teamwork] WARN: ${detail}`);
+    return;
+  }
+  const watch = watchTransform(hostCtx, notes, "agent.transform", retainDispose);
   const retainRegistration = (registration: unknown): void => {
     const disposeRead = safeGetStrict(registration, "dispose");
     if (disposeRead.threw) {
@@ -19993,42 +20072,42 @@ function registerEmbeddedAgents(
     const dispose = disposeRead.value;
     retainDispose("agent registration", () => (dispose as () => unknown).call(registration));
   };
+  const failed = (error: unknown): void => {
+    watch.settled();
+    reportDegraded(`agent.transform failed: ${errorMessage(error)}`);
+  };
+  let announced = false;
+  const announce = (outcome: EmbeddedAgentOutcome): void => {
+    const total = outcome.added + outcome.existing;
+    if (announced || cleanupCalled() || total !== EMBEDDED_AGENT_DEFINITIONS.length) return;
+    announced = true;
+    loudSignal(
+      hostCtx,
+      "info",
+      `[teamwork] registered ${total} agents (${outcome.added} by the plugin, ${outcome.existing} already defined)`,
+    );
+  };
   try {
     const transformResult = (
       transform as (fn: (editor: unknown) => void) => unknown
     ).call(agentObj, (editor: unknown) => {
       if (cleanupCalled()) return;
-      try {
-        if (typeof editor !== "object" || editor === null) {
-          reportDegraded("editor unavailable");
-          return;
-        }
-        applyEmbeddedDefinitions(editor, cleanupCalled, reportDegraded);
-      } catch (error) {
-        reportDegraded(errorMessage(error));
-      } finally {
-        if (!cleanupCalled()) reportFailureOnce();
+      watch.settled();
+      if (typeof editor !== "object" || editor === null) {
+        reportDegraded("editor unavailable");
+        return;
       }
+      applyEmbeddedDefinitions(editor, cleanupCalled, reportDegraded).then(announce, (error: unknown) =>
+        reportDegraded(errorMessage(error)),
+      );
     });
     if (isThenableValue(transformResult)) {
-      Promise.resolve(transformResult).then(
-        (registration: unknown) => {
-          retainRegistration(registration);
-          if (!cleanupCalled()) reportFailureOnce();
-        },
-        (error: unknown) => {
-          if (cleanupCalled()) return;
-          reportDegraded(`agent.transform failed: ${errorMessage(error)}`);
-          reportFailureOnce();
-        },
-      );
+      Promise.resolve(transformResult).then(retainRegistration, failed);
     } else {
       retainRegistration(transformResult);
-      if (!cleanupCalled()) reportFailureOnce();
     }
   } catch (error) {
-    reportDegraded(`agent.transform failed: ${errorMessage(error)}`);
-    if (!cleanupCalled()) reportFailureOnce();
+    failed(error);
   }
 }
 
@@ -20586,6 +20665,19 @@ function teamworkVerdictOrThrow(raw: unknown): TeamworkGateVerdict {
   return raw as TeamworkGateVerdict;
 }
 
+/** An optional string held to the length its schema declares, for callers that skip the schema. */
+function optionalBoundedString(
+  record: Record<string, unknown>,
+  field: string,
+  maxLength: number,
+): string | undefined {
+  const value = optionalString(record, field);
+  if (value !== undefined && unicodeCodePointLength(value) > maxLength) {
+    throw new InputError(`${field} must be at most ${maxLength} characters`);
+  }
+  return value;
+}
+
 function optionalStringArray(record: Record<string, unknown>, field: string): string[] | undefined {
   if (!Object.hasOwn(record, field)) return undefined;
   const value = record[field];
@@ -20679,6 +20771,11 @@ interface StartTeamworkArgs {
   acceptanceCriteria?: string[];
 }
 
+/** Text without control codes, colour sequences included; line breaks and tabs stay. */
+function withoutControlCodes(text: string): string {
+  return text.replaceAll(/\u001b\[[0-?]*[ -/]*[@-~]/g, "").replaceAll(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, "");
+}
+
 function startTeamworkRunInternal(
   setupState: PluginSetupState,
   ctx: unknown,
@@ -20690,7 +20787,9 @@ function startTeamworkRunInternal(
   progress: TeamworkProgressArtifact;
   workspace: string;
 } {
-  const parsed = parseTeamworkRequestInput(args.rawRequest);
+  // Kept word for word, but without terminal control codes: it is shown in the terminal later.
+  const rawRequest = withoutControlCodes(args.rawRequest);
+  const parsed = parseTeamworkRequestInput(rawRequest);
   const skipInterview = args.skipInterview === true || parsed.skipInterview;
   const goal = args.goal.trim();
   if (goal === "") throw new InputError("goal must be a non-empty string");
@@ -20701,14 +20800,14 @@ function startTeamworkRunInternal(
   const draft = buildTeamworkRequestDraft({
     runId: handle.runId,
     goal,
-    rawRequest: args.rawRequest,
+    rawRequest,
     ...(args.scope === undefined ? {} : { scope: args.scope }),
     ...(args.objectives === undefined ? {} : { objectives: args.objectives }),
     ...(args.acceptanceCriteria === undefined ? {} : { acceptanceCriteria: args.acceptanceCriteria }),
     ...(args.shortcuts === undefined ? {} : { shortcuts: args.shortcuts }),
     projectWorkspace: workspace,
     ...(args.existingProject === undefined ? {} : { existingProject: args.existingProject }),
-    route: args.route ?? selectTeamworkRoute(args.rawRequest).id,
+    route: args.route ?? selectTeamworkRoute(rawRequest).id,
     skipInterview,
     now,
   });
@@ -21819,13 +21918,13 @@ async function teamworkSpawnTool(
   const depth = resolveSpawnDepth(setupState, callCtx, record);
   const ownership =
     plan === undefined
-      ? { ownedPaths: [], trackId: optionalString(record, "trackId") }
+      ? { ownedPaths: [], trackId: optionalBoundedString(record, "trackId", TEAMWORK_MAX_ID_CHARS) }
       : resolveSpawnOwnership(plan, record, role);
   const { ownedPaths, trackId } = ownership;
   const milestoneId = resolveSpawnMilestoneId(plan, progress, record, trackId);
   assertTestsWritten(setupState, runDir, role, milestoneId);
   const readOnly = TEAMWORK_READ_ONLY_ROLES.has(role);
-  const brief = optionalString(record, "brief");
+  const brief = optionalBoundedString(record, "brief", MAX_GOAL_BYTES);
   const reserved = reserveSpecialistLabel(setupState, runDir, role);
   const spawned = await spawnTeamworkSessionWithOwnership(
     setupState,
@@ -23051,8 +23150,15 @@ function registerTeamworkCommandEditor(
   commands: readonly SlashCommandDefinition[],
   lifecycle: TeamworkCommandLifecycle,
   reportDegraded: (message: string) => void,
+  announce: () => void,
 ): void {
   if (lifecycle.cleanupCalled()) return;
+  const pending: Promise<boolean>[] = [];
+  const accepted = (name: string, result: unknown): boolean => {
+    if (result === false) reportDegraded(`the host refused /${name}`);
+    return result !== false;
+  };
+  let complete = true;
   try {
     const add = safeGet(editor, "add");
     if (typeof add !== "function") {
@@ -23062,14 +23168,26 @@ function registerTeamworkCommandEditor(
     for (const command of commands) {
       const addResult = (add as (def: SlashCommandDefinition) => unknown).call(editor, { ...command });
       if (isThenableValue(addResult)) {
-        Promise.resolve(addResult).catch((error: unknown) => {
-          if (!lifecycle.cleanupCalled()) reportDegraded(`command add failed: ${errorMessage(error)}`);
-        });
+        pending.push(
+          Promise.resolve(addResult).then(
+            (result: unknown) => accepted(command.name, result),
+            (error: unknown) => {
+              if (!lifecycle.cleanupCalled()) reportDegraded(`command add failed: ${errorMessage(error)}`);
+              return false;
+            },
+          ),
+        );
+      } else if (!accepted(command.name, addResult)) {
+        complete = false;
       }
     }
   } catch (error) {
     reportDegraded(errorMessage(error));
+    return;
   }
+  void Promise.all(pending).then((results) => {
+    if (complete && results.every(Boolean) && !lifecycle.cleanupCalled()) announce();
+  });
 }
 
 function registerTeamworkCommand(
@@ -23081,7 +23199,9 @@ function registerTeamworkCommand(
   const commandObj = safeGet(hostCtx, "command");
   const transform = safeGet(commandObj, "transform");
   if (typeof transform !== "function") {
-    notes.push("command registration skipped: host exposes no command.transform API");
+    const detail = "command registration skipped: host exposes no command.transform API";
+    notes.push(detail);
+    loudSignal(hostCtx, "warn", `[teamwork] WARN: ${detail}`);
     return;
   }
   const reportDegraded = (message: string): void => {
@@ -23104,14 +23224,23 @@ function registerTeamworkCommand(
     { name: "teamwork", description: TEAMWORK_COMMAND_DESCRIPTION, execute: makeSlashCommandExecutor("teamwork", executeTeamworkSlashCommand, setupState, hostCtx, lifecycle) },
     { name: "swarm", description: SWARM_COMMAND_DESCRIPTION, execute: makeSlashCommandExecutor("swarm", executeSwarmSlashCommand, setupState, hostCtx, lifecycle) },
   ];
+  const watch = watchTransform(hostCtx, notes, "command.transform", lifecycle.retainDispose);
+  let announced = false;
+  const announce = (): void => {
+    if (announced) return;
+    announced = true;
+    loudSignal(hostCtx, "info", `[teamwork] registered commands: ${commands.map((command) => `/${command.name}`).join(", ")}`);
+  };
   try {
     const result = (transform as (cb: (editor: unknown) => void) => unknown).call(commandObj, (editor: unknown) => {
-      registerTeamworkCommandEditor(editor, commands, lifecycle, reportDegraded);
+      watch.settled();
+      registerTeamworkCommandEditor(editor, commands, lifecycle, reportDegraded, announce);
     });
     if (isThenableValue(result)) {
       Promise.resolve(result).then(
         (registration: unknown) => retainRegistration(registration),
         (error: unknown) => {
+          watch.settled();
           if (!lifecycle.cleanupCalled()) reportDegraded(`command.transform failed: ${errorMessage(error)}`);
         },
       );
@@ -23119,6 +23248,7 @@ function registerTeamworkCommand(
       retainRegistration(result);
     }
   } catch (error) {
+    watch.settled();
     reportDegraded(errorMessage(error));
   }
 }
@@ -23570,7 +23700,7 @@ const plugin = {
       recordToolsFailure(message);
       emitToolSignal(message, cumulativeRegistered.size);
     }
-    // Embedded agents section: register the five shipped agents through the
+    // Embedded agents section: register the shipped agents through the
     // host agent registry so plugin installation alone exposes them.
     try {
       registerEmbeddedAgents(
@@ -23626,6 +23756,7 @@ const plugin = {
     const cleanup: SetupCleanup = Object.assign(
       (): string[] => {
         cleanupCalled = true;
+        setupState.unloaded = true;
         clearWatchdog();
         if (transformAccepted && !transformFired && !transformRejected) {
           if (!neverFiredNoted) {

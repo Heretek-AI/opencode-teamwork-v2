@@ -3265,6 +3265,8 @@ function effectiveProjectDir(io: ResolvedIO, flagProject: string | undefined): s
     io.stderr(`ERROR: cannot determine project directory${projectDetail}`);
     return undefined;
   }
+  // A mistyped --project must not be reported as a missing run.
+  if (explicitProjectError(io, flagProject) !== undefined) return undefined;
   return dir;
 }
 
@@ -3557,8 +3559,6 @@ async function runStatus(args: string[], io: ResolvedIO): Promise<number> {
   const { projectDir: flagProject, rest, error: flagError } = takeProjectFlag(args);
   if (flagError !== undefined) return flagErrorExit(io, flagError);
   if (rest.length > 0) return usageExit(io);
-  const projectError = explicitProjectError(io, flagProject);
-  if (projectError !== undefined) return projectError;
   const projectDir = effectiveProjectDir(io, flagProject);
   if (projectDir === undefined) return 1;
   const core = await loadCore(io.raw);
@@ -4034,7 +4034,7 @@ async function appendAndPrint(
 
 const CONTROL_WAIT_DEFAULT_MS = 10_000;
 
-function extractOfflineFlag(args: string[]): { offline: boolean; rest: string[] } {
+function extractOfflineFlag(args: string[]): { offline: boolean; rest: string[]; error?: string } {
   let offline = false;
   let sawTerminator = false;
   const rest: string[] = [];
@@ -4049,6 +4049,7 @@ function extractOfflineFlag(args: string[]): { offline: boolean; rest: string[] 
       continue;
     }
     if (arg === "--offline") {
+      if (offline) return { offline, rest, error: "--offline given more than once" };
       offline = true;
       continue;
     }
@@ -4175,7 +4176,8 @@ async function runPost(args: string[], io: ResolvedIO): Promise<number> {
   if (!isRunIdToken(runId)) return usageExit(io);
   const offlineParsed = extractOfflineFlag(args.slice(1));
   const { projectDir: flagProject, rest, error: projectError } = takeProjectFlag(offlineParsed.rest);
-  if (projectError !== undefined) return flagErrorExit(io, projectError);
+  const flagError = offlineParsed.error ?? projectError;
+  if (flagError !== undefined) return flagErrorExit(io, flagError);
   const from = rest[0];
   const text = rest.slice(1).join(" ");
   if (from === undefined || from.trim() === "" || from.startsWith("-")) {
@@ -4258,7 +4260,8 @@ async function runWake(args: string[], io: ResolvedIO): Promise<number> {
   if (memberError !== undefined) return flagErrorExit(io, memberError);
   const offlineParsed = extractOfflineFlag(args.slice(2));
   const { projectDir: flagProject, rest, error: projectError } = takeProjectFlag(offlineParsed.rest, WAKE_VALUE_FLAGS);
-  if (projectError !== undefined) return flagErrorExit(io, projectError);
+  const flagError = offlineParsed.error ?? projectError;
+  if (flagError !== undefined) return flagErrorExit(io, flagError);
   const parsedText = parseWakeText(rest);
   if (!parsedText.ok) return flagErrorExit(io, parsedText.error);
   const text = parsedText.text;
@@ -4544,7 +4547,8 @@ async function runAdd(args: string[], io: ResolvedIO): Promise<number> {
   }
   const offlineParsed = extractOfflineFlag(args.slice(2));
   const { projectDir: flagProject, rest, error: projectError } = takeProjectFlag(offlineParsed.rest, ADD_VALUE_FLAGS);
-  if (projectError !== undefined) return flagErrorExit(io, projectError);
+  const flagError = offlineParsed.error ?? projectError;
+  if (flagError !== undefined) return flagErrorExit(io, flagError);
   if (!MEMBER_PATTERN.test(name)) {
     return flagErrorExit(io, `member name is not a valid member name: ${safeBoundedEcho(name)}`);
   }
@@ -4682,7 +4686,8 @@ async function runKill(args: string[], io: ResolvedIO): Promise<number> {
   if (memberError !== undefined) return flagErrorExit(io, memberError);
   const offlineParsed = extractOfflineFlag(args.slice(2));
   const { projectDir: flagProject, rest, error: projectError } = takeProjectFlag(offlineParsed.rest);
-  if (projectError !== undefined) return flagErrorExit(io, projectError);
+  const flagError = offlineParsed.error ?? projectError;
+  if (flagError !== undefined) return flagErrorExit(io, flagError);
   const parsedFlags = parseKillFlags(rest);
   if (!parsedFlags.ok) return flagErrorExit(io, parsedFlags.error);
   const force = parsedFlags.force;
@@ -5138,6 +5143,17 @@ function isHelpPositionalToken(token: string | undefined): boolean {
  * (`post … --help …`, `run create … --help`) is not intercepted.
  */
 function helpTokenIndex(argv: readonly string[]): number {
+  // `--project <dir>` right before the help token does not change what is asked.
+  const at = argv.findIndex((token) => isHelpToken(token));
+  const joined = at > 1 && /^--project=./.test(argv[at - 1] ?? "");
+  const split = at > 2 && argv[at - 2] === "--project" && !(argv[at - 1] ?? "-").startsWith("-");
+  if (!joined && !split) return bareHelpTokenIndex(argv);
+  const skipped = joined ? 1 : 2;
+  const index = bareHelpTokenIndex([...argv.slice(0, at - skipped), ...argv.slice(at)]);
+  return index < 0 ? -1 : index + skipped;
+}
+
+function bareHelpTokenIndex(argv: readonly string[]): number {
   const command = argv[0];
   if (isHelpToken(command) || command === "help") return 0;
   if (command !== undefined && HELP_VERBS.has(command) && isHelpToken(argv[1])) return 1;

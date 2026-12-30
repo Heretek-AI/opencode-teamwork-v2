@@ -73,7 +73,7 @@ function host(directory = projectDir) {
     if (text.startsWith("ERROR:")) throw new Error(text);
     return JSON.parse(text) as Json;
   };
-  return { call, json, commands, conversations, prompts, cleanup };
+  return { call, json, commands, conversations, prompts, cleanup, tools };
 }
 
 const milestone = (id: string, title: string, dependsOn: string[] = []): Json => ({ id, title, dependsOn });
@@ -216,6 +216,48 @@ describe("starting a /teamwork run (#1436)", () => {
     const h = host();
     const started = await h.commands.get("teamwork")?.execute({ sessionID: "ses_sentinel", prompt: { text: "goal" } });
     expect(loadTeamworkSessionMap(String(started?.["runDir"]))?.sessions["ses_sentinel"]?.role).toBe("sentinel");
+    h.cleanup();
+  });
+});
+
+describe("declared and enforced limits of the teamwork tools (#1436)", () => {
+  test("a caller that skips the schema meets the same limits", async () => {
+    const h = host();
+    const { runId } = await approvedRun(h);
+    expect(await h.call("spawn", { runId, role: "explorer", brief: "x".repeat(65_537) })).toContain("brief must be at most 65536 characters");
+    const unplanned = String((await h.json("start", { goal: "g", projectWorkspace: workspace }))["runId"]);
+    expect(await h.call("spawn", { runId: unplanned, role: "interviewer", trackId: "t".repeat(41) })).toContain("trackId must be at most 40 characters");
+    expect(await h.call("run_create", { goal: "  " })).toContain("goal must not be blank");
+    const reviewer = String((await h.json("spawn", { runId, role: "reviewer", milestoneId: "m1" }))["sessionID"]);
+    const verdict = { runId, gate: "reviewer", verdict: "PASS" };
+    expect(await h.call("gate", { ...verdict, evidence: "e".repeat(65_537) }, reviewer)).toContain("exceeds the 65536-byte cap");
+    expect(await h.json("gate", { ...verdict, evidence: "e".repeat(65_536) }, reviewer)).toMatchObject({ ok: true });
+    h.cleanup();
+  });
+
+  test("the schemas declare what the code accepts", () => {
+    const h = host();
+    const gate = h.tools.get("gate")!.input;
+    expect(gate.required).toEqual(["runId"]);
+    expect(gate.properties["evidence"]).toMatchObject({ maxLength: 65_536 });
+    const start = h.tools.get("start")!.input;
+    expect(start.properties["rawRequest"]).toMatchObject({ maxLength: 256 * 1024 });
+    for (const tool of ["start", "interview"]) {
+      const { properties } = h.tools.get(tool)!.input;
+      expect(properties["scope"]).toMatchObject({ maxLength: 4096 });
+      expect(properties["route"]).toMatchObject({ maxLength: 40 });
+    }
+    h.cleanup();
+  });
+
+  test("a request is kept word for word, without terminal control codes", async () => {
+    const h = host();
+    const started = await h.json("start", {
+      goal: "g",
+      rawRequest: "\u001b[31mfix\u001b[0m\tthis\u0007\nand \u{1F600} that",
+      projectWorkspace: workspace,
+    });
+    expect((started["request"] as Json)["rawRequest"]).toBe("fix\tthis\nand \u{1F600} that");
     h.cleanup();
   });
 });

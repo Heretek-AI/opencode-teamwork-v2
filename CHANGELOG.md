@@ -40,6 +40,10 @@ All notable changes documented here (Keep a Changelog, Semver).
 - `fork: {fromMember: "coordinator"}` works, and `swarm_add` says when the host could not fork and context was copied instead.
 - `swarm_add` can be retried with another effort. A failed automatic resume no longer blocks the next mention for five seconds.
 - `@all-` and `@Alice` are read the same way everywhere, `@#all` does not use up the channel limit, and emoji count as the four bytes they take.
+- Agents or commands that OpenCode refuses, drops or never asks for are logged. A complete registration logs one line for the agents and one for the commands.
+- Tools that OpenCode keeps after unloading the plugin refuse to run.
+- The `/teamwork` tools declare the limits they enforce, and a long run can record all its gate evidence. Terminal control codes are removed from the stored request.
+- Command line: a mistyped `--project` is named as the problem by every command, `--help` works after `--project`, and a repeated `--offline` is refused.
 - Files, agents and skills attached to `/teamwork` or `/swarm` reach the agent.
 - "Do not use teamwork_swe" no longer selects that route, "fix the math in the invoice" is not a proof, and "do not delegate to juniors" does not switch on benchmark mode.
 - Token totals and budgets count cached tokens, as Antigravity's do. Budgets sized on the old numbers run out sooner.

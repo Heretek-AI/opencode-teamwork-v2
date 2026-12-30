@@ -1222,6 +1222,43 @@ describe("status via listRunsDetailed contract (#144/#156/#160/#172/#189)", () =
   });
 });
 
+describe("flags every command reads the same way (#1436)", () => {
+  const run = "run-20260101-000000-abcdef";
+  const commands: string[][] = [
+    ["status"], ["board", run], ["post", run, "alice", "hi"], ["wake", run, "alice"], ["add", run, "alice", "--brief", "b"],
+    ["monitor", run], ["kill", run, "alice"], ["land", run, "alice"], ["tiers", run], ["workflow", run, "--script", "{}"], ["run", "create", "goal"],
+  ];
+
+  test("a mistyped --project is named as the problem", async () => {
+    const missing = join(mkdtempSync(join(tmpdir(), "tw-typo-")), "typo");
+    for (const command of commands) {
+      const { io, err } = captureIO({});
+      expect(await main([...command, "--project", missing], io), command[0]).toBe(1);
+      expect(err.join("\n"), command[0]).toContain("project dir does not exist");
+    }
+  });
+
+  test("--help works after --project, and stays text where text is expected", async () => {
+    for (const command of [["status"], ["board"], ["board", run], ["wake", run, "alice"], ["run", "create"]]) {
+      for (const project of [["--project", "/tmp"], ["--project=/tmp"]]) {
+        const { io, out } = captureIO({});
+        expect(await main([...command, ...project, "--help"], io), command.join(" ")).toBe(0);
+        expect(out.join("\n")).toContain("Usage:");
+      }
+    }
+    const post = captureIO({});
+    expect(await main(["post", run, "alice", "hi", "--project", "/tmp", "--help"], post.io)).not.toBe(0);
+  });
+
+  test("a repeated --offline is refused like every other repeated flag", async () => {
+    for (const command of [["post", run, "alice", "hi"], ["wake", run, "alice"], ["add", run, "alice", "--brief", "b"], ["kill", run, "alice"]]) {
+      const { io, err } = captureIO({});
+      expect(await main([...command, "--offline", "--offline"], io), command[0]).toBe(2);
+      expect(err.join("\n")).toContain("--offline given more than once");
+    }
+  });
+});
+
 describe("status against the real core store (post-1A contract)", () => {
   test("corrupt run.json, missing board and symlinked run.json surface without hiding valid runs", async () => {
     const xdg = mkdtempSync(join(tmpdir(), "tw-real-xdg-"));

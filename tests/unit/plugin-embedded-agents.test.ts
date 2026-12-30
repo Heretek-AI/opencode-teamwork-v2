@@ -41,7 +41,7 @@ function makeAgentContext(options: { existing?: string[]; throwOnUpdate?: boolea
         if (options.rejectTransform === true) return Promise.reject(new Error("transform rejected"));
         const existing = new Set(options.existing ?? []);
         const editor = {
-          get: (id: string) => (existing.has(id) ? { id, name: id, fromConfig: true } : undefined),
+          get: (id: string) => (existing.has(id) ? { id, name: id, fromConfig: true } : drafts.get(id)),
           update: (id: string, update: (agent: AgentDraft) => void) => {
             if (options.throwOnUpdate === true) throw new Error("update failed");
             const draft: AgentDraft = drafts.get(id) ?? {
@@ -240,5 +240,59 @@ describe("plugin registers the shipped agents through agent.transform", () => {
     expect(tools).toHaveLength(26);
     expect(warnings.some((line) => line.includes("agent.transform failed"))).toBe(true);
     expect(cleanup?.()).toContain("cleanup: plugin unloaded");
+  });
+
+  async function setupWith(change: (ctx: Record<string, unknown>) => void, waitMs = 0) {
+    const { ctx, tools } = makeAgentContext();
+    const target = ctx as unknown as Record<string, unknown>;
+    target["command"] = { transform: (fn: (editor: unknown) => void) => { fn({ add: () => undefined }); } };
+    change(target);
+    const lines: string[] = [];
+    const saved = { warn: console.warn, wait: process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"] };
+    console.warn = (...args: unknown[]) => lines.push(args.map(String).join(" "));
+    process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"] = "20";
+    try {
+      const cleanup = plugin.setup(ctx);
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+      const notes = cleanup();
+      return { log: lines.join("\n"), notes: notes.join("\n"), tools };
+    } finally {
+      console.warn = saved.warn;
+      if (saved.wait === undefined) delete process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"];
+      else process.env["TEAMWORK_TRANSFORM_WATCHDOG_MS"] = saved.wait;
+    }
+  }
+
+  test("#1436: a full registration says so, for agents and commands", async () => {
+    const { log } = await setupWith(() => undefined);
+    expect(log).toContain(`[teamwork] registered ${AGENT_FILES.length} agents (${AGENT_FILES.length} by the plugin, 0 already defined)`);
+    expect(log).toContain("[teamwork] registered commands: /teamwork, /swarm");
+    expect(log).not.toContain("WARN");
+  });
+
+  const silent: Array<[string, (ctx: Record<string, unknown>) => void, number, string]> = [
+    ["no agent.transform", (ctx) => { delete ctx["agent"]; }, 0, "agent registration skipped"],
+    ["an agent callback that never fires", (ctx) => { ctx["agent"] = { transform: () => undefined }; }, 60, "agent.transform callback never fired within"],
+    ["an agent callback that has not fired at unload", (ctx) => { ctx["agent"] = { transform: () => undefined }; }, 0, "agent.transform callback never fired before unload"],
+    ["a refused agent", (ctx) => { ctx["agent"] = { transform: (fn: (editor: unknown) => void) => fn({ update: () => false }) }; }, 5, "the host refused the definition"],
+    ["an agent the host dropped", (ctx) => { ctx["agent"] = { transform: (fn: (editor: unknown) => void) => fn({ get: () => undefined, update: () => undefined }) }; }, 5, "the host refused the definition"],
+    ["a rejected agent update", (ctx) => { ctx["agent"] = { transform: (fn: (editor: unknown) => void) => fn({ update: () => Promise.reject(new Error("late no")) }) }; }, 5, "late no"],
+    ["a command callback that never fires", (ctx) => { ctx["command"] = { transform: () => undefined }; }, 60, "command.transform callback never fired within"],
+    ["a refused command", (ctx) => { ctx["command"] = { transform: (fn: (editor: unknown) => void) => fn({ add: () => false }) }; }, 5, "the host refused /teamwork"],
+  ];
+  for (const [name, change, waitMs, message] of silent) {
+    test(`#1436: ${name} is logged and noted`, async () => {
+      const { log, notes } = await setupWith(change, waitMs);
+      expect(log).toContain(message);
+      expect(notes).toContain(message);
+    });
+  }
+
+  test("#1436: a tool the host kept refuses to work after unload", async () => {
+    const { tools } = await setupWith(() => undefined);
+    const runCreate = (tools as Array<{ name: string; execute: (input: unknown, ctx: unknown) => Promise<{ content: Array<{ text: string }> }> }>)
+      .find((tool) => tool.name === "run_create")!;
+    const result = await runCreate.execute({ goal: "late" }, { agent: "coordinator", sessionID: "ses_late" });
+    expect(result.content[0]?.text).toContain("was unloaded");
   });
 });

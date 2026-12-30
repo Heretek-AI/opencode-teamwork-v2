@@ -15610,7 +15610,14 @@ export function validateTeamworkProjectWorkspace(workspace: unknown): string {
 export const TEAMWORK_MAX_ARTIFACT_BYTES = 256 * 1024;
 export const TEAMWORK_MAX_REQUEST_BYTES = 256 * 1024;
 export const TEAMWORK_MAX_PLAN_BYTES = 256 * 1024;
-export const TEAMWORK_MAX_PROGRESS_BYTES = 256 * 1024;
+/** One verdict's evidence. Every verdict stays in progress.json, so this is well below that file's cap. */
+export const TEAMWORK_MAX_EVIDENCE_BYTES = 64 * 1024;
+/** Scope, and each objective or acceptance criterion. */
+export const TEAMWORK_MAX_LINE_BYTES = 4096;
+/** Milestone, workstream and route ids. */
+export const TEAMWORK_MAX_ID_CHARS = 40;
+/** Holds every gate verdict of a run with its evidence. */
+export const TEAMWORK_MAX_PROGRESS_BYTES = 1024 * 1024;
 export const TEAMWORK_MAX_SESSIONS_BYTES = 256 * 1024;
 export const TEAMWORK_MAX_REPAIR_ITERATIONS = 32;
 export const TEAMWORK_MAX_DEPTH = 3;
@@ -15963,7 +15970,7 @@ function validateTeamworkRequestObject(raw: unknown, what: string): TeamworkRequ
   const goal = teamworkText(code, raw["goal"], `${what}.goal`, true, MAX_GOAL_BYTES);
   const rawRequest = teamworkText(code, raw["rawRequest"], `${what}.rawRequest`, true, TEAMWORK_MAX_REQUEST_BYTES);
   const promptDraft = teamworkText(code, raw["promptDraft"], `${what}.promptDraft`, false, TEAMWORK_MAX_REQUEST_BYTES);
-  const scope = teamworkText(code, raw["scope"], `${what}.scope`, false, 4096);
+  const scope = teamworkText(code, raw["scope"], `${what}.scope`, false, TEAMWORK_MAX_LINE_BYTES);
   const objectives = teamworkStringArray(code, raw["objectives"], `${what}.objectives`, { maxItems: 64, itemMaxBytes: 4096 });
   const acceptanceCriteria = teamworkStringArray(code, raw["acceptanceCriteria"], `${what}.acceptanceCriteria`, {
     maxItems: 64,
@@ -17288,7 +17295,7 @@ export function recordTeamworkGateVerdict(
   if (input.mode !== undefined && input.mode !== request.integrityMode) {
     fail("invalid_input", `gate verdict mode ${input.mode} does not match recorded integrity mode ${request.integrityMode}`);
   }
-  const evidence = teamworkText("invalid_input", input.evidence, "gate verdict evidence", true, TEAMWORK_MAX_ARTIFACT_BYTES);
+  const evidence = teamworkText("invalid_input", input.evidence, "gate verdict evidence", true, TEAMWORK_MAX_EVIDENCE_BYTES);
   const milestoneId = resolveGateMilestoneId(progress, plan, input.milestoneId);
   const at = options?.now ?? input.at ?? new Date().toISOString();
   const verdictRecord = validateTeamworkGateVerdictRecord(
@@ -17350,7 +17357,7 @@ export function recordTeamworkFinalAudit(
     fail("invalid_input", `final audit mode ${input.mode} does not match recorded integrity mode ${request.integrityMode}`);
   }
   const normalizedVerdict = normalizeFinalAuditVerdict(input.verdict as TeamworkGateVerdict);
-  const evidence = teamworkText("invalid_input", input.evidence, "final audit evidence", true, TEAMWORK_MAX_ARTIFACT_BYTES);
+  const evidence = teamworkText("invalid_input", input.evidence, "final audit evidence", true, TEAMWORK_MAX_EVIDENCE_BYTES);
   const at = options?.now ?? input.at ?? new Date().toISOString();
   const finalAudit: TeamworkFinalAuditRecord = {
     gate: expectedGate,
