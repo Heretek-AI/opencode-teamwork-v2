@@ -1115,3 +1115,19 @@ Wrong until now, each reproduced on OpenCode 2.6.7 before the fix:
 - H08, H10 and H12 (see GROUND_TRUTH §4.3) contradicted the official docs or the host.
 
 Rule learned: a test for an agent feature asserts on what an agent did (its model requests, files and tool results), not on the plugin's return value.
+
+## 2026-12-30 — `/teamwork` stall after a backgrounded specialist command
+
+Run `run-myaebwer-4cfcd77ea141ecb8` stalled with every member `stopped` after `test-writer-1` posted "Verdict: PASS" and no report reached `orchestrator-1`. Root causes found in the run store, plugin source and the OpenCode 2.7.0 runtime:
+
+- `teamwork-reports.ts` `untilIdle` only awaited `session.wait`. When a specialist's shell command moved to the background, OpenCode ended turn 1, fired `experimental.idle` with `background: [...]`, and resolved `wait`; the watcher treated turn 1 as final, marked the member `stopped`, posted an interim `[done]`, woke the orchestrator, and settled delivery.
+- When the background job finished, OpenCode resumed the specialist for turn 2 on its own. No watcher was attached (only `mention-wake.ts` and `ui-bridge.ts` called `resumed()`), so the turn-2 gate `PASS` and reply were lost.
+- `recordBoardPostAuthorReceipt()` wrote `state: "working"` without a watcher, while `resumed()` returned early whenever the member was already `"working"` (even with no active watcher in this process).
+
+Fix:
+
+- `src/plugin/teamwork-reports.ts`: shared background-job registry (`noteSessionIdle`, `clearSessionBackground`, `decrementSessionBackground`, `waitSessionBackground`) fed by the lifecycle hook; `untilIdle` waits on background work after `wait` resolves; separate `following` counter plus `isFollowing()`; `resumed()` now re-attaches a watcher for a working-but-unwatched member and refuses retired/killed/finished runs; `leave()` clears background state.
+- `src/plugin/index.ts`: `registerSessionLifecycleHooks` subscribes `experimental.idle`/`experimental.step` via `ctx.session.hook` and `session.execution.failed`/`interrupted`/`deleted`/`experimental.job.updated` via `ctx.event.subscribe` (with cleanup retention and a 2s grace clear for cancelled jobs); gate verdicts and board posts call `resumed()` as defense in depth on hosts without hooks; session retirement clears background state.
+- Tests: unit cases in `tests/unit/live-run.test.ts` (background turn delivery, multiple background waves, interruption clear, working-without-watcher resume, two-instance idempotency, retired/killed/finished refusal, registry deferred preservation, gate-tool recovery) and real-host E2E in `tests/e2e/live-agents.test.ts` (backgrounded shell command in `test_writer`; direct follow-up prompt to a stopped specialist). Both new E2E tests failed on pre-fix code (premature orchestrator report for the background case; follow-up report timeout for the direct prompt) and pass after the fix.
+
+Verification: `bun run typecheck`, `bun run lint`, `bun test tests/unit/live-run.test.ts` (44 pass), `bun test tests/e2e/live-agents.test.ts` (9 pass). Note: a linked git worktree adds ~30ms of core git probing to plugin setup, which trips the pre-existing 20ms watchdog timing case in `tests/unit/plugin-embedded-agents.test.ts`; full `bun run check` is therefore verified from a normal checkout of the same commit.

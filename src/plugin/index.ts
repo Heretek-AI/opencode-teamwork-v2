@@ -261,7 +261,7 @@ import {
   type UpdateMemberPatch,
   type WakesMemberOptions,
   type WorkspaceMode,
-} from "../core/index.js"; import { boardAuthorName, loadRunConversation, markMemberReleased, teamworkRequestRevision, teamworkRequiredGates, teamworkRouteById, teamworkRunDirsForWorkspace, writeRunConversation } from "../core/index.js"; import type { RunConversationMode, RunHandle } from "../core/index.js"; import { buildUiRun, createUiBridge, registerUiRpc } from "./ui-bridge.js"; import { completeTeamworkPlan, TEAMWORK_PLAN_SCHEMA } from "./teamwork-plan.js"; import { createTeamworkReports, specialistName } from "./teamwork-reports.js"; import { shared } from "./shared.js"; import { noteRead, recoverWakes, wakeMentioned } from "./mention-wake.js"; import type { WakeDeps } from "./mention-wake.js"; import type { TeamworkReports } from "./teamwork-reports.js";
+} from "../core/index.js"; import { boardAuthorName, loadRunConversation, markMemberReleased, teamworkRequestRevision, teamworkRequiredGates, teamworkRouteById, teamworkRunDirsForWorkspace, writeRunConversation } from "../core/index.js"; import type { RunConversationMode, RunHandle } from "../core/index.js"; import { buildUiRun, createUiBridge, registerUiRpc } from "./ui-bridge.js"; import { completeTeamworkPlan, TEAMWORK_PLAN_SCHEMA } from "./teamwork-plan.js"; import { clearSessionBackground, createTeamworkReports, decrementSessionBackground, noteSessionIdle, sessionBackgroundCount, specialistName, waitSessionBackground } from "./teamwork-reports.js"; import { shared } from "./shared.js"; import { noteRead, recoverWakes, wakeMentioned } from "./mention-wake.js"; import type { WakeDeps } from "./mention-wake.js"; import type { TeamworkReports } from "./teamwork-reports.js";
 
 export interface PingInput {
   message?: string;
@@ -12037,6 +12037,7 @@ function registerTools(
         // Best-effort author receipt: the post already landed, so a registry
         // write failure never fails it (board is truth).
         recordBoardPostAuthorReceipt(ctx, runDir, parsed.from, authorEntry, message.seq);
+        resumeUnwatchedTeamworkSession(setupState, ctx, callSessionID(callCtx), runDir);
         const autoResume = await applyBoardPostAutoResume(ctx, runDir, message, parsed.resumeStopped);
         wakeMentioned({ ...sessionActivity(ctx), specialists: teamworkReports(ctx) }, runDir, parsed.runId, message, autoResume.resumed);
         return jsonResult({
@@ -19145,6 +19146,240 @@ function runHookRegistrationAttempts(
   step();
 }
 
+const BACKGROUND_CANCEL_GRACE_MS = 2_000;
+
+function lifecycleEventSessionID(event: unknown): string | null {
+  for (const source of [safeGet(event, "data"), event]) {
+    const id = safeGet(source, "sessionID");
+    if (typeof id === "string" && id.trim() !== "") return id.trim();
+  }
+  return null;
+}
+
+function lifecycleJobInfo(event: unknown): unknown {
+  const data = safeGet(event, "data");
+  const nested = safeGet(data, "info");
+  return nested ?? safeGet(event, "info");
+}
+
+/** A cancelled background job clears itself once the session is no longer busy. */
+function scheduleBackgroundGraceClear(hostCtx: unknown, sessionID: string, cleanupCalled: () => boolean): void {
+  const timer = setTimeout(() => {
+    if (cleanupCalled()) return;
+    void (async () => {
+      try {
+        const get = hostFn(hostCtx, "session", "get");
+        let busy: boolean | null = null;
+        if (get !== undefined) {
+          try {
+            busy = parseSessionGet(await get({ sessionID })).busy;
+          } catch (error) {
+            if (!cleanupCalled()) {
+              loudSignal(hostCtx, "warn", `[teamwork] WARN: could not check ${boundedEcho(sessionID)} after a cancelled job: ${detailText(error)}`);
+            }
+          }
+        }
+        if (busy !== true && !cleanupCalled() && sessionBackgroundCount(sessionID) === 0) clearSessionBackground(sessionID);
+      } catch (error) {
+        if (!cleanupCalled()) {
+          loudSignal(hostCtx, "warn", `[teamwork] WARN: cancelled job cleanup failed for ${boundedEcho(sessionID)}: ${detailText(error)}`);
+        }
+      }
+    })();
+  }, BACKGROUND_CANCEL_GRACE_MS);
+  const unref = (timer as { unref?: unknown }).unref;
+  if (typeof unref === "function") {
+    try {
+      unref.call(timer);
+    } catch (error) {
+      loudSignal(hostCtx, "warn", `[teamwork] WARN: background timer unref failed: ${detailText(error)}`);
+    }
+  }
+}
+
+function handleSessionLifecycleEvent(hostCtx: unknown, event: unknown, cleanupCalled: () => boolean): void {
+  if (cleanupCalled()) return;
+  try {
+    const type = safeGet(event, "type");
+    if (typeof type !== "string") return;
+    if (type === "session.execution.failed" || type === "session.execution.interrupted" || type === "session.deleted") {
+      const sessionID = lifecycleEventSessionID(event);
+      if (sessionID !== null) clearSessionBackground(sessionID);
+      return;
+    }
+    if (type !== "experimental.job.updated") return;
+    const info = lifecycleJobInfo(event);
+    const status = safeGet(info, "status");
+    if (status !== "cancelled" && status !== "canceled") return;
+    const rawSessionID = safeGet(info, "sessionID");
+    if (typeof rawSessionID !== "string" || rawSessionID.trim() === "") return;
+    const sessionID = rawSessionID.trim();
+    if (waitSessionBackground(sessionID) === null) return;
+    const remaining = decrementSessionBackground(sessionID);
+    if (remaining === 0) scheduleBackgroundGraceClear(hostCtx, sessionID, cleanupCalled);
+  } catch (error) {
+    if (!cleanupCalled()) {
+      loudSignal(hostCtx, "warn", `[teamwork] WARN: session lifecycle event failed: ${detailText(error)}`);
+    }
+  }
+}
+
+/**
+ * Host lifecycle hooks for turns started outside our own watchers (a user
+ * prompt in the specialist's tab, a background job finishing and resuming its
+ * session). `experimental.*` exists on v2.7+; older hosts reject or never fire
+ * them, which is harmless because the tool bodies and watchers stand alone.
+ */
+function registerSessionLifecycleHooks(
+  hostCtx: unknown,
+  setupState: PluginSetupState,
+  cleanupCalled: () => boolean,
+  retainDispose: (label: string, dispose: () => unknown) => void,
+): void {
+  const releaseLate = (registration: unknown): void => {
+    const read = safeGetStrict(registration, "dispose");
+    if (read.threw || typeof read.value !== "function") return;
+    try {
+      const result = (read.value as () => unknown).call(registration);
+      if (isThenableValue(result)) {
+        Promise.resolve(result).catch((error: unknown) => {
+          if (!cleanupCalled()) loudSignal(hostCtx, "warn", `[teamwork] WARN: session hook dispose failed: ${errorMessage(error)}`);
+        });
+      }
+    } catch (error) {
+      if (!cleanupCalled()) loudSignal(hostCtx, "warn", `[teamwork] WARN: session hook dispose failed: ${errorMessage(error)}`);
+    }
+  };
+  const retainRegistration = (label: string, registration: unknown): void => {
+    if (registration === undefined || registration === null) return;
+    const read = safeGetStrict(registration, "dispose");
+    if (read.threw) {
+      if (!cleanupCalled()) {
+        loudSignal(hostCtx, "warn", `[teamwork] WARN: ${label} dispose unavailable: ${errorMessage(read.error)}`);
+      }
+      return;
+    }
+    if (typeof read.value === "function") {
+      retainDispose(label, () => (read.value as () => unknown).call(registration));
+      return;
+    }
+    if (typeof registration === "function") retainDispose(label, registration as () => unknown);
+  };
+  const registerHook = (
+    sessionObj: unknown,
+    sessionHook: unknown,
+    eventName: string,
+    handler: (event: unknown) => void,
+  ): void => {
+    const label = `session hook (${eventName})`;
+    try {
+      const result = (sessionHook as (name: string, fn: (event: unknown) => void) => unknown).call(sessionObj, eventName, handler);
+      if (isThenableValue(result)) {
+        Promise.resolve(result).then(
+          (registration: unknown) => {
+            if (cleanupCalled()) releaseLate(registration);
+            else retainRegistration(label, registration);
+          },
+          (error: unknown) => {
+            if (cleanupCalled()) return;
+            loudSignal(hostCtx, "warn", `[teamwork] WARN: hook registration failed (${label}): ${errorMessage(error)}`);
+          },
+        );
+        return;
+      }
+      if (cleanupCalled()) releaseLate(result);
+      else retainRegistration(label, result);
+    } catch (error) {
+      if (!cleanupCalled()) loudSignal(hostCtx, "warn", `[teamwork] WARN: hook registration failed (${label}): ${errorMessage(error)}`);
+    }
+  };
+
+  const sessionObj = safeGet(hostCtx, "session");
+  const sessionHook = safeGet(sessionObj, "hook");
+  if (typeof sessionHook === "function") {
+    registerHook(sessionObj, sessionHook, "experimental.idle", (event: unknown) => {
+      if (cleanupCalled()) return;
+      try {
+        const sessionID = lifecycleEventSessionID(event);
+        if (sessionID === null) return;
+        const background = safeGet(event, "background");
+        const count = Array.isArray(background) ? background.length : 0;
+        const hasBackground = noteSessionIdle(sessionID, count);
+        if (!hasBackground) resumeUnwatchedTeamworkSession(setupState, hostCtx, sessionID, undefined, cleanupCalled);
+      } catch (error) {
+        loudSignal(hostCtx, "warn", `[teamwork] WARN: experimental.idle hook failed: ${detailText(error)}`);
+      }
+    });
+    registerHook(sessionObj, sessionHook, "experimental.step", (event: unknown) => {
+      if (cleanupCalled()) return;
+      try {
+        const sessionID = lifecycleEventSessionID(event);
+        if (sessionID !== null) resumeUnwatchedTeamworkSession(setupState, hostCtx, sessionID, undefined, cleanupCalled);
+      } catch (error) {
+        loudSignal(hostCtx, "warn", `[teamwork] WARN: experimental.step hook failed: ${detailText(error)}`);
+      }
+    });
+  }
+
+  const eventObj = safeGet(hostCtx, "event");
+  const subscribe = safeGet(eventObj, "subscribe");
+  if (typeof subscribe !== "function") return;
+  let stream: unknown;
+  try {
+    stream = (subscribe as (options: { types: string[] }) => unknown).call(eventObj, {
+      types: ["session.execution.failed", "session.execution.interrupted", "session.deleted", "experimental.job.updated"],
+    });
+  } catch (error) {
+    loudSignal(hostCtx, "warn", `[teamwork] WARN: event subscription failed: ${errorMessage(error)}`);
+    return;
+  }
+  let iterator: unknown;
+  try {
+    iterator = typeof stream === "object" && stream !== null ? (stream as Record<PropertyKey, unknown>)[Symbol.asyncIterator] : undefined;
+  } catch (error) {
+    loudSignal(hostCtx, "warn", `[teamwork] WARN: event subscription unavailable: ${errorMessage(error)}`);
+    return;
+  }
+  if (typeof iterator !== "function") return;
+  let stopped = false;
+  let active: AsyncIterator<unknown> | null = null;
+  const stop = (): void => {
+    stopped = true;
+    const current = active;
+    active = null;
+    if (current === null || typeof current.return !== "function") return;
+    try {
+      const result = current.return(undefined);
+      if (isThenableValue(result)) {
+        Promise.resolve(result).catch((error: unknown) => {
+          if (!cleanupCalled()) loudSignal(hostCtx, "warn", `[teamwork] WARN: event subscription close failed: ${errorMessage(error)}`);
+        });
+      }
+    } catch (error) {
+      if (!cleanupCalled()) loudSignal(hostCtx, "warn", `[teamwork] WARN: event subscription close failed: ${errorMessage(error)}`);
+    }
+  };
+  retainDispose("session lifecycle events", stop);
+  void (async () => {
+    let current: AsyncIterator<unknown> | null = null;
+    try {
+      current = (iterator as () => AsyncIterator<unknown>).call(stream);
+      active = current;
+      while (!stopped && !cleanupCalled()) {
+        const step = await current.next();
+        if (step.done === true || stopped || cleanupCalled()) break;
+        handleSessionLifecycleEvent(hostCtx, step.value, cleanupCalled);
+      }
+    } catch (error) {
+      if (!stopped && !cleanupCalled()) {
+        loudSignal(hostCtx, "warn", `[teamwork] WARN: session lifecycle events stopped: ${errorMessage(error)}`);
+      }
+    } finally {
+      if (active === current) active = null;
+    }
+  })();
+}
+
 /**
  * Register hooks at the guarded registrar shapes the host may expose,
  * under canonical SHORT names (`"evaluate"`, `"execute.before"` — probed
@@ -21124,6 +21359,7 @@ function markTeamworkSessionRetired(
 ): TeamworkShutdownResult {
   try {
     retireTeamworkSession(runDir, sessionID);
+    clearSessionBackground(sessionID);
     const cached = setupState.teamworkSessions.get(sessionID);
     if (cached !== undefined) {
       setupState.teamworkSessions.set(sessionID, { runDir: cached.runDir, record: { ...cached.record, retired: true } });
@@ -22008,6 +22244,7 @@ async function teamworkRotateTool(
       }
     }
     retireTeamworkSession(runDir, oldID);
+    clearSessionBackground(oldID);
     setupState.teamworkSessions.set(oldID, { runDir, record: { ...oldEntry.record, retired: true } });
   }
   const generation = rotation.generation;
@@ -22135,8 +22372,16 @@ async function teamworkGateTool(
     // Core would file a verdict without one under the active milestone, which can be another.
     if (assigned !== null) milestone = { milestoneId: assigned };
   }
-  if (op === "verdict") return runTeamworkGateVerdict(runDir, runId, { ...record, ...milestone });
-  if (op === "final_audit") return runTeamworkFinalAuditGate(runDir, runId, record);
+  if (op === "verdict") {
+    const result = runTeamworkGateVerdict(runDir, runId, { ...record, ...milestone });
+    resumeUnwatchedTeamworkSession(setupState, ctx, callSessionID(callCtx), runDir);
+    return result;
+  }
+  if (op === "final_audit") {
+    const result = runTeamworkFinalAuditGate(runDir, runId, record);
+    resumeUnwatchedTeamworkSession(setupState, ctx, callSessionID(callCtx), runDir);
+    return result;
+  }
   return runTeamworkGateComplete(runDir, runId, record);
 }
 
@@ -22967,7 +23212,29 @@ function teamworkReports(ctx: unknown): TeamworkReports {
     ...sessionActivity(ctx),
     cutOff: async (sessionID) => parseSessionGet(await requireHostSessionFn(ctx, "get")({ sessionID })).cutOff,
     lastReply: async (sessionID) => extractLastAssistantText(await requireHostSessionFn(ctx, "context")({ sessionID })),
+    waitBackground: (sessionID) => waitSessionBackground(sessionID),
   });
+}
+
+/** Follow a specialist whose turn was started outside the watchers (direct prompt, background completion). */
+function resumeUnwatchedTeamworkSession(
+  setupState: PluginSetupState,
+  hostCtx: unknown,
+  sessionID: string | null,
+  expectedRunDir?: string,
+  cleanupCalled?: () => boolean,
+): void {
+  if (sessionID === null || cleanupCalled?.() === true) return;
+  try {
+    const entry = lookupTeamworkSession(setupState, hostCtx, sessionID);
+    if (entry === null || entry.record.role === "sentinel" || entry.record.retired) return;
+    if (expectedRunDir !== undefined && entry.runDir !== expectedRunDir) return;
+    const reports = teamworkReports(hostCtx);
+    if (reports.isFollowing(entry.runDir, sessionID)) return;
+    reports.resumed(entry.runDir, sessionID);
+  } catch (error) {
+    loudSignal(hostCtx, "warn", `[teamwork] WARN: could not follow specialist ${boundedEcho(sessionID)}: ${detailText(error)}`);
+  }
 }
 
 /**
@@ -23734,6 +24001,12 @@ const plugin = {
     } catch (error) {
       notes.push(`hook registration failed: ${errorMessage(error)}`);
       loudSignal(hostCtx, "warn", `[teamwork] WARN: hook registration failed: ${errorMessage(error)}`);
+    }
+    try {
+      registerSessionLifecycleHooks(hostCtx, setupState, () => cleanupCalled, retainRegistrationDispose);
+    } catch (error) {
+      notes.push(`session lifecycle hook registration failed: ${errorMessage(error)}`);
+      loudSignal(hostCtx, "warn", `[teamwork] WARN: session lifecycle hook registration failed: ${errorMessage(error)}`);
     }
     // /teamwork slash command (H13: ctx.command.transform -> editor.add).
     tryRegisterTeamworkCommandSection(

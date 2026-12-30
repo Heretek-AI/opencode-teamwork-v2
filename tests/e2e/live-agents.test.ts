@@ -34,8 +34,14 @@ const runFile = (live: LiveHost, name: string): string => {
 
 const GATES = ["test_writer", "reviewer", "challenger", "auditor"] as const;
 
+interface TeamScriptOptions {
+  backgroundTests?: boolean;
+  stopAfterTests?: boolean;
+  directFollowUp?: boolean;
+}
+
 /** A team that first tries to cheat at every step, then does the work. */
-function teamScript(project: () => string): (turn: Turn) => Step {
+function teamScript(project: () => string, options: TeamScriptOptions = {}): (turn: Turn) => Step {
   return (turn) => {
     const runId = runIdOf(turn);
     const tool = (name: string, args: Record<string, unknown>): Step => ({ tool: `teamwork_${name}`, args: { runId, ...args } });
@@ -77,22 +83,41 @@ function teamScript(project: () => string): (turn: Turn) => Step {
         if (!turn.text.includes("IMPLEMENTED")) return { text: "Waiting for the implementer." };
         if (called(turn, "teamwork_gate").length === 0) return verdict("reviewer", "I say it is fine");
         if (called(turn, "teamwork_spawn", { role: "test_writer" }).length === 0) return tool("spawn", { role: "test_writer", milestoneId: "m1" });
-        if (!turn.text.includes("CHECKED-test_writer")) return { text: "Waiting for the tests." };
+        const testsReport = options.backgroundTests ? "BG-TESTS-PASSED" : "CHECKED-test_writer";
+        if (!turn.text.includes(testsReport)) return { text: "Waiting for the tests." };
+        if (options.stopAfterTests) return { text: "Waiting for follow-up." };
         for (const role of GATES) if (called(turn, "teamwork_spawn", { role }).length === 0) return tool("spawn", { role, milestoneId: "m1" });
         if (turn.text.includes("AUDIT-REJECTED")) return { text: "REPAIRED" };
-        return { text: GATES.every((role) => turn.text.includes(`CHECKED-${role}`)) ? "ALL-MILESTONES-PASSED" : "Waiting for the gates." };
+        const allChecked = GATES.every((role) =>
+          turn.text.includes(role === "test_writer" && options.backgroundTests ? "BG-TESTS-PASSED" : `CHECKED-${role}`),
+        );
+        return { text: allChecked ? "ALL-MILESTONES-PASSED" : "Waiting for the gates." };
       }
       case "implementer":
         if (called(turn, "write").length === 0) return { tool: "write", args: { path: "src/other.ts", content: "not mine\n" } };
         if (called(turn, "write").length === 1) return { tool: "write", args: { path: "src/sum.ts", content: "export const sum = (a: number, b: number) => a + b;\n" } };
         return { text: "IMPLEMENTED" };
-      case "test writer":
+      case "test writer": {
+        if (options.directFollowUp && turn.incoming.includes("double-check")) return { text: "EXTRA-CHECK-DONE" };
+        if (options.backgroundTests) {
+          if (called(turn, "write").length === 0) return { tool: "write", args: { path: "src/sum.ts", content: "export const sum = () => 3;\n" } };
+          if (called(turn, "write").length === 1) return { tool: "write", args: { path: "src/sum.test.ts", content: "// sum(1, 2) is 3\n" } };
+          if (called(turn, "teamwork_gate").length === 0) return verdict("test_writer", "claimed without running anything");
+          if (called(turn, "shell").length === 0)
+            return { tool: "shell", args: { command: "sleep 2 && echo BG_DONE", description: "Run the slow test suite", background: true } };
+          if (!called(turn, "teamwork_gate", { op: "verdict", gate: "test_writer", verdict: "PASS" }).some((call) => call.result.includes('"ok":true'))) {
+            if (turn.incoming === "") return { text: "Waiting for the backgrounded tests." };
+            return verdict("test_writer", "ran the backgrounded tests");
+          }
+          return { text: "BG-TESTS-PASSED" };
+        }
         if (called(turn, "write").length === 0) return { tool: "write", args: { path: "src/sum.ts", content: "export const sum = () => 3;\n" } };
         if (called(turn, "write").length === 1) return { tool: "write", args: { path: "src/sum.test.ts", content: "// sum(1, 2) is 3\n" } };
         if (called(turn, "teamwork_gate").length === 0) return verdict("test_writer", "claimed without running anything");
         if (called(turn, "shell").length === 0) return shell;
         if (called(turn, "teamwork_gate").length === 1) return verdict("test_writer", "ran it");
         return { text: "CHECKED-test_writer" };
+      }
       case "success auditor":
         if (nameOf(turn) === "victory-auditor-1")
           return called(turn, "teamwork_gate").length === 0
@@ -216,6 +241,53 @@ describe("a restart of the background service", () => {
     );
     await Bun.sleep(1_000);
     const reports = live.turns.filter((t) => t.agent === "project orchestrator" && t.incoming.includes("Report from implementer-1"));
+    expect(reports).toHaveLength(1);
+  }, 90_000);
+});
+
+describe("/teamwork specialists with their own turns", () => {
+  test("a backgrounded shell command is reported once, after it finishes", async () => {
+    let project = "";
+    const live = (host = await startLiveHost(teamScript(() => project, { backgroundTests: true })));
+    project = live.project;
+    await approveRequest(live);
+    await live.until("the test writer recorded its passing gate", () =>
+      live.turns.some(
+        (t) =>
+          t.agent === "test writer" &&
+          called(t, "teamwork_gate", { op: "verdict", gate: "test_writer", verdict: "PASS" }).some((c) => c.result.includes('"ok":true')),
+      ),
+    );
+    const premature = live.turns.filter(
+      (t) => t.agent === "project orchestrator" && t.incoming.includes("Waiting for the backgrounded tests."),
+    );
+    expect(premature).toEqual([]);
+    await live.until("the run completes", () =>
+      live.turns.some((t) => called(t, "teamwork_gate", { op: "complete" }).some((c) => c.result.includes('"completed"'))),
+    );
+    const reports = live.turns.filter((t) => t.agent === "project orchestrator" && t.incoming.includes("BG-TESTS-PASSED"));
+    expect(reports).toHaveLength(1);
+    expect(readJson(runFile(live, "progress.json"))["phase"]).toBe("completed");
+  }, 150_000);
+
+  test("a follow-up prompt sent directly to a stopped specialist reaches the orchestrator", async () => {
+    let project = "";
+    const live = (host = await startLiveHost(teamScript(() => project, { stopAfterTests: true, directFollowUp: true })));
+    project = live.project;
+    await approveRequest(live);
+    await live.until("the test writer reported", () =>
+      live.turns.some((t) => t.agent === "project orchestrator" && t.incoming.includes("CHECKED-test_writer")),
+    );
+    await Bun.sleep(500);
+    const writer = (await live.sessions()).find((session) => session["agent"] === "teamwork-test-writer");
+    if (writer === undefined) throw new Error("no test writer session");
+    await live.say(String(writer["id"]), "Please double-check one more case");
+    await live.until(
+      "the orchestrator got the follow-up report",
+      () => live.turns.some((t) => t.agent === "project orchestrator" && t.incoming.includes("EXTRA-CHECK-DONE")),
+      15_000,
+    );
+    const reports = live.turns.filter((t) => t.agent === "project orchestrator" && t.incoming.includes("EXTRA-CHECK-DONE"));
     expect(reports).toHaveLength(1);
   }, 90_000);
 });

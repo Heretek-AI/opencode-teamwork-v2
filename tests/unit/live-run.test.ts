@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TeamworkRole } from "../../src/core/index.ts";
+import type { ToolDefinition } from "../../src/plugin/index.ts";
 
 const previousXdg = process.env["XDG_DATA_HOME"];
 const root = realpathSync.native(mkdtempSync(join(tmpdir(), "teamwork-live-run-")));
@@ -12,7 +13,14 @@ mkdirSync(join(root, "xdg"));
 
 const core = await import("../../src/core/index.ts");
 const { createUiBridge } = await import("../../src/plugin/ui-bridge.ts");
-const { createTeamworkReports } = await import("../../src/plugin/teamwork-reports.ts");
+const {
+  clearSessionBackground,
+  createTeamworkReports,
+  decrementSessionBackground,
+  noteSessionIdle,
+  waitSessionBackground,
+} = await import("../../src/plugin/teamwork-reports.ts");
+const plugin = (await import("../../src/plugin/index.ts")).default;
 const { MAX_WAKES, noteRead, recoverWakes, wakeMentioned } = await import("../../src/plugin/mention-wake.ts");
 const { shared } = await import("../../src/plugin/shared.ts");
 
@@ -31,7 +39,27 @@ beforeEach(() => {
 
 /** A new host process: the same run store, none of the old one's watchers. */
 function restartHost(): void {
-  for (const name of ["watched", "wakes"]) Reflect.deleteProperty(globalThis, Symbol.for(`opencode-teamwork.${name}`));
+  for (const name of ["watched", "wakes", "background", "following"]) Reflect.deleteProperty(globalThis, Symbol.for(`opencode-teamwork.${name}`));
+}
+
+/** A background job the test ends when it chooses; `wait` is null while none is active. */
+function backgroundGate() {
+  let pending: Promise<void> | null = null;
+  let settle: (() => void) | null = null;
+  return {
+    start: () => {
+      pending = new Promise<void>((resolve) => {
+        settle = resolve;
+      });
+    },
+    clear: () => {
+      const done = settle;
+      pending = null;
+      settle = null;
+      done?.();
+    },
+    wait: () => pending,
+  };
 }
 
 const settle = () => Bun.sleep(30);
@@ -119,8 +147,20 @@ describe("specialist reports", () => {
   function team() {
     const { run, session } = teamRun();
     const host = fakeSessions();
-    const reportsOf = (from: typeof host, cutOff: readonly string[] = []) =>
-      createTeamworkReports({ ...from.deps, cutOff: async (id) => cutOff.includes(id), lastReply: async (id) => from.replies.get(id) ?? "" }, 1);
+    const reportsOf = (
+      from: typeof host,
+      cutOff: readonly string[] = [],
+      waitBackground?: (sessionID: string) => Promise<void> | null,
+    ) =>
+      createTeamworkReports(
+        {
+          ...from.deps,
+          cutOff: async (id) => cutOff.includes(id),
+          lastReply: async (id) => from.replies.get(id) ?? "",
+          ...(waitBackground === undefined ? {} : { waitBackground }),
+        },
+        1,
+      );
     const reports = reportsOf(host);
     const add = (role: TeamworkRole, name: string) => {
       const record = session(role, name);
@@ -458,6 +498,340 @@ describe("specialist reports on a failing host", () => {
     reports.resumed(run.runDir, "ses_orchestrator-1");
     await host.finish("ses_orchestrator-1");
     expect(host.prompts.map((prompt) => prompt.sessionID)).toEqual(["ses_person"]);
+  });
+
+  test("a turn that leaves background work running is not reported until the work finishes", async () => {
+    const { run, session } = teamRun();
+    const host = fakeSessions();
+    const background = backgroundGate();
+    const reports = createTeamworkReports(
+      {
+        ...host.deps,
+        cutOff: async () => false,
+        lastReply: async (id) => host.replies.get(id) ?? "",
+        waitBackground: () => background.wait(),
+      },
+      1,
+    );
+    const record = session("implementer", "implementer-1");
+    core.registerTeamworkSession(run.runDir, record);
+    reports.join(run.runDir, record);
+    host.start(record.sessionID);
+    reports.follow(run.runDir, record.sessionID);
+    background.start();
+    host.replies.set(record.sessionID, "Waiting for the backgrounded tests.");
+    await host.finish(record.sessionID);
+    await settle();
+    expect(host.prompts).toEqual([]);
+    expect(core.loadMembers(run.runDir).members.find((member) => member.name === "implementer-1")?.state).toBe("working");
+    expect(core.readBoard(run.runDir).filter((post) => post.kind === "done")).toHaveLength(0);
+
+    host.start(record.sessionID);
+    host.replies.set(record.sessionID, "Background tests passed.");
+    await host.finish(record.sessionID);
+    background.clear();
+    await settle();
+    expect(host.prompts.map((prompt) => prompt.sessionID)).toEqual(["ses_person"]);
+    expect(host.prompts[0]?.text).toContain("Background tests passed.");
+    expect(host.prompts[0]?.text).not.toContain("Waiting for the backgrounded tests.");
+    expect(core.readBoard(run.runDir).filter((post) => post.kind === "done")).toHaveLength(1);
+    expect(core.loadMembers(run.runDir).members.find((member) => member.name === "implementer-1")?.state).toBe("stopped");
+  });
+
+  test("background turns in more than one wave are reported once, after the last one", async () => {
+    const { run, session } = teamRun();
+    const host = fakeSessions();
+    const background = backgroundGate();
+    const reports = createTeamworkReports(
+      {
+        ...host.deps,
+        cutOff: async () => false,
+        lastReply: async (id) => host.replies.get(id) ?? "",
+        waitBackground: () => background.wait(),
+      },
+      1,
+    );
+    const record = session("implementer", "implementer-1");
+    core.registerTeamworkSession(run.runDir, record);
+    reports.join(run.runDir, record);
+    host.start(record.sessionID);
+    reports.follow(run.runDir, record.sessionID);
+    background.start();
+    host.replies.set(record.sessionID, "Waiting on the first job.");
+    await host.finish(record.sessionID);
+    await settle();
+    expect(host.prompts).toEqual([]);
+
+    host.start(record.sessionID);
+    background.clear();
+    await settle();
+    background.start();
+    host.replies.set(record.sessionID, "Waiting on the second job.");
+    await host.finish(record.sessionID);
+    await settle();
+    expect(host.prompts).toEqual([]);
+
+    host.start(record.sessionID);
+    host.replies.set(record.sessionID, "Both background jobs finished.");
+    await host.finish(record.sessionID);
+    background.clear();
+    await settle();
+    expect(host.prompts).toHaveLength(1);
+    expect(host.prompts[0]?.text).toContain("Both background jobs finished.");
+  });
+
+  test("clearing a background wait on interruption unblocks the report instead of hanging", async () => {
+    const background = backgroundGate();
+    const { run, session } = teamRun();
+    const host = fakeSessions();
+    const reports = createTeamworkReports(
+      {
+        ...host.deps,
+        cutOff: async () => false,
+        lastReply: async (id) => host.replies.get(id) ?? "",
+        waitBackground: () => background.wait(),
+      },
+      1,
+    );
+    const record = session("implementer", "implementer-1");
+    core.registerTeamworkSession(run.runDir, record);
+    reports.join(run.runDir, record);
+    host.start(record.sessionID);
+    reports.follow(run.runDir, record.sessionID);
+    background.start();
+    host.replies.set(record.sessionID, "Interrupted while the job ran.");
+    await host.finish(record.sessionID);
+    await settle();
+    expect(host.prompts).toEqual([]);
+    expect(core.loadMembers(run.runDir).members.find((member) => member.name === "implementer-1")?.state).toBe("working");
+
+    background.clear();
+    await settle();
+    expect(host.prompts).toHaveLength(1);
+    expect(host.prompts[0]?.text).toContain("Interrupted while the job ran.");
+    expect(core.loadMembers(run.runDir).members.find((member) => member.name === "implementer-1")?.state).toBe("stopped");
+  });
+
+  test("resumed() follows a member marked working without a watcher", async () => {
+    const { run, session } = teamRun();
+    const host = fakeSessions();
+    const reports = createTeamworkReports(
+      { ...host.deps, cutOff: async () => false, lastReply: async (id) => host.replies.get(id) ?? "" },
+      1,
+    );
+    const add = (role: "orchestrator" | "implementer", name: string) => {
+      const record = session(role, name);
+      core.registerTeamworkSession(run.runDir, record);
+      reports.join(run.runDir, record);
+      host.start(record.sessionID);
+      reports.follow(run.runDir, record.sessionID);
+      return record;
+    };
+    add("orchestrator", "orchestrator-1");
+    add("implementer", "implementer-1");
+    await host.finish("ses_orchestrator-1");
+    host.replies.set("ses_implementer-1", "First report.");
+    await host.finish("ses_implementer-1");
+    await settle();
+    expect(host.prompts).toHaveLength(1);
+
+    host.start("ses_implementer-1");
+    // recordBoardPostAuthorReceipt() marks the author working before anything follows it.
+    core.updateMember(run.runDir, "implementer-1", { state: "working" });
+    reports.resumed(run.runDir, "ses_implementer-1");
+    host.replies.set("ses_implementer-1", "Second report.");
+    await host.finish("ses_implementer-1");
+    await settle();
+    expect(host.prompts).toHaveLength(2);
+    expect(host.prompts[1]?.text).toContain("Second report.");
+  });
+
+  test("two plugin instances resumed on a working member follow it once and report once", async () => {
+    const { run, session } = teamRun();
+    const host = fakeSessions();
+    const makeReports = () =>
+      createTeamworkReports({ ...host.deps, cutOff: async () => false, lastReply: async (id) => host.replies.get(id) ?? "" }, 1);
+    const first = makeReports();
+    const second = makeReports();
+    const record = session("implementer", "implementer-1");
+    core.registerTeamworkSession(run.runDir, record);
+    first.join(run.runDir, record);
+    host.start(record.sessionID);
+    first.resumed(run.runDir, record.sessionID);
+    second.resumed(run.runDir, record.sessionID);
+    host.replies.set(record.sessionID, "Only one report.");
+    await host.finish(record.sessionID);
+    await settle();
+    expect(host.prompts).toHaveLength(1);
+    expect(host.prompts[0]?.text).toContain("Only one report.");
+    expect(core.readBoard(run.runDir).filter((post) => post.kind === "done")).toHaveLength(1);
+  });
+
+  test("resumed() refuses retired and killed specialists and a finished run", async () => {
+    const { run, session } = teamRun();
+    const host = fakeSessions();
+    const reports = createTeamworkReports(
+      { ...host.deps, cutOff: async () => false, lastReply: async (id) => host.replies.get(id) ?? "" },
+      1,
+    );
+    const add = (role: "orchestrator" | "reviewer", name: string) => {
+      const record = session(role, name);
+      core.registerTeamworkSession(run.runDir, record);
+      reports.join(run.runDir, record);
+      host.start(record.sessionID);
+      reports.follow(run.runDir, record.sessionID);
+      return record;
+    };
+    const state = (name: string) => core.loadMembers(run.runDir).members.find((member) => member.name === name)?.state;
+    add("orchestrator", "orchestrator-1");
+    add("reviewer", "reviewer-1");
+    await host.finish("ses_orchestrator-1");
+    await host.finish("ses_reviewer-1");
+    await settle();
+    expect(host.prompts).toHaveLength(1);
+    expect(state("reviewer-1")).toBe("stopped");
+
+    core.retireTeamworkSession(run.runDir, "ses_reviewer-1");
+    reports.resumed(run.runDir, "ses_reviewer-1");
+    expect(state("reviewer-1")).toBe("stopped");
+
+    core.updateMember(run.runDir, "reviewer-1", { state: "killed" });
+    reports.resumed(run.runDir, "ses_reviewer-1");
+    expect(state("reviewer-1")).toBe("killed");
+
+    add("reviewer", "reviewer-2");
+    const progress = core.loadTeamworkProgress(run.runDir);
+    if (progress === undefined) throw new Error("missing progress");
+    core.writeTeamworkProgress(run.runDir, { ...progress, phase: "failed" });
+    await host.finish("ses_reviewer-2");
+    await settle();
+    reports.resumed(run.runDir, "ses_reviewer-2");
+    expect(state("reviewer-2")).toBe("stopped");
+  });
+});
+
+describe("background job registry", () => {
+  test("keeps one pending wait across count updates and resolves it when cleared", async () => {
+    const sessionID = "ses_background_registry";
+    clearSessionBackground(sessionID);
+    expect(waitSessionBackground(sessionID)).toBeNull();
+    expect(noteSessionIdle(sessionID, 2)).toBe(true);
+    const wait = waitSessionBackground(sessionID);
+    if (wait === null) throw new Error("missing background wait");
+    let settled = false;
+    void wait.then(() => {
+      settled = true;
+    });
+    expect(noteSessionIdle(sessionID, 1)).toBe(true);
+    expect(waitSessionBackground(sessionID)).toBe(wait);
+    expect(decrementSessionBackground(sessionID)).toBe(0);
+    expect(waitSessionBackground(sessionID)).toBe(wait);
+    await Bun.sleep(1);
+    expect(settled).toBe(false);
+    clearSessionBackground(sessionID);
+    await wait;
+    expect(settled).toBe(true);
+    expect(waitSessionBackground(sessionID)).toBeNull();
+    expect(noteSessionIdle(sessionID, 0)).toBe(false);
+    expect(noteSessionIdle(sessionID, 1)).toBe(true);
+    expect(noteSessionIdle(sessionID, 0)).toBe(false);
+    expect(waitSessionBackground(sessionID)).toBeNull();
+  });
+});
+
+describe("tool bodies recover an unwatched specialist turn", () => {
+  test("a gate verdict re-attaches a watcher on a host without session hooks", async () => {
+    const { run, session } = teamRun();
+    const request = core.loadTeamworkRequest(run.runDir);
+    if (request === undefined) throw new Error("missing request");
+    core.writeTeamworkPlan(run.runDir, {
+      version: 1,
+      runId: run.runId,
+      route: "general",
+      executionPath: "teamwork_orchestrator",
+      integrityMode: request.integrityMode,
+      goal: "Build notes",
+      workspace: project,
+      milestones: [{ id: "m1", title: "Milestone m1", description: "work", state: "pending", workerTracks: ["t1"], dependsOn: [] }],
+      workstreams: [{ trackId: "t1", role: "implementer", title: "Track one", milestoneId: "m1", active: true }],
+      ownership: { t1: ["src/a.ts"] },
+      dependencyGraph: { m1: [] },
+      activeGeneration: 1,
+      updatedAt: "2026-12-30T00:00:00.000Z",
+    });
+    const record = session("test_writer", "test-writer-1");
+    core.registerTeamworkSession(run.runDir, record);
+    core.addMember(run.runDir, {
+      name: "test-writer-1",
+      role: record.agentId,
+      sessionID: record.sessionID,
+      agent: record.agentId,
+    });
+    core.updateMember(run.runDir, "test-writer-1", { state: "stopped" });
+    const tools = new Map<string, ToolDefinition>();
+    const prompts: Array<{ sessionID: string; text: string }> = [];
+    let reply = "";
+    let writerDone: Promise<void> | null = null;
+    let finishWriter = (): void => {};
+    const ctx: Record<string, unknown> = {
+      location: { directory: project },
+      tool: {
+        transform: (fn: (editor: unknown) => void) => {
+          fn({
+            namespace: () => {},
+            add: (tool: ToolDefinition) => tools.set(tool.name, tool),
+          });
+        },
+        hook: () => ({ dispose: () => {} }),
+      },
+      permission: { hook: () => ({ dispose: () => {} }) },
+      command: { transform: () => ({ dispose: () => {} }) },
+      session: {
+        wait: async (arg: unknown) => {
+          if ((arg as { sessionID?: string }).sessionID === record.sessionID && writerDone !== null) await writerDone;
+        },
+        get: async () => ({ time: { busy: 0, idle: 1 } }),
+        context: async (arg: unknown) => {
+          if ((arg as { sessionID?: string }).sessionID !== record.sessionID) return [];
+          return [
+            { role: "assistant", content: [{ type: "tool", name: "shell", state: { status: "completed" } }] },
+            { role: "user", text: "go on" },
+            { role: "assistant", content: [{ type: "text", text: reply }] },
+          ];
+        },
+        prompt: async (arg: unknown) => {
+          const input = arg as { sessionID?: string; text?: string };
+          prompts.push({ sessionID: String(input.sessionID ?? ""), text: String(input.text ?? "") });
+          return { id: "msg" };
+        },
+        interrupt: async () => ({ interrupted: true }),
+        remove: async () => ({ ok: true }),
+      },
+      log: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} },
+    };
+    const cleanup = plugin.setup(ctx as never);
+    try {
+      const gate = tools.get("gate");
+      if (gate === undefined) throw new Error("missing gate tool");
+      const done = new Promise<void>((resolve) => {
+        finishWriter = resolve;
+      });
+      writerDone = done;
+      reply = "Gate recorded from an unwatched turn.";
+      const result = await gate.execute(
+        { runId: run.runId, op: "verdict", gate: "test_writer", verdict: "PASS", evidence: "bun test -> 1 pass", milestoneId: "m1" },
+        { agent: "teamwork-test-writer", sessionID: record.sessionID } as never,
+      );
+      expect(result.content.map((entry) => entry.text).join("\n")).toContain('"ok":true');
+      await Bun.sleep(20);
+      expect(prompts).toEqual([]);
+      finishWriter();
+      await Bun.sleep(50);
+      expect(prompts.map((prompt) => prompt.sessionID)).toEqual(["ses_person"]);
+      expect(prompts[0]?.text).toContain("Gate recorded from an unwatched turn.");
+    } finally {
+      cleanup();
+    }
   });
 });
 
