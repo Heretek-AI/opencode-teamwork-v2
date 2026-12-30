@@ -6,6 +6,7 @@ import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { Glob } from "bun";
+import { listAgents, type AgentSession } from "../../src/tui/agents.ts";
 import { readJson, startLiveHost, type LiveHost, type Step, type Turn } from "./live-host.ts";
 
 const repoRoot = resolve(import.meta.dir, "../..");
@@ -245,5 +246,37 @@ describe("/swarm on a real host", () => {
     const board = readFileSync(runFile(live, "board.jsonl"), "utf8");
     expect(board).toContain("@joined-1 left the swarm");
     expect(board).not.toContain("I am in charge now");
+  }, 60_000);
+
+  test("a worker that waits for approval counts as running, and shows even when its owner is not listed", async () => {
+    const live = (host = await startLiveHost((turn) => {
+      if (turn.agent === "coordinator" && called(turn, "teamwork_swarm_add").length === 0)
+        return { tool: "teamwork_swarm_add", args: { runId: runIdOf(turn), name: "maker", brief: "Make the file" } };
+      if (turn.agent === "worker" && turn.calls.length === 0) return { tool: "shell", args: { command: "touch made.txt", description: "Make the file" } };
+      return { text: "Waiting." };
+    }, ["touch *"]));
+    const owner = await live.createSession();
+    await live.command(owner, "swarm", "Make a file");
+    const requests = async () => (await live.read(`/api/permission/request?${new URLSearchParams({ "location[directory]": live.project })}`)) as Array<{ id: string; sessionID: string }>;
+    await live.until("the worker asks for approval", async () => (await requests()).length > 0);
+    const [request] = await requests();
+    if (request === undefined) throw new Error("no request");
+    expect(request.sessionID).not.toBe(owner);
+    const active = (await live.read("/api/session/active")) as Record<string, unknown>;
+    expect(Object.keys(active)).toContain(request.sessionID);
+    const sessions = ((await live.sessions()) as unknown as AgentSession[]).filter((session) => session.id !== owner);
+    const list = listAgents(
+      {
+        sessions,
+        running: (id) => id in active,
+        requests: [{ ...request, kind: "approval", summary: "touch made.txt", at: Date.now() }],
+        workers: [{ sessionID: request.sessionID, owner, name: "maker" }],
+        pinned: [],
+        marked: [],
+        open: null,
+      },
+      Date.now(),
+    );
+    expect(list.map((agent) => [agent.id, agent.section])).toContainEqual([request.sessionID, "Needs you"]);
   }, 60_000);
 });

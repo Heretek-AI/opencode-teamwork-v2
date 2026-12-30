@@ -95,6 +95,8 @@ export interface LiveHost {
   command(sessionID: string, name: string, text: string): Promise<void>;
   say(sessionID: string, text: string): Promise<void>;
   sessions(): Promise<Json[]>;
+  /** What the host answers on a GET path. */
+  read(path: string): Promise<unknown>;
   until(what: string, ready: () => boolean | Promise<boolean>, timeoutMs?: number): Promise<void>;
   /** Stop the server and start it again on the same data, as after a crash or an update. */
   restart(signal?: NodeJS.Signals): Promise<void>;
@@ -124,7 +126,8 @@ async function listeningAt(server: ChildProcess, output: () => string): Promise<
   throw new Error(`opencode serve did not start:\n${output()}`);
 }
 
-export async function startLiveHost(script: Script): Promise<LiveHost> {
+/** Everything is allowed, except shell commands that match `ask`. */
+export async function startLiveHost(script: Script, ask: readonly string[] = []): Promise<LiveHost> {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "teamwork-live-")));
   const project = join(root, "project");
   const plugin = join(project, ".opencode/plugins/teamwork");
@@ -150,7 +153,7 @@ export async function startLiveHost(script: Script): Promise<LiveHost> {
     JSON.stringify({
       model: "scripted/scripted",
       experimental: { subagent_depth: 2 },
-      permissions: [{ action: "*", resource: "*", effect: "allow" }],
+      permissions: [{ action: "*", resource: "*", effect: "allow" }, ...ask.map((resource) => ({ action: "shell", resource, effect: "ask" }))],
       providers: {
         scripted: {
           package: "@opencode/ai/providers/openai-compatible",
@@ -228,6 +231,7 @@ export async function startLiveHost(script: Script): Promise<LiveHost> {
       await call("POST", `/api/session/${sessionID}/prompt`, { text });
     },
     sessions: async () => (data(await call("GET", "/api/session?limit=200")) as unknown[]).filter(isObject),
+    read: async (path) => data(await call("GET", path)),
     until: async (what, ready, timeoutMs = 60_000) => {
       const deadline = Date.now() + timeoutMs;
       while (!(await ready())) {
