@@ -46,10 +46,16 @@
     "dist/core/index.js",
     "dist/plugin/index.d.ts",
     "dist/plugin/index.js",
+    "dist/tui/index.js",
     "docs/GROUND_TRUTH.md",
     "src/cli/index.ts",
     "src/core/index.ts",
-    "src/plugin/index.ts"
+    "src/plugin/index.ts",
+    "src/plugin/mention-wake.ts",
+    "src/plugin/shared.ts",
+    "src/plugin/teamwork-reports.ts",
+    "src/plugin/ui-bridge.ts",
+    "src/plugin/ui-contract.ts"
   ],
   "main": "./dist/plugin/index.js",
   "types": "./dist/plugin/index.d.ts",
@@ -58,7 +64,8 @@
       "types": "./dist/plugin/index.d.ts",
       "bun": "./src/plugin/index.ts",
       "default": "./dist/plugin/index.js"
-    }
+    },
+    "./tui": "./dist/tui/index.js"
   },
   "bin": {
     "opencode-teamwork": "./dist/cli/index.js"

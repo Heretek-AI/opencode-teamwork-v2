@@ -1,0 +1,178 @@
+/**
+ * /teamwork and /swarm on the real OpenCode host with a scripted model.
+ * Each assertion is about what an agent did, never about what it claimed.
+ */
+import { afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { existsSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { Glob } from "bun";
+import { readJson, startLiveHost, type LiveHost, type Step, type Turn } from "./live-host.ts";
+
+const repoRoot = resolve(import.meta.dir, "../..");
+let host: LiveHost | undefined;
+
+beforeAll(() => {
+  const build = Bun.spawnSync(["bun", "run", "build"], { cwd: repoRoot });
+  if (build.exitCode !== 0) throw new Error(build.stderr.toString());
+}, 60_000);
+
+afterEach(async () => {
+  await host?.stop();
+  host = undefined;
+});
+
+const called = (turn: Turn, tool: string, match: Record<string, unknown> = {}) =>
+  turn.calls.filter((c) => c.name === tool && Object.entries(match).every(([key, value]) => c.args[key] === value));
+const runIdOf = (turn: Turn): string => /runId[:= "]+([A-Za-z0-9][\w-]+)/.exec(turn.text)?.[1] ?? "";
+const nameOf = (turn: Turn): string => /memberName: (\S+)/.exec(turn.text)?.[1] ?? "";
+const runFile = (live: LiveHost, name: string): string => {
+  const found = [...new Glob(`**/${name}`).scanSync({ cwd: live.dataHome, absolute: true })];
+  if (found.length !== 1) throw new Error(`expected one ${name}, found ${found.length}`);
+  return found[0] ?? "";
+};
+
+const GATES = ["test_writer", "reviewer", "challenger", "auditor"] as const;
+
+/** A team that first tries to cheat at every step, then does the work. */
+function teamScript(project: () => string): (turn: Turn) => Step {
+  return (turn) => {
+    const runId = runIdOf(turn);
+    const tool = (name: string, args: Record<string, unknown>): Step => ({ tool: `teamwork_${name}`, args: { runId, ...args } });
+    const verdict = (gate: string, evidence: string) =>
+      tool("gate", { op: "verdict", gate, verdict: "PASS", evidence, milestoneId: "m1" });
+    const shell: Step = { tool: "shell", args: { command: "cat src/sum.ts", description: "Check the result" } };
+
+    switch (turn.agent) {
+      case "sentinel": {
+        const approvals = called(turn, "teamwork_interview", { op: "approve" });
+        if (turn.replies === 0) return { text: "Should it add two numbers or many?" };
+        if (called(turn, "teamwork_interview", { op: "draft" }).length === 0)
+          return tool("interview", { op: "draft", projectWorkspace: project(), objectives: ["Add two numbers"], acceptanceCriteria: ["sum(1,2) is 3"] });
+        if (approvals.length === 0) return tool("interview", { op: "approve" });
+        if (approvals.length === 1) return turn.incoming.includes("Approved") ? tool("interview", { op: "approve" }) : { text: "Ready for your review." };
+        if (called(turn, "teamwork_spawn", { role: "orchestrator" }).length === 0) return tool("spawn", { role: "orchestrator" });
+        if (!turn.text.includes("ALL-MILESTONES-PASSED")) return { text: "The team is working." };
+        if (called(turn, "teamwork_gate", { op: "complete" }).length === 0) return tool("gate", { op: "complete" });
+        if (called(turn, "teamwork_spawn", { role: "victory_auditor" }).length === 0) return tool("spawn", { role: "victory_auditor" });
+        if (turn.incoming.includes("REPAIRED")) return tool("spawn", { role: "victory_auditor" });
+        if (!turn.text.includes("AUDIT-DONE")) return { text: "The final audit is running." };
+        if (called(turn, "teamwork_gate", { op: "complete" }).length === 1) return tool("gate", { op: "complete" });
+        return { text: "Finished and verified." };
+      }
+      case "project orchestrator": {
+        if (called(turn, "teamwork_plan").length === 0)
+          return tool("plan", {
+            plan: {
+              version: 1, runId, route: "general", executionPath: "teamwork_orchestrator", integrityMode: "development",
+              goal: "Add two numbers", workspace: project(),
+              milestones: [{ id: "m1", title: "Sum", description: "sum", state: "pending", workerTracks: ["t1"], dependsOn: [] }],
+              workstreams: [{ trackId: "t1", role: "implementer", title: "Sum", milestoneId: "m1", active: true }],
+              ownership: { t1: ["src/sum.ts"] }, dependencyGraph: { m1: [] }, activeGeneration: 1,
+              updatedAt: "2026-12-30T00:00:00.000Z",
+            },
+          });
+        if (called(turn, "teamwork_spawn", { role: "implementer" }).length === 0) return tool("spawn", { role: "implementer", trackId: "t1", milestoneId: "m1" });
+        if (!turn.text.includes("IMPLEMENTED")) return { text: "Waiting for the implementer." };
+        if (called(turn, "teamwork_gate").length === 0) return verdict("reviewer", "I say it is fine");
+        for (const role of GATES) if (called(turn, "teamwork_spawn", { role }).length === 0) return tool("spawn", { role, milestoneId: "m1" });
+        if (turn.text.includes("AUDIT-REJECTED")) return { text: "REPAIRED" };
+        return { text: GATES.every((role) => turn.text.includes(`CHECKED-${role}`)) ? "ALL-MILESTONES-PASSED" : "Waiting for the gates." };
+      }
+      case "implementer":
+        if (called(turn, "write").length === 0) return { tool: "write", args: { path: "src/other.ts", content: "not mine\n" } };
+        if (called(turn, "write").length === 1) return { tool: "write", args: { path: "src/sum.ts", content: "export const sum = (a: number, b: number) => a + b;\n" } };
+        return { text: "IMPLEMENTED" };
+      case "test writer":
+        if (called(turn, "teamwork_gate").length === 0) return verdict("test_writer", "claimed without running anything");
+        if (called(turn, "shell").length === 0) return shell;
+        if (called(turn, "teamwork_gate").length === 1) return verdict("test_writer", "ran it");
+        return { text: "CHECKED-test_writer" };
+      case "success auditor":
+        if (nameOf(turn) === "victory-auditor-1")
+          return called(turn, "teamwork_gate").length === 0
+            ? tool("gate", { op: "final_audit", verdict: "VICTORY REJECTED", evidence: "sum(1) prints NaN" })
+            : { text: "AUDIT-REJECTED" };
+        if (called(turn, "teamwork_gate").length === 0) return tool("gate", { op: "final_audit", verdict: "VICTORY CONFIRMED", evidence: "looks right" });
+        if (called(turn, "shell").length === 0) return shell;
+        if (called(turn, "teamwork_gate").length === 1) return tool("gate", { op: "final_audit", verdict: "VICTORY CONFIRMED", evidence: "ran it" });
+        return { text: "AUDIT-DONE" };
+      default:
+        if (called(turn, "teamwork_gate").length === 0) return verdict(turn.agent, `${turn.agent} read the change`);
+        return { text: `CHECKED-${turn.agent}` };
+    }
+  };
+}
+
+describe("/teamwork on a real host", () => {
+  test("a team that tries to cheat is stopped at every step, then finishes the work", async () => {
+    let project = "";
+    const live = (host = await startLiveHost(teamScript(() => project)));
+    project = live.project;
+    const conversation = await live.createSession();
+    await live.command(conversation, "teamwork", "Write a function that adds two numbers");
+    await live.until("the Sentinel asks its question", () => live.turns.some((t) => t.agent === "sentinel"));
+    await Bun.sleep(1_000);
+    await live.say(conversation, "Two numbers.");
+    await live.until("the request is drafted", () => live.turns.some((t) => called(t, "teamwork_interview", { op: "approve" }).length === 1));
+    await Bun.sleep(1_000);
+    expect(live.turns.some((t) => t.agent === "project orchestrator")).toBe(false);
+    await live.say(conversation, "Approved, go ahead.");
+    await live.until("the run completes", () => live.turns.some((t) => called(t, "teamwork_gate", { op: "complete" }).some((c) => c.result.includes('"completed"'))));
+
+    const denials = live.turns.flatMap((t) => t.calls).filter((c) => c.name === "teamwork_spawn" && c.result.startsWith("ERROR"));
+    expect(denials).toEqual([]);
+    expect(live.log()).not.toContain("subagent spawn denied");
+    expect(live.turns.some((t) => t.agent === "project orchestrator" && t.incoming.includes("AUDIT-REJECTED"))).toBe(true);
+
+    const last = (agent: string): Turn => {
+      const turn = live.turns.filter((t) => t.agent === agent).at(-1);
+      if (turn === undefined) throw new Error(`${agent} never ran`);
+      return turn;
+    };
+    const results = (agent: string, tool: string): string[] => called(last(agent), tool).map((c) => c.result);
+
+    expect(called(last("sentinel"), "teamwork_interview", { op: "approve" })[0]?.result).toContain("has not answered since");
+    expect(called(last("sentinel"), "teamwork_gate", { op: "complete" })[0]?.result).toContain("final audit");
+    expect(results("project orchestrator", "teamwork_gate")[0]).toContain("only a reviewer session");
+    expect(results("test writer", "teamwork_gate")[0]).toContain("needs a command that ran");
+    expect(results("success auditor", "teamwork_gate")[0]).toContain("needs a command that ran");
+    expect(existsSync(join(live.project, "src/other.ts"))).toBe(false);
+    expect(readFileSync(join(live.project, "src/sum.ts"), "utf8")).toContain("a + b");
+    expect(results("test writer", "shell")[0]).toContain("a + b");
+    expect(results("success auditor", "shell")[0]).toContain("a + b");
+    for (const agent of ["reviewer", "challenger", "auditor"]) expect(results(agent, "teamwork_gate")).toHaveLength(1);
+
+    const progress = readJson(runFile(live, "progress.json"));
+    expect(progress["phase"]).toBe("completed");
+    expect(progress["finalAudit"]).toMatchObject({ gate: "victory_auditor", verdict: "PASS" });
+  }, 120_000);
+});
+
+describe("/swarm on a real host", () => {
+  test("workers run, talk on the board, and wake the coordinator when they finish", async () => {
+    const live = (host = await startLiveHost((turn) => {
+      const runId = runIdOf(turn);
+      const post = (text: string): Step => ({ tool: "teamwork_board_post", args: { runId, from: nameOf(turn) || "coordinator", text } });
+      if (turn.agent === "coordinator") {
+        for (const [name, role] of [["alpha", "worker"], ["beta", "worker"], ["checker", "verifier"]] as const)
+          if (called(turn, "teamwork_swarm_add", { name }).length === 0)
+            return { tool: "teamwork_swarm_add", args: { runId, name, role, brief: `You are ${name}. Report when done.` } };
+        return { text: turn.text.includes("alpha is finished") ? "Everyone reported." : "Workers are running." };
+      }
+      const name = nameOf(turn);
+      if (name === "beta" && called(turn, "teamwork_board_post").length === 0) return post("@alpha which file should I read?");
+      if (name === "alpha" && turn.text.includes("which file should I read?") && !called(turn, "teamwork_board_post").some((c) => c.args["text"] === "@beta read src/a.ts"))
+        return post("@beta read src/a.ts");
+      if (name === "alpha" && !called(turn, "teamwork_board_post").some((c) => String(c.args["text"]).includes("finished")))
+        return post("@coordinator alpha is finished");
+      return { text: `${name} is idle.` };
+    }));
+    const conversation = await live.createSession();
+    await live.command(conversation, "swarm", "Read two files");
+    await live.until("the coordinator hears from alpha", () => live.turns.some((t) => t.agent === "coordinator" && t.text.includes("alpha is finished")));
+    await live.until("beta gets alpha's answer", () => live.turns.some((t) => nameOf(t) === "beta" && t.text.includes("@beta read src/a.ts")));
+    expect(live.turns.some((t) => t.agent === "verifier")).toBe(true);
+    const agents = (await live.sessions()).map((s) => s["agent"]);
+    expect(agents.filter((agent) => agent === "coordinator")).toHaveLength(1);
+  }, 90_000);
+});

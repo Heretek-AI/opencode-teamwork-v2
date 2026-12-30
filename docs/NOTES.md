@@ -1104,3 +1104,14 @@ all verified children) on branch `feat/teamwork-slash-command` from `main`
   `npm pack --dry-run --json`, `bun scripts/check-release.mjs`, plus Phase 6
   independent verification and 6-regression sabotage spot-check recorded in
   the closeout PR.
+
+## 2026-12-30 — `/swarm` and `/teamwork` checked against the real host
+
+Wrong until now, each reproduced on OpenCode 2.6.7 before the fix:
+
+- `/teamwork` specialists never made a model call: their sessions were created in a workspace where the plugin and model were not loaded. The host accepts such a prompt and only logs the failure; unit fakes accept any session.
+- Gates accepted a PASS from any caller. The Tier-1 scenario had one agent record all of them and complete the run.
+- Nothing told the orchestrator that a specialist finished, so a run stopped after the first hand-off.
+- H08, H10 and H12 (see GROUND_TRUTH §4.3) contradicted the official docs or the host.
+
+Rule learned: a test for an agent feature asserts on what an agent did (its model requests, files and tool results), not on the plugin's return value.

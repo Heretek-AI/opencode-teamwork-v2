@@ -1,0 +1,178 @@
+/**
+ * Carries specialist results up the /teamwork tree. A host session ends its
+ * turn silently, so without this nobody would tell the Orchestrator that a
+ * specialist finished, and the run would stop after the first hand-off.
+ *
+ * Specialists are members of the run, so "who is still working" survives in
+ * members.json and is shared by the plugin instances of both directories.
+ */
+import { basename } from "node:path";
+import {
+  addMember,
+  appendBoardMessage,
+  doneMessage,
+  loadMembers,
+  loadRunConversation,
+  loadTeamworkProgress,
+  loadTeamworkSessionMap,
+  MAX_BOARD_TEXT_BYTES,
+  updateMember,
+} from "../core/index.js";
+import type { MemberState, TeamworkSessionRecord } from "../core/index.js";
+
+const REPORT_CHARS = Math.min(12_000, Math.floor(MAX_BOARD_TEXT_BYTES / 4));
+const WAIT_RETRY_MS = 5_000;
+const FINISHED: ReadonlySet<string> = new Set(["completed", "failed", "aborted"]);
+
+export interface ReportDeps {
+  /** Resolves when the session goes idle; rejects when the host gave up waiting. */
+  wait: (sessionID: string) => Promise<void>;
+  /** Whether the host still runs a turn in this session. */
+  busy: (sessionID: string) => Promise<boolean | null>;
+  lastReply: (sessionID: string) => Promise<string>;
+  prompt: (sessionID: string, text: string) => Promise<void>;
+  warn: (message: string) => void;
+}
+
+export interface TeamworkReports {
+  /** Register a spawned session as a member of its run, before its first prompt. */
+  join: (runDir: string, record: TeamworkSessionRecord) => void;
+  /** Report this session upwards once its current turn ends. */
+  follow: (runDir: string, sessionID: string) => void;
+  /** Whether this session is a specialist that can still take a message. */
+  canResume: (runDir: string, sessionID: string) => boolean;
+  /** A message restarted this specialist, so its next reply is a new report. */
+  resumed: (runDir: string, sessionID: string) => void;
+  /** The session never started; nobody should wait for it. */
+  leave: (runDir: string, record: TeamworkSessionRecord) => void;
+}
+
+/** The unique name of a specialist: `implementer-2`, `orchestrator-1`. */
+export function specialistName(record: TeamworkSessionRecord): string {
+  return basename(record.scratchDir);
+}
+
+/** A report may name packages or decorators; the board refuses `@words` that are not members. */
+function quoteMentions(text: string): string {
+  return text.replace(/(?<![\w`])@[A-Za-z0-9][A-Za-z0-9._/-]*/g, "`$&`");
+}
+
+function stateOf(runDir: string, name: string): MemberState | null {
+  return loadMembers(runDir).members.find((member) => member.name === name)?.state ?? null;
+}
+
+function setState(runDir: string, name: string, state: MemberState): void {
+  updateMember(runDir, name, { state });
+}
+
+function activeOrchestrator(runDir: string): TeamworkSessionRecord | null {
+  return (
+    Object.values(loadTeamworkSessionMap(runDir)?.sessions ?? {})
+      .filter((session) => session.role === "orchestrator" && !session.retired)
+      .sort((a, b) => b.generation - a.generation)[0] ?? null
+  );
+}
+
+/** Who acts on this report next. null is the Sentinel, in the person's conversation. */
+function supervisorOf(runDir: string, record: TeamworkSessionRecord): TeamworkSessionRecord | null {
+  if (record.role === "orchestrator") return null;
+  // A confirmed audit ends the run, a rejected one is work for the team.
+  if (record.role === "victory_auditor" && loadTeamworkProgress(runDir)?.finalAudit?.verdict !== "FAIL") return null;
+  return activeOrchestrator(runDir);
+}
+
+function othersWorking(runDir: string, orchestrator: string): boolean {
+  return loadMembers(runDir).members.some((member) => member.name !== orchestrator && member.state === "working");
+}
+
+export function createTeamworkReports(deps: ReportDeps): TeamworkReports {
+  const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+  const untilIdle = async (sessionID: string): Promise<void> => {
+    for (;;) {
+      try {
+        await deps.wait(sessionID);
+        return;
+      } catch (error) {
+        // The host bounds every wait; a long turn is not a failure.
+        if ((await deps.busy(sessionID)) !== true) return;
+        deps.warn(`still waiting for ${sessionID}: ${errorText(error)}`);
+        await new Promise((resolve) => setTimeout(resolve, WAIT_RETRY_MS));
+      }
+    }
+  };
+
+  const deliver = async (runDir: string, record: TeamworkSessionRecord): Promise<void> => {
+    const name = specialistName(record);
+    // Several reports may have steered one turn; its first watcher speaks for all.
+    if (stateOf(runDir, name) !== "working") return;
+    const current = loadTeamworkSessionMap(runDir)?.sessions[record.sessionID];
+    if (current === undefined || current.retired) {
+      setState(runDir, name, "stopped");
+      return;
+    }
+    if (record.role === "orchestrator" && othersWorking(runDir, name)) {
+      setState(runDir, name, "waiting");
+      return;
+    }
+    setState(runDir, name, "stopped");
+    const reply = (await deps.lastReply(record.sessionID)).trim().slice(0, REPORT_CHARS);
+    const text = reply === "" ? "Stopped without a reply. Check its conversation before relying on its work." : reply;
+    try {
+      appendBoardMessage(runDir, doneMessage(quoteMentions(text), name));
+    } catch (error) {
+      deps.warn(`${name}'s report is missing from the board: ${errorText(error)}`);
+    }
+
+    const orchestrator = supervisorOf(runDir, record);
+    const parentID = orchestrator?.sessionID ?? loadRunConversation(runDir)?.sessionID ?? null;
+    const phase = loadTeamworkProgress(runDir)?.phase;
+    if (parentID === null || (orchestrator !== null && phase !== undefined && FINISHED.has(phase))) return;
+    if (orchestrator !== null) setState(runDir, specialistName(orchestrator), "working");
+    await deps.prompt(
+      parentID,
+      [
+        `Report from ${name}${record.milestoneId === null ? "" : ` on ${record.milestoneId}`}`,
+        "This is what the specialist claims. Check it against the files, gates and command output, then take the next step of the plan.",
+        "",
+        text,
+      ].join("\n"),
+    );
+    if (orchestrator !== null) follow(runDir, orchestrator.sessionID);
+  };
+
+  const follow = (runDir: string, sessionID: string): void => {
+    const record = loadTeamworkSessionMap(runDir)?.sessions[sessionID];
+    if (record === undefined || record.role === "sentinel") return;
+    untilIdle(sessionID)
+      .then(() => deliver(runDir, record))
+      .catch((error: unknown) => deps.warn(`report from ${specialistName(record)} was not delivered: ${errorText(error)}`));
+  };
+
+  return {
+    join: (runDir, record) => {
+      const orchestrator = activeOrchestrator(runDir);
+      addMember(runDir, {
+        name: specialistName(record),
+        role: record.agentId,
+        sessionID: record.sessionID,
+        agent: record.agentId,
+        parentMember: orchestrator === null || record.role === "orchestrator" ? null : specialistName(orchestrator),
+      });
+      setState(runDir, specialistName(record), "working");
+    },
+    follow,
+    canResume: (runDir, sessionID) => {
+      const record = loadTeamworkSessionMap(runDir)?.sessions[sessionID];
+      return record !== undefined && record.role !== "sentinel" && !record.retired;
+    },
+    resumed: (runDir, sessionID) => {
+      const record = loadTeamworkSessionMap(runDir)?.sessions[sessionID];
+      if (record === undefined || record.role === "sentinel") return;
+      if (stateOf(runDir, specialistName(record)) === "working") return;
+      setState(runDir, specialistName(record), "working");
+      follow(runDir, sessionID);
+    },
+    leave: (runDir, record) => setState(runDir, specialistName(record), "stopped"),
+  };
+}

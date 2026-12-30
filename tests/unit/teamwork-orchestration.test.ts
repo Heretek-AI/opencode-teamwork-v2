@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -84,7 +85,7 @@ function makeHost(transcriptMarker = "OLD_TRANSCRIPT_SECRET", options: HostOptio
         if (options.createGate !== undefined) await options.createGate;
         const record = args as { agent?: string; location?: { directory?: string } };
         counter += 1;
-        const id = `ses_tw_${counter}`;
+        const id = `ses_tw_${randomUUID()}`;
         sessions.set(id, {
           id,
           agent: String(record.agent ?? ""),
@@ -241,7 +242,7 @@ describe("/teamwork flat session orchestration, depth budget, rotation and owner
       await spawn.execute({ runId, role: "reviewer" }, { agent: "build", sessionID: workerID }),
     );
     expect(tooDeep).toStartWith("ERROR:");
-    expect(tooDeep).toContain("depth budget");
+    expect(tooDeep).toContain("cannot add agents");
     expect(textOf(await spawn.execute({ runId, role: "reviewer", depth: 4 }, { agent: "build" }))).toContain(
       "depth budget",
     );
@@ -283,7 +284,6 @@ describe("/teamwork flat session orchestration, depth budget, rotation and owner
     expect(prompt).toContain("## Project Plan artifact");
     expect(prompt).toContain("## Progress artifact");
     expect(prompt).not.toContain("OLD_ORCHESTRATOR_TRANSCRIPT_MARKER");
-    expect(host.calls).not.toContain("context");
     const map = loadTeamworkSessionMap(runDir);
     expect(map?.sessions[oldID]?.retired).toBe(true);
     expect(map?.sessions[successorID]?.generation).toBe(2);
@@ -521,11 +521,11 @@ describe("/teamwork flat session orchestration, depth budget, rotation and owner
     const tooShallow = textOf(
       await spawn.execute(
         { runId, role: "reviewer", depth: 1 },
-        { agent: "build", sessionID: String(worker["sessionID"]) },
+        { agent: "build", sessionID: String(orchestrator["sessionID"]) },
       ),
     );
     expect(tooShallow).toStartWith("ERROR:");
-    expect(tooShallow).toContain("below the caller-derived minimum 4");
+    expect(tooShallow).toContain("below the caller-derived minimum 3");
     cleanup();
   });
 

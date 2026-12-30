@@ -12,9 +12,14 @@ nothing under the old layout exists anymore; do not resurrect it.
 - `src/plugin/index.ts` — OpenCode v2 plugin: plain-object `{id, setup(ctx)}`
   (callable default exports fail validation silently — see GROUND_TRUTH §9),
   26 tools via `ctx.tool.transform` → `editor.add({..., options:{namespace:"teamwork", codemode:false}})`,
-  TUI `/teamwork` via `ctx.command.transform`, 20 embedded agents via `agent.transform`,
+  `/swarm` and `/teamwork` via `ctx.command.transform`, 20 embedded agents via `agent.transform`,
   and sessionID-keyed `/teamwork` permission confinement in `permission.evaluate`.
   Effective ids: `teamwork_<name>`. No `@opencode/*` imports in shipped code.
+- `src/plugin/ui-contract.ts` + `ui-bridge.ts` — RPC between the server and terminal halves;
+  `teamwork-reports.ts` — specialist reports up the tree; `mention-wake.ts` — board mentions wake idle members;
+  `shared.ts` — state shared by the plugin instances of several directories.
+- `src/tui/` — terminal half (own bundle, `./tui`): `model.ts` is pure state, rendering and keys (test it there);
+  `index.ts` is the host shell. `@opentui/solid` and `solid-js` come from the host; never bundle them.
 - `src/cli/index.ts` — thin CLI: `doctor|status|run create|board|post|wake|add|monitor|kill|land|tiers`. `doctor` always exits 0 (WARN lines, incl. git/store-writability probes); `kill` first-time flag exits 4, already-killed 0; `add` registers unbound, exit 4; `land` records landing for clean or dirty trees after cherry-pick/unmerged commit; dirty edits still veto a non-force CLI kill (plugin: dirty share/branch only; inherit deletes nothing).
 - `agents/*.md` — coordinator (primary), worker, narrator, monitor, verifier, plus
   15 `/teamwork` roles (teamwork Sentinel, interviewer, orchestrator, specialists,
@@ -31,12 +36,14 @@ nothing under the old layout exists anymore; do not resurrect it.
 5. No shell interpolation: subprocesses via argv arrays only.
 6. Host default `subagent_depth` is 2 on v2.6.6 (not 1); `experimental.todo` defaults off.
 7. Stage explicit paths; sign off commits; never `git add -A`.
+8. An agent feature is proven only by a run on the real host that asserts what the agents did. Unit fakes accept sessions that the host would never run.
 
 ## Verify
 
 ```sh
 bun run check      # typecheck + lint + unit suite
-bun run test:e2e   # real-runtime tests (tests/e2e/runtime.test.ts; bundled plugin, no mocked loader) + direct-import scaffold smoke (tests/e2e/e2e.test.ts, not host coverage)
+bun test tests/e2e/live-agents.test.ts   # real host, scripted model, no account; also a CI job; OPENCODE_BIN picks the binary
+bun run test:e2e   # the above + real-model tests (tests/e2e/runtime.test.ts; bundled plugin, no mocked loader) + direct-import scaffold smoke (tests/e2e/e2e.test.ts, not host coverage)
 ```
 
 E2E quirks: `plugin list` truncates on first background contact with a fresh

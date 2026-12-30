@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -30,9 +31,10 @@ interface SessionInfo {
 }
 
 function makeHost() {
-  let counter = 0;
   const sessions = new Map<string, SessionInfo>();
   const tools = new Map<string, ToolDefinition>();
+  /** Sessions whose transcript shows a finished shell command. */
+  const shellSessions = new Set<string>();
   const ctx: Record<string, unknown> = {
     location: { directory: projectDir },
     tool: {
@@ -49,8 +51,7 @@ function makeHost() {
     session: {
       create: async (args: unknown) => {
         const record = args as { agent?: string };
-        counter += 1;
-        const id = `ses_gate_${counter}`;
+        const id = `ses_gate_${randomUUID()}`;
         sessions.set(id, { id, agent: String(record.agent ?? ""), prompts: [] });
         return { id };
       },
@@ -60,13 +61,19 @@ function makeHost() {
         if (session) session.prompts.push(String(record.text ?? ""));
         return { id: "msg" };
       },
-      context: async () => [{ role: "assistant", content: "PRODUCER_TRANSCRIPT_SHOULD_NOT_LEAK" }],
+      context: async (args: unknown) => {
+        const ran = shellSessions.has(String((args as { sessionID?: string }).sessionID));
+        return [
+          { role: "assistant", content: "PRODUCER_TRANSCRIPT_SHOULD_NOT_LEAK" },
+          ...(ran ? [{ type: "assistant", content: [{ type: "tool", name: "shell", state: { status: "completed" } }] }] : []),
+        ];
+      },
       remove: async () => ({ ok: true }),
       interrupt: async () => ({ interrupted: true }),
     },
     log: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} },
   };
-  return { ctx, tools, sessions };
+  return { ctx, tools, sessions, shellSessions };
 }
 
 function textOf(result: { content: Array<{ text: string }> }): string {
@@ -148,6 +155,18 @@ async function setupRun(
   return { cleanup, runId, gate };
 }
 
+/** Call context of a freshly spawned specialist, the only caller allowed to record its gate. */
+async function specialist(host: ReturnType<typeof makeHost>, runId: string, role: string) {
+  const spawn = host.tools.get("spawn");
+  if (!spawn) throw new Error("missing spawn");
+  const spawned = parseJson(
+    await spawn.execute({ runId, role, ...(role === "orchestrator" ? {} : { milestoneId: "m1" }) }, { agent: "build" }),
+  );
+  const sessionID = String(spawned["sessionID"]);
+  if (role === "test_writer" || role === "victory_auditor") host.shellSessions.add(sessionID);
+  return { agent: String(spawned["agentId"]), sessionID };
+}
+
 describe("/teamwork adversarial verification gates and integrity modes", () => {
   test("all gate roles spawn with clean-context artifact prompts and mode-specific integrity guidance", async () => {
     const host = makeHost();
@@ -174,7 +193,7 @@ describe("/teamwork adversarial verification gates and integrity modes", () => {
       expect(prompt).toContain("copying core logic");
       expect(prompt).toContain("Clean-context gate");
       expect(prompt).not.toContain("PRODUCER_TRANSCRIPT_SHOULD_NOT_LEAK");
-      const readOnly = role !== "test_writer";
+      const readOnly = role !== "test_writer" && role !== "victory_auditor";
       expect(spawned["readOnly"]).toBe(readOnly);
       if (role === "auditor") {
         expect(prompt).toContain("Integrity mode demo:");
@@ -202,7 +221,7 @@ describe("/teamwork adversarial verification gates and integrity modes", () => {
     }
   });
 
-  test("gate failure blocks milestone advance; both General gates must pass and evidence is recorded", async () => {
+  test("gate failure blocks milestone advance; every General gate must pass and evidence is recorded", async () => {
     const host = makeHost();
     const { cleanup, runId, gate } = await setupRun(host);
     const fail = parseJson(
@@ -215,13 +234,13 @@ describe("/teamwork adversarial verification gates and integrity modes", () => {
           evidence: "bun test -> 1 fail",
           milestoneId: "m1",
         },
-        { agent: "build" },
+        await specialist(host, runId, "test_writer"),
       ),
     );
     expect(fail["milestonePassed"]).toBe(false);
     expect(fail["phase"]).toBe("verifying");
     expect(
-      textOf(await gate.execute({ runId, op: "final_audit", verdict: "PASS", evidence: "premature" }, { agent: "build" })),
+      textOf(await gate.execute({ runId, op: "final_audit", verdict: "PASS", evidence: "premature" }, await specialist(host, runId, "victory_auditor"))),
     ).toContain("all milestones passed");
 
     const firstPass = parseJson(
@@ -234,7 +253,7 @@ describe("/teamwork adversarial verification gates and integrity modes", () => {
           evidence: "bun test -> 10 pass 0 fail",
           milestoneId: "m1",
         },
-        { agent: "build" },
+        await specialist(host, runId, "test_writer"),
       ),
     );
     expect(firstPass["milestonePassed"]).toBe(false);
@@ -251,11 +270,21 @@ describe("/teamwork adversarial verification gates and integrity modes", () => {
           evidence: "reviewer verdict PASS on owned diff",
           milestoneId: "m1",
         },
-        { agent: "build" },
+        await specialist(host, runId, "reviewer"),
       ),
     );
-    expect(secondPass["milestonePassed"]).toBe(true);
-    expect(secondPass["phase"]).toBe("final_audit");
+    expect(secondPass["milestonePassed"]).toBe(false);
+    const pass = async (role: string) =>
+      parseJson(
+        await gate.execute(
+          { runId, op: "verdict", gate: role, verdict: "PASS", evidence: `${role} pass`, milestoneId: "m1" },
+          await specialist(host, runId, role),
+        ),
+      );
+    expect((await pass("challenger"))["milestonePassed"]).toBe(false);
+    const lastPass = await pass("auditor");
+    expect(lastPass["milestonePassed"]).toBe(true);
+    expect(lastPass["phase"]).toBe("final_audit");
 
     const wrongMode = textOf(
       await gate.execute(
@@ -268,7 +297,7 @@ describe("/teamwork adversarial verification gates and integrity modes", () => {
           milestoneId: "m1",
           mode: "benchmark",
         },
-        { agent: "build" },
+        await specialist(host, runId, "reviewer"),
       ),
     );
     expect(wrongMode).toStartWith("ERROR:");
@@ -284,7 +313,7 @@ describe("/teamwork adversarial verification gates and integrity modes", () => {
           evidence: "fabricated test output detected",
           milestoneId: "m1",
         },
-        { agent: "build" },
+        await specialist(host, runId, "auditor"),
       ),
     );
     expect(integrityViolation["integrityViolation"]).toBe(true);
@@ -303,7 +332,7 @@ describe("/teamwork adversarial verification gates and integrity modes", () => {
           evidence: "bun test -> 10 pass 0 fail",
           milestoneId: "m1",
         },
-        { agent: "build" },
+        await specialist(host, runId, "test_writer"),
       ),
     );
     parseJson(
@@ -316,7 +345,7 @@ describe("/teamwork adversarial verification gates and integrity modes", () => {
           evidence: "reviewer verdict PASS on owned diff",
           milestoneId: "m1",
         },
-        { agent: "build" },
+        await specialist(host, runId, "reviewer"),
       ),
     );
     cleanup();
@@ -338,7 +367,7 @@ describe("/teamwork adversarial verification gates and integrity modes", () => {
           evidence: "auditor PASS on document diff",
           milestoneId: "m1",
         },
-        { agent: "build" },
+        await specialist(host, runId, "auditor"),
       ),
     );
     expect(auditorPass["milestonePassed"]).toBe(true);
@@ -357,7 +386,7 @@ describe("/teamwork adversarial verification gates and integrity modes", () => {
           verdict: "PASS",
           evidence: "general gate not valid on document route",
         },
-        { agent: "build" },
+        await specialist(host, runId, "orchestrator"),
       ),
     );
     expect(wrongFinalGate).toStartWith("ERROR:");
@@ -371,7 +400,7 @@ describe("/teamwork adversarial verification gates and integrity modes", () => {
           verdict: "VICTORY REJECTED",
           evidence: "victory audit found timeline inconsistency",
         },
-        { agent: "build" },
+        await specialist(host, runId, "victory_auditor"),
       ),
     );
     expect((rejected["finalAudit"] as Record<string, unknown>)["verdict"]).toBe("FAIL");
@@ -385,7 +414,7 @@ describe("/teamwork adversarial verification gates and integrity modes", () => {
           verdict: "VICTORY CONFIRMED",
           evidence: "command: bun test -> 12 pass 0 fail; timeline/integrity/tests verified",
         },
-        { agent: "build" },
+        await specialist(host, runId, "victory_auditor"),
       ),
     );
     expect((confirmed["finalAudit"] as Record<string, unknown>)["gate"]).toBe("victory_auditor");
@@ -395,6 +424,58 @@ describe("/teamwork adversarial verification gates and integrity modes", () => {
     expect(
       ((completed["progress"] as { finalAudit: Record<string, unknown> }).finalAudit["evidence"] as string),
     ).toContain("bun test -> 12 pass 0 fail");
+    cleanup();
+  });
+
+  test("a gate is refused unless a live specialist of that role records it", async () => {
+    const host = makeHost();
+    const { cleanup, runId, gate } = await setupRun(host);
+    const verdict = (name: string) => ({ runId, op: "verdict", gate: name, verdict: "PASS", evidence: "claimed", milestoneId: "m1" });
+    const orchestrator = await specialist(host, runId, "orchestrator");
+    for (const caller of [{ agent: "build" }, orchestrator, await specialist(host, runId, "reviewer")]) {
+      expect(textOf(await gate.execute(verdict("test_writer"), caller))).toContain("only a test_writer session");
+    }
+    const reviewer = await specialist(host, runId, "reviewer");
+    expect(textOf(await gate.execute({ runId, op: "final_audit", verdict: "PASS", evidence: "x" }, reviewer))).toContain("only a victory_auditor session");
+    const other = await setupRun(host);
+    expect(textOf(await gate.execute({ ...verdict("reviewer"), runId: other.runId }, reviewer))).toContain("only a reviewer session of this run");
+    other.cleanup();
+    cleanup();
+  });
+
+  test("a passing test gate needs a command that ran in the tester's session", async () => {
+    const host = makeHost();
+    const { cleanup, runId, gate } = await setupRun(host);
+    const tester = await specialist(host, runId, "test_writer");
+    host.shellSessions.clear();
+    const pass = { runId, op: "verdict", gate: "test_writer", verdict: "PASS", evidence: "bun test -> 10 pass", milestoneId: "m1" };
+    expect(textOf(await gate.execute(pass, tester))).toContain("needs a command that ran");
+    expect(parseJson(await gate.execute({ ...pass, verdict: "FAIL" }, tester))["milestonePassed"]).toBe(false);
+    host.shellSessions.add(tester.sessionID);
+    parseJson(await gate.execute(pass, tester));
+
+    const auditor = await specialist(host, runId, "victory_auditor");
+    host.shellSessions.delete(auditor.sessionID);
+    const confirm = { runId, op: "final_audit", verdict: "VICTORY CONFIRMED", evidence: "looks right" };
+    expect(textOf(await gate.execute(confirm, auditor))).toContain("needs a command that ran");
+    cleanup();
+  });
+
+  test("a team member cannot approve the request", async () => {
+    const host = makeHost();
+    const cleanup = plugin.setup(host.ctx as never);
+    const spawn = host.tools.get("spawn");
+    const interview = host.tools.get("interview");
+    if (!spawn || !interview ) throw new Error("missing teamwork tools");
+    const entry = host.tools.get("start");
+    if (!entry) throw new Error("missing start");
+    const started = parseJson(
+      await entry.execute({ goal: "approval goal", projectWorkspace: workspace, acceptanceCriteria: ["x"] }, { agent: "build" }),
+    );
+    const runId = String(started["runId"]);
+    const spawned = parseJson(await spawn.execute({ runId, role: "interviewer" }, { agent: "build" }));
+    const refused = textOf(await interview.execute({ runId, op: "approve" }, { sessionID: spawned["sessionID"] }));
+    expect(refused).toContain("only the person can");
     cleanup();
   });
 });

@@ -127,7 +127,7 @@ describe("/teamwork slash command registration and degraded fallback", () => {
     expect(request?.approved).toBe(false);
     expect(request?.integrityMode).toBe("development");
     expect(existsSync(join(run.runDir, "teamwork", "prompt_draft.md"))).toBe(true);
-    expect(loadTeamworkProgress(run.runDir)?.phase).toBe("awaiting_approval");
+    expect(loadTeamworkProgress(run.runDir)?.phase).toBe("scoping");
     cleanup();
     expect(fake.commandDisposed()).toBe(true);
   });
@@ -165,6 +165,33 @@ describe("/teamwork slash command registration and degraded fallback", () => {
     expect(readFileSync(join(run.runDir, "teamwork", "prompt_draft.md"), "utf8")).toContain("implement fast parser");
     cleanup();
   });
+
+  test("the Sentinel can record approval only after the person answers the draft", async () => {
+    const fake = makeContext({ sessionCreate: async () => ({ id: "ses_sentinel_approval" }) });
+    const draft = {
+      type: "assistant",
+      content: [{ type: "tool", name: "teamwork_interview", state: { status: "completed", input: { op: "draft" } } }],
+    };
+    let transcript: unknown[] = [{ type: "user" }, draft];
+    (fake.ctx["session"] as Record<string, unknown>)["context"] = async () => transcript;
+    const cleanup = plugin.setup(fake.ctx as never);
+    const result = (await fake.commands.get("teamwork")?.execute?.({
+      sessionID: "ses_root",
+      prompt: { text: "build a tiny calculator", files: [], agents: [] },
+      delivery: "steer",
+    })) as Record<string, unknown>;
+    const interview = fake.tools.get("interview");
+    if (!interview) throw new Error("missing interview");
+    const runId = String(result["runId"]);
+    const caller = { sessionID: "ses_sentinel_approval" };
+    parseJsonResult(
+      await interview.execute({ runId, op: "draft", acceptanceCriteria: ["1+1 prints 2"], projectWorkspace: projectDir }, caller),
+    );
+    expect(textOf(await interview.execute({ runId, op: "approve" }, caller))).toContain("has not answered since");
+    transcript = [...transcript, { type: "user" }];
+    expect(parseJsonResult(await interview.execute({ runId, op: "approve" }, caller))["approved"]).toBe(true);
+    cleanup();
+  });
 });
 
 describe("/teamwork headless entry and Phase 1 approval gate", () => {
@@ -180,7 +207,7 @@ describe("/teamwork headless entry and Phase 1 approval gate", () => {
       }, { agent: "build" }),
     );
     expect(started["approved"]).toBe(false);
-    expect(started["phase"]).toBe("awaiting_approval");
+    expect(started["phase"]).toBe("scoping");
     expect(started["integrityMode"]).toBe("development");
     const runId = String(started["runId"]);
     const runDir = String(started["runDir"]);
@@ -341,7 +368,7 @@ describe("/teamwork CLI status visibility", () => {
     expect(runIndex, out.join("\n")).toBeGreaterThanOrEqual(0);
     const teamworkLine = out.slice(runIndex + 1).find((line) => line.includes("  teamwork phase="));
     expect(teamworkLine).toBeDefined();
-    expect(teamworkLine).toContain("phase=awaiting_approval");
+    expect(teamworkLine).toContain("phase=scoping");
     expect(teamworkLine).toContain("milestone=-");
     expect(teamworkLine).toContain("generation=1");
     expect(teamworkLine).toContain("integrity=development");

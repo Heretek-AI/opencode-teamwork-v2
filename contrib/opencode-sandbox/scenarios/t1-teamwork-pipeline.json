@@ -2,7 +2,7 @@
   "id": "t1-teamwork-pipeline",
   "tier": 1,
   "capability": "teamwork-pipeline",
-  "description": "Headless /teamwork pipeline: start, Phase 1 approval gate, disjoint ownership plan, flat worker spawn, clean-context orchestrator rotation, gate verdicts, final audit, completion and status.",
+  "description": "Headless /teamwork tools: start, approval gate, disjoint ownership plan, worker spawn, orchestrator rotation, and refusal of a gate verdict the coordinator records for itself. The full pipeline with working specialists runs in tests/e2e/live-agents.test.ts.",
   "agent": "coordinator",
   "prompt": "Exercise the /teamwork pipeline tools in order and report completion.",
   "timeout_seconds": 120,
@@ -135,45 +135,6 @@
         {
           "tool_calls": [
             {
-              "name": "teamwork_gate",
-              "arguments": {
-                "runId": "{{runId}}",
-                "op": "verdict",
-                "gate": "reviewer",
-                "verdict": "PASS",
-                "evidence": "sandbox review PASS against owned diff",
-                "milestoneId": "m1"
-              }
-            }
-          ]
-        },
-        {
-          "tool_calls": [
-            {
-              "name": "teamwork_gate",
-              "arguments": {
-                "runId": "{{runId}}",
-                "op": "final_audit",
-                "verdict": "PASS",
-                "evidence": "sandbox final gate PASS with verbatim command output"
-              }
-            }
-          ]
-        },
-        {
-          "tool_calls": [
-            {
-              "name": "teamwork_gate",
-              "arguments": {
-                "runId": "{{runId}}",
-                "op": "complete"
-              }
-            }
-          ]
-        },
-        {
-          "tool_calls": [
-            {
               "name": "teamwork_status",
               "arguments": {
                 "runId": "{{runId}}"
@@ -248,12 +209,13 @@
       "teamwork_plan",
       "teamwork_spawn",
       "teamwork_rotate",
-      "teamwork_gate",
       "teamwork_status"
     ],
     "expect_tool_outputs": {
+      "teamwork_gate": [
+        "teamwork_gate denied"
+      ],
       "teamwork_status": [
-        "\"phase\":\"completed\"",
         "\"integrityMode\":\"development\""
       ]
     }
