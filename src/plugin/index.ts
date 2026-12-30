@@ -184,6 +184,7 @@ import {
   isReservedMemberName,
   isValidRunId,
   listMembers,
+  discardControlRequest,
   listPendingControlRequests,
   listPendingSessionRemovals,
   listRunsDetailed,
@@ -1041,7 +1042,12 @@ interface PluginSetupState {
   /** Starts (or reuses) the control poller for a run dir (#1344); set in setup(). */
   controlEnsureRun?: (runDir: string) => void;
   /** Configured MCP server names per project dir (#1349), resolved lazily. */
+  /** MCP server names seen in config so far; re-read on every check, never forgotten. */
   mcpServerNamesByProject: Map<string, string[]>;
+  /** Config files already reported as unreadable by the worker MCP check. */
+  mcpConfigFailuresReported: Set<string>;
+  /** Control-queue problems already reported and not yet recovered. */
+  controlFailuresReported: Set<string>;
   /** /teamwork sessionID -> role/ownership registry (H15 enforcement, H14 flat sessions). */
   teamworkSessions: Map<string, { runDir: string; record: TeamworkSessionRecord }>;
   /** /teamwork worker spawn ownership reservations held before session.create resolves. */
@@ -1073,6 +1079,8 @@ function createSetupState(): PluginSetupState {
     allWakeBreakerStates: new Map(),
     controlPollers: new Map(),
     mcpServerNamesByProject: new Map(),
+    mcpConfigFailuresReported: new Set(),
+    controlFailuresReported: new Set(),
     teamworkSessions: new Map(),
     teamworkPendingWorkers: new Map(),
     teamworkUnknownSessions: new Set(),
@@ -1218,7 +1226,10 @@ function readMcpServerNamesFromConfigText(content: string): string[] {
   return names;
 }
 
-function resolveConfiguredMcpServerNames(projectDir: string): string[] {
+function resolveConfiguredMcpServerNames(
+  projectDir: string,
+  onFailure: (source: string, error: unknown) => void = () => undefined,
+): string[] {
   const names: string[] = [];
   const addNames = (list: readonly string[]): void => {
     for (const name of list) if (!names.includes(name)) names.push(name);
@@ -1227,22 +1238,23 @@ function resolveConfiguredMcpServerNames(projectDir: string): string[] {
     let content: string | undefined;
     try {
       content = readHostConfigFileText(configPath);
-    } catch {
+    } catch (error) {
+      onFailure(configPath, error);
       content = undefined;
     }
     if (content === undefined) continue;
     try {
       addNames(readMcpServerNamesFromConfigText(content));
-    } catch {
-      continue;
+    } catch (error) {
+      onFailure(configPath, error);
     }
   }
   const inline = process.env["OPENCODE_CONFIG_CONTENT"];
   if (typeof inline === "string" && inline.trim() !== "") {
     try {
       addNames(readMcpServerNamesFromConfigText(inline));
-    } catch {
-      return names;
+    } catch (error) {
+      onFailure("OPENCODE_CONFIG_CONTENT", error);
     }
   }
   return names;
@@ -18606,38 +18618,61 @@ function isMcpPermissionName(value: string): boolean {
   return value.trim().toLowerCase().startsWith("mcp");
 }
 
-function configuredMcpServerNames(setupState: PluginSetupState, projectDir: string): string[] {
-  const cached = setupState.mcpServerNamesByProject.get(projectDir);
-  if (cached !== undefined) return cached;
-  const names = resolveConfiguredMcpServerNames(projectDir);
-  setupState.mcpServerNamesByProject.set(projectDir, names);
-  return names;
+/**
+ * Server names from the host config, read again on every check because the host
+ * reloads its config while running. Names already seen are kept, so a file that
+ * is half written or unreadable for a moment does not open the check.
+ */
+function configuredMcpServerNames(setupState: PluginSetupState, hostCtx: unknown, projectDir: string): string[] {
+  const seen = setupState.mcpServerNamesByProject.get(projectDir) ?? [];
+  const names = new Set(seen);
+  const current = resolveConfiguredMcpServerNames(projectDir, (source, error) => {
+    if (setupState.mcpConfigFailuresReported.has(source)) return;
+    setupState.mcpConfigFailuresReported.add(source);
+    loudSignal(
+      hostCtx,
+      "warn",
+      `[teamwork] WARN: cannot read MCP servers from ${boundedEcho(source)} (${detailText(error)}): isolated workers are only stopped from using the servers named elsewhere`,
+    );
+  });
+  for (const name of current) names.add(name);
+  const merged = [...names];
+  setupState.mcpServerNamesByProject.set(projectDir, merged);
+  return merged;
+}
+
+/** Prefix OpenCode gives a server's tools: every other character becomes `_`. */
+function mcpToolPrefix(serverName: string): string {
+  return `${serverName.trim().replaceAll(/[^a-zA-Z0-9_-]/g, "_").toLowerCase()}_`;
 }
 
 function matchesConfiguredMcpServerName(value: string, serverNames: readonly string[]): boolean {
   const normalized = value.trim().toLowerCase();
   if (normalized === "") return false;
-  return serverNames.some((name) => {
-    const server = name.trim().toLowerCase();
-    return server !== "" && normalized.startsWith(`${server}_`);
-  });
+  return serverNames.some((name) => name.trim() !== "" && normalized.startsWith(mcpToolPrefix(name)));
 }
 
-function isolatedWorkerProjectDir(hostCtx: unknown, sessionID: string): string | null {
+/**
+ * Whether the session belongs to an isolated worker. When the run records
+ * cannot be read the answer is unknown, so the check stays closed and says why.
+ */
+function isIsolatedWorkerSession(hostCtx: unknown, sessionID: string): boolean {
   try {
     const projectDir = resolveCwd(hostCtx);
-    const listing = listRunsDetailed(projectDir);
-    for (const run of listing.runs) {
-      const member = memberBySession(run.runDir, sessionID);
-      if (member === null) continue;
-      if (member.role.trim().toLowerCase() !== "worker") return null;
-      if (member.isolated === true || loadRun(run.runDir).isolateWorkers === true) return projectDir;
-      return null;
-    }
-  } catch {
-    return null;
+    const member = boundMemberInAnyRun(projectDir, sessionID);
+    if (member === null || member.role.trim().toLowerCase() !== "worker") return false;
+    if (member.isolated === true) return true;
+    return listRunsDetailed(projectDir).runs.some(
+      (run) => memberBySession(run.runDir, sessionID) !== null && loadRun(run.runDir).isolateWorkers === true,
+    );
+  } catch (error) {
+    loudSignal(
+      hostCtx,
+      "warn",
+      `[teamwork] WARN: cannot tell whether session ${boundedEcho(sessionID)} is an isolated worker (${detailText(error)}): denying its MCP tool call`,
+    );
+    return true;
   }
-  return null;
 }
 
 function evaluatePermissionIsolationDenial(
@@ -18656,18 +18691,12 @@ function evaluatePermissionIsolationDenial(
   const sessionID = eventSessionID(source);
   if (sessionID === null) return;
   if (!legacyMcp) {
-    let projectDir: string;
-    try {
-      projectDir = resolveCwd(hostCtx);
-    } catch {
-      return;
-    }
-    const names = configuredMcpServerNames(setupState, projectDir);
+    const names = configuredMcpServerNames(setupState, hostCtx, resolveCwd(hostCtx));
     if (!matchesConfiguredMcpServerName(action, names) && !matchesConfiguredMcpServerName(tool, names)) {
       return;
     }
   }
-  if (isolatedWorkerProjectDir(hostCtx, sessionID) === null) return;
+  if (!isIsolatedWorkerSession(hostCtx, sessionID)) return;
   markDenied(
     event,
     notes,
@@ -20175,9 +20204,25 @@ function maybeEnsureControlPollerForToolInput(
   if (typeof runId !== "string" || !isValidRunId(runId)) return;
   try {
     ensure(runDirFor(ctx, runId));
-  } catch {
-    return;
+  } catch (error) {
+    // The tool itself reports a run that does not exist; anything else would
+    // leave the command line without an answer, so say so.
+    if (error instanceof RunError && error.code === "not_found") return;
+    reportControlFailureOnce(setupState, ctx, `start:${runId}`, `cannot start answering command-line requests for run ${runId}`, error);
   }
+}
+
+/** One warning per ongoing control-queue problem; cleared when it recovers. */
+function reportControlFailureOnce(
+  setupState: PluginSetupState,
+  hostCtx: unknown,
+  key: string,
+  what: string,
+  error: unknown,
+): void {
+  if (setupState.controlFailuresReported.has(key)) return;
+  setupState.controlFailuresReported.add(key);
+  loudSignal(hostCtx, "warn", `[teamwork] WARN: ${what}: ${detailText(error)}`);
 }
 
 function tryWriteControlHeartbeatPoller(
@@ -20187,9 +20232,18 @@ function tryWriteControlHeartbeatPoller(
 ): void {
   try {
     writeControlHeartbeat(runDir, { sessionId: deps.sessionId, token: deps.token });
+    deps.setupState.controlFailuresReported.delete(`heartbeat:${runDir}`);
+  } catch (error) {
+    reportControlFailureOnce(
+      deps.setupState,
+      deps.hostCtx,
+      `heartbeat:${runDir}`,
+      `cannot write the plugin heartbeat for ${boundedEcho(runDir)}, so the command line will say no live session exists`,
+      error,
+    );
+  } finally {
+    // A failed write waits for the next interval too, instead of retrying on every tick.
     record.lastHeartbeatAt = Date.now();
-  } catch {
-    return;
   }
 }
 
@@ -20201,12 +20255,50 @@ function tryClearControlHeartbeatPoller(runDir: string, token: string): void {
   }
 }
 
-function tryWriteControlResponsePoller(runDir: string, response: ControlResponseInput): void {
+function tryWriteControlResponsePoller(
+  deps: ControlPollerDeps,
+  runDir: string,
+  response: ControlResponseInput,
+): void {
   try {
     writeControlResponse(runDir, response);
-  } catch {
-    return;
+  } catch (error) {
+    loudSignal(
+      deps.hostCtx,
+      "warn",
+      `[teamwork] WARN: cannot answer command-line request ${boundedEcho(response.id)}: ${detailText(error)}`,
+    );
   }
+}
+
+/** Take one bad request out of the queue and tell whoever sent it. */
+function rejectControlRequest(deps: ControlPollerDeps, runDir: string, reqId: string, error: unknown): void {
+  const key = `request:${runDir}:${reqId}`;
+  if (deps.setupState.controlFailuresReported.has(key)) return;
+  reportControlFailureOnce(
+    deps.setupState,
+    deps.hostCtx,
+    key,
+    `skipping unusable command-line request ${boundedEcho(reqId)}`,
+    error,
+  );
+  try {
+    discardControlRequest(runDir, reqId);
+  } catch (discardError) {
+    loudSignal(
+      deps.hostCtx,
+      "warn",
+      `[teamwork] WARN: cannot remove unusable command-line request ${boundedEcho(reqId)}: ${detailText(discardError)}`,
+    );
+  }
+  tryWriteControlResponsePoller(deps, runDir, {
+    id: reqId,
+    ok: false,
+    exitCode: 1,
+    output: "",
+    error: `ERROR: the request could not be used: ${detailText(error)}`,
+    completedAt: Date.now(),
+  });
 }
 
 function controlRequestTools(req: ControlRequest): string[] {
@@ -20326,23 +20418,40 @@ async function dispatchControlRequest(
 }
 
 async function runControlQueueTick(deps: ControlPollerDeps, runDir: string): Promise<void> {
+  const queueKey = `queue:${runDir}`;
   try {
     if (deps.cleanupCalled()) return;
-    const pending = listPendingControlRequests(runDir);
-    if (pending.length === 0) return;
-    const callCtx: ToolCallContext = { agent: "coordinator" };
+    const pending = listPendingControlRequests(runDir, {
+      onUnusable: (reqId, error) => rejectControlRequest(deps, runDir, reqId, error),
+    });
+    deps.setupState.controlFailuresReported.delete(queueKey);
     for (const req of pending) {
       if (deps.cleanupCalled()) return;
-      const requiredTools = controlRequestTools(req);
-      if (requiredTools.some((name) => !deps.toolExecuteRegistry.has(name))) continue;
-      const claimed = claimControlRequest(runDir, req.id);
-      if (claimed === null) continue;
-      const response = await dispatchControlRequest(deps, runDir, claimed, callCtx);
-      tryWriteControlResponsePoller(runDir, response);
+      await runControlRequest(deps, runDir, req);
     }
-  } catch {
+  } catch (error) {
+    reportControlFailureOnce(
+      deps.setupState,
+      deps.hostCtx,
+      queueKey,
+      `cannot read command-line requests in ${boundedEcho(runDir)}`,
+      error,
+    );
+  }
+}
+
+async function runControlRequest(deps: ControlPollerDeps, runDir: string, req: ControlRequest): Promise<void> {
+  if (controlRequestTools(req).some((name) => !deps.toolExecuteRegistry.has(name))) return;
+  let claimed: ControlRequest | null;
+  try {
+    claimed = claimControlRequest(runDir, req.id);
+  } catch (error) {
+    rejectControlRequest(deps, runDir, req.id, error);
     return;
   }
+  if (claimed === null) return;
+  const response = await dispatchControlRequest(deps, runDir, claimed, { agent: "coordinator" });
+  tryWriteControlResponsePoller(deps, runDir, response);
 }
 
 function ensureControlPoller(deps: ControlPollerDeps, runDir: string): void {

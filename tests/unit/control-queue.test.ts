@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
   lstatSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -436,6 +437,104 @@ describe("control queue live plugin dispatch and CLI fallback (#1344 part 2)", (
       if (savedConfig === undefined) delete process.env["XDG_CONFIG_HOME"];
       else process.env["XDG_CONFIG_HOME"] = savedConfig;
     }
+  });
+
+  async function withLivePlugin(
+    label: string,
+    body: (fx: ReturnType<typeof makeLiveFixture>, live: ReturnType<typeof setupLivePlugin>) => Promise<void>,
+  ): Promise<string[]> {
+    const fx = makeLiveFixture(label);
+    const saved = { data: process.env["XDG_DATA_HOME"], config: process.env["XDG_CONFIG_HOME"], warn: console.warn };
+    const warnings: string[] = [];
+    process.env["XDG_DATA_HOME"] = fx.xdg;
+    process.env["XDG_CONFIG_HOME"] = fx.cfg;
+    console.warn = (...parts: unknown[]) => {
+      warnings.push(parts.map(String).join(" "));
+    };
+    let cleanup: (() => string[]) | undefined;
+    try {
+      const live = setupLivePlugin(fx.project);
+      cleanup = live.cleanup;
+      await body(fx, live);
+      return warnings;
+    } finally {
+      cleanup?.();
+      console.warn = saved.warn;
+      if (saved.data === undefined) delete process.env["XDG_DATA_HOME"];
+      else process.env["XDG_DATA_HOME"] = saved.data;
+      if (saved.config === undefined) delete process.env["XDG_CONFIG_HOME"];
+      else process.env["XDG_CONFIG_HOME"] = saved.config;
+    }
+  }
+
+  async function startPoller(
+    fx: ReturnType<typeof makeLiveFixture>,
+    live: ReturnType<typeof setupLivePlugin>,
+  ): Promise<void> {
+    const boardRead = live.tools.find((tool) => tool.name === "board_read");
+    if (boardRead === undefined) throw new Error("missing board_read tool");
+    await boardRead.execute({ runId: fx.runId, member: "coordinator" }, { agent: "coordinator", sessionID: "ses_live_coord" });
+  }
+
+  test("#1436: one unusable request is answered and removed, and the ones behind it still run", async () => {
+    const warnings = await withLivePlugin("bad-request", async (fx, live) => {
+      await startPoller(fx, live);
+      await waitForHeartbeat(fx.runDir, fx.options);
+      const requests = join(fx.runDir, "control", "requests");
+      mkdirSync(requests, { recursive: true, mode: 0o700 });
+      writeFileSync(join(requests, "req-0000broken.json"), "{not json", { mode: 0o600 });
+      const post = captureIO({ env: fx.env, projectDir: fx.project });
+      expect(await main(["post", fx.runId, "coordinator", "still served", "--project", fx.project], post.io)).toBe(0);
+      expect(post.out.join("\n")).toContain("still served");
+      const answer = await waitForControlResponse(fx.runDir, "req-0000broken", 2_000, fx.options);
+      expect(answer?.ok).toBe(false);
+      expect(answer?.error).toContain("could not be used");
+      expect(existsSync(join(requests, "req-0000broken.json"))).toBe(false);
+    });
+    expect(warnings.filter((line) => line.includes("req-0000broken")).length).toBe(1);
+  });
+
+  test("#1436: a heartbeat that cannot be written is reported once and not retried on every tick", async () => {
+    const warnings = await withLivePlugin("bad-heartbeat", async (fx, live) => {
+      mkdirSync(join(fx.runDir, "control", "plugin.lock"), { recursive: true, mode: 0o700 });
+      await startPoller(fx, live);
+      await new Promise((resolve) => setTimeout(resolve, 800));
+      rmSync(join(fx.runDir, "control", "plugin.lock"), { recursive: true });
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      expect(existsSync(join(fx.runDir, "control", "plugin.lock"))).toBe(false);
+    });
+    expect(warnings.filter((line) => line.includes("cannot write the plugin heartbeat")).length).toBe(1);
+  });
+
+  test("#1436: a relative --script-path is found from the shell's folder, not the project's", async () => {
+    await withLivePlugin("script-path", async (fx, live) => {
+      await startPoller(fx, live);
+      await waitForHeartbeat(fx.runDir, fx.options);
+      const shellDir = makeTemp("script-shell");
+      writeFileSync(join(shellDir, "flow.json"), JSON.stringify({ steps: [{ log: "hi" }], result: "from the shell folder" }));
+      const io = captureIO({ env: fx.env, projectDir: shellDir });
+      const code = await main(["workflow", fx.runId, "--script-path", "flow.json", "--project", fx.project], io.io);
+      expect(`${code} ${io.out.join("\n")}${io.err.join("\n")}`).toContain("from the shell folder");
+    });
+  });
+
+  test("#1436: an answer too long for the queue is shortened instead of dropped", async () => {
+    const fx = makeLiveFixture("long-answer");
+    const output = "\u{1F600}\n\"quoted\"".repeat(20_000);
+    writeControlResponse(fx.runDir, { id: "req-longanswer", ok: true, exitCode: 0, output }, fx.options);
+    const answer = await waitForControlResponse(fx.runDir, "req-longanswer", 0, fx.options);
+    expect(answer?.ok).toBe(true);
+    expect(answer?.output).toContain(`the full text is ${Buffer.byteLength(output)} bytes`);
+    expect(answer!.output.length).toBeGreaterThan(20_000);
+    expect(output.startsWith(answer!.output.split("\n[shortened")[0]!)).toBe(true);
+    writeControlResponse(
+      fx.runDir,
+      { id: "req-longerror", ok: false, exitCode: 1, output: "x".repeat(90_000), error: "y".repeat(90_000) },
+      fx.options,
+    );
+    const failed = await waitForControlResponse(fx.runDir, "req-longerror", 0, fx.options);
+    expect(failed?.error).toContain("[shortened");
+    expect(failed?.output).toContain("[shortened");
   });
 
   test("without a live plugin: kill/add keep exit-4 cooperative contracts and workflow exits 1", async () => {

@@ -975,6 +975,53 @@ describe("#1349 worker MCP/plugin isolation", () => {
     }
   });
 
+  test("#1436: server names match as the host writes them, also when added after start-up", () => {
+    const fx = setupAutoResumeFixture("iso-names", { mcpServers: ["my.docs server"] });
+    try {
+      addMember(fx.runDir, { name: "alpha", role: "worker", isolated: true });
+      bindMemberSession(fx.runDir, "alpha", "ses_worker_names", "worker", { role: "worker" });
+      const handler = fx.permissionHandlers[0]!;
+      const effectOf = (action: string): unknown => {
+        const event: Record<string, unknown> = {
+          sessionID: "ses_worker_names", agent: "worker", action, resources: ["*"], effect: "allow",
+        };
+        handler(event);
+        return event["effect"];
+      };
+      expect(effectOf("my_docs_server_search")).toBe("deny");
+      expect(effectOf("later_search")).toBe("allow");
+      writeFileSync(
+        join(loadRun(fx.runDir).projectDir, "opencode.json"),
+        JSON.stringify({ mcp: { later: { type: "local", command: ["true"] } } }),
+      );
+      expect(effectOf("later_search")).toBe("deny");
+      expect(effectOf("teamwork_board_read")).toBe("allow");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("#1436: when the member records cannot be read, an MCP call is refused and the reason is logged", () => {
+    const fx = setupAutoResumeFixture("iso-unreadable");
+    const warn = console.warn;
+    const warnings: string[] = [];
+    console.warn = (...parts: unknown[]) => { warnings.push(parts.map(String).join(" ")); };
+    try {
+      addMember(fx.runDir, { name: "alpha", role: "worker", isolated: true });
+      bindMemberSession(fx.runDir, "alpha", "ses_worker_unreadable", "worker", { role: "worker" });
+      writeFileSync(join(fx.runDir, "members.json"), "{broken");
+      const event: Record<string, unknown> = {
+        sessionID: "ses_worker_unreadable", agent: "worker", action: "mcp_tool", resources: ["*"], effect: "allow",
+      };
+      fx.permissionHandlers[0]!(event);
+      expect(event["effect"]).toBe("deny");
+      expect(warnings.some((line) => line.includes("isolated worker"))).toBe(true);
+    } finally {
+      console.warn = warn;
+      fx.cleanup();
+    }
+  });
+
   test("isolated worker denies mcp* in permission.evaluate while preserving read/write/shell", () => {
     const fx = setupAutoResumeFixture("iso-member");
     try {

@@ -32,6 +32,9 @@ All notable changes documented here (Keep a Changelog, Semver).
 - `/teamwork` specialists never ran, because the plugin and model were not loaded in the run's workspace.
 - A `/teamwork` worker can no longer edit files outside its own through a symbolic link.
 - The release workflow checks the files the package really has; it would have refused to publish 1.5.0.
+- Isolated workers cannot reach an MCP server whose name OpenCode rewrites, one added after start-up, or any server while the run's records cannot be read.
+- Commits a `share` worker left on a second branch count as unlanded.
+- One unusable command-line request no longer blocks the rest, a very long answer is shortened instead of lost, and a relative `--script-path` is read from the folder you are in.
 - Files, agents and skills attached to `/teamwork` or `/swarm` reach the agent.
 - "Do not use teamwork_swe" no longer selects that route, "fix the math in the invoice" is not a proof, and "do not delegate to juniors" does not switch on benchmark mode.
 - Token totals and budgets count cached tokens, as Antigravity's do. Budgets sized on the old numbers run out sooner.

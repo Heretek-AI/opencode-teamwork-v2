@@ -9664,12 +9664,22 @@ function addWorkspaceReflogAheadRanges(
 ): void {
   const baseHeadLower = scan.baseHead.toLowerCase();
   let projectTips: string[] | undefined;
+  let ownHistory: WorktreeHistory | undefined;
+  let outsideTips: string[] | undefined;
   for (const sha of reflogShas) {
     const action = `cannot check reflog containment to refresh workspace for member ${member.name}`;
     if (shaIsAncestorInRepo(scan.branchRepo, sha, baseHeadLower, action)) continue;
     if (accountedTips.some((tip) => shaIsAncestorInRepo(scan.branchRepo, sha, tip, action))) continue;
-    projectTips ??= projectRefTipShas(canonicalRunProject, member.name);
-    if (tipContainedInAnyProjectRef(canonicalRunProject, sha, projectTips, member.name)) continue;
+    if (scan.isSharedWorkspace) ownHistory ??= sharedWorktreeHistory(scan.wsDir, member.name);
+    let vouchingTips: string[];
+    if (ownHistory?.created.has(sha) === true) {
+      outsideTips ??= projectTipsOutsideWorktree(canonicalRunProject, ownHistory, member.name);
+      vouchingTips = outsideTips;
+    } else {
+      projectTips ??= projectRefTipShas(canonicalRunProject, member.name);
+      vouchingTips = projectTips;
+    }
+    if (tipContainedInAnyProjectRef(canonicalRunProject, sha, vouchingTips, member.name)) continue;
     scan.aheadRanges.push(`${scan.baseHead}..${sha}`);
     if (!scan.extraBranchRefs.some((entry) => entry.tipSha === sha)) {
       scan.extraBranchRefs.push({ ref: `reflog-${sha}`, tipSha: sha });
@@ -10967,35 +10977,28 @@ const JSON_SHORT_ESCAPE_CODES: ReadonlySet<number> = new Set([
   0x0d,
 ]);
 
-function jsonCodePointByteLength(
-  text: string,
-  index: number,
-  codeUnit: number,
-): { bytes: number; step: number } {
-  if (codeUnit >= 0xd800 && codeUnit <= 0xdbff) {
-    const next = index + 1 < text.length ? text.codePointAt(index + 1)! : -1;
-    if (next >= 0xdc00 && next <= 0xdfff) return { bytes: 4, step: 1 };
-    return { bytes: 6, step: 0 };
-  }
-  if (codeUnit >= 0xdc00 && codeUnit <= 0xdfff) return { bytes: 6, step: 0 };
-  if (codeUnit < 0x80) return { bytes: 1, step: 0 };
-  if (codeUnit < 0x800) return { bytes: 2, step: 0 };
+/** Bytes one code point takes inside a JSON string; `codePoint` is a lone surrogate or a whole character. */
+function jsonCodePointByteLength(codePoint: number): { bytes: number; step: number } {
+  if (codePoint > 0xffff) return { bytes: 4, step: 1 };
+  if (codePoint >= 0xd800 && codePoint <= 0xdfff) return { bytes: 6, step: 0 };
+  if (codePoint < 0x80) return { bytes: 1, step: 0 };
+  if (codePoint < 0x800) return { bytes: 2, step: 0 };
   return { bytes: 3, step: 0 };
 }
 
 function jsonStringByteLength(text: string): number {
   let bytes = 2;
   for (let index = 0; index < text.length; index += 1) {
-    const codeUnit = text.codePointAt(index)!;
-    if (JSON_SHORT_ESCAPE_CODES.has(codeUnit)) {
+    const codePoint = text.codePointAt(index)!;
+    if (JSON_SHORT_ESCAPE_CODES.has(codePoint)) {
       bytes += 2;
       continue;
     }
-    if (codeUnit < 0x20) {
+    if (codePoint < 0x20) {
       bytes += 6;
       continue;
     }
-    const encoded = jsonCodePointByteLength(text, index, codeUnit);
+    const encoded = jsonCodePointByteLength(codePoint);
     bytes += encoded.bytes;
     index += encoded.step;
   }
@@ -13291,7 +13294,7 @@ function shaIsAncestorInRepo(
  * owns (equal to, or an ancestor of, a project ref tip) is a project
  * copy, not member sole-copy work.
  */
-function projectRefTipShas(projectDir: string, memberName: string): string[] {
+function projectRefEntries(projectDir: string, memberName: string): BranchCloneRefEntry[] {
   const result = runGit([
     "-C",
     projectDir,
@@ -13307,15 +13310,83 @@ function projectRefTipShas(projectDir: string, memberName: string): string[] {
       result,
     );
   }
-  const tips = new Set<string>();
-  for (const entry of parseLocalRefListing(
+  return parseLocalRefListing(
     result.stdout,
     memberName,
     "cannot list project refs to compare branch workspace refs",
-  )) {
-    tips.add(entry.tipSha);
+  );
+}
+
+function projectRefTipShas(projectDir: string, memberName: string): string[] {
+  return [...new Set(projectRefEntries(projectDir, memberName).map((entry) => entry.tipSha))];
+}
+
+/** What a shared worktree's HEAD reflog says was done in that worktree. */
+interface WorktreeHistory {
+  /** Commits created there, as opposed to commits it only visited. */
+  created: Set<string>;
+  /** Branch names it switched to or from. */
+  visitedBranches: Set<string>;
+}
+
+const REFLOG_CREATED_COMMIT =
+  /^(?:commit(?: \([a-z]+\))?|cherry-pick|revert|am|merge [^:]*|rebase[^:]*\((?:pick|continue|edit|reword|squash|fixup|finish)\)): /;
+
+function sharedWorktreeHistory(wsDir: string, memberName: string): WorktreeHistory {
+  const result = runGit(["-C", wsDir, "log", "-g", "--format=%H%x09%gs", "-n", String(REFLOG_SCAN_LIMIT), "HEAD"]);
+  if (!gitOk(result)) {
+    return failGitIo(`cannot read the worktree history to refresh workspace for member ${memberName}`, result);
+  }
+  const history: WorktreeHistory = { created: new Set(), visitedBranches: new Set() };
+  for (const line of result.stdout.split("\n")) {
+    const tab = line.indexOf("\t");
+    if (tab < 0) continue;
+    const subject = line.slice(tab + 1);
+    const moved = /^checkout: moving from (\S+) to (\S+)$/.exec(subject);
+    if (moved !== null) {
+      history.visitedBranches.add(`refs/heads/${moved[1]}`).add(`refs/heads/${moved[2]}`);
+    } else if (REFLOG_CREATED_COMMIT.test(subject) && !/: Fast-forward$/.test(subject)) {
+      history.created.add(line.slice(0, tab).toLowerCase());
+    }
+  }
+  return history;
+}
+
+/**
+ * Project refs that can vouch for a commit made in a shared worktree. The
+ * worktree's branches live in the project repository, so a second branch the
+ * worker made is itself a project ref; it only shows where the work sits, not
+ * that anyone took it over. The branch the project has checked out always counts.
+ */
+function projectTipsOutsideWorktree(
+  projectDir: string,
+  history: WorktreeHistory,
+  memberName: string,
+): string[] {
+  const head = runGit(["-C", projectDir, "symbolic-ref", "--quiet", "HEAD"]);
+  const checkedOut = gitOk(head) ? head.stdout.trim() : "";
+  const tips = new Set<string>([
+    gitHeadSha(projectDir, `cannot read project HEAD to refresh workspace for member ${memberName}`),
+  ]);
+  for (const entry of projectRefEntries(projectDir, memberName)) {
+    const madeThere =
+      entry.ref !== checkedOut &&
+      (history.visitedBranches.has(entry.ref) || branchStartedAt(projectDir, entry.ref, history.created, memberName));
+    if (!madeThere) tips.add(entry.tipSha);
   }
   return [...tips];
+}
+
+/** Whether a branch was created on one of the given commits (`git branch keep` in the worktree). */
+function branchStartedAt(
+  projectDir: string,
+  ref: string,
+  commits: ReadonlySet<string>,
+  memberName: string,
+): boolean {
+  if (!ref.startsWith("refs/heads/") || commits.size === 0) return false;
+  const oldest = reflogEntryShas(projectDir, ref, memberName).at(-1);
+  return oldest !== undefined && commits.has(oldest);
 }
 
 function tipContainedInAnyProjectRef(
@@ -14942,10 +15013,15 @@ export function enqueueControlRequest(
   return request;
 }
 
+export interface ListControlRequestsOptions extends StoreOptions {
+  /** Told about each request that cannot be used, which is then skipped. Without it the first one throws. */
+  onUnusable?: (reqId: string, error: unknown) => void;
+}
+
 /** List pending control requests in enqueue order (#1344); malformed tmp files ignored. */
 export function listPendingControlRequests(
   runDir: string,
-  options?: StoreOptions,
+  options?: ListControlRequestsOptions,
 ): ControlRequest[] {
   const requestsDir = controlSubdir(runDir, options, "requests", false);
   if (requestsDir === null) return [];
@@ -14961,9 +15037,14 @@ export function listPendingControlRequests(
     if (!entry.name.endsWith(".json")) continue;
     const id = entry.name.slice(0, -".json".length);
     if (!CONTROL_REQUEST_ID_PATTERN.test(id)) continue;
-    const raw = readControlJson(join(requestsDir, entry.name));
-    if (raw === null) continue;
-    requests.push(validateStoredControlRequest(raw, id));
+    try {
+      const raw = readControlJson(join(requestsDir, entry.name));
+      if (raw === null) continue;
+      requests.push(validateStoredControlRequest(raw, id));
+    } catch (error) {
+      if (options?.onUnusable === undefined) throw error;
+      options.onUnusable(id, error);
+    }
   }
   requests.sort((a, b) => {
     if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
@@ -15011,6 +15092,20 @@ export function claimControlRequest(
   }
 }
 
+/** Remove one request file without reading it; a symlink is unlinked, never followed. */
+export function discardControlRequest(runDir: string, reqId: string, options?: StoreOptions): void {
+  const id = requireControlRequestId(reqId);
+  const requestsDir = controlSubdir(runDir, options, "requests", false);
+  if (requestsDir === null) return;
+  const requestPath = join(requestsDir, `${id}.json`);
+  try {
+    rmSync(requestPath, { force: true });
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return;
+    fail("io", `cannot remove control request ${boundedEcho(requestPath)}: ${errorMessage(error)}`);
+  }
+}
+
 /**
  * Atomically withdraw a still-pending control request (#1344): claims (renames
  * aside + removes) it through the same primitive the plugin poller uses.
@@ -15023,6 +15118,21 @@ export function withdrawControlRequest(
   options?: StoreOptions,
 ): boolean {
   return claimControlRequest(runDir, reqId, options) !== null;
+}
+
+/** Longest start of `text` that fits `maxBytes` once written as JSON, plus how much is missing. */
+function shortenControlText(text: string, maxBytes: number): string {
+  if (jsonStringByteLength(text) <= maxBytes) return text;
+  const total = Buffer.byteLength(text, "utf8");
+  const notice = `\n[shortened: the full text is ${total} bytes, more than a command-line answer can carry]`;
+  let low = 0;
+  let high = text.length;
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    if (jsonStringByteLength(text.slice(0, middle) + notice) <= maxBytes) low = middle;
+    else high = middle - 1;
+  }
+  return text.slice(0, low).toWellFormed() + notice;
 }
 
 /** Atomically write a control response under `<runDir>/control/responses/` (#1344). */
@@ -15051,6 +15161,14 @@ export function writeControlResponse(
     completedAt,
   };
   if (resp.error !== undefined) response.error = resp.error;
+  // The request has already run, so an answer that is too long is shortened:
+  // refusing it would leave the command line waiting for work that is done.
+  const textBudget = CONTROL_PAYLOAD_MAX_BYTES - 1_024;
+  if (response.error !== undefined) response.error = shortenControlText(response.error, textBudget / 2);
+  response.output = shortenControlText(
+    response.output,
+    textBudget - (response.error === undefined ? 0 : jsonStringByteLength(response.error)),
+  );
   const responsesDir = controlSubdir(runDir, options, "responses", true) as string;
   controlWriteJson(join(responsesDir, `${id}.json`), response);
 }

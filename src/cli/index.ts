@@ -5051,13 +5051,14 @@ function buildWorkflowControlArgs(
   description: string | undefined,
   script: string | undefined,
   scriptPath: string | undefined,
+  shellDir: string,
 ): Record<string, unknown> {
   const workflowArgs: Record<string, unknown> = {
     runId,
     description: description ?? "CLI workflow",
   };
   if (script !== undefined) workflowArgs["script"] = script;
-  if (scriptPath !== undefined) workflowArgs["scriptPath"] = scriptPath;
+  if (scriptPath !== undefined) workflowArgs["scriptPath"] = resolve(shellDir, scriptPath);
   return workflowArgs;
 }
 
@@ -5088,7 +5089,13 @@ async function runWorkflow(args: string[], io: ResolvedIO): Promise<number> {
   }
   let requestId: string;
   try {
-    const workflowArgs = buildWorkflowControlArgs(runId, description, script, scriptPath);
+    const workflowArgs = buildWorkflowControlArgs(
+      runId,
+      description,
+      script,
+      scriptPath,
+      io.projectDir ?? projectDir,
+    );
     requestId = enqueueControlRequest(runDir, { op: "workflow", args: workflowArgs }, opts).id;
   } catch (error) {
     io.stderr(`ERROR: ${errorMessageOf(error)}`);
