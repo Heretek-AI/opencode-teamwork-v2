@@ -615,11 +615,13 @@ describe("a member this process already knew", () => {
     const post = (text: string) => core.appendBoardMessage(run.runDir, { from: "orchestrator-1", text }).mentions;
     expect(post("@sentinel all milestones passed")).toEqual(["coordinator"]);
     expect(post("@coordinator and @sentinel-1: ready")).toEqual(["coordinator"]);
-    const other = swarm("parser");
+    const other = swarm("parser", "bench");
     expect(() => core.appendBoardMessage(other.runDir, { from: "parser", text: "@sentinel hello" })).toThrow("addressed nobody");
-    // A report with package names in it is refused once, not once per name.
-    const report = { from: "parser", text: "[done] uses @opentui/core and @types/node" };
-    expect(() => core.appendBoardMessage(other.runDir, report)).toThrow("@opentui, @types addressed nobody (unknown member)");
+    // Package names are not people; several wrong names are refused once, not once per name.
+    const say = (text: string) => core.appendBoardMessage(other.runDir, { from: "parser", text }).mentions;
+    expect(say("[done] uses @opentui/core and `@types/node`, see @bench/")).toEqual(["bench"]);
+    expect(say("@bench/parser: your turn")).toEqual(["bench"]);
+    expect(() => say("@nobody and @noone/x, @noone, look")).toThrow("@nobody, @noone addressed nobody (unknown member)");
   });
 });
 
