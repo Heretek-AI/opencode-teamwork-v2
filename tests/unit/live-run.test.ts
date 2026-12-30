@@ -91,6 +91,19 @@ function teamRun(approved = true) {
   return { run, session };
 }
 
+describe("run records", () => {
+  test("a run without a conversation has none, and a linked or damaged record is refused", () => {
+    const run = core.createRun(project, { goal: "Speed up the parser" });
+    expect(core.loadRunConversation(run.runDir)).toBeNull();
+    const target = join(run.runDir, "conversation.json");
+    writeFileSync(target, "{");
+    expect(() => core.loadRunConversation(run.runDir)).toThrow("invalid JSON");
+    unlinkSync(target);
+    symlinkSync(join(run.runDir, "run.json"), target);
+    expect(() => core.loadRunConversation(run.runDir)).toThrow("symlink");
+  });
+});
+
 describe("specialist reports", () => {
   function team() {
     const { run, session } = teamRun();

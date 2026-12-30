@@ -17406,7 +17406,6 @@ export interface RunConversation {
 }
 
 const RUN_CONVERSATION_FILE = "conversation.json";
-const RUN_CONVERSATION_MAX_BYTES = 4096;
 
 /** Record which conversation owns a run. Overwrites: a later conversation may take a run over. */
 export function writeRunConversation(
@@ -17431,13 +17430,10 @@ export function loadRunConversation(runDir: string, options?: StoreOptions): Run
   const target = join(dir, RUN_CONVERSATION_FILE);
   let raw: unknown;
   try {
-    const stats = lstatSync(target);
-    if (!stats.isFile() || stats.size > RUN_CONVERSATION_MAX_BYTES) fail("invalid_input", `invalid conversation record: ${target}`);
-    raw = JSON.parse(readFileSync(target, "utf8"));
+    raw = readJsonFile(target);
   } catch (error) {
-    if (errorCode(error) === "ENOENT") return null;
-    if (error instanceof RunError) throw error;
-    fail("invalid_input", `cannot read conversation record ${target}: ${errorMessage(error)}`);
+    if (error instanceof RunError && error.code === "not_found") return null;
+    throw error;
   }
   const record = raw as Partial<RunConversation> | null;
   if (
@@ -17460,10 +17456,8 @@ export function loadRunConversation(runDir: string, options?: StoreOptions): Run
  */
 export function readBoardTimes(runDir: string, options?: StoreOptions): Map<number, string> {
   const dir = assertContainedRunDir(runDir, options);
-  const boardPath = join(dir, "board.jsonl");
-  assertFileSafe(boardPath);
   const times = new Map<number, string>();
-  for (const line of readFileSync(boardPath, "utf8").split("\n")) {
+  for (const line of readTextNoFollow(join(dir, "board.jsonl")).split("\n")) {
     if (line.trim() === "") continue;
     let entry: { seq?: unknown; time?: unknown } | null;
     try {
