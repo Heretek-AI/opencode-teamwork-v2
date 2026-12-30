@@ -3902,8 +3902,13 @@ describe("P2 plugin-monitor regressions (#560, #603)", () => {
 
   test("monitor_wait quota scan is bounded/parallel and still delivers every [quota] alert (#560)", async () => {
     const names = ["alpha", "beta", "gamma", "delta"];
+    // No lookup answers before all have started: a serial scan would never alert.
+    let started = 0;
+    const allStarted = Promise.withResolvers<void>();
     const { tools, host } = createCaptured(async () => {
-      await sleep(150);
+      started += 1;
+      if (started === names.length) allStarted.resolve();
+      await allStarted.promise;
       return {
         tokens: { input: 80, output: 30, reasoning: 5, cache: { read: 999, write: 999 } },
         outcome: "succeeded",
@@ -3913,15 +3918,11 @@ describe("P2 plugin-monitor regressions (#560, #603)", () => {
     addQuotaMembers(run.runDir, names, "ses_p2_slow_");
 
     const wait = toolByName(tools, "monitor_wait").execute;
-    const started = Date.now();
-    const outcome = parseMonitor(await wait({ runId: run.runId, timeoutMs: 1000 }, monitorCtx));
-    const elapsed = Date.now() - started;
+    const outcome = parseMonitor(await wait({ runId: run.runId, timeoutMs: 8_000 }, monitorCtx));
 
     expect(outcome.outcome).toBe("alerted");
     expect(outcome.report?.stalled).toBe(true);
     expect(host.getCalls).toHaveLength(4);
-    // Pre-fix: 4 serial 150ms gets = ~600ms+ before the alert can return.
-    expect(elapsed).toBeLessThan(500);
     const posted = quotaPosts(run.runDir);
     expect(posted).toHaveLength(4);
     for (const name of names) {
