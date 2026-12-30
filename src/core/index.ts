@@ -17539,7 +17539,7 @@ function processStamp(pid: number): string | null {
     }
   }
   if (process.platform === "win32") return null;
-  const listed = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 2_000, env: { ...process.env, LC_ALL: "C" } });
+  const listed = spawnSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 2_000, env: { LC_ALL: "C", TZ: "UTC" } });
   return listed.status === 0 && listed.stdout.trim() !== "" ? listed.stdout.trim() : null;
 }
 
