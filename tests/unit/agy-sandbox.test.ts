@@ -44,6 +44,16 @@ const REQUIRED_QUERY_KEYS = [
   "secret",
   "x-goog-api-key",
   "client_secret",
+  "authorization",
+  "bearer",
+  "cookie",
+  "set-cookie",
+  "passwd",
+  "private_key",
+  "secret_key",
+  "access_key",
+  "aws_secret_access_key",
+  "x-amz-security-token",
 ];
 
 const tempRoots: string[] = [];
@@ -401,7 +411,7 @@ with tempfile.TemporaryDirectory() as td:
                 "/v1beta/models/m1:generateContent",
                 "/v1/chat/completions",
             ]:
-                raw = b'{"contents":[]}'
+                raw = b'{"model":"m1","contents":[]}'
                 c = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=5)
                 c.request("POST", path, body=raw, headers={"Content-Type": "application/json"})
                 r = c.getresponse()
@@ -784,6 +794,102 @@ with tempfile.TemporaryDirectory() as td:
     expect(data.health_after_valid.inference_requests).toBe(1);
     expect(data.inference).toHaveLength(1);
     expect(data.inference[0]).toMatchObject({ model: "gemini-4-neon", response_index: 0 });
+  });
+
+  test("OpenAI path refuses unlisted models and unreadable bodies, and logs chunked bodies (#1436)", () => {
+    const py = `
+import json, os, socket, sys, tempfile, threading
+sys.path.insert(0, os.environ["SANDBOX_DIR"])
+import mock_gateway
+
+mock_gateway.MockHandler.log_message = lambda self, *a: None
+with tempfile.TemporaryDirectory() as td:
+    log = os.path.join(td, "m.jsonl")
+    st = mock_gateway.ScenarioState({"models": ["m1"], "responses": [{"text": "RESP0"}]})
+    srv = mock_gateway.MockServer(("127.0.0.1", 0), mock_gateway.MockHandler, st, log)
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+    def post(framing, payload):
+        s = socket.create_connection(srv.server_address, timeout=5)
+        head = "POST /v1/chat/completions HTTP/1.1\\r\\nHost: x\\r\\nConnection: close\\r\\n" + framing + "\\r\\n\\r\\n"
+        s.sendall(head.encode() + payload)
+        s.shutdown(socket.SHUT_WR)
+        raw = b""
+        while True:
+            part = s.recv(65536)
+            if not part:
+                break
+            raw += part
+        s.close()
+        return int(raw.split(b" ", 2)[1]), raw.decode("utf-8", "replace")
+    def plain(body):
+        data = json.dumps(body).encode()
+        return post("Content-Length: %d" % len(data), data)
+    try:
+        refused = [
+            plain({"model": "evil", "messages": []})[0],
+            plain({"messages": []})[0],
+            plain([])[0],
+        ]
+        unreadable = [
+            post("Transfer-Encoding: chunked", b"zz\\r\\n")[0],
+            post("Transfer-Encoding: gzip, chunked", b"0\\r\\n\\r\\n")[0],
+            post("Content-Length: nope", b"")[0],
+            post("Content-Length: 50", b"{}")[0],
+        ]
+        index = st.inference_index
+        data = json.dumps({"model": "m1", "messages": [{"role": "user", "content": "HELLO"}]}).encode()
+        chunks = b"".join(b"%x\\r\\n%s\\r\\n" % (len(c), c) for c in (data[:7], data[7:]))
+        good = post("Transfer-Encoding: chunked", chunks + b"0\\r\\n\\r\\n")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    entries = [json.loads(line) for line in open(log, encoding="utf-8") if line.strip()]
+    print(json.dumps({
+        "refused": refused, "unreadable": unreadable, "index": index,
+        "good": good[0], "text": good[1], "kinds": [e["kind"] for e in entries],
+        "body": entries[-1]["body"],
+    }))
+`;
+    const res = runPython(py);
+    expect(res.status, res.stderr).toBe(0);
+    const data = JSON.parse(res.stdout) as {
+      refused: number[];
+      unreadable: number[];
+      index: number;
+      good: number;
+      text: string;
+      kinds: string[];
+      body: { messages: Array<{ content: string }> };
+    };
+    expect(data.refused).toEqual([404, 404, 404]);
+    expect(data.unreadable).toEqual([400, 400, 400, 400]);
+    expect(data.index).toBe(0);
+    expect(data.good).toBe(200);
+    expect(data.text).toContain("RESP0");
+    expect(data.kinds).toEqual([
+      "other", "other", "other", "error", "error", "error", "error", "inference",
+    ]);
+    expect(data.body.messages[0]?.content).toBe("HELLO");
+  });
+
+  test("both launchers refuse a bad team id or timeout before touching Docker (#1436)", () => {
+    for (const script of [RUN_SH, resolve(SANDBOX_DIR, "../opencode-sandbox/run.sh")]) {
+      for (const [flag, value] of [
+        ["--team-id", "../escape"],
+        ["--team-id", "Upper"],
+        ["--timeout", "soon"],
+        ["--timeout", "0"],
+        ["--timeout", "08"],
+      ] as const) {
+        const res = spawnSync("bash", [script, flag, value], {
+          encoding: "utf8",
+          env: { ...process.env, PATH: "/usr/bin:/bin" },
+          timeout: 10_000,
+        });
+        expect(res.status, `${script} ${flag} ${value}: ${res.stderr}`).toBe(64);
+        expect(res.stderr).toContain(flag);
+      }
+    }
   });
 
   test("streamGenerateContent and chat/completions streaming emit SSE events and log inference", () => {

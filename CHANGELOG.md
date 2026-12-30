@@ -43,6 +43,9 @@ All notable changes documented here (Keep a Changelog, Semver).
 - Agents or commands that OpenCode refuses, drops or never asks for are logged. A complete registration logs one line for the agents and one for the commands.
 - Tools that OpenCode keeps after unloading the plugin refuse to run.
 - The `/teamwork` tools declare the limits they enforce, and a long run can record all its gate evidence. Terminal control codes are removed from the stored request.
+- The verifier may run `gofmt -w=false`, which writes nothing.
+- The weekly drift check loads all twenty agent files, without the plugin's own copies hiding a broken one.
+- Trace redaction covers credential values at any nesting depth, and the sandbox logs hide more credential query names. The sandbox gateways read chunked requests, and the agy one refuses unknown models, team ids and timeouts.
 - Command line: a mistyped `--project` is named as the problem by every command, `--help` works after `--project`, and a repeated `--offline` is refused.
 - Files, agents and skills attached to `/teamwork` or `/swarm` reach the agent.
 - "Do not use teamwork_swe" no longer selects that route, "fix the math in the invoice" is not a proof, and "do not delegate to juniors" does not switch on benchmark mode.

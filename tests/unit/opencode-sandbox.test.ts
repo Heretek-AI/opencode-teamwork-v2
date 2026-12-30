@@ -1162,8 +1162,8 @@ describe("Dockerfile, compose, entrypoint and launcher contract", () => {
     expect(script).toContain('--map "${MODEL}=${UPSTREAM_MODEL}"');
   });
 
-  test("redaction.py and sandbox_paths.py are byte-identical copies of the agy-sandbox modules", () => {
-    for (const file of ["redaction.py", "sandbox_paths.py"]) {
+  test("shared Python modules are byte-identical copies of the agy-sandbox modules", () => {
+    for (const file of ["redaction.py", "request_body.py", "sandbox_paths.py"]) {
       const ours = readFileSync(join(SANDBOX_DIR, file));
       const agy = readFileSync(join(AGY_SANDBOX_DIR, file));
       expect(ours.equals(agy), `${file} drifted from contrib/agy-sandbox`).toBe(true);

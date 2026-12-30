@@ -140,7 +140,9 @@ if [[ -z "$MODEL" ]]; then MODEL="gemini-4-neon"; fi
 if [[ -z "$TEAM_ID" ]]; then
   if [[ "$BACKEND" = "magpie" ]]; then TEAM_ID="sandbox-magpie"; else TEAM_ID="sandbox"; fi
 fi
+if [[ ! "$TEAM_ID" =~ ^[a-z0-9-]+$ ]]; then die "--team-id must match [a-z0-9-]+ (got '$TEAM_ID')"; fi
 if [[ -z "$TIMEOUT" ]]; then TIMEOUT="120"; fi
+if [[ ! "$TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then die "--timeout must be a positive integer (got '$TIMEOUT')"; fi
 if [[ -z "$SCENARIO" ]]; then SCENARIO="$SCRIPT_DIR/scenarios/teamwork-smoke.json"; fi
 if [[ ! -f "$SCENARIO" ]]; then die "scenario file not found: $SCENARIO"; fi
 SCENARIO="$(cd "$(dirname "$SCENARIO")" && pwd -P)/$(basename "$SCENARIO")"

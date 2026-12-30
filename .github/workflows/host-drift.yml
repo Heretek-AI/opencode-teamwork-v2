@@ -95,14 +95,22 @@ jobs:
           set -uo pipefail
           probe_home="$RUNNER_TEMP/probe-home"
           proj="$probe_home/proj"
-          mkdir -p "$proj/.opencode/plugins" "$proj/.opencode/agents"
+          # Two projects (#1436): one has only the plugin, one only the agent
+          # files. Together they would hide a broken file, because the plugin
+          # registers its own copy of every agent.
+          files_proj="$probe_home/files"
+          mkdir -p "$proj/.opencode/plugins" "$files_proj/.opencode/agents"
           bun build src/plugin/index.ts --target bun --outfile "$proj/.opencode/plugins/teamwork.js"
-          cp agents/coordinator.md agents/worker.md agents/narrator.md agents/monitor.md agents/verifier.md "$proj/.opencode/agents/"
+          for file in agents/*.md; do
+            if [ "$file" != "agents/README.md" ]; then cp "$file" "$files_proj/.opencode/agents/"; fi
+          done
           printf '{"experimental":{"todo":true,"subagent_depth":2}}\n' > "$proj/opencode.json"
           git init -q "$proj"
+          git init -q "$files_proj"
           {
             echo "PROBE_HOME=$probe_home"
             echo "PROBE_PROJ=$proj"
+            echo "PROBE_FILES=$files_proj"
           } >> "$GITHUB_ENV"
 
       - name: Preflight — plugin loads and agent catalog parses (no model)
@@ -145,6 +153,7 @@ jobs:
               && grep -Fq "loading plugin" "$RUNNER_TEMP/agents-smoke.log" \
               && grep -Fq "teamwork.js" "$RUNNER_TEMP/agents-smoke.log" \
               && grep -Fq "[teamwork] registered 26 tools" "$RUNNER_TEMP/agents-smoke.log" \
+              && grep -Fq "[teamwork] registered 20 agents (20 by the plugin, 0 already defined)" "$RUNNER_TEMP/agents-smoke.log" \
               && grep -Fq "[teamwork] registered hook: permission hook (evaluate)" "$RUNNER_TEMP/agents-smoke.log" \
               && grep -Fq "[teamwork] registered hook: tool hook (execute.before)" "$RUNNER_TEMP/agents-smoke.log"; then
               agents_ok=1
@@ -163,6 +172,7 @@ jobs:
           grep -Fq "loading plugin" "$RUNNER_TEMP/agents-smoke.log"
           grep -Fq "teamwork.js" "$RUNNER_TEMP/agents-smoke.log"
           grep -Fq "[teamwork] registered 26 tools" "$RUNNER_TEMP/agents-smoke.log"
+          grep -Fq "[teamwork] registered 20 agents (20 by the plugin, 0 already defined)" "$RUNNER_TEMP/agents-smoke.log"
           grep -Fq "[teamwork] registered hook: permission hook (evaluate)" "$RUNNER_TEMP/agents-smoke.log"
           grep -Fq "[teamwork] registered hook: tool hook (execute.before)" "$RUNNER_TEMP/agents-smoke.log"
           if [ "$agents_ok" != "1" ]; then
@@ -185,15 +195,21 @@ jobs:
             echo "smoke failed: plugin reported degraded tool registration (plugin list)" >&2
             exit 1
           fi
-          # Agent catalog: all twenty shipped agents (5 swarm + 15 /teamwork roles) must parse.
+          # Agent catalog: all twenty shipped agents (5 swarm + 15 /teamwork
+          # roles), once from the plugin alone and once from the files alone.
+          (cd "$PROBE_FILES" && opencode debug agents --standalone) > "$RUNNER_TEMP/agents-files.json"
           node -e '
           const fs = require("fs");
-          const agents = JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP + "/agents.json", "utf8"));
-          const ids = new Set(agents.map((a) => a.id));
           const need = ["coordinator", "worker", "narrator", "monitor", "verifier", "teamwork", "teamwork-interviewer", "teamwork-orchestrator", "teamwork-spec-miner", "teamwork-spec-reviewer", "teamwork-test-writer", "teamwork-implementer", "teamwork-reviewer", "teamwork-challenger", "teamwork-critic", "teamwork-auditor", "teamwork-victory-auditor", "teamwork-dependency", "teamwork-explorer", "teamwork-worker"];
-          const missing = need.filter((n) => !ids.has(n));
-          if (missing.length) console.error("missing agents: " + missing.join(","));
-          process.exit(missing.length ? 1 : 0);
+          for (const file of ["agents.json", "agents-files.json"]) {
+            const agents = JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP + "/" + file, "utf8"));
+            const usable = new Set(agents.filter((a) => a.system && a.description).map((a) => a.id));
+            const missing = need.filter((n) => !usable.has(n));
+            if (missing.length) {
+              console.error(file + " lacks agents: " + missing.join(","));
+              process.exitCode = 1;
+            }
+          }
           '
 
       - name: Install dependencies (unit check prerequisite)
@@ -257,6 +273,7 @@ jobs:
           } > "$RUNNER_TEMP/diagnostics/diagnostics.txt"
           cp "$RUNNER_TEMP/plugin-list.log" "$RUNNER_TEMP/diagnostics/" 2>/dev/null || true
           cp "$RUNNER_TEMP/agents.json" "$RUNNER_TEMP/diagnostics/" 2>/dev/null || true
+          cp "$RUNNER_TEMP/agents-files.json" "$RUNNER_TEMP/diagnostics/" 2>/dev/null || true
           cp "$RUNNER_TEMP/agents-smoke.log" "$RUNNER_TEMP/diagnostics/" 2>/dev/null || true
           echo "probe outcome: $outcome (opencode $version)"
           # Drift (and infra) fail the probe job loudly; the report job

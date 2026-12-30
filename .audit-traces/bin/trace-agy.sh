@@ -399,6 +399,41 @@ patterns = [
     (r'''(?i)"(--[\w-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|credential|key|auth|sig|signature|x-goog-api-key))"(\s*,\s*)"(?:[^"\\]|\\[\s\S])*"''', r'"\1"\2"[REDACTED]"'),
     (r'\b(?:AKIA|ASIA)[0-9A-Z]{16,}', r'[REDACTED]'),
 ]
+# Credential arrays/objects at any nesting depth: the regexes cannot
+# count brackets, so a string-aware scan drops the whole value first.
+# An unterminated value is dropped up to the end of the string that
+# embeds it, or of the text. Keep all three copies identical.
+def _scrub_credential_containers(text):
+    opener = re.compile(r'''(?i)(?<!\\)(\\*)(["'])[A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|credential|key|auth|sig|signature)\1\2\s*:\s*([\[{])''')
+    marks = re.compile(r'''(\\*)(["'])|[\[\]{}]''')
+    out, pos = [], 0
+    while True:
+        start = opener.search(text, pos)
+        if start is None:
+            return "".join(out) + text[pos:]
+        escape, quote, bracket = start.group(1), start.group(2), start.group(3)
+        depth, inside, at = 1, None, start.end()
+        while depth:
+            mark = marks.search(text, at)
+            if mark is None:
+                at = len(text)
+                break
+            if mark.group(2) is None:
+                if inside is None:
+                    depth += 1 if mark.group(0) in "[{" else -1
+            else:
+                run = len(mark.group(1))
+                if mark.group(2) == '"' and run < len(escape):
+                    at = mark.start()
+                    break
+                if inside is None:
+                    inside = (mark.group(2), run)
+                elif mark.group(2) == inside[0] and run % (2 * inside[1] + 2) == inside[1]:
+                    inside = None
+            at = mark.end()
+        value = escape + quote + "[REDACTED]" + escape + quote
+        out.append(text[pos:start.end() - 1] + ("[" + value + "]" if bracket == "[" else value))
+        pos = at
 def _redact_pem_private_key(text):
     # Single-pass fallback for an unterminated PRIVATE KEY block: find
     # headers with a bounded-label scan and truncate at the first one,
@@ -413,6 +448,7 @@ except OSError:
     text = ""
 text = re.sub(patterns[0][0], patterns[0][1], text)
 text = _redact_pem_private_key(text)
+text = _scrub_credential_containers(text)
 for pat, repl in patterns[1:]:
     text = re.sub(pat, repl, text)
 with open(dst, "w", encoding="utf-8") as f:
@@ -941,12 +977,48 @@ _argv_patterns = [
     (r'''(?i)"(--[\w-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|credential|key|auth|sig|signature|x-goog-api-key))"(\s*,\s*)"(?:[^"\\]|\\[\s\S])*"''', r'"\1"\2"[REDACTED]"'),
     (r'\b(?:AKIA|ASIA)[0-9A-Z]{16,}', r'[REDACTED]'),
 ]
+# Credential arrays/objects at any nesting depth: the regexes cannot
+# count brackets, so a string-aware scan drops the whole value first.
+# An unterminated value is dropped up to the end of the string that
+# embeds it, or of the text. Keep all three copies identical.
+def _scrub_credential_containers(text):
+    opener = re.compile(r'''(?i)(?<!\\)(\\*)(["'])[A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|credential|key|auth|sig|signature)\1\2\s*:\s*([\[{])''')
+    marks = re.compile(r'''(\\*)(["'])|[\[\]{}]''')
+    out, pos = [], 0
+    while True:
+        start = opener.search(text, pos)
+        if start is None:
+            return "".join(out) + text[pos:]
+        escape, quote, bracket = start.group(1), start.group(2), start.group(3)
+        depth, inside, at = 1, None, start.end()
+        while depth:
+            mark = marks.search(text, at)
+            if mark is None:
+                at = len(text)
+                break
+            if mark.group(2) is None:
+                if inside is None:
+                    depth += 1 if mark.group(0) in "[{" else -1
+            else:
+                run = len(mark.group(1))
+                if mark.group(2) == '"' and run < len(escape):
+                    at = mark.start()
+                    break
+                if inside is None:
+                    inside = (mark.group(2), run)
+                elif mark.group(2) == inside[0] and run % (2 * inside[1] + 2) == inside[1]:
+                    inside = None
+            at = mark.end()
+        value = escape + quote + "[REDACTED]" + escape + quote
+        out.append(text[pos:start.end() - 1] + ("[" + value + "]" if bracket == "[" else value))
+        pos = at
 def _redact_pem_private_key(text):
     match = re.search(r"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----", text)
     return text if match is None else text[:match.start()] + "[REDACTED]"
 def _scrub_argv_element(part):
     part = re.sub(_argv_patterns[0][0], _argv_patterns[0][1], part)
     part = _redact_pem_private_key(part)
+    part = _scrub_credential_containers(part)
     for _pat, _repl in _argv_patterns[1:]:
         part = re.sub(_pat, _repl, part)
     return part
@@ -1375,6 +1447,41 @@ _redact_patterns = [
     (r'''(?i)"(--[\w-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|credential|key|auth|sig|signature|x-goog-api-key))"(\s*,\s*)"(?:[^"\\]|\\[\s\S])*"''', r'"\1"\2"[REDACTED]"'),
     (r'\b(?:AKIA|ASIA)[0-9A-Z]{16,}', r'[REDACTED]'),
 ]
+# Credential arrays/objects at any nesting depth: the regexes cannot
+# count brackets, so a string-aware scan drops the whole value first.
+# An unterminated value is dropped up to the end of the string that
+# embeds it, or of the text. Keep all three copies identical.
+def _scrub_credential_containers(text):
+    opener = re.compile(r'''(?i)(?<!\\)(\\*)(["'])[A-Za-z0-9_-]*?(?:secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|api[_-]?key|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|passwd|password|token|secret|authorization|cookie|credentials|credential|key|auth|sig|signature)\1\2\s*:\s*([\[{])''')
+    marks = re.compile(r'''(\\*)(["'])|[\[\]{}]''')
+    out, pos = [], 0
+    while True:
+        start = opener.search(text, pos)
+        if start is None:
+            return "".join(out) + text[pos:]
+        escape, quote, bracket = start.group(1), start.group(2), start.group(3)
+        depth, inside, at = 1, None, start.end()
+        while depth:
+            mark = marks.search(text, at)
+            if mark is None:
+                at = len(text)
+                break
+            if mark.group(2) is None:
+                if inside is None:
+                    depth += 1 if mark.group(0) in "[{" else -1
+            else:
+                run = len(mark.group(1))
+                if mark.group(2) == '"' and run < len(escape):
+                    at = mark.start()
+                    break
+                if inside is None:
+                    inside = (mark.group(2), run)
+                elif mark.group(2) == inside[0] and run % (2 * inside[1] + 2) == inside[1]:
+                    inside = None
+            at = mark.end()
+        value = escape + quote + "[REDACTED]" + escape + quote
+        out.append(text[pos:start.end() - 1] + ("[" + value + "]" if bracket == "[" else value))
+        pos = at
 def _redact_pem_private_key(text):
     match = re.search(r"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----", text)
     return text if match is None else text[:match.start()] + "[REDACTED]"
@@ -1383,6 +1490,7 @@ def _redact_text(s):
         return s
     s = re.sub(_redact_patterns[0][0], _redact_patterns[0][1], s)
     s = _redact_pem_private_key(s)
+    s = _scrub_credential_containers(s)
     for _pat, _repl in _redact_patterns[1:]:
         s = re.sub(_pat, _repl, s)
     return s

@@ -33,6 +33,7 @@ from redaction import (
     redact_log_line,
     redact_path_query,
 )
+from request_body import read_request_body
 from sandbox_paths import resolve_within
 
 LOG_ROOT_ENV = "AGY_SANDBOX_LOG_ROOT"
@@ -64,7 +65,6 @@ SKIP_FORWARD_HEADERS = REDACTED_HEADERS | {
     "upgrade",
     "proxy-connection",
 }
-MAX_CHUNKED_BODY_BYTES = 64 * 1024 * 1024
 
 
 def sanitize_upstream_path(path: str) -> str:
@@ -439,73 +439,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
     def state(self) -> ProxyState:
         return self.server.state  # type: ignore[attr-defined]
 
-    @staticmethod
-    def _parse_chunk_size(size_line: bytes) -> int:
-        if not size_line:
-            raise ValueError("truncated chunked request body")
-        if not size_line.endswith(b"\n"):
-            raise ValueError("chunk size line too long")
-        size_token = size_line.strip().split(b";", 1)[0].strip()
-        if not size_token:
-            raise ValueError("empty chunk size")
-        try:
-            size = int(size_token, 16)
-        except ValueError as error:
-            raise ValueError(f"invalid chunk size: {size_token!r}") from error
-        if size < 0:
-            raise ValueError("negative chunk size")
-        return size
-
-    def _read_chunk_trailers(self) -> None:
-        while True:
-            trailer = self.rfile.readline(8192)
-            if trailer == b"":
-                raise ValueError("truncated chunked request trailer")
-            if not trailer.endswith(b"\n"):
-                raise ValueError("chunked request trailer line too long")
-            if trailer in {b"\r\n", b"\n"}:
-                return
-
-    def _read_chunked_body(self) -> bytes:
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            size = self._parse_chunk_size(self.rfile.readline(8192))
-            if size == 0:
-                self._read_chunk_trailers()
-                break
-            total += size
-            if total > MAX_CHUNKED_BODY_BYTES:
-                raise ValueError("chunked request body too large")
-            chunk = self.rfile.read(size)
-            if len(chunk) != size:
-                raise ValueError("truncated chunk data")
-            chunks.append(chunk)
-            if self.rfile.read(2) != b"\r\n":
-                raise ValueError("missing CRLF after chunk data")
-        return b"".join(chunks)
-
     def read_body(self) -> bytes:
-        transfer_encoding = self.headers.get("Transfer-Encoding")
-        if transfer_encoding:
-            codings = [
-                token.strip().lower()
-                for token in transfer_encoding.split(",")
-                if token.strip()
-            ]
-            if codings != ["chunked"]:
-                raise ValueError(f"unsupported Transfer-Encoding: {transfer_encoding}")
-            return self._read_chunked_body()
-        raw_length = self.headers.get("Content-Length")
-        if raw_length is None or raw_length == "":
-            return b""
-        try:
-            length = int(raw_length)
-        except ValueError as error:
-            raise ValueError(f"invalid Content-Length: {raw_length}") from error
-        if length < 0:
-            raise ValueError(f"negative Content-Length: {raw_length}")
-        return self.rfile.read(length) if length > 0 else b""
+        return read_request_body(self.headers, self.rfile)
 
     def redacted_headers(self) -> dict[str, str]:
         out: dict[str, str] = {}

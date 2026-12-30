@@ -14780,13 +14780,13 @@ function verifierTeeMutation(args: string[]): string | null {
 }
 
 function verifierGofmtMutation(args: string[]): string | null {
+  let writes = false; // Go reads a repeated flag's last value.
   for (const arg of args) {
     if (arg === "--") break;
-    if (arg === "-w" || arg === "--w" || arg.startsWith("-w=") || arg.startsWith("--w=")) {
-      return "gofmt -w";
-    }
+    const flag = /^--?w(?:=(.*))?$/s.exec(arg);
+    if (flag !== null) writes = !/^(?:0|f|F|false|False|FALSE)$/.test(flag[1] ?? "true");
   }
-  return null;
+  return writes ? "gofmt -w" : null;
 }
 
 function verifierClangFormatMutation(args: string[]): string | null {

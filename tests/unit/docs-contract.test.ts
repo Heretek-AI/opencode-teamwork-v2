@@ -932,6 +932,43 @@ describe("binary pin anchors and docs version contract", () => {
     expect(securityHeading).toContain(version);
   });
 
+  test("SECURITY names every place in src/ that starts a program (#1436)", () => {
+    const found: string[] = [];
+    for (const file of ["cli", "core", "plugin", "tui"].flatMap((dir) =>
+      readdirSync(join(REPO_ROOT, "src", dir)).map((name) => `src/${dir}/${name}`),
+    )) {
+      let owner = "";
+      let script = false; // Inside a script kept as a template string.
+      for (const line of readRepo(file).split("\n")) {
+        const named = /^(?:export )?(?:async )?function (\w+)/.exec(line);
+        const template = /^const (\w+) = String\.raw`/.exec(line);
+        if (template !== null) script = true;
+        if (template !== null || !script) owner = (template ?? named)?.[1] ?? owner;
+        if (line.startsWith("`;")) script = false;
+        if (/(?<![.\w])(?:spawn|spawnSync|exec|execSync|execFile|execFileSync|fork)\(|Bun\.(?:spawn|spawnSync|\$)/.test(line)) {
+          found.push(`${file} ${owner}`);
+        }
+      }
+    }
+    const listed = [...readRepo("SECURITY.md").matchAll(/^ {2}\| `(src\/[^`]+)` \| `(\w+)` \|/gm)]
+      .map((match) => `${match[1]} ${match[2]}`);
+    expect(found.sort()).toEqual(listed.sort());
+    expect(listed).toHaveLength(8);
+  });
+
+  test("the drift check needs every shipped agent from the plugin and from the files (#1436)", () => {
+    const workflow = readRepo(".github/workflows/host-drift.yml");
+    const shipped = readdirSync(join(REPO_ROOT, "agents"))
+      .filter((name) => name.endsWith(".md") && name !== "README.md")
+      .map((name) => name.slice(0, -3));
+    const needed = /const need = (\[[^\]]*\]);/.exec(workflow)?.[1] ?? "[]";
+    expect((JSON.parse(needed) as string[]).sort()).toEqual(shipped.sort());
+    expect(workflow).toContain("for file in agents/*.md; do");
+    expect(workflow).toContain(
+      `registered ${shipped.length} agents (${shipped.length} by the plugin, 0 already defined)`,
+    );
+  });
+
   test("installed agent prompts stay within the shared word budget", () => {
     let totalWords = 0;
     let coordinatorWords = 0;
