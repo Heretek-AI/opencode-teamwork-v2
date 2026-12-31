@@ -1,4 +1,4 @@
-# Security policy (greenfield 1.5.0)
+# Security policy (greenfield 1.5.1)
 
 ## Reporting
 

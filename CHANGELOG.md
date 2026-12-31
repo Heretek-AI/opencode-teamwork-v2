@@ -4,6 +4,8 @@ All notable changes documented here (Keep a Changelog, Semver).
 
 ## [Unreleased]
 
+## [1.5.1] - 2026-12-30 — runs that recover instead of freezing
+
 ### Added
 
 - A `/teamwork` run that nothing moves any more is woken with its saved state. After three wake-ups without progress the board says it is stalled, and the Sentinel, if its conversation still exists, is asked to tell you why.
