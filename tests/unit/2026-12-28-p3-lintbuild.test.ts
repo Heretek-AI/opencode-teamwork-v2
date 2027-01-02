@@ -184,6 +184,7 @@ const EXPECTED_PACKED = [
   "src/plugin/teamwork-reports.ts",
   "src/plugin/ui-bridge.ts",
   "src/plugin/ui-contract.ts",
+  "src/plugin/verifier-watch.ts",
 ];
 
 function extractPackagingGuardScript(ciYml: string): string {

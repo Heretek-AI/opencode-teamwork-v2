@@ -140,7 +140,7 @@ describe("#653 async hook-registrar rejection falls through to fallback shapes",
     // Fallback attempted exactly once for permission; tool registered via
     // tool.hook first, so generic must NOT also receive execute.before.
     expect(genericCalls).toEqual(["evaluate"]);
-    expect(toolCalls).toEqual(["execute.before"]);
+    expect(toolCalls).toEqual(["execute.before", "execute.after"]);
     const notes = cleanup();
     expect(notes).toContain("hook registration failed (permission hook (evaluate)): perm registrar boom");
     expect(notes).toContain("registered: permission hook (evaluate)");
@@ -352,9 +352,9 @@ describe("#653 positive hook-registration signal + once-per-setup tools signal",
       location: { directory: projectDir },
       tool: {
         transform: syncTransform,
-        hook: (_name: string, _h: HookHandler) =>
+        hook: (name: string, _h: HookHandler) =>
           new Promise<void>((resolve) => {
-            resolveTool = resolve;
+            if (name === "execute.before") resolveTool = resolve;
           }),
       },
       permission: {
@@ -1594,7 +1594,7 @@ describe("#819 registerHooks retains async dispose registrations and ignores pos
       console.warn = originalWarn;
     }
     expect(transformDisposeCalls).toBe(1);
-    expect(toolDisposeCalls).toBe(1);
+    expect(toolDisposeCalls).toBe(2); // execute.before and execute.after, each once
     expect(genericBeforeUnload).toEqual([]);
     expect(genericRegistrations).toEqual([]);
     expect(genericDisposeCalls).toBe(0);
@@ -1607,7 +1607,7 @@ describe("#819 registerHooks retains async dispose registrations and ignores pos
     ).toEqual([]);
     cleanup?.();
     expect(transformDisposeCalls).toBe(1);
-    expect(toolDisposeCalls).toBe(1);
+    expect(toolDisposeCalls).toBe(2);
   });
 
   test("disposes a hook registration that resolves after cleanup immediately, without success signaling", async () => {
@@ -1687,7 +1687,7 @@ describe("#819 registerHooks retains async dispose registrations and ignores pos
     cleanup();
     cleanup();
     expect(permissionDisposeCalls).toBe(1);
-    expect(toolDisposeCalls).toBe(1);
+    expect(toolDisposeCalls).toBe(2); // execute.before and execute.after, each once
   });
 });
 
@@ -2347,8 +2347,8 @@ describe("#823 callSessionID/eventSessionID normalize padded sessionIDs", () => 
                   tools.push(tool);
                 },
               }),
-            hook: (_name: string, handler: HookHandler) => {
-              beforeHandler = handler;
+            hook: (name: string, handler: HookHandler) => {
+              if (name === "execute.before") beforeHandler = handler;
             },
           },
           permission: {
@@ -2429,8 +2429,8 @@ describe("#823 callSessionID/eventSessionID normalize padded sessionIDs", () => 
                   tools.push(tool);
                 },
               }),
-            hook: (_name: string, handler: HookHandler) => {
-              beforeHandler = handler;
+            hook: (name: string, handler: HookHandler) => {
+              if (name === "execute.before") beforeHandler = handler;
             },
           },
           permission: {

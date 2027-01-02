@@ -62,8 +62,8 @@ function makeHost(transcriptMarker = "OLD_TRANSCRIPT_SECRET", options: HostOptio
           add: (tool: ToolDefinition) => tools.set(tool.name, tool),
         });
       },
-      hook: (_name: string, handler: HookHandler) => {
-        hooks.toolBefore = handler;
+      hook: (name: string, handler: HookHandler) => {
+        if (name === "execute.before") hooks.toolBefore = handler;
         return { dispose: () => {} };
       },
     },

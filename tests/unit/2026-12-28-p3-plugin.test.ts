@@ -278,8 +278,8 @@ describe("#1314 hook handlers are inert after cleanup", () => {
           fn({ namespace: () => {}, add: () => {} });
           return { dispose: () => {} };
         },
-        hook: (_name: string, h: HookHandler) => {
-          handler = h;
+        hook: (name: string, h: HookHandler) => {
+          if (name === "execute.before") handler = h;
           return { dispose: () => {} };
         },
       },

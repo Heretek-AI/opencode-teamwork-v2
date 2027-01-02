@@ -125,7 +125,7 @@ describe("plugin module loaded directly (real host coverage is in tests/e2e)", (
     // #647: host-visible hook registration happens under the canonical SHORT
     // names on the real host registrar shapes (never the long aliases).
     expect(permissionHookNames).toEqual(["evaluate"]);
-    expect(toolHookNames).toEqual(["execute.before"]);
+    expect(toolHookNames).toEqual(["execute.before", "execute.after"]);
     expect(permissionHookNames).not.toContain("permission.evaluate");
     expect(toolHookNames).not.toContain("tool.execute.before");
     const permission = permissionHandlers[0];

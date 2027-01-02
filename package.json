@@ -57,7 +57,8 @@
     "src/plugin/teamwork-plan.ts",
     "src/plugin/teamwork-reports.ts",
     "src/plugin/ui-bridge.ts",
-    "src/plugin/ui-contract.ts"
+    "src/plugin/ui-contract.ts",
+    "src/plugin/verifier-watch.ts"
   ],
   "main": "./dist/plugin/index.js",
   "types": "./dist/plugin/index.d.ts",

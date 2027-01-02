@@ -15,6 +15,7 @@ nothing under the old layout exists anymore; do not resurrect it.
   `/swarm` and `/teamwork` via `ctx.command.transform`, 20 embedded agents via `agent.transform`,
   and sessionID-keyed `/teamwork` permission confinement in `permission.evaluate`.
   Effective ids: `teamwork_<name>`. No `@opencode/*` imports in shipped code.
+- `src/plugin/verifier-watch.ts` — compares the files before and after a verifier's check;
 - `src/plugin/ui-contract.ts` + `ui-bridge.ts` — RPC between the server and terminal halves;
   `teamwork-reports.ts` — specialist reports up the tree; `mention-wake.ts` — board mentions wake idle members;
   `stall-check.ts` — wakes a run that nothing can move, then tells the person;
