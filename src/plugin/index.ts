@@ -263,6 +263,7 @@ import {
   type UpdateMemberPatch,
   type WakesMemberOptions,
   type WorkspaceMode,
+  ROLE_PATTERN,
 } from "../core/index.js"; import { boardAuthorName, loadRunConversation, markMemberReleased, teamworkRequestRevision, teamworkRequiredGates, teamworkRouteById, teamworkRunDirsForWorkspace, writeRunConversation } from "../core/index.js"; import type { RunConversationMode, RunHandle } from "../core/index.js"; import { buildUiRun, createUiBridge, registerUiRpc } from "./ui-bridge.js"; import { completeTeamworkPlan, TEAMWORK_PLAN_SCHEMA } from "./teamwork-plan.js"; import { clearSessionBackground, createTeamworkReports, decrementSessionBackground, noteSessionIdle, sessionBackgroundCount, sessionBackgroundJobs, sessionBackgroundSince, specialistName, waitSessionBackground } from "./teamwork-reports.js"; import { shared } from "./shared.js"; import { checkStalls, STALL_QUIET_MS } from "./stall-check.js"; import { noteRead, recoverWakes, wakeMentioned } from "./mention-wake.js"; import type { WakeDeps } from "./mention-wake.js"; import type { TeamworkReports } from "./teamwork-reports.js";
 
 export interface PingInput {
@@ -2060,10 +2061,9 @@ function modelEntryMatchesBase(entry: unknown, base: MemberModelRef, wantedID: s
 
 function findModelListEntry(entries: unknown[], base: MemberModelRef): unknown {
   const wantedID = `${base.providerID}/${base.id}`;
-  for (const entry of entries) {
-    if (modelEntryMatchesBase(entry, base, wantedID)) return entry;
-  }
-  return undefined;
+  const matching = entries.filter((entry) => modelEntryMatchesBase(entry, base, wantedID));
+  // An entry that names this provider beats one that names none.
+  return matching.find((entry) => safeGet(entry, "providerID") === base.providerID) ?? matching[0];
 }
 
 async function applyEffortVariant(
@@ -2704,7 +2704,7 @@ function validateForkObjectFields(
   fork: Record<string, unknown>,
 ): { fromMember: string | undefined; forkSessionID: string | undefined } {
   assertAllowedKeys(fork, ["fromMember", "sessionID"]);
-  const fromMember = optionalString(fork, "fromMember");
+  const fromMember = optionalString(fork, "fromMember")?.trim();
   const forkSessionID = optionalString(fork, "sessionID")?.trim();
   // #428: fallback to the caller is for OMITTED fields only. A
   // present-but-empty/blank field is invalid input (schema
@@ -2715,7 +2715,7 @@ function validateForkObjectFields(
       "swarm_add fork sessionID is present but empty: omit sessionID to fall back, or pass a non-empty session id",
     );
   }
-  if (fromMember?.trim() === "") {
+  if (fromMember === "") {
     throw new InputError(
       "swarm_add fork fromMember is present but empty: omit fromMember to fall back, or pass a member name",
     );
@@ -2804,9 +2804,14 @@ async function tryNativeSessionFork(
   ctx: unknown,
   sourceSessionID: string,
   createArgs: Record<string, unknown>,
+  discardLate: (sessionID: string) => Promise<void>,
 ): Promise<{ sessionID: string } | { failure: string }> {
   try {
-    const result = await requireHostSessionFn(ctx, "fork")({ ...createArgs, sessionID: sourceSessionID });
+    const forkFn = requireHostSessionFn(ctx, "fork", async (late) => {
+      const lateID = createdSessionID(late);
+      if (lateID !== null) await discardLate(lateID);
+    });
+    const result = await forkFn({ ...createArgs, sessionID: sourceSessionID });
     const sessionID = createdSessionID(result);
     return sessionID === null ? { failure: "session.fork returned no session id" } : { sessionID };
   } catch (error) {
@@ -2932,6 +2937,9 @@ function isPolicyDenialText(failureText: string): boolean {
   const text = failureText.trim().replace(/^ERROR:\s*/i, "").trim();
   if (/^Permission denied(?:\b|:)/.test(text)) return true;
   if (/^denied(?:-|:|$)/i.test(text)) return true;
+  // This plugin's own gate denials; lowercase only because they start inside
+  // a longer sentence, so the OS-phrase filter below must not drop them.
+  if (/\bteamwork permission denied:/.test(text)) return true;
   // Lowercase "permission denied" is the OS/IO phrase, not a policy denial;
   // drop it before matching the explicit "<tool> denied:" / "denied for"
   // and "permission <action> denied" gate shapes below.
@@ -4807,7 +4815,7 @@ function firstFiniteTokenValue(rawTokens: unknown, ...keys: string[]): number | 
   if (!isRecord(rawTokens)) return undefined;
   for (const key of keys) {
     const value = safeGet(rawTokens, key);
-    if (typeof value === "number" && Number.isFinite(value)) return value;
+    if (typeof value === "number" && Number.isFinite(value) && value >= 0) return value;
   }
   return undefined;
 }
@@ -4826,17 +4834,17 @@ function tokenBreakdownSnapshot(rawTokens: unknown): TokenSnapshot | null {
 
 function tokenCacheAmounts(rawTokens: unknown): { read: number; write: number } {
   const cacheObj = isRecord(rawTokens) ? safeGet(rawTokens, "cache") : undefined;
-  let cacheRead = 0;
-  let cacheWrite = 0;
+  let cacheRead: number | undefined;
+  let cacheWrite: number | undefined;
   if (isRecord(cacheObj)) {
-    const read = safeGet(cacheObj, "read");
-    const write = safeGet(cacheObj, "write");
-    if (typeof read === "number" && Number.isFinite(read)) cacheRead = read;
-    if (typeof write === "number" && Number.isFinite(write)) cacheWrite = write;
+    cacheRead = firstFiniteTokenValue(cacheObj, "read");
+    cacheWrite = firstFiniteTokenValue(cacheObj, "write");
   }
-  cacheRead += firstFiniteTokenValue(rawTokens, "cache_read", "cache_read_tokens") ?? 0;
-  cacheWrite += firstFiniteTokenValue(rawTokens, "cache_write", "cache_write_tokens") ?? 0;
-  return { read: cacheRead, write: cacheWrite };
+  // The flat names are another spelling of the same amounts, never extra.
+  return {
+    read: cacheRead ?? firstFiniteTokenValue(rawTokens, "cache_read", "cache_read_tokens") ?? 0,
+    write: cacheWrite ?? firstFiniteTokenValue(rawTokens, "cache_write", "cache_write_tokens") ?? 0,
+  };
 }
 
 function tokenSnapshotOf(rawTokens: unknown): TokenSnapshot {
@@ -5520,7 +5528,8 @@ function modelRefFromParts(
 ): MemberModelRef | null {
   if (hasControlChars(id) || hasControlChars(providerID)) return null;
   const variant = safeGet(raw, "variant");
-  if (typeof variant === "string" && variant.trim() !== "" && !hasControlChars(variant)) {
+  if (typeof variant === "string" && variant.trim() !== "") {
+    if (hasControlChars(variant)) return null;
     return { id, providerID, variant };
   }
   return { id, providerID };
@@ -5694,7 +5703,7 @@ function parseAgentOpts(raw: unknown): AgentOpts {
     if (typeof value !== "string" || value.trim() === "") {
       throw new WorkflowError(`agent opts.${key} must be a non-empty string`);
     }
-    return value;
+    return value.trim();
   };
   const role = stringField("role");
   if (role !== undefined) out.role = role;
@@ -5703,7 +5712,7 @@ function parseAgentOpts(raw: unknown): AgentOpts {
   const workspace = stringField("workspace");
   if (workspace !== undefined) out.workspace = workspace;
   const sessionID = stringField("sessionID");
-  if (sessionID !== undefined) out.sessionID = sessionID.trim();
+  if (sessionID !== undefined) out.sessionID = sessionID;
   if (Object.hasOwn(raw, "model") && raw["model"] !== undefined) out.model = raw["model"];
   return out;
 }
@@ -5970,6 +5979,7 @@ async function acquireCreatedWorkflowSession(
   const nextDepth = rt.callerDepth + 1;
   setWorkflowDepthActiveBestEffort(rt.setupLocationDir, createdID, true);
   await persistCreatedSessionDepth(rt, record, createdID, nextDepth, slotBox);
+  await handleLateCreatedWorkflowSession(rt, record, createdID, slotBox);
   commitCreatedWorkflowSession(rt, record, createdID, nextDepth, resolved, slotBox, agentName);
   return createdID;
 }
@@ -5991,7 +6001,7 @@ async function readAgentOutcomeAndTokens(
         }
       }
     } catch (error) {
-      record.logs.push(boundedEcho(`agent tokens snapshot ${sessionID} failed: ${detailText(error)}`));
+      appendWorkflowLog(record, `agent tokens snapshot ${sessionID} failed: ${detailText(error)}`);
     }
   }
   return outcome;
@@ -6044,6 +6054,11 @@ async function promptWorkflowAgentSession(
   assertBudgetScopeActive();
   assertBudgetDeadlineNotExceeded();
   assertNotCancelled(record);
+  if (reuseSession) {
+    await recordReusedSessionBaseline(rt, record, sessionID);
+    assertBudgetScopeActive();
+    assertNotCancelled(record);
+  }
   const promptFn = wfSessionFn(rt, "prompt");
   const promptText = `${promptArg}\nReply with ONLY a JSON value conforming to this JSON Schema:\n${JSON.stringify(schema)}`;
   try {
@@ -6195,7 +6210,7 @@ async function runBudgetWithDeadline(
 
 function trajectoryMessageStepIndex(message: unknown, rawIndex: number): number {
   const ownIndex = isRecord(message) && Object.hasOwn(message, "index") ? message["index"] : undefined;
-  return typeof ownIndex === "number" && Number.isSafeInteger(ownIndex) ? ownIndex : rawIndex;
+  return typeof ownIndex === "number" && Number.isSafeInteger(ownIndex) && ownIndex >= 0 ? ownIndex : rawIndex;
 }
 
 function trajectoryMessageTypeMatches(message: unknown, typeSet: ReadonlySet<string>): boolean {
@@ -6246,6 +6261,7 @@ function trajectoryMessageMatches(
 function isWorkflowCancelOrBudgetError(error: unknown): boolean {
   return (
     error instanceof BudgetExceeded ||
+    isParallelSiblingCancelledError(error) ||
     (error instanceof WorkflowError && error.message === "workflow cancelled")
   );
 }
@@ -6400,7 +6416,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
       record.callSeq += 1;
       const id8 = record.workflowId.split("-")[1] ?? "00000000";
       const memberName = `wf-${id8}-${record.callSeq}`;
-      const memberRole = ROLE_NAME_PATTERN.test(agentName) ? agentName : "worker";
+      const memberRole = ROLE_PATTERN.test(agentName) ? agentName : "worker";
       try {
         addMember(runDir, {
           name: memberName,
@@ -6449,9 +6465,7 @@ function createWorkflowPrimitives(rt: WorkflowRuntime, record: WorkflowRecord) {
     // use the schema unguarded (CodeQL #101/#102).
     const schemaParsed = parseWorkflowSchema(schemaRaw);
     if (schemaParsed === undefined) {
-      throw new WorkflowError(
-        "agent finish gate: schema is required for every agent call (no finish without a schema; pass a JSON Schema so the reply is parsed and validated)",
-      );
+      throw missingAgentSchemaError();
     }
     const schema: Record<string, unknown> = schemaParsed;
     const agentName = resolveWorkflowAgentName(rt, opts);
@@ -6781,23 +6795,28 @@ type WorkflowPrimitives = ReturnType<typeof createWorkflowPrimitives>;
  *   | { "$agent": {prompt, schema, opts?} } | { "$call": [name, args?] }
  *   | { "$tokens_used": true } | { "$trajectory": expr? }
  *   | { "$sleep": expr }
- * Every step's evaluated value is appended (bounded) to an internal trace;
+ * Every step's evaluated value is written (bounded) to the workflow log;
  * $result defaults to the last step value. The interpreter contains NO
  * dynamic code execution: specs are data walked by fixed TypeScript.
  */
 type WorkflowStepOutcome = { value: unknown; returned: boolean };
 type WorkflowTagOutcome = { matched: boolean; value: unknown };
 
-function traceWorkflowStepOutcome(record: WorkflowRecord, trace: unknown[], value: unknown): void {
+function logWorkflowStepOutcome(record: WorkflowRecord, value: unknown): void {
   if (value !== undefined) assertFiniteJsonNumbers(value, "workflow step result");
-  trace.push(value === undefined ? null : structuredClone(value));
-  if (trace.length > 512) trace.shift();
-  record.logs.push(boundedEcho(`step: ${toolResultText(value)}`));
-  while (record.logs.length > WORKFLOW_MAX_LOGS) record.logs.shift();
+  appendWorkflowLog(record, `step: ${toolResultText(value)}`);
+}
+
+/** Thrown before the prompt is evaluated, so its tool calls never run for an agent that cannot. */
+function missingAgentSchemaError(): WorkflowError {
+  return new WorkflowError(
+    "agent finish gate: schema is required for every agent call (no finish without a schema; pass a JSON Schema so the reply is parsed and validated)",
+  );
 }
 
 function formatTemplateValue(value: unknown): string {
-  return typeof value === "string" ? value : boundedEcho(toolResultText(value));
+  if (value === undefined || value === null) return "";
+  return typeof value === "string" ? value : stringifyWithBoundedFallback(value);
 }
 
 const WORKFLOW_OPERATORS: readonly string[] = [
@@ -6841,7 +6860,7 @@ async function runWorkflowSpec(
   let last: unknown = undefined;
   let result: unknown = undefined;
   let hasResult = false;
-  const trace: unknown[] = [];
+
   const AGENT_FIELDS = ["prompt", "schema", "opts"] as const;
   const AGENT_MANY_FIELDS = ["items", "prompt", "schema", "opts", "mode"] as const;
   const BUDGET_FIELDS = ["limits", "steps"] as const;
@@ -6914,6 +6933,7 @@ async function runWorkflowSpec(
   async function evalDollarAgent(call: unknown, depth: number): Promise<unknown> {
     if (!isRecord(call)) throw new WorkflowError("$agent requires an object {prompt, schema, opts?}");
     assertStepFields(call, "$agent", AGENT_FIELDS);
+    if (!Object.hasOwn(call, "schema")) throw missingAgentSchemaError();
     const prompt = await evalExpr(ownRead(call, "prompt"), depth + 1);
     const schema = Object.hasOwn(call, "schema") ? await evalExpr(call["schema"], depth + 1) : undefined;
     const opts = Object.hasOwn(call, "opts") ? await evalExpr(call["opts"], depth + 1) : undefined;
@@ -7034,6 +7054,7 @@ async function runWorkflowSpec(
     index: number,
   ): Promise<unknown> {
     return itemContext.run({ item, index }, async () => {
+      if (!Object.hasOwn(body, "schema")) throw missingAgentSchemaError();
       const promptValue = await evalExpr(ownRead(body, "prompt"));
       if (typeof promptValue !== "string") {
         throw new WorkflowError("agentMany.prompt must evaluate to a string (use $template with {{item}} for per-item text)");
@@ -7153,7 +7174,7 @@ async function runWorkflowSpec(
   for (const step of steps) {
     const r = await runStep(step);
     last = r.value;
-    traceWorkflowStepOutcome(record, trace, r.value);
+    logWorkflowStepOutcome(record, r.value);
     if (r.returned) {
       result = r.value;
       hasResult = true;
@@ -7589,7 +7610,7 @@ async function interruptSwarmMemberForKill(
   }
   try {
     const interruptResult = await interruptFn({ sessionID: sid });
-    const interruptedValue = isRecord(interruptResult) ? safeGet(interruptResult, "interrupted") : undefined;
+    const interruptedValue = isRecord(interruptResult) ? safeGet(interruptResult, "interrupted") : interruptResult;
     if (!isTarget) return false;
     return typeof interruptedValue === "boolean" ? interruptedValue : true;
   } catch (error) {
@@ -8646,7 +8667,7 @@ async function parseSwarmAddFields(
   }
   const brief = requireNonEmptyString(record, "brief");
   const roleOpt = optionalString(record, "role");
-  if (roleOpt !== undefined && (!ROLE_NAME_PATTERN.test(roleOpt) || roleOpt.length > 32)) {
+  if (roleOpt !== undefined && !ROLE_PATTERN.test(roleOpt)) {
     throw new InputError(`role is not a valid role name: ${boundedEcho(roleOpt)}`);
   }
   const modelRef = await optionalModelInput(ctx, record);
@@ -8868,7 +8889,8 @@ function recoverResumedMemberBriefPost(
   const addressed = board.some(
     (message) =>
       message.from === "coordinator" &&
-      (message.text === `@${memberName}` || message.text.startsWith(`@${memberName} `)),
+      message.text.startsWith(`@${memberName}`) &&
+      /^(?:\s|$)/.test(message.text.slice(memberName.length + 1)),
   );
   if (addressed) {
     throw new InputError(
@@ -8908,9 +8930,9 @@ async function promptResumedBoundMember(
   memberBrief: string,
   sessionID: string,
   briefSeq: number,
-): Promise<void> {
+): Promise<boolean> {
   const completionKey = swarmAddCompletionKey(state.runDir, memberName, sessionID, briefSeq);
-  if (state.setupState.completedSwarmAddKeys.has(completionKey)) return;
+  if (state.setupState.completedSwarmAddKeys.has(completionKey)) return false;
   const resumeMetadata =
     `[teamwork brief]\nrunId: ${state.runId}\nmemberName: ${memberName}\nbriefSeq: ${briefSeq}\n\n`;
   // #657: recheck immediately before the resume prompt.
@@ -8923,6 +8945,23 @@ async function promptResumedBoundMember(
     );
   }
   state.setupState.completedSwarmAddKeys.add(completionKey);
+  return true;
+}
+
+/** Apply a declared autoResume/maxAutoResumes/isolated to a member that already exists. */
+function updateResumedMemberFlags(state: SwarmAddState, memberName: string): void {
+  if (state.autoResume === undefined && state.maxAutoResumes === undefined && state.isolated === undefined) return;
+  try {
+    updateMember(state.runDir, memberName, {
+      ...(state.autoResume !== undefined ? { autoResume: state.autoResume } : {}),
+      ...(state.maxAutoResumes !== undefined ? { maxAutoResumes: state.maxAutoResumes } : {}),
+      ...(state.isolated !== undefined ? { isolated: state.isolated } : {}),
+    });
+  } catch (error) {
+    throw new InputError(
+      `swarm_add autoResume/maxAutoResumes/isolated update failed for member ${memberName}: ${detailText(error)}`,
+    );
+  }
 }
 
 async function resumeBoundSwarmMember(
@@ -8959,7 +8998,8 @@ async function resumeBoundSwarmMember(
   // #383: a re-declared allowance applies on the bound-resume
   // retry too — never silently ignored.
   applyResumedMemberQuota(state, memberName);
-  await promptResumedBoundMember(state, memberName, memberBrief, sessionID, briefPost.seq);
+  updateResumedMemberFlags(state, memberName);
+  const prompted = await promptResumedBoundMember(state, memberName, memberBrief, sessionID, briefPost.seq);
   const updatedExisting = registryMember(state.runDir, memberName) ?? existing;
   return {
     name: memberName,
@@ -8972,7 +9012,7 @@ async function resumeBoundSwarmMember(
     ...(updatedExisting.model !== null ? { model: updatedExisting.model } : {}),
     // Bound-session resume never forks; only the fetched-prefix path actually
     // injects context into the resumed prompt (native candidate omits forkMode).
-    ...(state.forkRequested && !state.nativeForkCandidate
+    ...(prompted && state.forkPrefix !== ""
       ? { forkMode: "context-injection" }
       : {}),
   };
@@ -9102,22 +9142,7 @@ function prepareUnboundSwarmMember(
   // Resume declaring an allowance: set it on the unbound record
   // before bind (#383), mirroring the model re-declare.
   updateUnboundMemberQuota(state, existing, memberName);
-  if (
-    existing !== null &&
-    (state.autoResume !== undefined || state.maxAutoResumes !== undefined || state.isolated !== undefined)
-  ) {
-    try {
-      updateMember(state.runDir, memberName, {
-        ...(state.autoResume !== undefined ? { autoResume: state.autoResume } : {}),
-        ...(state.maxAutoResumes !== undefined ? { maxAutoResumes: state.maxAutoResumes } : {}),
-        ...(state.isolated !== undefined ? { isolated: state.isolated } : {}),
-      });
-    } catch (error) {
-      throw new InputError(
-        `swarm_add autoResume update failed for member ${memberName}: ${detailText(error)}`,
-      );
-    }
-  }
+  if (existing !== null) updateResumedMemberFlags(state, memberName);
   // Resume with a resolved model (effort #235 or inherited #330):
   // re-declare it only when the stored record has no pin yet, or
   // when effort actually changed the model (#772 — never overwrite
@@ -9146,21 +9171,24 @@ async function createSwarmHostSession(
   roleAgent: string,
   wsPath: string,
   memberName: string,
-): Promise<{ sessionID: string; forkMode?: "native" | "context-injection"; forkNote?: string }> {
+): Promise<{ sessionID: string; forkPrefix: string; forkMode?: "native" | "context-injection"; forkNote?: string }> {
   const createArgs: Record<string, unknown> = {
     agent: roleAgent,
     location: { directory: wsPath },
     ...(plan.effectiveModelRef !== undefined ? { model: plan.effectiveModelRef } : {}),
   };
   let forkNote: string | undefined;
+  // Per member: one member's fallback copy must not reach a sibling whose
+  // own session was forked by the host.
+  let forkPrefix = state.forkPrefix;
   if (state.forkRequested && state.nativeForkCandidate && state.forkSourceSessionID !== null) {
-    const forked = await tryNativeSessionFork(state.ctx, state.forkSourceSessionID, createArgs);
-    if ("sessionID" in forked) return { sessionID: forked.sessionID, forkMode: "native" };
+    const forked = await tryNativeSessionFork(state.ctx, state.forkSourceSessionID, createArgs, (lateID) =>
+      discardWorkflowSession(state.ctx, state.activeWorkflow, lateID, "swarm_add late fork after timeout", state.runDir),
+    );
+    if ("sessionID" in forked) return { sessionID: forked.sessionID, forkPrefix: "", forkMode: "native" };
     forkNote = `the host could not fork the session (${boundedEcho(forked.failure)}); its recent messages were copied instead`;
     loudSignal(state.ctx, "warn", `[teamwork] WARN: swarm_add ${memberName}: ${forkNote}`);
-    if (state.forkPrefix === "") {
-      state.forkPrefix = await fetchForkPrefix(state.forkSourceSessionID, state.ctx);
-    }
+    forkPrefix = await fetchForkPrefix(state.forkSourceSessionID, state.ctx);
   }
   try {
     await assertSessionCanRun(state.ctx, wsPath, roleAgent, plan.effectiveModelRef);
@@ -9168,8 +9196,8 @@ async function createSwarmHostSession(
     const createdID = createdSessionID(created);
     if (createdID === null) throw new Error("session.create returned no session id");
     return state.forkRequested
-      ? { sessionID: createdID, forkMode: "context-injection", ...(forkNote !== undefined ? { forkNote } : {}) }
-      : { sessionID: createdID };
+      ? { sessionID: createdID, forkPrefix, forkMode: "context-injection", ...(forkNote !== undefined ? { forkNote } : {}) }
+      : { sessionID: createdID, forkPrefix };
   } catch (error) {
     throw new InputError(
       `swarm_add session.create step failed for member ${memberName} (unbound record remains; retry swarm_add to resume): ${detailText(error)}`,
@@ -9223,15 +9251,8 @@ async function bindSwarmMemberSession(
   } catch (error) {
     // #562: bind refusal (e.g. a concurrent kill) must not strand the
     // just-created host session with no registry reference — remove it
-    // best-effort and drop it from workflow session tracking before
-    // returning the bind-step error.
+    // best-effort before returning the bind-step error.
     await discardWorkflowSession(state.ctx, state.activeWorkflow, sessionID, "swarm_add bind step failed", state.runDir);
-    if (state.activeWorkflow !== undefined) {
-      for (const owner of workflowChain(state.activeWorkflow)) {
-        owner.sessions.delete(sessionID);
-        owner.createdSessions.delete(sessionID);
-      }
-    }
     throw new InputError(
       `swarm_add bind step failed for member ${memberName} session ${boundedEcho(sessionID)}: ${detailText(error)}`,
     );
@@ -9280,6 +9301,7 @@ async function promptNewSwarmMember(
   memberBrief: string,
   sessionID: string,
   briefSeq: number,
+  forkPrefix: string,
 ): Promise<void> {
   // Brief metadata block: the worker's first board_wait contract
   // needs its exact member name and the brief seq; the coordinator
@@ -9291,7 +9313,7 @@ async function promptNewSwarmMember(
     await discardLateSwarmAddSession(state, sessionID, "swarm_add late prompt");
   }
   try {
-    await state.promptFn({ sessionID, text: `${briefMetadata}${state.forkPrefix}${memberBrief}` });
+    await state.promptFn({ sessionID, text: `${briefMetadata}${forkPrefix}${memberBrief}` });
   } catch (error) {
     throw new InputError(
       `swarm_add prompt step failed for member ${memberName} session ${boundedEcho(sessionID)} (member and session exist, brief board seq ${briefSeq}): ${detailText(error)}`,
@@ -9325,13 +9347,14 @@ async function addNewSwarmMember(
       await discardLateSwarmAddSession(state, sessionID, "swarm_add late create");
     }
     const persistedDepth = await persistSwarmSessionDepth(state, sessionID);
-    // #553: commit the reservation to ancestor records now that a
-    // host session exists (outer sessions/cleanup include it).
+    await bindSwarmMemberSession(state, memberName, sessionID, roleAgent, effectiveRole);
+    // #553: commit the reservation to ancestor records once the member holds
+    // the session (outer sessions/cleanup include it). A refused bind
+    // discards the session and gives the reserved slot back instead.
     if (workflowSlot !== null) {
       commitAgentSlot(workflowSlot, sessionID);
       workflowSlot = null;
     }
-    await bindSwarmMemberSession(state, memberName, sessionID, roleAgent, effectiveRole);
     registerBoundSessionID(state.setupState, sessionID, memberName);
     state.setupState.workflowSessionDepths.set(sessionID, persistedDepth);
     // #657: recheck before the board post; a tripped workflow discards
@@ -9340,7 +9363,7 @@ async function addNewSwarmMember(
       await discardLateSwarmAddSession(state, sessionID, "swarm_add late bind");
     }
     const briefMessage = postNewSwarmBrief(state, existing, memberName, memberBrief, sessionID);
-    await promptNewSwarmMember(state, memberName, memberBrief, sessionID, briefMessage.seq);
+    await promptNewSwarmMember(state, memberName, memberBrief, sessionID, briefMessage.seq, createdSession.forkPrefix);
     state.setupState.completedSwarmAddKeys.add(
       swarmAddCompletionKey(state.runDir, memberName, sessionID, briefMessage.seq),
     );
@@ -9403,7 +9426,9 @@ async function swarmMemberFromPlan(
   plan: ResolvedSwarmAddPlan,
   parentMember: string,
 ): Promise<Record<string, unknown>> {
-  const existing = plan.existing;
+  // Earlier members of the same call were created in between, so the planned
+  // record can be out of date: read it again before deciding.
+  const existing = plan.existing === null ? null : (registryMember(state.runDir, plan.name) ?? plan.existing);
   if (existing !== null && existing.state === "killed") {
     throw new InputError(`member ${plan.name} is killed and its name cannot be reused`);
   }
@@ -9710,22 +9735,14 @@ async function renderHostDefaultModelText(ctx: unknown): Promise<string> {
   if (defaultFn === undefined) return defaultText;
   try {
     const rawDefault = await defaultFn(undefined);
-    const recordDefault =
-      isRecord(rawDefault) && isRecord(safeGet(rawDefault, "data"))
-        ? (safeGet(rawDefault, "data") as Record<string, unknown>)
-        : rawDefault;
-    if (isRecord(recordDefault)) {
-      const providerID = safeGet(recordDefault, "providerID");
-      const id = safeGet(recordDefault, "id") ?? safeGet(recordDefault, "modelID");
-      if (
-        typeof providerID === "string" &&
-        typeof id === "string" &&
-        providerID.trim() !== "" &&
-        id.trim() !== ""
-      ) {
-        defaultText = `${escapeControlChars(providerID)}/${escapeControlChars(id)}`;
-      }
-    }
+    // The host may answer "provider/model" or a record, bare or under `data`.
+    // Only shown, never used as a reference, so odd characters are escaped.
+    const value = safeGet(rawDefault, "data") ?? rawDefault;
+    const text = nonEmptyModelString(value);
+    const providerID = nonEmptyModelString(safeGet(value, "providerID"));
+    const id = nonEmptyModelString(safeGet(value, "id") ?? safeGet(value, "modelID"));
+    if (text !== undefined) defaultText = escapeControlChars(text);
+    else if (id !== undefined) defaultText = escapeControlChars(providerID === undefined ? id : `${providerID}/${id}`);
   } catch {
     defaultText = "unknown";
   }
@@ -10253,13 +10270,15 @@ async function removeKilledMemberSession(
       details.push(`${prefix}session.remove: ${detailText(error)}`);
     }
   }
-  assertWorkflowToolCallActive(activeWorkflow);
   // #325: forget the killed session locally (registry scan
   // remains the cross-process authority for its record).
   unregisterBoundSessionID(setupState, sid);
   if (sessionRemoved) {
     setWorkflowDepthActiveBestEffort(resolveCwd(ctx), sid, false);
   }
+  // Only after the local bookkeeping: a cancel must not leave a removed
+  // session registered as this member's.
+  assertWorkflowToolCallActive(activeWorkflow);
 }
 
 function postKilledMemberBoardNotice(
@@ -12279,7 +12298,7 @@ function registerTools(
         runId: runIdSchema(),
         name: memberSchema("Base member name (fan-out appends -1..-n)."),
         brief: { type: "string", minLength: 1, maxLength: MAX_BOARD_TEXT_BYTES, description: "Brief text posted as `@name <brief>` and prompted to the new session (the posted form is byte-capped; enforced in the tool body, #400)." },
-        role: { type: "string", pattern: ROLE_NAME_PATTERN.source, minLength: 1, maxLength: 32, description: "Agent/role name (default worker; at most 32 characters, mirroring core ROLE_PATTERN); host validates custom agents loudly." },
+        role: { type: "string", pattern: ROLE_PATTERN.source, minLength: 1, maxLength: 32, description: "Agent/role name (default worker; at most 32 characters, mirroring core ROLE_PATTERN); host validates custom agents loudly." },
         model: {
           ...modelSchema(),
           description:
@@ -13003,16 +13022,23 @@ type WorkflowSessionRemovalOutcome = { ok: true } | { ok: false; reason: string 
 
 function trajectoryToolNamesOf(message: unknown): string[] {
   const names: string[] = [];
+  // A tool is named directly, or as an object that carries the name.
+  const pushFirstName = (...candidates: unknown[]): void => {
+    for (const candidate of candidates) {
+      const name = isRecord(candidate) ? safeGet(candidate, "name") : candidate;
+      if (typeof name !== "string" || name === "") continue;
+      names.push(name);
+      return;
+    }
+  };
   if (!isRecord(message)) return names;
-  const direct = safeGet(message, "tool") ?? safeGet(message, "toolName");
-  if (typeof direct === "string") names.push(direct);
+  pushFirstName(safeGet(message, "tool"), safeGet(message, "toolName"));
   for (const partKey of ["parts", "content"]) {
     const parts = safeGet(message, partKey);
     if (!Array.isArray(parts)) continue;
     for (const part of parts) {
       if (!isRecord(part)) continue;
-      const candidate = safeGet(part, "tool") ?? safeGet(part, "name") ?? safeGet(part, "toolName");
-      if (typeof candidate === "string") names.push(candidate);
+      pushFirstName(safeGet(part, "tool"), safeGet(part, "name"), safeGet(part, "toolName"));
     }
   }
   return names;
@@ -19842,7 +19868,10 @@ function preflightBoardPost(
   isDone: boolean,
 ): { authorEntry: ReturnType<typeof registryMemberEntry>; resolvedHomeChannel: string } {
   const authorEntry = registryMemberEntry(runDir, from);
-  const resolvedHomeChannel = homeChannel ?? authorEntry.member?.channels[0] ?? "main";
+  // An author whose first channel was archived still has somewhere to post.
+  const usableChannel = (name: string): boolean =>
+    name === "main" || authorEntry.channels.some((entry) => entry.name === name && !entry.archived);
+  const resolvedHomeChannel = homeChannel ?? authorEntry.member?.channels.find(usableChannel) ?? "main";
   if (resolvedHomeChannel !== "main") {
     const channelRecord = authorEntry.channels.find((entry) => entry.name === resolvedHomeChannel);
     if (channelRecord === undefined) {
@@ -20210,7 +20239,7 @@ function guardHostLogResult(result: unknown, boundedMessage: string, failures: s
   if (!isThenableValue(result)) return;
   Promise.resolve(result).catch((error: unknown) => {
     try {
-      console.warn(`${boundedMessage} [log delivery rejected: ${errorMessage(error)}]`);
+      console.warn(`${boundedMessage} [log delivery rejected: ${capErrorText(errorMessage(error))}]`);
     } catch (fallbackError) {
       failures.push(errorMessage(fallbackError));
     }
@@ -24004,7 +24033,7 @@ const plugin = {
               transformFired = true;
               clearWatchdog();
               const fireGeneration = ++transformFireCounter;
-              const namesBeforeFire = new Set(cumulativeRegistered);
+
               // CR (PR #1325): this fire's own `notes` entries, by identity,
               // so duplicate-only cleanup removes only what this fire wrote
               // — never notes other fires appended meanwhile.
@@ -24021,8 +24050,10 @@ const plugin = {
               };
               // #1311: this name was re-registered by a later transform fire;
               // this fire's late settlement no longer owns it.
+              // Only a confirmed later claim makes this fire's rejection moot:
+              // while it is pending, nothing stands in the catalog yet.
               const isSupersededByLaterFire = (name: string): boolean =>
-                (latestRegisteringFire.get(name) ?? 0) > fireGeneration;
+                (latestRegisteringFire.get(name) ?? 0) > fireGeneration && confirmedRegistered.has(name);
               const rollbackRejectedAdd = (toolDef: ToolDefinition): void => {
                 // CR (PR #1325): prune the provisional entry only when no
                 // claim for the name ever confirmed and none is still
@@ -24030,7 +24061,6 @@ const plugin = {
                 // and when every attempt has failed the name must go.
                 if (confirmedRegistered.has(toolDef.name)) return;
                 if ((pendingAddAttempts.get(toolDef.name) ?? 0) > 0) return;
-                if ((latestRegisteringFire.get(toolDef.name) ?? 0) > fireGeneration) return;
                 latestRegisteringFire.delete(toolDef.name);
                 toolExecuteRegistry.delete(toolDef.name);
                 cumulativeRegistered.delete(toolDef.name);
@@ -24047,11 +24077,7 @@ const plugin = {
                   localFailure !== undefined &&
                   !localOtherFailure &&
                   localAddFailedNames.length > 0 &&
-                  localAddFailedNames.every(
-                    (name) =>
-                      confirmedRegistered.has(name) ||
-                      (namesBeforeFire.has(name) && cumulativeRegistered.has(name) && confirmedRegistered.has(name)),
-                  );
+                  localAddFailedNames.every((name) => confirmedRegistered.has(name));
                 if (duplicateOnlyFailure) {
                   // CR (PR #1325): remove only this fire's own failure
                   // notes; other fires' notes/toolsFailure stand.
@@ -24143,7 +24169,7 @@ const plugin = {
                           // the catalog — this late rejection must neither
                           // prune it nor degrade this setup. When every
                           // claim failed, rollback+degrade still happen.
-                          if (!isSupersededByLaterFire(toolDef.name) || !confirmedRegistered.has(toolDef.name)) {
+                          if (!isSupersededByLaterFire(toolDef.name)) {
                             rollbackRejectedAdd(toolDef);
                             if (!cleanupCalled) {
                               localAddFailedNames.push(toolDef.name);
@@ -24405,25 +24431,39 @@ function setWorkflowSnapshot(record: WorkflowRecord, sessionID: string, snapshot
       break;
     }
   }
-  for (const owner of chain) owner.snapshots.set(sessionID, snapshot);
-  const scopes = activeBudgetScopes();
-  if (scopes.length === 0) return;
   // #1125: charge only the delta recorded while the scope is active, so
   // reused/pre-scope session totals and pre-scope snapshots stay outside a
-  // nested scope's token cap.
-  const delta: TokenSnapshot = {
-    input: Math.max(0, snapshot.input - (previous?.input ?? 0)),
-    output: Math.max(0, snapshot.output - (previous?.output ?? 0)),
-    reasoning: Math.max(0, snapshot.reasoning - (previous?.reasoning ?? 0)),
-    cacheRead: Math.max(0, snapshot.cacheRead - (previous?.cacheRead ?? 0)),
-    total: Math.max(0, snapshot.total - (previous?.total ?? 0)),
-  };
-  for (const scope of scopes) {
-    scope.tokens.input += delta.input;
-    scope.tokens.output += delta.output;
-    scope.tokens.reasoning += delta.reasoning;
-    scope.tokens.cacheRead += delta.cacheRead;
-    scope.tokens.total += delta.total;
+  // nested scope's token cap. Each scope compares against what its own
+  // workflow last saw: a nested run's snapshot of a shared session can be
+  // older than its parent's.
+  const scopes = activeBudgetScopes().map((scope) => ({
+    scope,
+    before: scope.owner.snapshots.get(sessionID) ?? previous,
+  }));
+  for (const owner of chain) owner.snapshots.set(sessionID, snapshot);
+  for (const { scope, before } of scopes) {
+    for (const key of ["input", "output", "reasoning", "cacheRead", "total"] as const) {
+      scope.tokens[key] += Math.max(0, snapshot[key] - (before?.[key] ?? 0));
+    }
+  }
+}
+
+/**
+ * Record what a reused session had already spent before this turn, without
+ * charging it, so a budget scope pays only for the turn it runs.
+ */
+async function recordReusedSessionBaseline(rt: WorkflowRuntime, record: WorkflowRecord, sessionID: string): Promise<void> {
+  if (activeBudgetScopes().length === 0) return;
+  const getFn = hostFn(rt.hostCtx, "session", "get");
+  if (getFn === undefined) return;
+  try {
+    const rawGet = await getFn({ sessionID });
+    const tokens = safeGet(rawGet, "tokens");
+    if (tokens === undefined || tokens === null) return;
+    const baseline = tokenSnapshotOf(tokens);
+    for (const owner of workflowChain(record)) owner.snapshots.set(sessionID, baseline);
+  } catch (error) {
+    appendWorkflowLog(record, `agent tokens baseline ${sessionID} failed: ${detailText(error)}`);
   }
 }
 
@@ -24521,7 +24561,7 @@ async function refreshSnapshots(rt: WorkflowRuntime, record: WorkflowRecord): Pr
       if (record.cancelled || record.settled || budgetScopeCancelled() || parallelScopeCancelled()) {
         throw error;
       }
-      record.logs.push(boundedEcho(`tokens snapshot ${sessionID} failed: ${detailText(error)}`));
+      appendWorkflowLog(record, `tokens snapshot ${sessionID} failed: ${detailText(error)}`);
     }
   }
 }
@@ -24554,7 +24594,7 @@ function budgetBreachesForScope(
   skipAgentCap: boolean,
 ): string[] {
   const breaches: string[] = [];
-  if (scope.deadlineMs !== undefined && Date.now() > scope.deadlineMs) {
+  if (scope.deadlineMs !== undefined && Date.now() >= scope.deadlineMs) {
     breaches.push("max_seconds deadline exceeded");
   }
   if (!skipAgentCap) breaches.push(...agentBudgetBreaches(scope, mode));
@@ -24837,7 +24877,7 @@ function collectSelectorMatches(
       seen.add(info.key);
       matches.push({ id: info.id, providerID: info.providerID });
     } else if (ci) {
-      seen.add(info.key);
+      // Not marked as seen: a later entry for the same model may match exactly.
       if (!ciMatches.some((entryMatch) => entryMatch.id === info.id && entryMatch.providerID === info.providerID)) {
         ciMatches.push({ id: info.id, providerID: info.providerID });
       }
@@ -25093,7 +25133,7 @@ function parseFanoutPlan(input: Record<string, unknown>): FanoutPlan {
   return { count, slices };
 }
 
-const ROLE_NAME_PATTERN = /^[a-z][a-z0-9-]*$/;
+
 
 /** Role agent for `session.create`: same-named agents pass through unchanged (host validates loudly). */
 function roleAgentForRole(role: string): string {
@@ -25111,7 +25151,7 @@ function optionalString(input: Record<string, unknown>, field: string): string |
 function assertBudgetDeadlineNotExceeded(): void {
   const now = Date.now();
   for (const scope of activeBudgetScopes()) {
-    if (scope.deadlineMs !== undefined && now > scope.deadlineMs) {
+    if (scope.deadlineMs !== undefined && now >= scope.deadlineMs) {
       notifyActiveParallelScopeCancelled();
       throw new BudgetExceeded("workflow budget exceeded: max_seconds deadline exceeded");
     }
