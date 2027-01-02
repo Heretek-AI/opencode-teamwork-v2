@@ -17586,6 +17586,25 @@ export function rotateTeamworkOrchestrator(
   return { progress: writtenProgress, plan: validatedPlan, generation: nextGeneration, handoffPath };
 }
 
+/** Take back a rotation whose successor never started. Verdicts recorded in between stay. */
+export function undoTeamworkRotation(runDir: string, before: TeamworkProgressArtifact, options?: StoreOptions): void {
+  const plan = loadTeamworkPlan(runDir, options);
+  const progress = loadTeamworkProgress(runDir, options);
+  if (plan === undefined || progress?.generation !== before.generation + 1) return;
+  const now = new Date().toISOString();
+  writeTeamworkPlan(runDir, { ...plan, activeGeneration: before.generation, updatedAt: now }, options);
+  writeTeamworkProgress(
+    runDir,
+    {
+      ...progress,
+      generation: before.generation,
+      ...(progress.phase === "rotating" ? { phase: before.phase, finalAudit: before.finalAudit } : {}),
+      updatedAt: now,
+    },
+    options,
+  );
+}
+
 function validateTeamworkSessionRecord(raw: unknown, what: string): TeamworkSessionRecord {
   const code: RunErrorCode = "invalid_session";
   if (!isRecord(raw)) fail(code, `${what} must be an object`);

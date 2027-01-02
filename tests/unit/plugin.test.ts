@@ -1832,14 +1832,14 @@ describe("permission hook shape variants + verified deny (#169)", () => {
     }
   });
 
-  test("non-extensible event: deny is loud and the handler never throws", () => {
+  test("frozen event: deny is loud and the handler never throws", () => {
     const { ctx, permissionHandlers } = fakeContext();
     plugin.setup(ctx);
     const handler = permissionHandlers.get("evaluate");
     if (!handler) throw new Error("permission evaluate handler not registered");
-    const sealed = Object.preventExtensions({ agent: "narrator", action: "shell", effect: "allow" });
+    const frozen = Object.freeze({ agent: "narrator", action: "shell", effect: "allow" });
     const lines = captureWarnLines(() => {
-      expect(() => handler(sealed)).not.toThrow();
+      expect(() => handler(frozen)).not.toThrow();
     });
     expect(lines.join("\n")).toContain("[teamwork] WARN: permission deny not applied");
     expect(lines.join("\n")).toContain("narrator");
