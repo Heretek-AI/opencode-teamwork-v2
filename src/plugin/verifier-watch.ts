@@ -125,8 +125,12 @@ export function verifierReport(sessionID: string): VerifierReport | null {
   }
   return {
     notice: lines.length === 0 ? "" : `\n\nAdded by the plugin:\n${lines.join("\n")}`,
-    end: () => void watches().delete(sessionID),
-    goOn: () => void watches().set(sessionID, now),
+    end: () => {
+      watches().delete(sessionID);
+    },
+    goOn: () => {
+      watches().set(sessionID, now);
+    },
   };
 }
 

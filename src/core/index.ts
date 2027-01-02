@@ -1061,15 +1061,30 @@ export interface WorktreeState {
 /** Above this size a file is told apart by size and times instead of by content. Only the change time cannot be set back. */
 const WORKTREE_HASH_MAX_BYTES = 8 * 1024 * 1024;
 
+/** Looks at what it opened, not at the path again, so a file swapped for a pipe meanwhile cannot hang the host. */
 function worktreeFileMark(path: string): string {
+  let fd: number | null = null;
   try {
-    const stats = lstatSync(path);
-    if (stats.isSymbolicLink()) return `link ${readlinkSync(path)}`;
+    fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
+    const stats = fstatSync(fd);
     if (stats.isDirectory()) return nestedWorktreeMark(path);
     if (!stats.isFile()) return "other";
     const mode = stats.mode & 0o111 ? "x" : "-";
     if (stats.size > WORKTREE_HASH_MAX_BYTES) return `${mode} ${stats.size} ${stats.mtimeMs} ${stats.ctimeMs}`;
-    return `${mode} ${createHash("sha256").update(readFileSync(path)).digest("hex")}`;
+    return `${mode} ${createHash("sha256").update(readFileSync(fd)).digest("hex")}`;
+  } catch (error) {
+    const code = errorCode(error) ?? "";
+    if (code === "ELOOP") return linkMark(path);
+    // Windows opens no directory.
+    return code === "EISDIR" ? nestedWorktreeMark(path) : `unreadable ${code}`;
+  } finally {
+    if (fd !== null) closeSyncGuarded(fd);
+  }
+}
+
+function linkMark(path: string): string {
+  try {
+    return `link ${readlinkSync(path)}`;
   } catch (error) {
     return `unreadable ${errorCode(error) ?? ""}`;
   }

@@ -261,3 +261,17 @@ test("with very many checks at once the oldest say that nothing was compared", (
   for (let index = 1; index <= 100; index += 1) verifierReport(`ses_many_${index}`)?.end();
   verifierReport("ses_first")?.end();
 });
+
+test("links count by where they point, and a pipe does not block the comparison", () => {
+  const link = join(project, "link.ts");
+  symlinkSync("a.ts", link);
+  expect(since(() => write("a.ts", "1\n"))).toEqual(["a.ts"]);
+  expect(since(() => {
+    rmSync(link);
+    symlinkSync("b.ts", link);
+  })).toEqual(["link.ts"]);
+  expect(since(() => {
+    rmSync(join(project, "b.ts"));
+    expect(Bun.spawnSync(["mkfifo", join(project, "b.ts")]).exitCode).toBe(0);
+  })).toEqual(["b.ts"]);
+});
