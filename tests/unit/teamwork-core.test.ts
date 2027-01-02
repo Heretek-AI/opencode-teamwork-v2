@@ -27,6 +27,7 @@ import {
   teamworkScratchDir,
   teamworkScratchPath,
   transitionTeamworkPhase,
+  undoTeamworkRotation,
   validateTeamworkSessionMap,
   writeTeamworkPlan,
   writeTeamworkProgress,
@@ -553,6 +554,22 @@ describe("teamwork core request, approval gate, plan ownership and artifacts", (
     const passed = passRemainingGates(runDir, "tree-new");
     expect(passed.milestonePassed).toBe(true);
     expect(passed.progress.phase).toBe("final_audit");
+  });
+
+  test("a rotation taken back restores the final audit, unless the plan reopened a milestone meanwhile", () => {
+    for (const revised of [false, true]) {
+      const { runId, runDir } = makeApprovedRun(`undo ${revised}`);
+      writeTeamworkPlan(runDir, makePlan(runId, { goal: `undo ${revised}` }));
+      for (const gate of ["test_writer", "reviewer"] as const)
+        recordTeamworkGateVerdict(runDir, { milestoneId: "m1", gate, verdict: "PASS", evidence: `${gate} pass` });
+      const before = passRemainingGates(runDir).progress;
+      expect(before.phase).toBe("final_audit");
+      const { plan } = rotateTeamworkOrchestrator(runDir);
+      if (revised) writeTeamworkPlan(runDir, { ...plan, milestones: plan.milestones.map((milestone) => ({ ...milestone, title: "More work" })) });
+      undoTeamworkRotation(runDir, before);
+      expect(loadTeamworkProgress(runDir)).toMatchObject({ generation: 1, phase: revised ? "verifying" : "final_audit" });
+      expect(loadTeamworkPlan(runDir)?.activeGeneration).toBe(1);
+    }
   });
 
   test("gate verdicts clear final audit and terminal runs reject gate and audit updates", () => {

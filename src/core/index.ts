@@ -3881,26 +3881,38 @@ export function stripJsoncSyntax(text: string): string {
   return noComments.replace(/"(?:\\.|[^"\\])*"|,(?=\s*[}\]])/g, (t) => (t.startsWith('"') ? t : ""));
 }
 
-/** A fence on its own line, or one at the end of a line of text, as in `@name ```ts`. */
-const CODE_FENCE_OPEN = /^([ \t>]*)(`{3,}(?=[^`]*$)|~{3,})|^(.*\s)(`{3,})[^\s`]*[ \t]*$/;
+const CODE_FENCE_LINE = /^[ \t>]*(`{3,}(?=[^`]*$)|~{3,})/;
+/** A fence at the end of a line of text, as in `@name ```ts`. */
+const CODE_FENCE_AFTER_TEXT = /^(.*\s)(`{3,})[^\s`]*[ \t]*$/;
 
 /**
  * Closed fenced code blocks: how much of each of their lines is still text.
  * An unclosed fence is plain text, so a forgotten one hides nobody's name.
+ * One inside a `> ` quote ends with the quote, closed or not.
  */
 function fencedCodeLines(lines: readonly string[]): Map<number, number> {
   const fenced = new Map<number, number>();
-  let open: { fence: string; line: number; textLength: number } | null = null;
+  let open: { fence: string; line: number; textLength: number; quoted: boolean } | null = null;
+  const close = (from: { line: number; textLength: number }, last: number): void => {
+    for (let at = from.line; at <= last; at += 1) fenced.set(at, at === from.line ? from.textLength : 0);
+  };
   for (const [index, line] of lines.entries()) {
+    const quoted = /^[ \t]*>/.test(line);
+    if (open?.quoted === true && !quoted) {
+      close(open, index - 1);
+      open = null;
+    }
     if (open === null) {
-      const match = CODE_FENCE_OPEN.exec(line);
-      const fence = match?.[2] ?? match?.[4];
-      if (fence !== undefined) open = { fence, line: index, textLength: match?.[3]?.length ?? 0 };
+      const afterText = CODE_FENCE_AFTER_TEXT.exec(line);
+      const fence = CODE_FENCE_LINE.exec(line)?.[1];
+      if (fence !== undefined) open = { fence, line: index, textLength: 0, quoted };
+      else if (afterText !== null) open = { fence: afterText[2] ?? "", line: index, textLength: afterText[1]?.length ?? 0, quoted };
       continue;
     }
+    if (quoted !== open.quoted) continue;
     const text = line.replace(/^[ \t>]*/, "").trimEnd();
     if (text.length < open.fence.length || text !== open.fence.charAt(0).repeat(text.length)) continue;
-    for (let at = open.line; at <= index; at += 1) fenced.set(at, at === open.line ? open.textLength : 0);
+    close(open, index);
     open = null;
   }
   return fenced;
@@ -3911,16 +3923,20 @@ function withoutCodeSpans(line: string): string {
   const runs = [...line.matchAll(/`+/g)];
   let out = "";
   let from = 0;
-  for (let index = 0; index < runs.length; index += 1) {
+  let index = 0;
+  while (index < runs.length) {
     const open = runs[index];
     if (open === undefined) break;
     let closeIndex = index + 1;
     while (closeIndex < runs.length && runs[closeIndex]?.[0].length !== open[0].length) closeIndex += 1;
     const close = runs[closeIndex];
-    if (close === undefined) continue;
+    if (close === undefined) {
+      index += 1;
+      continue;
+    }
     out += `${line.slice(from, open.index)} `;
     from = close.index + close[0].length;
-    index = closeIndex;
+    index = closeIndex + 1;
   }
   return out + line.slice(from);
 }
@@ -17668,19 +17684,25 @@ export function rotateTeamworkOrchestrator(
   return { progress: writtenProgress, plan: validatedPlan, generation: nextGeneration, handoffPath };
 }
 
-/** Take back a rotation whose successor never started. Verdicts recorded in between stay. */
+/**
+ * Take back a rotation whose successor never started. Verdicts recorded in
+ * between stay, and so does a plan change: with a milestone open again, the
+ * final audit it interrupted no longer stands.
+ */
 export function undoTeamworkRotation(runDir: string, before: TeamworkProgressArtifact, options?: StoreOptions): void {
   const plan = loadTeamworkPlan(runDir, options);
   const progress = loadTeamworkProgress(runDir, options);
   if (plan === undefined || progress?.generation !== before.generation + 1) return;
   const now = new Date().toISOString();
+  const stands = before.phase !== "final_audit" || allMilestonesVerified(plan, progress);
+  const resumed = stands ? { phase: before.phase, finalAudit: before.finalAudit } : { phase: "verifying" as const, finalAudit: null };
   writeTeamworkPlan(runDir, { ...plan, activeGeneration: before.generation, updatedAt: now }, options);
   writeTeamworkProgress(
     runDir,
     {
       ...progress,
       generation: before.generation,
-      ...(progress.phase === "rotating" ? { phase: before.phase, finalAudit: before.finalAudit } : {}),
+      ...(progress.phase === "rotating" ? resumed : {}),
       updatedAt: now,
     },
     options,

@@ -136,6 +136,15 @@ describe("#1444 workflow errors and templates", () => {
     expect(h.calls.find((entry) => entry.step === "create")?.input["agent"]).toBe("worker");
   });
 
+  test("a workspace directory keeps its name as written", async () => {
+    const h = host();
+    for (const workspace of [projectDir, `${projectDir} `]) {
+      mkdirSync(workspace, { recursive: true });
+      await h.workflow([agent("go", { model: MODEL, workspace })]);
+      expect(JSON.stringify(h.calls.filter((entry) => entry.step === "create").at(-1)?.input)).toContain(JSON.stringify(workspace));
+    }
+  });
+
   test("a sibling's budget breach is the error the workflow reports", async () => {
     const h = host(
       { get: ({ sessionID }) => ({ id: sessionID, model: MODEL, outcome: "succeeded", tokens: { input: 500, output: 1 } }) },
@@ -167,7 +176,7 @@ describe("#1444 workflow token accounting", () => {
     const steps = [{ budget: { limits: { max_tokens: 50 }, steps: [agent("again", { sessionID: reused }), { return: { $tokens_used: true } }] } }];
     const result = await h.workflow(steps, { runId: run.runId });
     expect(errorOf(result)).toBe("");
-    expect(JSON.stringify(result["result"])).toContain("20");
+    expect((result["result"] as Json)["total_tokens"]).toBe(20);
     const over = [{ budget: { limits: { max_tokens: 10 }, steps: [agent("again", { sessionID: reused })] } }];
     expect((await h.workflow(over, { runId: run.runId }))["status"]).toBe("failed");
   });
@@ -327,7 +336,8 @@ describe("#1444 tool registration", () => {
         for (const reject of fires[fire] ?? []) reject(new Error("refused"));
         await sleep(10);
       }
-      expect(logs.filter((line) => line.includes("registered 0 tools")).length).toBeGreaterThan(0);
+      // Counted from the tools still callable; the last count is the one that holds.
+      expect(logs.filter((line) => /registered \d+ tools/.test(line)).at(-1)).toContain("registered 0 tools");
     }
   });
 });

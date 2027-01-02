@@ -77,6 +77,8 @@ describe("#1445 names in quoted code", () => {
     const quoted = [
       `see\n${fence}ts\n@alice run\n@#build\n${fence}\n@bob go`,
       `> ${fence}\n> @alice\n> ${fence}\n@bob`,
+      `> ${fence}\n> @alice\n\n@bob please review\n${fence}`,
+      `${fence}\n@alice\n> ${fence}\n@alice\n${fence}\n@bob`,
       `~~~\n@alice ${fence}\n~~~~\n@bob`,
       "``@alice `x` @#build`` @bob",
       "`@alice` @bob `@#build`",
@@ -172,7 +174,7 @@ describe("#1445 CLI and scripts", () => {
       collectDoctorInfo({
         projectDir: root,
         configPath,
-        env: { ...process.env, ...(content === undefined ? {} : { OPENCODE_CONFIG_CONTENT: content }) },
+        env: { ...process.env, OPENCODE_CONFIG_CONTENT: content ?? "" },
         probeVersion: () => "1.0.0",
       } as never);
     expect(info().configError).toBeNull();

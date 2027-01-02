@@ -14,12 +14,12 @@ All notable changes documented here (Keep a Changelog, Semver).
 
 ### Fixed
 
-- When the successor of a `/teamwork` Orchestrator could not start, the run was left with nobody in charge. The old Orchestrator is now replaced only once its successor runs, and keeps the run otherwise.
+- When the successor of a `/teamwork` Orchestrator could not start, the run was left with nobody in charge. The old Orchestrator is now replaced only once its successor runs, and keeps the run otherwise. Only the current generation may lead, so never two of them at once.
 - `/teamwork` refused to replace a worker on the same files only after it had stopped it. Everything is checked first now, and a worker that cannot be stopped keeps its files.
 - Isolation reaches workers with a role name of their own, and a session that could not be looked up no longer counts as unrestricted.
 - A stopped member is restarted by `board_post resumeStopped` only for somebody who may prompt it.
 - Read-only swarm roles may not edit, and a `/teamwork` specialist cannot rewrite the request it works on.
-- Workflow budgets count a reused session's own turn only, and cached tokens once.
+- Workflow budgets and `$tokens_used` count only what this workflow spent in a reused session, and cached tokens once.
 - `swarm_add` on a member that already exists applies `isolated`, `autoResume` and `maxAutoResumes`. One member's copied conversation no longer reaches another that the host forked.
 - A post without a channel goes to the first followed channel that is not archived, instead of failing.
 - A structured value keeps its full text in a workflow `$template`. It was cut after 200 characters.

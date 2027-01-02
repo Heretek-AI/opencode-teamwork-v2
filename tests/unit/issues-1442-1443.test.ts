@@ -14,6 +14,7 @@ import {
   markMemberKilled,
   registerTeamworkSession,
   retireTeamworkSession,
+  setBoardLockWaitDeadlineForTest,
   updateMember,
 } from "../../src/core/index.ts";
 
@@ -349,6 +350,61 @@ describe("#1443 rotation", () => {
   });
 });
 
+describe("one orchestrator leads at a time", () => {
+  const callerOf = (sessionID: string): Caller => ({ agent: "teamwork-orchestrator", sessionID });
+  const explore = (h: ReturnType<typeof host>, runId: string, sessionID: string) => h.call("spawn", { runId, role: "explorer" }, callerOf(sessionID));
+
+  test("the old one cannot add agents while its successor starts", async () => {
+    let old = "";
+    let during: Promise<string> | undefined;
+    const h = host((step, id) => {
+      if (step === "prompt" && old !== "" && during === undefined && id !== old) during = explore(h, runId, old);
+      return false;
+    });
+    const { runId } = await approvedRun(h);
+    old = String((await h.json("spawn", { runId, role: "orchestrator" }))["sessionID"]);
+    expect(await explore(h, runId, old)).not.toStartWith("ERROR:");
+    during = undefined;
+    await h.json("rotate", { runId });
+    expect(await (during ?? "never asked")).toContain("generation 2 leads the run");
+  });
+
+  test("a successor that failed and could not be stopped never leads", async () => {
+    let broken = false;
+    const h = host((step) => broken && (step === "prompt" || step === "interrupt"));
+    const { runId, runDir } = await approvedRun(h);
+    const old = String((await h.json("spawn", { runId, role: "orchestrator" }))["sessionID"]);
+    broken = true;
+    expect(await h.call("rotate", { runId })).toStartWith("ERROR:");
+    broken = false;
+    const failed = h.calls.filter((call) => call.startsWith("create ")).at(-1)?.slice("create ".length) ?? "";
+    expect(failed).not.toBe(old);
+    expect(loadTeamworkSessionMap(runDir)?.sessions[failed]?.retired).toBe(true);
+    expect(await explore(h, runId, failed)).toContain("retired");
+    expect(await explore(h, runId, old)).not.toStartWith("ERROR:");
+  });
+
+  test("an old one that could not be retired is named, and has no rights left", async () => {
+    let old = "";
+    let locked = false;
+    const h = host((step, id) => {
+      // The board lock is held from the moment the old session is stopped.
+      if (locked && step === "interrupt" && id === old) mkdirSync(lock, { recursive: true });
+      return false;
+    });
+    const { runId, runDir } = await approvedRun(h);
+    const lock = join(runDir, "board.jsonl.lock");
+    old = String((await h.json("spawn", { runId, role: "orchestrator" }))["sessionID"]);
+    locked = true;
+    setBoardLockWaitDeadlineForTest(200);
+    const rotated = await h.json("rotate", { runId }).finally(() => setBoardLockWaitDeadlineForTest(null));
+    rmSync(lock, { recursive: true, force: true });
+    expect(rotated).toMatchObject({ generation: 2, retiredSessionID: null });
+    expect(String(rotated["warning"])).toContain(old);
+    expect(await explore(h, runId, old)).toContain("generation 2 leads the run");
+  });
+});
+
 describe("#1443 workers and their files", () => {
   const two = [track("a", ["src/a.ts"]), track("b", ["src/b.ts"])];
   const spawn = (h: ReturnType<typeof host>, runId: string, trackId: string, extra: Json = {}) => h.call("spawn", { runId, role: "implementer", trackId, ...extra });
@@ -408,6 +464,8 @@ describe("#1443 workers and their files", () => {
     const h = host();
     const { runId } = await approvedRun(h, [track("t1", ["docs/a.md"])], { route: "document" });
     expect(await spawn(h, runId, "t1")).toContain("spawn role dependency");
+    for (const role of ["spec_miner", "spec_reviewer", "reviewer", "victory_auditor"])
+      expect(await h.call("spawn", { runId, role })).toContain("spawn role dependency");
     const sessionID = String((await h.json("spawn", { runId, role: "dependency" }))["sessionID"]);
     await h.json("gate", { runId, gate: "dependency", verdict: "PASS", evidence: "nothing needed" }, { agent: "teamwork-dependency", sessionID });
     expect(JSON.parse(await spawn(h, runId, "t1"))).toMatchObject({ role: "implementer" });
