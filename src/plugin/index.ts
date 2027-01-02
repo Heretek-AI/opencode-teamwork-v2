@@ -267,6 +267,8 @@ import {
   standingRoleOfName as standingRoleOfAuthor,
   teamworkPathsOverlap,
   stripJsoncSyntax,
+  generateRunId,
+  validateTeamworkRequest,
 } from "../core/index.js"; import { boardAuthorName, loadRunConversation, markMemberReleased, teamworkRequestRevision, teamworkRequiredGates, teamworkRouteById, teamworkRunDirsForWorkspace, writeRunConversation } from "../core/index.js"; import type { RunConversationMode, RunHandle } from "../core/index.js"; import { buildUiRun, createUiBridge, registerUiRpc } from "./ui-bridge.js"; import { completeTeamworkPlan, TEAMWORK_PLAN_SCHEMA } from "./teamwork-plan.js"; import { clearSessionBackground, createTeamworkReports, decrementSessionBackground, noteSessionIdle, sessionBackgroundCount, sessionBackgroundJobs, sessionBackgroundSince, specialistName, waitSessionBackground } from "./teamwork-reports.js"; import { shared } from "./shared.js"; import { checkStalls, STALL_QUIET_MS } from "./stall-check.js"; import { noteRead, recoverWakes, wakeMentioned } from "./mention-wake.js"; import type { WakeDeps } from "./mention-wake.js"; import type { TeamworkReports } from "./teamwork-reports.js";
 
 export interface PingInput {
@@ -4000,8 +4002,8 @@ function validateShapePrefixItemsKeyword(
 ): void {
   if (!Object.hasOwn(node, "prefixItems")) return;
   const prefixItems = node["prefixItems"];
-  if (!Array.isArray(prefixItems)) {
-    ops.failAt(at, "prefixItems must be an array of schemas");
+  if (!Array.isArray(prefixItems) || prefixItems.length === 0) {
+    ops.failAt(at, "prefixItems must be a non-empty array of schemas");
     return;
   }
   for (const [index, sub] of prefixItems.entries()) {
@@ -5149,8 +5151,9 @@ function retireWorkflowTask(
     });
 }
 
-function workflowProjectDirs(setupState: PluginSetupState): Set<string> {
-  const dirs = new Set<string>();
+/** This setup's own directory, where swarm members have depth records without any workflow, and those of its workflows. */
+function workflowProjectDirs(setupState: PluginSetupState, ownDir: string): Set<string> {
+  const dirs = new Set<string>([ownDir]);
   for (const record of setupState.workflowRecords.values()) {
     if (record.runtime !== undefined) dirs.add(record.runtime.setupLocationDir);
   }
@@ -5175,6 +5178,9 @@ function collectPendingWorkflowSessionIDs(setupState: PluginSetupState, projectD
   for (const record of setupState.workflowRecords.values()) {
     if (record.runtime?.setupLocationDir !== projectDir) continue;
     addAllSessionIDs(pendingIDs, record.pendingSessionRemovals);
+    // Its sessions are still being removed; each removal clears its own marker.
+    if (!setupState.workflowRetiringRecords.has(record)) continue;
+    for (const id of record.createdSessions) if (!record.removedSessions.has(id)) pendingIDs.add(id);
   }
   return pendingIDs;
 }
@@ -5187,7 +5193,7 @@ function deactivateUnusedProjectDepths(setupState: PluginSetupState, projectDir:
   }
 }
 
-function cancelWorkflowsForUnload(setupState: PluginSetupState): number {
+function cancelWorkflowsForUnload(setupState: PluginSetupState, ownDir: string): number {
   let cancelled = 0;
   for (const record of setupState.workflowRecords.values()) {
     const rt = record.runtime;
@@ -5204,7 +5210,7 @@ function cancelWorkflowsForUnload(setupState: PluginSetupState): number {
   }
   for (const controller of setupState.workflowWaitControllers) controller.abort();
   setupState.workflowWaitControllers.clear();
-  for (const projectDir of workflowProjectDirs(setupState)) {
+  for (const projectDir of workflowProjectDirs(setupState, ownDir)) {
     deactivateUnusedProjectDepths(setupState, projectDir);
   }
   setupState.workflowRecords.clear();
@@ -7370,30 +7376,14 @@ function hostQuotaScalar(raw: unknown): string | undefined {
 function readHostQuotaRecord(raw: unknown): HostQuota {
   if (!isRecord(raw)) return {};
   const out: HostQuota = {};
-  const remainingRaw = safeGet(raw, "quotaRemaining") ?? safeGet(raw, "quota_remaining");
-  const resetsRaw = safeGet(raw, "quotaResets") ?? safeGet(raw, "quota_resets");
-  const remaining = hostQuotaScalar(remainingRaw);
-  const resets = hostQuotaScalar(resetsRaw);
+  const nested = safeGet(raw, "quota");
+  // The first field that holds a usable value, so an empty one hides no other spelling.
+  const first = (record: unknown, keys: readonly string[]): string | undefined =>
+    keys.map((key) => hostQuotaScalar(safeGet(record, key))).find((value) => value !== undefined);
+  const remaining = first(raw, ["quotaRemaining", "quota_remaining"]) ?? first(nested, ["remaining", "quotaRemaining", "quota_remaining"]);
+  const resets = first(raw, ["quotaResets", "quota_resets"]) ?? first(nested, ["resetsAt", "resets", "quotaResets", "quota_resets"]);
   if (remaining !== undefined) out.remaining = remaining;
   if (resets !== undefined) out.resets = resets;
-  const nested = safeGet(raw, "quota");
-  if (isRecord(nested)) {
-    if (out.remaining === undefined) {
-      const nestedRemaining = hostQuotaScalar(
-        safeGet(nested, "remaining") ?? safeGet(nested, "quotaRemaining") ?? safeGet(nested, "quota_remaining"),
-      );
-      if (nestedRemaining !== undefined) out.remaining = nestedRemaining;
-    }
-    if (out.resets === undefined) {
-      const nestedResets = hostQuotaScalar(
-        safeGet(nested, "resetsAt") ??
-          safeGet(nested, "resets") ??
-          safeGet(nested, "quotaResets") ??
-          safeGet(nested, "quota_resets"),
-      );
-      if (nestedResets !== undefined) out.resets = nestedResets;
-    }
-  }
   return out;
 }
 
@@ -9879,6 +9869,11 @@ function resolveSwarmChannelTargetMember(
     }
     return memberOpt;
   }
+  if (authorization.targetBoundCaller?.state === "killed") {
+    throw new InputError(
+      `swarm_channel ${op} denied: bound member ${authorization.targetBoundCaller.name} (session ${boundedEcho(callSessionID(callCtx) ?? "")}) is killed`,
+    );
+  }
   if (authorization.targetBoundCaller !== null) {
     const targetMember = memberOpt ?? authorization.targetBoundCaller.name;
     if (targetMember === authorization.targetBoundCaller.name) return targetMember;
@@ -10332,8 +10327,9 @@ async function cleanupKilledSubtreeMembers(
   // workspaces, remove sessions (unregistering locally), post one
   // idempotent [killed] notice per member. Failures are details, never
   // abort the remaining safe cleanup.
+  // An `inherit` member works in the project itself: nothing is removed there.
   const workspaceRemovedByTarget = new Map<string, boolean>(
-    targets.map((member) => [member.name, true]),
+    targets.map((member) => [member.name, member.workspace.mode !== "inherit"]),
   );
   for (const rec of subtreePostOrder) {
     assertWorkflowToolCallActive(activeWorkflow);
@@ -10390,11 +10386,7 @@ function buildSwarmKillTargetPayloads(
         .filter((rec) => rec.name !== target.name)
         .map((rec) => rec.name),
     };
-    if (alreadyKilled) {
-      if (sessionID !== null) memberPayload["sessionID"] = sessionID;
-    } else {
-      memberPayload["sessionID"] = sessionID;
-    }
+    memberPayload["sessionID"] = sessionID;
     return memberPayload;
   });
 }
@@ -18705,7 +18697,11 @@ function evaluatePermissionShellDenials(
 ): void {
   // Deny-direction extraction (#169): object-shaped agents and
   // bash/shell.execute/tool-field shell variants must not slip past.
-  const readOnly = agentTokensForDeny(source).some((token) => READ_ONLY_SHELL_AGENTS.has(token));
+  const tokens = agentTokensForDeny(source);
+  const readOnly = tokens.some((token) => READ_ONLY_SHELL_AGENTS.has(token));
+  if ((readOnly || tokens.includes("verifier")) && teamworkActionKind(action, tool) === "edit") {
+    markDenied(event, notes, `permission edit denied for read-only agent ${display}`, hostCtx, "permission.evaluate");
+  }
   if (readOnly && (valueHintsShell(action) || valueHintsShell(tool))) {
     markDenied(event, notes, `permission shell denied for read-only agent ${display}`, hostCtx, "permission.evaluate");
   }
@@ -21175,11 +21171,9 @@ function startTeamworkRunInternal(
   if (goal === "") throw new InputError("goal must be a non-empty string");
   const existingProject = args.existingProject ?? (args.projectWorkspace === undefined && holdsProject(resolveCwd(ctx)));
   const workspace = args.projectWorkspace ?? teamworkProjectWorkspaceFromInput(ctx, { existingProject }, goal);
-  const handle = createRun(resolveCwd(ctx), { goal });
-  setupState.controlEnsureRun?.(handle.runDir);
   const now = new Date().toISOString();
-  const draft = buildTeamworkRequestDraft({
-    runId: handle.runId,
+  const draftFor = (runId: string): TeamworkRequestArtifact => buildTeamworkRequestDraft({
+    runId,
     goal,
     rawRequest,
     ...(args.scope === undefined ? {} : { scope: args.scope }),
@@ -21192,7 +21186,11 @@ function startTeamworkRunInternal(
     skipInterview,
     now,
   });
-  let request = writeTeamworkRequest(handle.runDir, draft);
+  // A request that cannot be recorded must not leave an empty run behind.
+  validateTeamworkRequest(draftFor(generateRunId()));
+  const handle = createRun(resolveCwd(ctx), { goal });
+  setupState.controlEnsureRun?.(handle.runDir);
+  let request = writeTeamworkRequest(handle.runDir, draftFor(handle.runId));
   let progress = createTeamworkProgress({ runId: handle.runId, phase: "scoping", now });
   writeTeamworkProgress(handle.runDir, progress);
   if (skipInterview) {
@@ -24357,7 +24355,7 @@ const plugin = {
           }
         }
         invokeRetainedRegistrationDisposes();
-        const cancelledOnUnload = cancelWorkflowsForUnload(setupState);
+        const cancelledOnUnload = cancelWorkflowsForUnload(setupState, resolveCwd(hostCtx));
         liveSetupStates.delete(setupState);
         // #818: release this setup's execute closures on unload; other setups
         // in the same process keep their own isolated registries.
