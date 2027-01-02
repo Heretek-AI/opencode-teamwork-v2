@@ -6,7 +6,7 @@ Antigravity-style swarm orchestration for OpenCode: a coordinator plans a run, b
 [![CI](https://github.com/Heretek-AI/opencode-teamwork-v2/actions/workflows/ci.yml/badge.svg)](https://github.com/Heretek-AI/opencode-teamwork-v2/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Current release: [`v1.5.1`](https://github.com/Heretek-AI/opencode-teamwork-v2/releases/tag/v1.5.1) (2026-12-30) · [Changelog](CHANGELOG.md) · [Security policy](SECURITY.md)
+Current release: [`v1.6.0`](https://github.com/Heretek-AI/opencode-teamwork-v2/releases/tag/v1.6.0) (2027-01-02) · [Changelog](CHANGELOG.md) · [Security policy](SECURITY.md)
 
 Verified against **OpenCode v2.6.7** (host runtime contract in [`docs/GROUND_TRUTH.md`](docs/GROUND_TRUTH.md) §9). Zero runtime dependencies.
 
@@ -84,7 +84,7 @@ Project or global agent definitions take precedence over the plugin-registered a
 ### 2. Install the CLI (recommended)
 
 ```sh
-bun add -g @heretek-ai/opencode-teamwork-v2@1.5.1
+bun add -g @heretek-ai/opencode-teamwork-v2@1.6.0
 ```
 
 Or link the local build from this checkout (`~/.bun/bin/opencode-teamwork` → `dist/cli/index.js`):
@@ -96,7 +96,7 @@ bun link
 Without a global install, run the CLI through `bunx`:
 
 ```sh
-bunx @heretek-ai/opencode-teamwork-v2@1.5.1 doctor
+bunx @heretek-ai/opencode-teamwork-v2@1.6.0 doctor
 ```
 
 The CLI is required for the CLI-only verbs (`land`, `tiers`, and `workflow`) and recommended for `doctor`, `status`, and the control-queue verbs (`kill`/`add`/`post`/`wake`). The coordinator prefers in-session `teamwork_*` tools and falls back to `bunx @heretek-ai/opencode-teamwork-v2 <verb>` when `opencode-teamwork` is not on `PATH`.
@@ -104,7 +104,7 @@ The CLI is required for the CLI-only verbs (`land`, `tiers`, and `workflow`) and
 ### 3. Verify the installation
 
 ```sh
-opencode plugin list                 # opencode-teamwork 1.5.1  @heretek-ai/opencode-teamwork-v2
+opencode plugin list                 # opencode-teamwork 1.6.0  @heretek-ai/opencode-teamwork-v2
 opencode debug agents --standalone   # lists twenty agents: coordinator, worker, …, teamwork, teamwork-worker
 which opencode-teamwork
 opencode-teamwork doctor             # always exits 0; problems are WARN: lines
