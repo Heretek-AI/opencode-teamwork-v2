@@ -302,7 +302,8 @@ members (briefs, receipts, wake/kill, channels).
 - **verifier**: runs tests, never edits product files; reports by board
   post. Spawn: `teamwork_swarm_add` role `verifier`; fan-out `n`>1 →
   `verifier-1`, `verifier-2`, …: address each brief to its exact member
-  name; it posts/waits as that name.
+  name; it posts/waits as that name. Explain `[files changed]`
+  lines before accepting PASS.
 
 ## CLI fallback (prefer in-session tools)
 

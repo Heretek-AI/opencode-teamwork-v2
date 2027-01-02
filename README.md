@@ -20,7 +20,7 @@ One Teamwork run mirrors the `agy` 1.6.4 native-swarm topology ([`docs/GROUND_TR
 |---|---|---|
 | **Coordinator** | `coordinator` (`primary`) | Owns the run, writes `plan.json`, briefs workers by board post, parks on the board, verifies completion, dispatches observers |
 | **Worker** | `worker` | Executes one `@name` brief over the board; posts structured `kind:"done"` reports and lands evidence artifacts |
-| **Verifier** | `verifier` | Runs tests against worker output and reports PASS/FAIL by board post; never edits product files |
+| **Verifier** | `verifier` | Runs tests against worker output and reports PASS/FAIL by board post; never edits product files. Files that change during its check are listed in its post |
 | **Monitor** | `monitor` | Parks in `teamwork_monitor_wait` and posts `@coordinator [stall]` alerts from deterministic stall detection |
 | **Narrator** | `narrator` | Writes human-facing `view.json` only; never posts, never parks |
 
@@ -269,6 +269,7 @@ For untrusted repositories, run workers in isolated OpenCode profiles or the con
 |---|---|
 | `src/core/index.ts` | XDG run store, board (seq + wake rules + token-owned cross-process lock), member registry (`members.json`) + channels/receipts, git workspaces, `view.json`/`plan.json` validators, containment (lstat/realpath, fail-closed) |
 | `src/plugin/index.ts` | OpenCode v2 plugin `{id, setup}`; 26 teamwork tools under namespace `teamwork`, 20 embedded agent registrations, `/teamwork` command, `/teamwork` permission confinement |
+| `src/plugin/verifier-watch.ts` | Compares the project's files before and after a verifier's check |
 | `src/plugin/ui-contract.ts`, `ui-bridge.ts` | What the terminal half may ask the server half, and the server's answers |
 | `src/plugin/teamwork-reports.ts`, `mention-wake.ts` | Deliver specialist reports, and wake idle members that a post mentions |
 | `src/plugin/stall-check.ts` | Wake a `/teamwork` run that nothing moves any more, and tell the person when that does not help |

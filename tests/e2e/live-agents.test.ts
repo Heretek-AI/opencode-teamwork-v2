@@ -380,6 +380,8 @@ describe("/swarm on a real host", () => {
     const commands = [
       "node -e '\nconst checks=[[\"even\", 4>3]];\nfor(const [name,ok] of checks) console.log((ok?\"PASS \":\"FAIL \")+name);\n' 2>&1; echo EXIT:$?",
       "echo 'touch made.txt' | sh; echo tried",
+      // No list of edit commands knows this one; the comparison of the files does.
+      "node -e \"require('fs').writeFileSync('slipped.txt', 'x')\"",
     ];
     const live = (host = await startLiveHost((turn) => {
       if (turn.agent === "coordinator")
@@ -394,7 +396,7 @@ describe("/swarm on a real host", () => {
     }));
     await live.command(await live.createSession(), "swarm", "Check the numbers");
     const checks = () => live.turns.filter((t) => t.agent === "verifier").flatMap((t) => (called(t, "shell").length === commands.length ? [called(t, "shell")] : []));
-    await live.until("the verifier ran both commands", () => checks().length > 0);
+    await live.until("the verifier ran its commands", () => checks().length > 0);
     const results = checks()[0]?.map((c) => c.result) ?? [];
     expect(results[0]).toContain("PASS even");
     expect(results[1]).toContain("Permission denied");
@@ -402,6 +404,8 @@ describe("/swarm on a real host", () => {
     await live.until("the verifier tried to write", () => live.turns.some((t) => t.agent === "verifier" && called(t, "write").length === 1));
     expect(existsSync(join(live.project, "edited.txt"))).toBe(false);
     await live.until("the coordinator hears the verdict", () => live.turns.some((t) => t.agent === "coordinator" && t.incoming.includes("@checker: [done] PASS")));
+    const board = readFileSync(runFile(live, "board.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as { from: string; text: string });
+    expect(board.findLast((message) => message.from === "checker")?.text).toMatch(/\[files changed\] In `[^`]+`, during this check: `slipped.txt`$/);
   }, 60_000);
 
   test("another conversation joins, gets work from the coordinator, and leaves unharmed", async () => {

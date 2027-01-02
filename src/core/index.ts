@@ -1049,6 +1049,58 @@ function runGit(
   return executeGitSpawn(gitPath, [...safety.args, ...args], cwd, env, timeoutMs, input);
 }
 
+export interface WorktreeState {
+  root: string;
+  /** null before the first commit. */
+  head: string | null;
+  /** Every file that differs from the commit or is new, with a mark of its content. */
+  files: Map<string, string>;
+}
+
+/** Above this size a file is told apart by size and time instead of by content. */
+const WORKTREE_HASH_MAX_BYTES = 8 * 1024 * 1024;
+
+function worktreeFileMark(path: string): string {
+  try {
+    const stats = lstatSync(path);
+    if (stats.isSymbolicLink()) return `link ${readlinkSync(path)}`;
+    if (!stats.isFile()) return "other";
+    const mode = stats.mode & 0o111 ? "x" : "-";
+    if (stats.size > WORKTREE_HASH_MAX_BYTES) return `${mode} ${stats.size} ${stats.mtimeMs}`;
+    return `${mode} ${createHash("sha256").update(readFileSync(path)).digest("hex")}`;
+  } catch (error) {
+    return `unreadable ${errorCode(error) ?? ""}`;
+  }
+}
+
+/** The files of a folder's git working tree as they are now, or why they cannot be read. Ignored files are left out. */
+export function readWorktree(dir: string): WorktreeState | string {
+  const top = runGit(["rev-parse", "--show-toplevel"], dir);
+  if (top.status !== 0) return isNotAGitRepository(top.stderr) ? "not a git repository" : "git cannot read it";
+  const root = top.stdout.replace(/\r?\n$/, "");
+  const head = runGit(["rev-parse", "--verify", "--quiet", "HEAD"], root);
+  const status = runGit(["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"], root);
+  if (status.status !== 0) return "git status failed";
+  const files = new Map<string, string>();
+  for (const entry of status.stdout.split("\0")) {
+    if (entry.length > 3) files.set(entry.slice(3), worktreeFileMark(join(root, entry.slice(3))));
+  }
+  return { root, head: head.status === 0 ? gitFirstLine(head) : null, files };
+}
+
+/** The files that differ between two states of one working tree, sorted. */
+export function changedFiles(before: WorktreeState, after: WorktreeState): string[] {
+  const changed = new Set<string>();
+  for (const name of [...before.files.keys(), ...after.files.keys()]) {
+    if (before.files.get(name) !== after.files.get(name)) changed.add(name);
+  }
+  if (before.head !== after.head && after.head !== null) {
+    const range = before.head === null ? ["ls-tree", "-r", "--name-only", "-z", after.head] : ["diff", "--name-only", "--no-renames", "-z", before.head, after.head];
+    for (const name of runGit(range, after.root).stdout.split("\0")) if (name !== "") changed.add(name);
+  }
+  return [...changed].sort((left, right) => left.localeCompare(right));
+}
+
 /** Trimmed first line of git stdout, or "" when the run produced none. */
 function gitFirstLine(result: GitRunResult): string {
   return result.stdout.split("\n")[0]?.trim() ?? "";

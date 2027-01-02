@@ -126,7 +126,7 @@ comes from the coordinator's brief/dispatch (`teamwork_run_create` return)
   `edit` tool is denied, and the plugin permission hook denies obvious
   in-place shell mutations for a verifier (redirection/`tee` into worktree
   files, `sed -i`/`perl -i`, formatter `--write`/`--fix`, `gofmt -w`). That
-  pattern list is **not airtight** (`cp`, interpreter writes slip past):
+  pattern list is **not airtight**:
   snapshot `git status --porcelain` before running anything, diff after; if
   the tree gained changes attributable to you, stop and report `[blocked]` —
   never PASS on a changed tree.

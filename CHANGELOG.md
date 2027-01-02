@@ -4,6 +4,10 @@ All notable changes documented here (Keep a Changelog, Semver).
 
 ## [Unreleased]
 
+### Added
+
+- The plugin compares the files of a git project before a swarm verifier's first command and at its report, and adds what changed to the report, whichever command did it. Files that another member edited with a tool meanwhile are listed with that member's name. Files that git ignores are not compared, and in a folder without git the report says so.
+
 ### Changed
 
 - On the document, lean and optimizer routes of `/teamwork`, no worker and no gate starts before the `dependency` check has recorded its verdict.
