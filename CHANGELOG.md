@@ -6,7 +6,7 @@ All notable changes documented here (Keep a Changelog, Semver).
 
 ### Added
 
-- The plugin compares the files of a git project before a swarm verifier's first command and at its report, and adds what changed to the report, whichever command did it. Files that somebody else edited with a tool meanwhile are listed with that name. When the list does not fit in the post, the verifier is asked for a shorter text. Files that git ignores are not compared, and in a folder without git the report says so.
+- The plugin compares the files of a git project before a swarm verifier's first command and at its report, and adds what changed to the report, whichever command did it. Files that somebody else edited with a tool meanwhile are listed with that name. A file that was changed again after such an edit counts as unexplained. The list takes at most half a post; if the rest does not fit, the verifier is asked for a shorter text. Files that git ignores are not compared, and in a folder without git the report says so.
 
 ### Changed
 

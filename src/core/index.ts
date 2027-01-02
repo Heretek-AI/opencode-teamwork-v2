@@ -1054,15 +1054,18 @@ export interface WorktreeState {
   root: string;
   /** null before the first commit. */
   head: string | null;
-  /** Every file that differs from the commit or is new, with a mark of its content. */
+  /** Every file that differs from the commit or is new, with its `worktreeFileMark`. */
   files: Map<string, string>;
 }
 
 /** Above this size a file is told apart by size and times instead of by content. Only the change time cannot be set back. */
 const WORKTREE_HASH_MAX_BYTES = 8 * 1024 * 1024;
 
+/** Starts the mark of a file whose content is unknown, so that two such marks prove nothing. */
+const UNREAD_MARK = "unread ";
+
 /** Looks at what it opened, not at the path again, so a file swapped for a pipe meanwhile cannot hang the host. */
-function worktreeFileMark(path: string): string {
+export function worktreeFileMark(path: string): string {
   let fd: number | null = null;
   try {
     fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
@@ -1075,8 +1078,9 @@ function worktreeFileMark(path: string): string {
   } catch (error) {
     const code = errorCode(error) ?? "";
     if (code === "ELOOP") return linkMark(path);
+    if (isMissingPathError(error)) return "missing";
     // Windows opens no directory.
-    return code === "EISDIR" ? nestedWorktreeMark(path) : `unreadable ${code}`;
+    return code === "EISDIR" ? nestedWorktreeMark(path) : UNREAD_MARK + code;
   } finally {
     if (fd !== null) closeSyncGuarded(fd);
   }
@@ -1086,14 +1090,17 @@ function linkMark(path: string): string {
   try {
     return `link ${readlinkSync(path)}`;
   } catch (error) {
-    return `unreadable ${errorCode(error) ?? ""}`;
+    return UNREAD_MARK + (errorCode(error) ?? "");
   }
 }
 
 /** git lists a submodule or another repository inside this one as a single entry. */
 function nestedWorktreeMark(path: string): string {
   const state = existsSync(join(path, ".git")) ? readWorktree(path) : "directory";
-  if (typeof state === "string") return state;
+  if (state === "directory") return state;
+  if (typeof state === "string") return UNREAD_MARK + state;
+  const unread = [...state.files.values()].find((mark) => mark.startsWith(UNREAD_MARK));
+  if (unread !== undefined) return unread;
   return `repository ${createHash("sha256").update(JSON.stringify([state.head, ...state.files])).digest("hex")}`;
 }
 
@@ -1130,6 +1137,12 @@ export function changedFiles(before: WorktreeState, after: WorktreeState): strin
     for (const name of commits.stdout.split("\0")) if (name !== "") changed.add(name);
   }
   return [...changed].sort((left, right) => left.localeCompare(right));
+}
+
+/** Files whose content could not be read in one of the states, sorted: nobody knows whether they changed. */
+export function unreadFiles(before: WorktreeState, after: WorktreeState): string[] {
+  const unread = [...before.files, ...after.files].filter(([, mark]) => mark.startsWith(UNREAD_MARK)).map(([name]) => name);
+  return [...new Set(unread)].sort((left, right) => left.localeCompare(right));
 }
 
 /** Trimmed first line of git stdout, or "" when the run produced none. */

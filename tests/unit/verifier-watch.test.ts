@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HookHandler, ToolDefinition } from "../../src/plugin/index.ts";
 import { addMember, changedFiles, createRun, MAX_BOARD_TEXT_BYTES, mentionsFromText, readBoard, readWorktree } from "../../src/core/index.ts";
-import { verifierReport, watchVerifier } from "../../src/plugin/verifier-watch.ts";
+import { verifierReport, watchFailed, watchVerifier } from "../../src/plugin/verifier-watch.ts";
 
 /** A verifier's report names the files that changed during its check. */
 
@@ -72,6 +72,7 @@ function swarm(directory = project) {
     /** Ask for an edit, and let it end that way; without an outcome it is still going on. */
     edit: (sessionID: string, path: string, outcome?: "completed" | "error") => {
       const id = `call_${(counter += 1)}`;
+      if (outcome === "completed") write(path, `written by ${sessionID}\n`);
       evaluate({ action: "edit", resources: [path], agent: "worker", sessionID, source: { type: "tool", id } });
       if (outcome !== undefined) for (const handler of after) handler({ tool: "edit", id, sessionID, status: outcome });
     },
@@ -126,7 +127,6 @@ describe("a verifier's report", () => {
     team.shell();
     team.edit(alpha, "b.ts", "completed");
     write("a.ts", "1\n");
-    write("b.ts", "1\n");
     const text = await team.report();
     expect(text).toContain("during this check: `a.ts`\n");
     expect(text).toContain("during this check, by `alpha`: `b.ts`");
@@ -139,7 +139,7 @@ describe("a verifier's report", () => {
     team.edit(alpha, "a.ts", "error");
     team.edit(alpha, "b.ts");
     team.edit("ses_stranger", "c.ts", "completed");
-    for (const name of ["a.ts", "b.ts", "c.ts"]) write(name, "1\n");
+    for (const name of ["a.ts", "b.ts"]) write(name, "1\n");
     const text = await team.report();
     expect(text).toContain("during this check: `a.ts`, `b.ts`\n");
     expect(text).toContain("by `worker outside this run`: `c.ts`");
@@ -152,7 +152,6 @@ describe("a verifier's report", () => {
     const alpha = team.member("alpha", "worker");
     team.shell();
     team.edit(alpha, "new.ts", "completed");
-    write("new.ts", "1\n");
     expect(await team.report()).toContain("by `alpha`: `new.ts`");
   });
 
@@ -165,6 +164,39 @@ describe("a verifier's report", () => {
     expect(await team.report()).toContain("`a.ts`");
   });
 
+  test("does not credit a member with what was written over its edit", async () => {
+    const team = swarm();
+    const alpha = team.member("alpha", "worker");
+    team.shell();
+    team.edit(alpha, "b.ts", "completed");
+    write("b.ts", "written over\n");
+    const text = await team.report();
+    expect(text).toContain("[files changed]");
+    expect(text).not.toContain("alpha");
+  });
+
+  test("names every file when there is room, and counts the rest when there is not", async () => {
+    const team = swarm();
+    team.shell();
+    for (let index = 0; index < 30; index += 1) write(`f${index}.ts`, "1\n");
+    const all = await team.report("message");
+    for (let index = 0; index < 30; index += 1) expect(all).toContain(`\`f${index}.ts\``);
+    for (let index = 0; index < 300; index += 1) write(`${"long".repeat(50)}${index}`, "1\n");
+    const some = await team.report();
+    expect(some).toMatch(/ and \d+ more$/);
+    expect(some.length).toBeLessThan(MAX_BOARD_TEXT_BYTES * 0.6);
+  });
+
+  test("still compares when another run of the project cannot be read", async () => {
+    const team = swarm();
+    const other = createRun(project, { goal: "other" });
+    addMember(other.runDir, { name: "x", role: "worker", sessionID: "ses_x", agent: "worker" });
+    writeFileSync(join(other.runDir, "members.json"), "{broken");
+    team.shell();
+    write("a.ts", "1\n");
+    expect(await team.report()).toContain("`a.ts`");
+  });
+
   test("covers the workspaces of the others", async () => {
     const copy = join(root, `copy-${counter}`);
     git("worktree", "add", "-q", copy);
@@ -173,6 +205,9 @@ describe("a verifier's report", () => {
     team.shell();
     write("a.ts", "1\n", copy);
     expect(await team.report()).toContain(`In \`${copy}\`, during this check: \`a.ts\``);
+    team.shell();
+    git("worktree", "remove", "--force", copy);
+    expect(await team.report()).toContain(`[files not compared] \`${copy}\`: it was removed during this check`);
   });
 
   test("says when the files cannot be compared", async () => {
@@ -274,4 +309,18 @@ test("links count by where they point, and a pipe does not block the comparison"
     rmSync(join(project, "b.ts"));
     expect(Bun.spawnSync(["mkfifo", join(project, "b.ts")]).exitCode).toBe(0);
   })).toEqual(["b.ts"]);
+});
+
+test("a file or repository that cannot be read is reported as such, not as unchanged", () => {
+  const inner = join(project, "inner");
+  mkdirSync(inner);
+  gitIn(inner, "init", "-q");
+  write("config", "[broken", join(inner, ".git"));
+  watchVerifier("ses_unread", project, null);
+  write("x.ts", "1\n", inner);
+  expect(verifierReport("ses_unread")?.notice).toContain("[files not compared] In `" + project + "`, because they cannot be read: `inner/`");
+  watchFailed("ses_unread", project);
+  const report = verifierReport("ses_unread");
+  expect(report?.notice).toContain("the run could not be read");
+  report?.end();
 });

@@ -269,7 +269,7 @@ import {
   stripJsoncSyntax,
   generateRunId,
   validateTeamworkRequest,
-} from "../core/index.js"; import { boardAuthorName, loadRunConversation, markMemberReleased, teamworkRequestRevision, teamworkRequiredGates, teamworkRouteById, teamworkRunDirsForWorkspace, writeRunConversation } from "../core/index.js"; import type { RunConversationMode, RunHandle } from "../core/index.js"; import { buildUiRun, createUiBridge, registerUiRpc } from "./ui-bridge.js"; import { completeTeamworkPlan, TEAMWORK_PLAN_SCHEMA } from "./teamwork-plan.js"; import { clearSessionBackground, createTeamworkReports, decrementSessionBackground, noteSessionIdle, sessionBackgroundCount, sessionBackgroundJobs, sessionBackgroundSince, specialistName, waitSessionBackground } from "./teamwork-reports.js"; import { shared } from "./shared.js"; import { noteEdit, settleEdit, verifierReport, watchVerifier } from "./verifier-watch.js"; import { checkStalls, STALL_QUIET_MS } from "./stall-check.js"; import { noteRead, recoverWakes, wakeMentioned } from "./mention-wake.js"; import type { WakeDeps } from "./mention-wake.js"; import type { TeamworkReports } from "./teamwork-reports.js";
+} from "../core/index.js"; import { boardAuthorName, loadRunConversation, markMemberReleased, teamworkRequestRevision, teamworkRequiredGates, teamworkRouteById, teamworkRunDirsForWorkspace, writeRunConversation } from "../core/index.js"; import type { RunConversationMode, RunHandle } from "../core/index.js"; import { buildUiRun, createUiBridge, registerUiRpc } from "./ui-bridge.js"; import { completeTeamworkPlan, TEAMWORK_PLAN_SCHEMA } from "./teamwork-plan.js"; import { clearSessionBackground, createTeamworkReports, decrementSessionBackground, noteSessionIdle, sessionBackgroundCount, sessionBackgroundJobs, sessionBackgroundSince, specialistName, waitSessionBackground } from "./teamwork-reports.js"; import { shared } from "./shared.js"; import { noteEdit, settleEdit, verifierReport, watchFailed, watchVerifier } from "./verifier-watch.js"; import { checkStalls, STALL_QUIET_MS } from "./stall-check.js"; import { noteRead, recoverWakes, wakeMentioned } from "./mention-wake.js"; import type { WakeDeps } from "./mention-wake.js"; import type { TeamworkReports } from "./teamwork-reports.js";
 
 export interface PingInput {
   message?: string;
@@ -18917,8 +18917,12 @@ function watchVerifierFiles(event: HookEvent, source: Record<string, unknown>, k
     const projectDir = resolveCwd(hostCtx);
     if (kind === "shell") {
       if (!agentTokensForDeny(source).includes("verifier")) return;
-      const run = listRunsDetailed(projectDir).runs.find((candidate) => memberBySession(candidate.runDir, sessionID) !== null);
-      watchVerifier(sessionID, projectDir, run?.runDir ?? null);
+      try {
+        watchVerifier(sessionID, projectDir, verifierRunDir(projectDir, sessionID));
+      } catch (error) {
+        watchFailed(sessionID, projectDir);
+        throw error;
+      }
       return;
     }
     const callID = safeGet(safeGet(event, "source"), "id");
@@ -18927,6 +18931,20 @@ function watchVerifierFiles(event: HookEvent, source: Record<string, unknown>, k
   } catch (error) {
     warnFilesNotCompared(hostCtx, error);
   }
+}
+
+/** Another run that cannot be read does not matter, unless no readable run has this verifier. */
+function verifierRunDir(projectDir: string, sessionID: string): string | null {
+  let failure: unknown = null;
+  for (const run of listRunsDetailed(projectDir).runs) {
+    try {
+      if (memberBySession(run.runDir, sessionID) !== null) return run.runDir;
+    } catch (error) {
+      failure = error;
+    }
+  }
+  if (failure !== null) throw failure;
+  return null;
 }
 
 function warnFilesNotCompared(hostCtx: unknown, error: unknown): void {
