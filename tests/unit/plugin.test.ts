@@ -6222,10 +6222,10 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     });
     const createsBefore = hostCreateArgs(captured).length;
     const twoOut = await runWorkflow(captured, { description: "outer-2", script: twoLevel });
-    expect(twoOut["status"]).toBe("completed");
-    const midResult = String(twoOut["result"] ?? "");
-    expect(midResult).toContain("failed");
-    expect(midResult).toContain("depth");
+    // #1445: the refusal fails every workflow above it instead of passing as a result.
+    expect(twoOut["status"]).toBe("failed");
+    expect(errorOf(twoOut).name).toBe("ToolError");
+    expect(errorOf(twoOut).message).toContain("depth");
     expect(hostCreateArgs(captured)).toHaveLength(createsBefore);
   });
 

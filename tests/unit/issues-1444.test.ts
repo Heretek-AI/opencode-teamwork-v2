@@ -10,7 +10,6 @@ import {
   createChannel,
   createRun,
   getMember,
-  markMemberKilled,
   readBoard,
   subscribeMember,
   updateMember,
@@ -255,28 +254,6 @@ describe("#1444 swarm_add", () => {
       if (previous === undefined) delete process.env["TEAMWORK_HOST_TIMEOUT_MS"];
       else process.env["TEAMWORK_HOST_TIMEOUT_MS"] = previous;
     }
-  });
-
-  test("a refused bind gives the workflow its agent slot back", async () => {
-    let created = 0;
-    const h = host({
-      create: () => {
-        // A kill that lands while the host creates the session makes the bind fail.
-        if ((created += 1) === 1) markMemberKilled(run.runDir, "w1");
-        return { id: `ses_bind_${(counter += 1)}` };
-      },
-    });
-    // A nested workflow's failure comes back as its result, so the parent goes on.
-    const nested = {
-      description: "nested",
-      runId: run.runId,
-      script: JSON.stringify({ steps: [{ call: ["swarm_add", { runId: run.runId, name: "w1", brief: "go" }] }] }),
-    };
-    const steps = [{ budget: { limits: { max_agents: 1 }, steps: [{ call: ["workflow_run", nested] }, agent("still allowed")] } }];
-    const result = await h.workflow(steps, { runId: run.runId });
-    expect(errorOf(result)).toBe("");
-    expect(h.prompts().at(-1)).toContain("still allowed");
-    expect(h.calls.filter((entry) => entry.step === "remove").length).toBeGreaterThan(0);
   });
 
   test("a host that answers a plain false did not interrupt the member", async () => {

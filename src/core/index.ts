@@ -3874,6 +3874,60 @@ function normalizeChannelForCompare(raw: string): string {
   return raw.trim().replace(/^@+#/, "").replace(/^[@#]/, "").toLowerCase();
 }
 
+/** Strip JSONC comments/trailing commas (#1169); strings preserved. */
+export function stripJsoncSyntax(text: string): string {
+  const input = (text.codePointAt(0) ?? Number.NaN) === 0xfeff ? text.slice(1) : text;
+  const noComments = input.replace(/"(?:\\.|[^"\\])*"|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g, (t) => (t.startsWith('"') ? t : " "));
+  return noComments.replace(/"(?:\\.|[^"\\])*"|,(?=\s*[}\]])/g, (t) => (t.startsWith('"') ? t : ""));
+}
+
+const CODE_FENCE_OPEN = /^[ \t>]*(`{3,}(?=[^`]*$)|~{3,})/;
+
+/** Line indexes of closed fenced code blocks. An unclosed fence is plain text, so a forgotten fence hides nobody's name. */
+function fencedCodeLines(lines: readonly string[]): Set<number> {
+  const fenced = new Set<number>();
+  let open: { marker: string; length: number; line: number } | null = null;
+  for (const [index, line] of lines.entries()) {
+    if (open === null) {
+      const fence = CODE_FENCE_OPEN.exec(line)?.[1];
+      if (fence !== undefined) open = { marker: fence.charAt(0), length: fence.length, line: index };
+      continue;
+    }
+    const text = line.replace(/^[ \t>]*/, "").trimEnd();
+    if (text.length < open.length || text !== open.marker.repeat(text.length)) continue;
+    for (let at = open.line; at <= index; at += 1) fenced.add(at);
+    open = null;
+  }
+  return fenced;
+}
+
+/** The line with each `code span` blanked; a span ends at a backtick run as long as the one that opened it. */
+function withoutCodeSpans(line: string): string {
+  const runs = [...line.matchAll(/`+/g)];
+  let out = "";
+  let from = 0;
+  for (let index = 0; index < runs.length; index += 1) {
+    const open = runs[index];
+    if (open === undefined) break;
+    let closeIndex = index + 1;
+    while (closeIndex < runs.length && runs[closeIndex]?.[0].length !== open[0].length) closeIndex += 1;
+    const close = runs[closeIndex];
+    if (close === undefined) continue;
+    out += `${line.slice(from, open.index)} `;
+    from = close.index + close[0].length;
+    index = closeIndex;
+  }
+  return out + line.slice(from);
+}
+
+/** The text a reader takes as said, without quoted code: names in a pasted example or log address nobody. */
+export function withoutQuotedCode(text: string): string {
+  if (!/[`~]/.test(text)) return text;
+  const lines = text.split("\n");
+  const fenced = fencedCodeLines(lines);
+  return lines.map((line, index) => (fenced.has(index) ? "" : withoutCodeSpans(line))).join("\n");
+}
+
 /**
  * Member `@mentions` found in free text, normalized lowercase, de-duplicated
  * in first-seen order; `@all` is preserved as `"all"`. `@#channel` targets
@@ -3892,7 +3946,7 @@ function normalizeChannelForCompare(raw: string): string {
  */
 export function mentionsFromText(text: string): string[] {
   const out: string[] = [];
-  for (const match of text.replace(/`[^`\n]*`/g, " ").matchAll(/(?:^|[^\p{L}\p{Decimal_Number}._%+\-@])@+([\p{L}\p{Decimal_Number}][\p{L}\p{Decimal_Number}_-]*)(?![\p{L}\p{Decimal_Number}_-])(?!\.\p{L})/gu)) {
+  for (const match of withoutQuotedCode(text).matchAll(/(?:^|[^\p{L}\p{Decimal_Number}._%+\-@])@+([\p{L}\p{Decimal_Number}][\p{L}\p{Decimal_Number}_-]*)(?![\p{L}\p{Decimal_Number}_-])(?!\.\p{L})/gu)) {
     const name = match[1];
     if (name === undefined) continue;
     const normalized = trimHyphensEnd(name.toLowerCase()); // #656: @alice- → alice
@@ -3902,11 +3956,14 @@ export function mentionsFromText(text: string): string[] {
   return out;
 }
 
-/** The text without its `@all` mentions, by the same rule as {@link mentionsFromText}. */
+/**
+ * The text without its `@all` mentions, by the same rule as {@link mentionsFromText}.
+ * Only the `@` goes: the word stays, so that `@all-@bob` does not turn into a mention of bob.
+ */
 export function withoutAllMentions(text: string): string {
   return text.replace(
-    /(^|[^\p{L}\p{Decimal_Number}._%+\-@])@+all-*(?![\p{L}\p{Decimal_Number}_-])(?!\.\p{L})/giu,
-    "$1",
+    /(^|[^\p{L}\p{Decimal_Number}._%+\-@])@+(all-*)(?![\p{L}\p{Decimal_Number}_-])(?!\.\p{L})/giu,
+    "$1$2",
   );
 }
 
@@ -3930,7 +3987,7 @@ export function addressedChannels(text: string): string[] {
  */
 export function channelsFromText(text: string): string[] {
   const out: string[] = [];
-  for (const match of text.replace(/`[^`\n]*`/g, " ").matchAll(/(?:^|[^\p{L}\p{Decimal_Number}._%+\-@])@+#([\p{L}\p{Decimal_Number}][\p{L}\p{Decimal_Number}_-]*)(?![\p{L}\p{Decimal_Number}_-])(?!\.\p{L})/gu)) {
+  for (const match of withoutQuotedCode(text).matchAll(/(?:^|[^\p{L}\p{Decimal_Number}._%+\-@])@+#([\p{L}\p{Decimal_Number}][\p{L}\p{Decimal_Number}_-]*)(?![\p{L}\p{Decimal_Number}_-])(?!\.\p{L})/gu)) {
     const name = match[1];
     if (name === undefined) continue;
     const normalized = name.toLowerCase();
@@ -6468,6 +6525,14 @@ export interface CreateChannelInput {
   name: string;
   topic?: string;
   creator?: string;
+}
+
+const STANDING_ROLE_NAMES: ReadonlySet<string> = new Set(["coordinator", "narrator", "monitor", "verifier"]);
+
+/** Standing role that owns a member name, including verifier/monitor/narrator shards (#605). */
+export function standingRoleOfName(name: string): string | null {
+  if (STANDING_ROLE_NAMES.has(name)) return name;
+  return /^(verifier|monitor|narrator)-\d+$/.exec(name)?.[1] ?? null;
 }
 
 /** Role shape, shared with the CLI `add --role` gate (#544): lowercase-led `[a-z0-9-]`, max 32 chars. */
@@ -15409,15 +15474,20 @@ function endsWithTeamworkRefusal(before: string): boolean {
   return false;
 }
 
-function teamworkLegacyMentioned(rawRequest: string): TeamworkRouteDefinition | null {
+/** True when the request names the route as a whole word and does not rule it out. */
+function requestAsksForRoute(rawRequest: string, route: TeamworkRouteDefinition): boolean {
   const lower = rawRequest.toLowerCase();
-  for (const route of TEAMWORK_ROUTES) {
-    if (!route.legacy) continue;
-    const name = route.typeName.toLowerCase();
-    const asked = lower.split(name).slice(0, -1).some((before) => !endsWithTeamworkRefusal(before));
-    if (asked) return route;
+  const name = route.typeName.toLowerCase();
+  const isNamePart = (char: string): boolean => /[\w-]/.test(char);
+  for (let at = lower.indexOf(name); at >= 0; at = lower.indexOf(name, at + name.length)) {
+    if (isNamePart(lower.charAt(at - 1)) || /^-?\w/.test(lower.slice(at + name.length, at + name.length + 2))) continue;
+    if (!endsWithTeamworkRefusal(lower.slice(0, at))) return true;
   }
-  return null;
+  return false;
+}
+
+function teamworkLegacyMentioned(rawRequest: string): TeamworkRouteDefinition | null {
+  return TEAMWORK_ROUTES.find((route) => route.legacy && requestAsksForRoute(rawRequest, route)) ?? null;
 }
 
 const TEAMWORK_ROUTE_SIGNAL_ORDER: readonly TeamworkRouteId[] = [
@@ -15530,7 +15600,8 @@ export function forbiddenShortcutsForIntegrityMode(mode: TeamworkIntegrityMode):
   return [...TEAMWORK_FORBIDDEN_DEVELOPMENT, ...TEAMWORK_FORBIDDEN_DEMO, ...TEAMWORK_FORBIDDEN_BENCHMARK];
 }
 
-const DELEGATION_NEGATION = /\b(?:must not|do not|don't|don’t|never|without|no) (?:externally )?delegat(?:e|ion|ing)\b/gi;
+const DELEGATION_NEGATION =
+  /\b(?:must not|do not|don't|don’t|never|without|no|(?<!\b(?:not|don't|don’t|never) )(?:forbid|prohibit|ban)(?:s|den|ed|ned)?)(?: any| all)? (?:external(?:ly)? |outside )?delegat(?:e|ion|ing)\b/gi;
 const DELEGATION_TO_PHRASE = /^(?: [\w-]+){0,4}? to /i;
 const EXTERNAL_DELEGATION_TARGET =
   /^(?:[\w-]+ ){0,2}(?:external|outside|third[- ]party|third[- ]parties|other|tool|tools|script|scripts|service|services|library|libraries|api|apis)\b/i;
@@ -15576,7 +15647,7 @@ export function resolveTeamworkIntegrity(
   let mode: TeamworkIntegrityMode = "development";
   if (selected === 4) mode = "benchmark";
   else if (selected > 0) mode = "demo";
-  const fromScratch = /\bfrom\s+scratch\b/i.test(requestText);
+  const fromScratch = /\bfrom[\s-]+scratch\b/i.test(requestText);
   const forbidsDelegation = requestForbidsExternalDelegation(requestText);
   if (fromScratch && mode === "development") mode = "demo";
   if (forbidsDelegation || (fromScratch && shortcuts.externalDelegation)) mode = "benchmark";
@@ -15998,8 +16069,14 @@ function normalizeTeamworkOwnedPath(raw: unknown, code: RunErrorCode, what: stri
   return normalized;
 }
 
-function teamworkPathsOverlap(left: string, right: string): boolean {
-  return left === right || left.startsWith(`${right}/`) || right.startsWith(`${left}/`);
+/**
+ * Whether two owned paths can be the same file or folder. Letter case is
+ * ignored everywhere: on macOS and Windows `src/Foo.ts` is `src/foo.ts`.
+ */
+export function teamworkPathsOverlap(left: string, right: string): boolean {
+  const a = left.normalize("NFC").toLowerCase();
+  const b = right.normalize("NFC").toLowerCase();
+  return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
 }
 
 function validateTeamworkOwnershipDisjointness(
@@ -16169,7 +16246,7 @@ export function buildTeamworkRequestDraft(input: TeamworkRequestDraftInput): Tea
       ? selectTeamworkRoute(input.rawRequest)
       : (teamworkRouteById(input.route) ?? teamworkRouteByTypeName(input.route));
   if (route === undefined) fail("invalid_input", `unknown teamwork route: ${boundedEcho(input.route)}`);
-  if (route.legacy && !input.rawRequest.toLowerCase().includes(route.typeName.toLowerCase())) {
+  if (route.legacy && !requestAsksForRoute(input.rawRequest, route)) {
     fail("invalid_input", `legacy route ${route.typeName} requires explicit opt-in by exact TypeName`);
   }
   const integrity = resolveTeamworkIntegrity(input.shortcuts, `${input.rawRequest}\n${input.goal}`);
@@ -17291,21 +17368,21 @@ function allMilestonesVerified(plan: TeamworkProjectPlan, progress: TeamworkProg
   );
 }
 
-function sameAsPreviousVerdict(
+/** The same finding came up before, also when another one came in between. */
+function sameAsEarlierVerdict(
   progress: TeamworkProgressArtifact,
   milestoneId: string,
   gate: TeamworkGateName,
   verdict: TeamworkGateVerdict,
   evidence: string,
 ): boolean {
-  for (let index = progress.gateVerdicts.length - 1; index >= 0; index -= 1) {
-    const previous = progress.gateVerdicts[index];
-    if (previous === undefined) break;
-    if (previous.milestoneId === milestoneId && previous.gate === gate) {
-      return previous.verdict === verdict && previous.evidence.trim() === evidence.trim();
-    }
-  }
-  return false;
+  return progress.gateVerdicts.some(
+    (previous) =>
+      previous.milestoneId === milestoneId &&
+      previous.gate === gate &&
+      previous.verdict === verdict &&
+      previous.evidence.trim() === evidence.trim(),
+  );
 }
 
 function resolveGateMilestoneId(
@@ -17372,7 +17449,7 @@ function applyGateVerdictToProgress(
     updated.repairIterations = Math.min(TEAMWORK_MAX_REPAIR_ITERATIONS, updated.repairIterations + 1);
   }
   const oscillationDetected =
-    isFail && sameAsPreviousVerdict(previousProgress, milestoneId, input.gate, input.verdict, input.evidence);
+    isFail && sameAsEarlierVerdict(previousProgress, milestoneId, input.gate, input.verdict, input.evidence);
   if (oscillationDetected) {
     addDeadEndOnce(
       updated,
