@@ -58,6 +58,7 @@
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
+  existsSync,
   chmodSync,
   closeSync,
   constants as fsConstants,
@@ -338,7 +339,7 @@ function assertCanonicalResultContained(canonical: string, result: string, origi
   }
 }
 
-function canonicalIfExists(path: string): string {
+export function canonicalIfExists(path: string): string {
   let current = resolve(path);
   const missing: string[] = [];
   for (;;) {
@@ -1057,20 +1058,28 @@ export interface WorktreeState {
   files: Map<string, string>;
 }
 
-/** Above this size a file is told apart by size and time instead of by content. */
+/** Above this size a file is told apart by size and times instead of by content. Only the change time cannot be set back. */
 const WORKTREE_HASH_MAX_BYTES = 8 * 1024 * 1024;
 
 function worktreeFileMark(path: string): string {
   try {
     const stats = lstatSync(path);
     if (stats.isSymbolicLink()) return `link ${readlinkSync(path)}`;
+    if (stats.isDirectory()) return nestedWorktreeMark(path);
     if (!stats.isFile()) return "other";
     const mode = stats.mode & 0o111 ? "x" : "-";
-    if (stats.size > WORKTREE_HASH_MAX_BYTES) return `${mode} ${stats.size} ${stats.mtimeMs}`;
+    if (stats.size > WORKTREE_HASH_MAX_BYTES) return `${mode} ${stats.size} ${stats.mtimeMs} ${stats.ctimeMs}`;
     return `${mode} ${createHash("sha256").update(readFileSync(path)).digest("hex")}`;
   } catch (error) {
     return `unreadable ${errorCode(error) ?? ""}`;
   }
+}
+
+/** git lists a submodule or another repository inside this one as a single entry. */
+function nestedWorktreeMark(path: string): string {
+  const state = existsSync(join(path, ".git")) ? readWorktree(path) : "directory";
+  if (typeof state === "string") return state;
+  return `repository ${createHash("sha256").update(JSON.stringify([state.head, ...state.files])).digest("hex")}`;
 }
 
 /** The files of a folder's git working tree as they are now, or why they cannot be read. Ignored files are left out. */
@@ -1079,24 +1088,31 @@ export function readWorktree(dir: string): WorktreeState | string {
   if (top.status !== 0) return isNotAGitRepository(top.stderr) ? "not a git repository" : "git cannot read it";
   const root = top.stdout.replace(/\r?\n$/, "");
   const head = runGit(["rev-parse", "--verify", "--quiet", "HEAD"], root);
-  const status = runGit(["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"], root);
+  const noCommitYet = head.status === 1 && head.stderr.trim() === "";
+  if (head.status !== 0 && !noCommitYet) return "git cannot read its last commit";
+  const status = runGit(["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=none"], root);
   if (status.status !== 0) return "git status failed";
+  const index = runGit(["ls-files", "-v", "-z"], root);
+  if (index.status !== 0) return "git cannot list its files";
+  const names = status.stdout.split("\0").map((entry) => entry.slice(3));
+  // Status leaves out files marked "assume unchanged" (a small letter) or "skip worktree" (S), changed or not.
+  for (const entry of index.stdout.split("\0")) if (/^[a-zS] /.test(entry)) names.push(entry.slice(2));
   const files = new Map<string, string>();
-  for (const entry of status.stdout.split("\0")) {
-    if (entry.length > 3) files.set(entry.slice(3), worktreeFileMark(join(root, entry.slice(3))));
-  }
-  return { root, head: head.status === 0 ? gitFirstLine(head) : null, files };
+  for (const name of names) if (name !== "") files.set(name, worktreeFileMark(join(root, name)));
+  return { root, head: noCommitYet ? null : gitFirstLine(head), files };
 }
 
-/** The files that differ between two states of one working tree, sorted. */
-export function changedFiles(before: WorktreeState, after: WorktreeState): string[] {
+/** The files that differ between two states of one working tree, sorted, or why they cannot be listed. */
+export function changedFiles(before: WorktreeState, after: WorktreeState): string[] | string {
   const changed = new Set<string>();
   for (const name of [...before.files.keys(), ...after.files.keys()]) {
     if (before.files.get(name) !== after.files.get(name)) changed.add(name);
   }
   if (before.head !== after.head && after.head !== null) {
-    const range = before.head === null ? ["ls-tree", "-r", "--name-only", "-z", after.head] : ["diff", "--name-only", "--no-renames", "-z", before.head, after.head];
-    for (const name of runGit(range, after.root).stdout.split("\0")) if (name !== "") changed.add(name);
+    const range = before.head === null ? ["ls-tree", "-r", "--name-only", "-z", after.head] : ["diff", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", before.head, after.head];
+    const commits = runGit(range, after.root);
+    if (commits.status !== 0) return "git cannot compare the commits";
+    for (const name of commits.stdout.split("\0")) if (name !== "") changed.add(name);
   }
   return [...changed].sort((left, right) => left.localeCompare(right));
 }

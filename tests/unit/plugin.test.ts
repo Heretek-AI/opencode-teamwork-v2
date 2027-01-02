@@ -1254,7 +1254,8 @@ describe("never-throw setup + degraded visibility (#149/#150/#163/#196/#199/#201
     captureWarn(() => plugin.setup(asCtx(ctx)));
     expect(calls.filter((c) => c.startsWith("permission.hook"))).toHaveLength(1);
     expect(calls.filter((c) => c.includes("evaluate"))).toHaveLength(1);
-    expect(toolHandlers).toHaveLength(1);
+    expect(calls.filter((c) => c.includes("execute.before") || c.includes("execute.after")).sort()).toEqual(["tool.execute.before", "tool.hook:execute.after"]);
+    expect(toolHandlers).toHaveLength(2);
     expect(calls.filter((c) => c.startsWith("ctx.hook"))).toHaveLength(0);
   });
 
@@ -2482,7 +2483,7 @@ describe("Tier 2C #218: each hook registrar shape in isolation", () => {
     // registrar — under #292 first-success-wins dedupe: permission falls
     // back to generic "evaluate"; the tool handler wins via the first
     // shape (tool.execute.before), so later alias shapes are skipped.
-    expect([...toolHookCaptured.keys()]).toEqual([]);
+    expect([...toolHookCaptured.keys()]).toEqual(["execute.after"]);
     expect(beforeCaptured).toHaveLength(1);
     expect([...genericCaptured.keys()].sort()).toEqual(["evaluate"]);
     if (!cleanup) throw new Error("setup returned no cleanup");

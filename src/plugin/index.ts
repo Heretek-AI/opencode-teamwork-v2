@@ -269,7 +269,7 @@ import {
   stripJsoncSyntax,
   generateRunId,
   validateTeamworkRequest,
-} from "../core/index.js"; import { boardAuthorName, loadRunConversation, markMemberReleased, teamworkRequestRevision, teamworkRequiredGates, teamworkRouteById, teamworkRunDirsForWorkspace, writeRunConversation } from "../core/index.js"; import type { RunConversationMode, RunHandle } from "../core/index.js"; import { buildUiRun, createUiBridge, registerUiRpc } from "./ui-bridge.js"; import { completeTeamworkPlan, TEAMWORK_PLAN_SCHEMA } from "./teamwork-plan.js"; import { clearSessionBackground, createTeamworkReports, decrementSessionBackground, noteSessionIdle, sessionBackgroundCount, sessionBackgroundJobs, sessionBackgroundSince, specialistName, waitSessionBackground } from "./teamwork-reports.js"; import { shared } from "./shared.js"; import { noteEdit, verifierReport, verifierWatched, watchVerifier } from "./verifier-watch.js"; import { checkStalls, STALL_QUIET_MS } from "./stall-check.js"; import { noteRead, recoverWakes, wakeMentioned } from "./mention-wake.js"; import type { WakeDeps } from "./mention-wake.js"; import type { TeamworkReports } from "./teamwork-reports.js";
+} from "../core/index.js"; import { boardAuthorName, loadRunConversation, markMemberReleased, teamworkRequestRevision, teamworkRequiredGates, teamworkRouteById, teamworkRunDirsForWorkspace, writeRunConversation } from "../core/index.js"; import type { RunConversationMode, RunHandle } from "../core/index.js"; import { buildUiRun, createUiBridge, registerUiRpc } from "./ui-bridge.js"; import { completeTeamworkPlan, TEAMWORK_PLAN_SCHEMA } from "./teamwork-plan.js"; import { clearSessionBackground, createTeamworkReports, decrementSessionBackground, noteSessionIdle, sessionBackgroundCount, sessionBackgroundJobs, sessionBackgroundSince, specialistName, waitSessionBackground } from "./teamwork-reports.js"; import { shared } from "./shared.js"; import { noteEdit, settleEdit, verifierReport, watchVerifier } from "./verifier-watch.js"; import { checkStalls, STALL_QUIET_MS } from "./stall-check.js"; import { noteRead, recoverWakes, wakeMentioned } from "./mention-wake.js"; import type { WakeDeps } from "./mention-wake.js"; import type { TeamworkReports } from "./teamwork-reports.js";
 
 export interface PingInput {
   message?: string;
@@ -11794,6 +11794,15 @@ function assertPersistedBoardPostBytes(kind: string | undefined, persistedText: 
   );
 }
 
+/** The notice is never dropped to make a post fit: a long report would then hide what its author changed. */
+function withFileNotice(text: string, kind: string | undefined, notice: string): string {
+  if (notice === "") return text;
+  assertPersistedBoardPostBytes(kind, persistedBoardPostText(text, kind));
+  const excess = persistedJsonStringBytes(persistedBoardPostText(text + notice, kind)) - MAX_BOARD_TEXT_BYTES;
+  if (excess > 0) throw new InputError(`shorten your text by ${excess} bytes and post again: the plugin adds the files that changed during your check, and both must fit in ${MAX_BOARD_TEXT_BYTES} bytes`);
+  return text + notice;
+}
+
 /** The Sentinel leads its /teamwork run from the person's conversation, as the coordinator does in a swarm. */
 function isSentinelOf(runDir: string, callCtx: unknown): boolean {
   if (String(rawAgentValue(callCtx)).trim().toLowerCase() !== TEAMWORK_ROLE_AGENTS.sentinel) return false;
@@ -12073,7 +12082,7 @@ function registerTools(
         const parsed = parseBoardPostInput(input);
         const callerID = callSessionID(callCtx);
         const fileReport = callerID === null ? null : verifierReport(callerID);
-        if (fileReport !== null) parsed.text += fileReport.notice;
+        if (fileReport !== null) parsed.text = withFileNotice(parsed.text, parsed.kind, fileReport.notice);
         // #622/#981: the schema maxLength counts characters while core
         // enforces MAX_BOARD_TEXT_BYTES persisted JSON string bytes (and kind
         // "done" adds the "[done] " prefix via doneMessage). Enforce the exact
@@ -12119,7 +12128,8 @@ function registerTools(
           ...(allowInactiveMentions.length > 0 ? { allowInactiveMentions } : {}),
         };
         const message = appendBoardPostWithBinding(setupState, runDir, parsed.from, bindingPlan, boardInput);
-        fileReport?.posted(parsed.kind === "done");
+        if (parsed.kind === "done") fileReport?.end();
+        else fileReport?.goOn();
         // Best-effort author receipt: the post already landed, so a registry
         // write failure never fails it (board is truth).
         recordBoardPostAuthorReceipt(ctx, runDir, parsed.from, authorEntry, message.seq);
@@ -18898,31 +18908,42 @@ function evaluatePermissionHookDecision(
   });
 }
 
-/** The project and every workspace of the verifier's run: it checks the others' work there. */
-function verifierFolders(hostCtx: unknown, sessionID: string): string[] {
-  const projectDir = resolveCwd(hostCtx);
-  const run = listRunsDetailed(projectDir).runs.find((candidate) => memberBySession(candidate.runDir, sessionID) !== null);
-  const workspaces = run === undefined ? [] : listMembers(run.runDir).flatMap((member) => (member.state === "killed" || member.workspace.path === undefined ? [] : [member.workspace.path]));
-  return [...new Set([projectDir, ...workspaces])];
-}
-
 /** Keeps the record that a verifier's report is checked against. It decides nothing, so a failure only warns. */
 function watchVerifierFiles(event: HookEvent, source: Record<string, unknown>, kind: "edit" | "shell" | null, hostCtx: unknown): void {
   if (kind === null) return;
   try {
     const sessionID = eventSessionID(source);
+    if (sessionID === null) return;
+    const projectDir = resolveCwd(hostCtx);
     if (kind === "shell") {
-      if (sessionID !== null && agentTokensForDeny(source).includes("verifier")) watchVerifier(sessionID, verifierFolders(hostCtx, sessionID));
+      if (!agentTokensForDeny(source).includes("verifier")) return;
+      const run = listRunsDetailed(projectDir).runs.find((candidate) => memberBySession(candidate.runDir, sessionID) !== null);
+      watchVerifier(sessionID, projectDir, run?.runDir ?? null);
       return;
     }
-    if (!verifierWatched(sessionID)) return;
-    const projectDir = resolveCwd(hostCtx);
-    const member = sessionID === null ? null : boundMemberInAnyRun(projectDir, sessionID);
-    const who = member?.name ?? (agentOf(source) || "someone else");
-    noteEdit(sessionID, who, teamworkEditResources(event).map((path) => resolvePath(projectDir, path)));
+    const callID = safeGet(safeGet(event, "source"), "id");
+    if (typeof callID !== "string" || asString(safeGet(event, "effect")) === "deny") return;
+    noteEdit({ callID, sessionID, agent: agentOf(source), paths: teamworkEditResources(event).map((path) => resolvePath(projectDir, path)) });
   } catch (error) {
-    loudSignal(hostCtx, "warn", `[teamwork] WARN: the files a verifier may change are not being compared: ${detailText(error)}`);
+    warnFilesNotCompared(hostCtx, error);
   }
+}
+
+function warnFilesNotCompared(hostCtx: unknown, error: unknown): void {
+  loudSignal(hostCtx, "warn", `[teamwork] WARN: the files a verifier may change are not being compared: ${detailText(error)}`);
+}
+
+/** Only an edit that went through says who changed a file. */
+function toolExecuteAfterHandler(hostCtx: unknown, isCleanupCalled: () => boolean): HookHandler {
+  return (event) => {
+    if (isCleanupCalled()) return;
+    try {
+      const callID = safeGet(event, "id");
+      if (typeof callID === "string") settleEdit(callID, safeGet(event, "status") === "completed");
+    } catch (error) {
+      warnFilesNotCompared(hostCtx, error);
+    }
+  };
 }
 
 function permissionHookFallbackDeny(
@@ -19179,7 +19200,7 @@ function toolExecuteBeforeHandler(
 }
 
 
-type HookRegistrationAttempt = { label: string; kind: "permission" | "tool"; run: () => unknown };
+type HookRegistrationAttempt = { label: string; kind: "permission" | "tool" | "after"; run: () => unknown };
 
 interface HookRegistrationCallbacks {
   isRegistered: () => boolean;
@@ -19551,7 +19572,7 @@ function registerHooks(
 ): Record<string, HookHandler> {
   const permissionEvaluate = permissionEvaluateHandler(notes, setupState, ctx, lifecycle.cleanupCalled);
   const toolExecuteBefore = toolExecuteBeforeHandler(notes, setupState, ctx, lifecycle.cleanupCalled);
-  const attempts: Array<{ label: string; kind: "permission" | "tool"; run: () => unknown }> = [];
+  const attempts: Array<{ label: string; kind: HookRegistrationAttempt["kind"]; run: () => unknown }> = [];
 
   const permissionObj = safeGet(ctx, "permission");
   const permissionHook = safeGet(permissionObj, "hook");
@@ -19591,6 +19612,15 @@ function registerHooks(
           "execute.before",
           toolExecuteBefore,
         ),
+    });
+  }
+
+  const toolExecuteAfter = toolExecuteAfterHandler(ctx, lifecycle.cleanupCalled);
+  if (typeof toolHook === "function") {
+    attempts.push({
+      label: "tool hook (execute.after)",
+      kind: "after",
+      run: () => (toolHook as (name: string, handler: HookHandler) => unknown).call(toolObj, "execute.after", toolExecuteAfter),
     });
   }
 
@@ -19686,6 +19716,17 @@ function registerHooks(
       toolRegistered = true;
     },
     isRegistered: () => toolRegistered,
+    recordFailure: recordRegistrationFailure,
+    recordSuccess: recordRegistrationSuccess,
+    retainResolved: retainResolvedRegistration,
+  });
+  // Without it a verifier's report names no editors; it enforces nothing.
+  let afterRegistered = false;
+  runHookRegistrationAttempts(attempts.filter((attempt) => attempt.kind === "after"), lifecycle.cleanupCalled, {
+    markRegistered: () => {
+      afterRegistered = true;
+    },
+    isRegistered: () => afterRegistered,
     recordFailure: recordRegistrationFailure,
     recordSuccess: recordRegistrationSuccess,
     retainResolved: retainResolvedRegistration,

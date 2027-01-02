@@ -381,16 +381,24 @@ describe("/swarm on a real host", () => {
       "node -e '\nconst checks=[[\"even\", 4>3]];\nfor(const [name,ok] of checks) console.log((ok?\"PASS \":\"FAIL \")+name);\n' 2>&1; echo EXIT:$?",
       "echo 'touch made.txt' | sh; echo tried",
       // No list of edit commands knows this one; the comparison of the files does.
-      "node -e \"require('fs').writeFileSync('slipped.txt', 'x')\"",
+      // It also waits for the worker, whose own edit is then part of this check.
+      "node -e \"const fs=require('fs');fs.writeFileSync('slipped.txt','x');const t=setInterval(()=>{if(fs.existsSync('theirs.txt'))clearInterval(t)},100);setTimeout(()=>process.exit(1),20000).unref()\"",
     ];
     const live = (host = await startLiveHost((turn) => {
-      if (turn.agent === "coordinator")
-        return called(turn, "teamwork_swarm_add").length === 0
-          ? { tool: "teamwork_swarm_add", args: { runId: runIdOf(turn), name: "checker", role: "verifier", brief: "Check it" } }
-          : { text: "Waiting." };
+      const add = (name: string, role: string): Step => ({ tool: "teamwork_swarm_add", args: { runId: runIdOf(turn), name, role, brief: "Do your part" } });
+      if (turn.agent === "coordinator") {
+        const added = called(turn, "teamwork_swarm_add").length;
+        if (added === 0) return add("checker", "verifier");
+        return added === 1 && turn.text.includes("the check has begun") ? add("alpha", "worker") : { text: "Waiting." };
+      }
+      if (turn.agent === "worker")
+        return called(turn, "write").length === 0 ? { tool: "write", args: { path: "theirs.txt", content: "x\n" } } : { text: "Written." };
+      const posts = called(turn, "teamwork_board_post").length;
+      if (posts === 0 && called(turn, "shell").length === 1)
+        return { tool: "teamwork_board_post", args: { runId: runIdOf(turn), from: nameOf(turn), text: "@coordinator the check has begun" } };
       const command = commands[called(turn, "shell").length];
       if (command === undefined && called(turn, "write").length === 0) return { tool: "write", args: { path: "edited.txt", content: "x\n" } };
-      if (command === undefined && called(turn, "teamwork_board_post").length === 0)
+      if (command === undefined && posts === 1)
         return { tool: "teamwork_board_post", args: { runId: runIdOf(turn), from: nameOf(turn), kind: "done", text: "[done] PASS" } };
       return command === undefined ? { text: "Checked." } : { tool: "shell", args: { command, description: "Check" } };
     }));
@@ -405,7 +413,9 @@ describe("/swarm on a real host", () => {
     expect(existsSync(join(live.project, "edited.txt"))).toBe(false);
     await live.until("the coordinator hears the verdict", () => live.turns.some((t) => t.agent === "coordinator" && t.incoming.includes("@checker: [done] PASS")));
     const board = readFileSync(runFile(live, "board.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as { from: string; text: string });
-    expect(board.findLast((message) => message.from === "checker")?.text).toMatch(/\[files changed\] In `[^`]+`, during this check: `slipped.txt`$/);
+    expect(board.findLast((message) => message.from === "checker")?.text).toMatch(
+      /\[files changed\] In `[^`]+`, during this check: `slipped.txt`\n\[files edited by others\] In `[^`]+`, during this check, by `alpha`: `theirs.txt`$/,
+    );
   }, 60_000);
 
   test("another conversation joins, gets work from the coordinator, and leaves unharmed", async () => {
