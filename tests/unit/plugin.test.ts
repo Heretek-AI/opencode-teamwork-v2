@@ -1832,14 +1832,14 @@ describe("permission hook shape variants + verified deny (#169)", () => {
     }
   });
 
-  test("non-extensible event: deny is loud and the handler never throws", () => {
+  test("frozen event: deny is loud and the handler never throws", () => {
     const { ctx, permissionHandlers } = fakeContext();
     plugin.setup(ctx);
     const handler = permissionHandlers.get("evaluate");
     if (!handler) throw new Error("permission evaluate handler not registered");
-    const sealed = Object.preventExtensions({ agent: "narrator", action: "shell", effect: "allow" });
+    const frozen = Object.freeze({ agent: "narrator", action: "shell", effect: "allow" });
     const lines = captureWarnLines(() => {
-      expect(() => handler(sealed)).not.toThrow();
+      expect(() => handler(frozen)).not.toThrow();
     });
     expect(lines.join("\n")).toContain("[teamwork] WARN: permission deny not applied");
     expect(lines.join("\n")).toContain("narrator");
@@ -6222,10 +6222,10 @@ describe("Tier 3D2 workflow runtime (§3.4b, Q5/R1)", () => {
     });
     const createsBefore = hostCreateArgs(captured).length;
     const twoOut = await runWorkflow(captured, { description: "outer-2", script: twoLevel });
-    expect(twoOut["status"]).toBe("completed");
-    const midResult = String(twoOut["result"] ?? "");
-    expect(midResult).toContain("failed");
-    expect(midResult).toContain("depth");
+    // #1445: the refusal fails every workflow above it instead of passing as a result.
+    expect(twoOut["status"]).toBe("failed");
+    expect(errorOf(twoOut).name).toBe("ToolError");
+    expect(errorOf(twoOut).message).toContain("depth");
     expect(hostCreateArgs(captured)).toHaveLength(createsBefore);
   });
 

@@ -4,6 +4,31 @@ All notable changes documented here (Keep a Changelog, Semver).
 
 ## [Unreleased]
 
+### Changed
+
+- On the document, lean and optimizer routes of `/teamwork`, no worker and no gate starts before the `dependency` check has recorded its verdict.
+- A workflow fails when a workflow it called failed or was cancelled. It used to finish as a success with the failure as its result.
+- An `agentMany` prompt written as plain text with `{{item}}` in it is refused, because every agent got those words unfilled. Use `$template`.
+- `opencode-teamwork add verifier-1` (or any other standing-role name) needs the matching `--role`, as in a session.
+- Names inside fenced code blocks and longer code spans of a board post are no longer mentions.
+
+### Fixed
+
+- When the successor of a `/teamwork` Orchestrator could not start, the run was left with nobody in charge. The old Orchestrator is now replaced only once its successor runs, and keeps the run otherwise. Only the current generation may lead, so never two of them at once.
+- `/teamwork` refused to replace a worker on the same files only after it had stopped it. Everything is checked first now, and a worker that cannot be stopped keeps its files.
+- Isolation reaches workers with a role name of their own, and a session that could not be looked up no longer counts as unrestricted.
+- A stopped member is restarted by `board_post resumeStopped` only for somebody who may prompt it.
+- Read-only swarm roles may not edit, and a `/teamwork` specialist cannot rewrite the request it works on.
+- Workflow budgets and `$tokens_used` count only what this workflow spent in a reused session, and cached tokens once.
+- `swarm_add` on a member that already exists applies `isolated`, `autoResume` and `maxAutoResumes`. One member's copied conversation no longer reaches another that the host forked.
+- A post without a channel goes to the first followed channel that is not archived, instead of failing.
+- A structured value keeps its full text in a workflow `$template`. It was cut after 200 characters.
+- A legacy `/teamwork` route is chosen only when its full name is written and wanted, and "from-scratch", "no external delegation" and "forbid delegation" raise the integrity mode.
+- Two `/teamwork` workers may no longer own paths that differ only in letter case.
+- A `teamwork_start` that is refused leaves no empty run behind.
+- `opencode-teamwork doctor` reads `OPENCODE_CONFIG_CONTENT`, and config files with comments.
+- `opencode-teamwork add --workspace share` says that the folder does not exist until a session is bound.
+
 ## [1.5.1] - 2026-12-30 — runs that recover instead of freezing
 
 ### Added

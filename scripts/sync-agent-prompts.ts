@@ -328,6 +328,11 @@ function loadDefinitions(): AgentDefinition[] {
   return definitions;
 }
 
+const unknownFlags = process.argv.slice(2).filter((arg) => arg !== "--check");
+if (unknownFlags.length > 0) {
+  console.error(`sync-agent-prompts: unknown argument ${unknownFlags.join(" ")}; only --check is known, and nothing was written`);
+  process.exit(2);
+}
 const definitions = loadDefinitions();
 let current = "";
 try {

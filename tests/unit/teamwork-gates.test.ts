@@ -368,6 +368,14 @@ describe("/teamwork adversarial verification gates and integrity modes", () => {
     const notPassed = textOf(await gate.execute({ runId, op: "complete" }, { agent: "build" }));
     expect(notPassed).toStartWith("ERROR:");
 
+    // This route checks its tools and libraries before any other work (#1443).
+    parseJson(
+      await gate.execute(
+        { runId, op: "verdict", gate: "dependency", verdict: "PASS", evidence: "no tools needed", milestoneId: "m1" },
+        await specialist(host, runId, "dependency"),
+      ),
+    );
+
     const auditorPass = parseJson(
       await gate.execute(
         {

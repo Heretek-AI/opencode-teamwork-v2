@@ -242,13 +242,13 @@ Briefs use exact member names (never a name that is a dash-prefix of a sibling's
 
 ### Auto-resume (opt-in)
 
-`swarm_add` accepts `autoResume` (default `false`) and `maxAutoResumes` (1..20, default 3), and `board_post` accepts `resumeStopped`. Only direct `@<name>` mentions of bound `stopped` workers prompt their session (`[auto-resume] …`), with a 5000ms cooldown, an `autoResumeCount` cap, and skipped diagnostics. `@all`/`@#channel`/broadcasts never trigger it, and killed members are never resumed.
+`swarm_add` accepts `autoResume` (default `false`) and `maxAutoResumes` (1..20, default 3), and `board_post` accepts `resumeStopped` from whoever may prompt the member (the coordinator, the Sentinel, or the member that added it). Only direct `@<name>` mentions of bound `stopped` workers prompt their session (`[auto-resume] …`), with a 5000ms cooldown, an `autoResumeCount` cap, and skipped diagnostics. `@all`/`@#channel`/broadcasts never trigger it, and killed members are never resumed.
 
 ### Worker isolation and trust boundary
 
 OpenCode v2.6.7 has no `session.create` plugin/MCP stripping surface (live probe, [`docs/GROUND_TRUTH.md`](docs/GROUND_TRUTH.md) §9), so `swarm_add` does not strip plugins/MCP: workers inherit host/project plugins and MCP servers.
 
-Opt-in `isolateWorkers: true` on `run_create` (or per-member `isolated: true` on `swarm_add`) enforces best-effort MCP denial in the `permission.evaluate` hook for bound worker sessions: legacy `mcp*` action/tool names plus `<server>_<tool>` actions whose server name is configured in OpenCode config or `OPENCODE_CONFIG_CONTENT` (for example configured server `spike` → action `spike_echo`). Non-MCP tools are preserved, and enforcement is limited to tools that assert permission (custom Code Mode tools are not stripped).
+Opt-in `isolateWorkers: true` on `run_create` (or per-member `isolated: true` on `swarm_add`) enforces best-effort MCP denial in the `permission.evaluate` hook for bound worker sessions, whatever their role is called (the coordinator, narrator, monitor and verifier are exempt from the run-wide switch): legacy `mcp*` action/tool names plus `<server>_<tool>` actions whose server name is configured in OpenCode config or `OPENCODE_CONFIG_CONTENT` (for example configured server `spike` → action `spike_echo`). Non-MCP tools are preserved, and enforcement is limited to tools that assert permission (custom Code Mode tools are not stripped).
 
 For untrusted repositories, run workers in isolated OpenCode profiles or the containerized sandbox (`contrib/opencode-sandbox/`): the default mock profile (`sandbox`) uses `network_mode: none` (network-isolated), while the live-model Magpie profile (`sandbox-magpie`, `--backend magpie`) uses `network_mode: host` (allowing worker commands to reach host-network services). Both mount the repository read-only at `/repo` and keep a writable `/workspace` (not unrestricted host filesystem access).
 

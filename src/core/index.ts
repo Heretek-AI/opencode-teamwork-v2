@@ -3874,6 +3874,81 @@ function normalizeChannelForCompare(raw: string): string {
   return raw.trim().replace(/^@+#/, "").replace(/^[@#]/, "").toLowerCase();
 }
 
+/** Strip JSONC comments/trailing commas (#1169); strings preserved. */
+export function stripJsoncSyntax(text: string): string {
+  const input = (text.codePointAt(0) ?? Number.NaN) === 0xfeff ? text.slice(1) : text;
+  const noComments = input.replace(/"(?:\\.|[^"\\])*"|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g, (t) => (t.startsWith('"') ? t : " "));
+  return noComments.replace(/"(?:\\.|[^"\\])*"|,(?=\s*[}\]])/g, (t) => (t.startsWith('"') ? t : ""));
+}
+
+const CODE_FENCE_LINE = /^[ \t>]*(`{3,}(?=[^`]*$)|~{3,})/;
+/** A fence at the end of a line of text, as in `@name ```ts`. */
+const CODE_FENCE_AFTER_TEXT = /^(.*\s)(`{3,})[^\s`]*[ \t]*$/;
+
+/**
+ * Closed fenced code blocks: how much of each of their lines is still text.
+ * An unclosed fence is plain text, so a forgotten one hides nobody's name.
+ * One inside a `> ` quote ends with the quote, closed or not.
+ */
+function fencedCodeLines(lines: readonly string[]): Map<number, number> {
+  const fenced = new Map<number, number>();
+  let open: { fence: string; line: number; textLength: number; quoted: boolean } | null = null;
+  const close = (from: { line: number; textLength: number }, last: number): void => {
+    for (let at = from.line; at <= last; at += 1) fenced.set(at, at === from.line ? from.textLength : 0);
+  };
+  for (const [index, line] of lines.entries()) {
+    const quoted = /^[ \t]*>/.test(line);
+    if (open?.quoted === true && !quoted) {
+      close(open, index - 1);
+      open = null;
+    }
+    if (open === null) {
+      const afterText = CODE_FENCE_AFTER_TEXT.exec(line);
+      const fence = CODE_FENCE_LINE.exec(line)?.[1];
+      if (fence !== undefined) open = { fence, line: index, textLength: 0, quoted };
+      else if (afterText !== null) open = { fence: afterText[2] ?? "", line: index, textLength: afterText[1]?.length ?? 0, quoted };
+      continue;
+    }
+    if (quoted !== open.quoted) continue;
+    const text = line.replace(/^[ \t>]*/, "").trimEnd();
+    if (text.length < open.fence.length || text !== open.fence.charAt(0).repeat(text.length)) continue;
+    close(open, index);
+    open = null;
+  }
+  return fenced;
+}
+
+/** The line with each `code span` blanked; a span ends at a backtick run as long as the one that opened it. */
+function withoutCodeSpans(line: string): string {
+  const runs = [...line.matchAll(/`+/g)];
+  let out = "";
+  let from = 0;
+  let index = 0;
+  while (index < runs.length) {
+    const open = runs[index];
+    if (open === undefined) break;
+    let closeIndex = index + 1;
+    while (closeIndex < runs.length && runs[closeIndex]?.[0].length !== open[0].length) closeIndex += 1;
+    const close = runs[closeIndex];
+    if (close === undefined) {
+      index += 1;
+      continue;
+    }
+    out += `${line.slice(from, open.index)} `;
+    from = close.index + close[0].length;
+    index = closeIndex + 1;
+  }
+  return out + line.slice(from);
+}
+
+/** The text a reader takes as said, without quoted code: names in a pasted example or log address nobody. */
+export function withoutQuotedCode(text: string): string {
+  if (!/[`~]/.test(text)) return text;
+  const lines = text.split("\n");
+  const fenced = fencedCodeLines(lines);
+  return lines.map((line, index) => withoutCodeSpans(line.slice(0, fenced.get(index)))).join("\n");
+}
+
 /**
  * Member `@mentions` found in free text, normalized lowercase, de-duplicated
  * in first-seen order; `@all` is preserved as `"all"`. `@#channel` targets
@@ -3892,7 +3967,7 @@ function normalizeChannelForCompare(raw: string): string {
  */
 export function mentionsFromText(text: string): string[] {
   const out: string[] = [];
-  for (const match of text.replace(/`[^`\n]*`/g, " ").matchAll(/(?:^|[^\p{L}\p{Decimal_Number}._%+\-@])@+([\p{L}\p{Decimal_Number}][\p{L}\p{Decimal_Number}_-]*)(?![\p{L}\p{Decimal_Number}_-])(?!\.\p{L})/gu)) {
+  for (const match of withoutQuotedCode(text).matchAll(/(?:^|[^\p{L}\p{Decimal_Number}._%+\-@])@+([\p{L}\p{Decimal_Number}][\p{L}\p{Decimal_Number}_-]*)(?![\p{L}\p{Decimal_Number}_-])(?!\.\p{L})/gu)) {
     const name = match[1];
     if (name === undefined) continue;
     const normalized = trimHyphensEnd(name.toLowerCase()); // #656: @alice- → alice
@@ -3902,11 +3977,14 @@ export function mentionsFromText(text: string): string[] {
   return out;
 }
 
-/** The text without its `@all` mentions, by the same rule as {@link mentionsFromText}. */
+/**
+ * The text without its `@all` mentions, by the same rule as {@link mentionsFromText}.
+ * Only the `@` goes: the word stays, so that `@all-@bob` does not turn into a mention of bob.
+ */
 export function withoutAllMentions(text: string): string {
   return text.replace(
-    /(^|[^\p{L}\p{Decimal_Number}._%+\-@])@+all-*(?![\p{L}\p{Decimal_Number}_-])(?!\.\p{L})/giu,
-    "$1",
+    /(^|[^\p{L}\p{Decimal_Number}._%+\-@])@+(all-*)(?![\p{L}\p{Decimal_Number}_-])(?!\.\p{L})/giu,
+    "$1$2",
   );
 }
 
@@ -3930,7 +4008,7 @@ export function addressedChannels(text: string): string[] {
  */
 export function channelsFromText(text: string): string[] {
   const out: string[] = [];
-  for (const match of text.replace(/`[^`\n]*`/g, " ").matchAll(/(?:^|[^\p{L}\p{Decimal_Number}._%+\-@])@+#([\p{L}\p{Decimal_Number}][\p{L}\p{Decimal_Number}_-]*)(?![\p{L}\p{Decimal_Number}_-])(?!\.\p{L})/gu)) {
+  for (const match of withoutQuotedCode(text).matchAll(/(?:^|[^\p{L}\p{Decimal_Number}._%+\-@])@+#([\p{L}\p{Decimal_Number}][\p{L}\p{Decimal_Number}_-]*)(?![\p{L}\p{Decimal_Number}_-])(?!\.\p{L})/gu)) {
     const name = match[1];
     if (name === undefined) continue;
     const normalized = name.toLowerCase();
@@ -6468,6 +6546,14 @@ export interface CreateChannelInput {
   name: string;
   topic?: string;
   creator?: string;
+}
+
+const STANDING_ROLE_NAMES: ReadonlySet<string> = new Set(["coordinator", "narrator", "monitor", "verifier"]);
+
+/** Standing role that owns a member name, including verifier/monitor/narrator shards (#605). */
+export function standingRoleOfName(name: string): string | null {
+  if (STANDING_ROLE_NAMES.has(name)) return name;
+  return /^(verifier|monitor|narrator)-\d+$/.exec(name)?.[1] ?? null;
 }
 
 /** Role shape, shared with the CLI `add --role` gate (#544): lowercase-led `[a-z0-9-]`, max 32 chars. */
@@ -15409,15 +15495,20 @@ function endsWithTeamworkRefusal(before: string): boolean {
   return false;
 }
 
-function teamworkLegacyMentioned(rawRequest: string): TeamworkRouteDefinition | null {
+/** True when the request names the route as a whole word and does not rule it out. */
+function requestAsksForRoute(rawRequest: string, route: TeamworkRouteDefinition): boolean {
   const lower = rawRequest.toLowerCase();
-  for (const route of TEAMWORK_ROUTES) {
-    if (!route.legacy) continue;
-    const name = route.typeName.toLowerCase();
-    const asked = lower.split(name).slice(0, -1).some((before) => !endsWithTeamworkRefusal(before));
-    if (asked) return route;
+  const name = route.typeName.toLowerCase();
+  const isNamePart = (char: string): boolean => /[\w-]/.test(char);
+  for (let at = lower.indexOf(name); at >= 0; at = lower.indexOf(name, at + name.length)) {
+    if (isNamePart(lower.charAt(at - 1)) || /^-?\w/.test(lower.slice(at + name.length, at + name.length + 2))) continue;
+    if (!endsWithTeamworkRefusal(lower.slice(0, at))) return true;
   }
-  return null;
+  return false;
+}
+
+function teamworkLegacyMentioned(rawRequest: string): TeamworkRouteDefinition | null {
+  return TEAMWORK_ROUTES.find((route) => route.legacy && requestAsksForRoute(rawRequest, route)) ?? null;
 }
 
 const TEAMWORK_ROUTE_SIGNAL_ORDER: readonly TeamworkRouteId[] = [
@@ -15530,7 +15621,8 @@ export function forbiddenShortcutsForIntegrityMode(mode: TeamworkIntegrityMode):
   return [...TEAMWORK_FORBIDDEN_DEVELOPMENT, ...TEAMWORK_FORBIDDEN_DEMO, ...TEAMWORK_FORBIDDEN_BENCHMARK];
 }
 
-const DELEGATION_NEGATION = /\b(?:must not|do not|don't|don’t|never|without|no) (?:externally )?delegat(?:e|ion|ing)\b/gi;
+const DELEGATION_NEGATION =
+  /\b(?:must not|do not|don't|don’t|never|without|no|(?<!\b(?:not|don't|don’t|never) )(?:forbid|prohibit|ban)(?:s|den|ed|ned)?)(?: any| all)? (?:external(?:ly)? |outside )?delegat(?:e|ion|ing)\b/gi;
 const DELEGATION_TO_PHRASE = /^(?: [\w-]+){0,4}? to /i;
 const EXTERNAL_DELEGATION_TARGET =
   /^(?:[\w-]+ ){0,2}(?:external|outside|third[- ]party|third[- ]parties|other|tool|tools|script|scripts|service|services|library|libraries|api|apis)\b/i;
@@ -15576,7 +15668,7 @@ export function resolveTeamworkIntegrity(
   let mode: TeamworkIntegrityMode = "development";
   if (selected === 4) mode = "benchmark";
   else if (selected > 0) mode = "demo";
-  const fromScratch = /\bfrom\s+scratch\b/i.test(requestText);
+  const fromScratch = /\bfrom[\s-]+scratch\b/i.test(requestText);
   const forbidsDelegation = requestForbidsExternalDelegation(requestText);
   if (fromScratch && mode === "development") mode = "demo";
   if (forbidsDelegation || (fromScratch && shortcuts.externalDelegation)) mode = "benchmark";
@@ -15998,8 +16090,14 @@ function normalizeTeamworkOwnedPath(raw: unknown, code: RunErrorCode, what: stri
   return normalized;
 }
 
-function teamworkPathsOverlap(left: string, right: string): boolean {
-  return left === right || left.startsWith(`${right}/`) || right.startsWith(`${left}/`);
+/**
+ * Whether two owned paths can be the same file or folder. Letter case is
+ * ignored everywhere: on macOS and Windows `src/Foo.ts` is `src/foo.ts`.
+ */
+export function teamworkPathsOverlap(left: string, right: string): boolean {
+  const a = left.normalize("NFC").toLowerCase();
+  const b = right.normalize("NFC").toLowerCase();
+  return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
 }
 
 function validateTeamworkOwnershipDisjointness(
@@ -16169,7 +16267,7 @@ export function buildTeamworkRequestDraft(input: TeamworkRequestDraftInput): Tea
       ? selectTeamworkRoute(input.rawRequest)
       : (teamworkRouteById(input.route) ?? teamworkRouteByTypeName(input.route));
   if (route === undefined) fail("invalid_input", `unknown teamwork route: ${boundedEcho(input.route)}`);
-  if (route.legacy && !input.rawRequest.toLowerCase().includes(route.typeName.toLowerCase())) {
+  if (route.legacy && !requestAsksForRoute(input.rawRequest, route)) {
     fail("invalid_input", `legacy route ${route.typeName} requires explicit opt-in by exact TypeName`);
   }
   const integrity = resolveTeamworkIntegrity(input.shortcuts, `${input.rawRequest}\n${input.goal}`);
@@ -17291,21 +17389,21 @@ function allMilestonesVerified(plan: TeamworkProjectPlan, progress: TeamworkProg
   );
 }
 
-function sameAsPreviousVerdict(
+/** The same finding came up before, also when another one came in between. */
+function sameAsEarlierVerdict(
   progress: TeamworkProgressArtifact,
   milestoneId: string,
   gate: TeamworkGateName,
   verdict: TeamworkGateVerdict,
   evidence: string,
 ): boolean {
-  for (let index = progress.gateVerdicts.length - 1; index >= 0; index -= 1) {
-    const previous = progress.gateVerdicts[index];
-    if (previous === undefined) break;
-    if (previous.milestoneId === milestoneId && previous.gate === gate) {
-      return previous.verdict === verdict && previous.evidence.trim() === evidence.trim();
-    }
-  }
-  return false;
+  return progress.gateVerdicts.some(
+    (previous) =>
+      previous.milestoneId === milestoneId &&
+      previous.gate === gate &&
+      previous.verdict === verdict &&
+      previous.evidence.trim() === evidence.trim(),
+  );
 }
 
 function resolveGateMilestoneId(
@@ -17372,7 +17470,7 @@ function applyGateVerdictToProgress(
     updated.repairIterations = Math.min(TEAMWORK_MAX_REPAIR_ITERATIONS, updated.repairIterations + 1);
   }
   const oscillationDetected =
-    isFail && sameAsPreviousVerdict(previousProgress, milestoneId, input.gate, input.verdict, input.evidence);
+    isFail && sameAsEarlierVerdict(previousProgress, milestoneId, input.gate, input.verdict, input.evidence);
   if (oscillationDetected) {
     addDeadEndOnce(
       updated,
@@ -17584,6 +17682,31 @@ export function rotateTeamworkOrchestrator(
   const handoffPath = join(tdir, "handoff.md");
   teamworkWriteText(handoffPath, handoffContent);
   return { progress: writtenProgress, plan: validatedPlan, generation: nextGeneration, handoffPath };
+}
+
+/**
+ * Take back a rotation whose successor never started. Verdicts recorded in
+ * between stay, and so does a plan change: with a milestone open again, the
+ * final audit it interrupted no longer stands.
+ */
+export function undoTeamworkRotation(runDir: string, before: TeamworkProgressArtifact, options?: StoreOptions): void {
+  const plan = loadTeamworkPlan(runDir, options);
+  const progress = loadTeamworkProgress(runDir, options);
+  if (plan === undefined || progress?.generation !== before.generation + 1) return;
+  const now = new Date().toISOString();
+  const stands = before.phase !== "final_audit" || allMilestonesVerified(plan, progress);
+  const resumed = stands ? { phase: before.phase, finalAudit: before.finalAudit } : { phase: "verifying" as const, finalAudit: null };
+  writeTeamworkPlan(runDir, { ...plan, activeGeneration: before.generation, updatedAt: now }, options);
+  writeTeamworkProgress(
+    runDir,
+    {
+      ...progress,
+      generation: before.generation,
+      ...(progress.phase === "rotating" ? resumed : {}),
+      updatedAt: now,
+    },
+    options,
+  );
 }
 
 function validateTeamworkSessionRecord(raw: unknown, what: string): TeamworkSessionRecord {

@@ -84,6 +84,9 @@ import {
   loadTeamworkProgress,
   loadTeamworkRequest,
   mentionsFromText,
+  standingRoleOfName,
+  stripJsoncSyntax,
+  withoutQuotedCode,
   messagesFor,
   persistedJsonStringBytes,
   readLiveControlHeartbeat,
@@ -285,6 +288,9 @@ export interface DoctorInfo {
   projectConfigPath?: string;
   projectConfigFound?: boolean;
   projectConfigError?: string | null;
+  /** `OPENCODE_CONFIG_CONTENT` is set, and why it could not be read, if so. */
+  inlineConfigFound?: boolean;
+  inlineConfigError?: string | null;
   /** Every plugin location searched, in order (debuggability for #142). */
   pluginLocations?: readonly string[];
   /** Why a found plugin candidate was rejected (empty file / directory), if any. */
@@ -522,6 +528,10 @@ function doctorConfigErrorLines(info: DoctorInfo): string[] {
   if (info.projectConfigError !== null && info.projectConfigError !== undefined) {
     lines.push(`project config error: ${safeConfigErrorText(info.projectConfigError)}`);
   }
+  if (info.inlineConfigFound === true) lines.push("inline config: OPENCODE_CONFIG_CONTENT (set)");
+  if (info.inlineConfigError !== null && info.inlineConfigError !== undefined) {
+    lines.push(`inline config error: ${safeConfigErrorText(info.inlineConfigError)}`);
+  }
   lines.push(
     `experimental.todo: ${String(info.experimental.todo)}`,
     `experimental.subagent_depth: ${String(info.experimental.subagentDepth)}`,
@@ -694,7 +704,10 @@ function doctorConfigWarnLines(info: DoctorInfo): string[] {
       `WARN: project opencode config error at ${escapeControlChars(info.projectConfigPath)}: ${safeConfigErrorText(info.projectConfigError)} (doctor still exits 0)`,
     );
   }
-  if (!(info.configFound || info.projectConfigFound === true)) {
+  if (info.inlineConfigError !== null && info.inlineConfigError !== undefined) {
+    lines.push(`WARN: OPENCODE_CONFIG_CONTENT could not be read: ${safeConfigErrorText(info.inlineConfigError)} (doctor still exits 0)`);
+  }
+  if (!(info.configFound || info.projectConfigFound === true || info.inlineConfigFound === true)) {
     const where =
       info.projectConfigPath !== undefined
         ? ` (searched ${escapeControlChars(info.configPath)} and ${escapeControlChars(info.projectConfigPath)})`
@@ -1780,7 +1793,8 @@ function readConfigContent(fd: number): ConfigRead {
     // output (routinely pasted into issues/logs).
     let parsed: unknown;
     try {
-      parsed = JSON.parse(readFileSync(fd, "utf8"));
+      // The host reads comments and trailing commas too.
+      parsed = JSON.parse(stripJsoncSyntax(readFileSync(fd, "utf8")));
     } catch {
       return configErrorRead("invalid JSON");
     }
@@ -2267,12 +2281,19 @@ function doctorAgentsCatalog(
   return opencodeBinary === null ? null : probeOpencodeAgentsCatalog(opencodeBinary);
 }
 
-function mergeDoctorConfigKeys(globalConfig: ConfigRead, projectConfig: ConfigRead): string[] {
-  const keys: string[] = [];
-  for (const key of [...globalConfig.unsupportedKeys, ...projectConfig.unsupportedKeys]) {
-    if (!keys.includes(key)) keys.push(key);
+function mergeDoctorConfigKeys(configs: readonly ConfigRead[]): string[] {
+  return [...new Set(configs.flatMap((config) => config.unsupportedKeys))];
+}
+
+/** The config the host also takes from `OPENCODE_CONFIG_CONTENT`, which outranks the files. */
+function readInlineConfig(env: EnvMap): ConfigRead {
+  const text = env["OPENCODE_CONFIG_CONTENT"];
+  if (text === undefined || text.trim() === "") return absentConfigRead();
+  try {
+    return classifyParsedConfig(JSON.parse(stripJsoncSyntax(text)));
+  } catch {
+    return configErrorRead("invalid JSON");
   }
-  return keys;
 }
 
 export function collectDoctorInfo(io: CliIO = {}): DoctorInfo {
@@ -2286,6 +2307,9 @@ export function collectDoctorInfo(io: CliIO = {}): DoctorInfo {
   const projectConfigPath = doctorProjectConfigPath(io, projectDir);
   const projectConfig = readProjectConfig(projectConfigPath);
   const experimental = mergeExperimentalConfig(globalConfig.present, projectConfig);
+  const inlineConfig = readInlineConfig(env);
+  applyProjectExperimental(experimental, inlineConfig.present);
+  const configs = [globalConfig, projectConfig, inlineConfig];
 
   const probeFn = io.probeVersion ?? defaultVersionProbe;
   const opencodeProbe = runDoctorProbe("opencode", io, env, probeFn);
@@ -2297,9 +2321,9 @@ export function collectDoctorInfo(io: CliIO = {}): DoctorInfo {
   const cliPath = resolveCliExecutableOnPath(env);
   const agentsCatalog = doctorAgentsCatalog(io, opencodeProbe, env);
   const legacyTeamworkConfigPath = legacyTeamworkConfigPathFor(configPath, configPathError);
-  const unsupportedConfigKeys = mergeDoctorConfigKeys(globalConfig, projectConfig);
-  const externalMcpDeclared = globalConfig.externalMcpDeclared || projectConfig.externalMcpDeclared;
-  const extraPluginsDeclared = globalConfig.extraPluginsDeclared || projectConfig.extraPluginsDeclared;
+  const unsupportedConfigKeys = mergeDoctorConfigKeys(configs);
+  const externalMcpDeclared = configs.some((config) => config.externalMcpDeclared);
+  const extraPluginsDeclared = configs.some((config) => config.extraPluginsDeclared);
 
   const pluginLocations = doctorPluginLocations(io, projectDir, configPath, configPathError);
   const scan = scanPluginLocations(pluginLocations);
@@ -2326,6 +2350,7 @@ export function collectDoctorInfo(io: CliIO = {}): DoctorInfo {
           projectConfigError: projectConfig.error,
         }
       : {}),
+    ...(inlineConfig.found ? { inlineConfigFound: true, inlineConfigError: inlineConfig.error } : {}),
     experimental,
     pluginLocations,
     pluginInvalidCandidates: scan.pluginInvalidCandidates,
@@ -2658,9 +2683,9 @@ function trimTrailingHyphens(value: string): string {
 /** Exact @mention tokens from text with trailing hyphens preserved for status name resolution. */
 function exactMentionTokensFromText(text: string): string[] {
   const out: string[] = [];
-  // CR: core mentionsFromText strips backtick-quoted spans, so a quoted
-  // `@alice-` is not a mention — token extraction must skip them too.
-  for (const match of text.replace(/`[^`\n]*`/g, " ").matchAll(/(?:^|[^\p{L}\p{Decimal_Number}._%+\-@])@+([\p{L}\p{Decimal_Number}][\p{L}\p{Decimal_Number}_-]*)(?![\p{L}\p{Decimal_Number}_-])(?!\.\p{L})/gu)) {
+  // CR: core mentionsFromText skips quoted code, so a quoted `@alice-` is
+  // not a mention — token extraction must skip it too.
+  for (const match of withoutQuotedCode(text).matchAll(/(?:^|[^\p{L}\p{Decimal_Number}._%+\-@])@+([\p{L}\p{Decimal_Number}][\p{L}\p{Decimal_Number}_-]*)(?![\p{L}\p{Decimal_Number}_-])(?!\.\p{L})/gu)) {
     const name = match[1];
     if (name === undefined) continue;
     const normalized = name.toLowerCase();
@@ -4560,6 +4585,10 @@ async function runAdd(args: string[], io: ResolvedIO): Promise<number> {
   const flags = parseAddFlags(rest);
   if (!flags.ok) return flagErrorExit(io, flags.error);
   const { brief, role, workspaceMode, model } = flags.state;
+  const standing = standingRoleOfName(name);
+  if (standing !== null && standing !== (role ?? "worker")) {
+    return flagErrorExit(io, `member name ${safeBoundedEcho(name)} belongs to the ${standing} role: add --role ${standing} or pick another name`);
+  }
   const projectDir = effectiveProjectDir(io, flagProject);
   if (projectDir === undefined) return 1;
   const core = await loadCore(io.raw);
@@ -4607,7 +4636,11 @@ async function runAdd(args: string[], io: ResolvedIO): Promise<number> {
     briefSeq = await appendAddBrief(core, runDir, createdMember, briefText, projectDir, io.env);
   }
   io.stdout(
-    `added-unbound ${name} (registered waiting; no host session created — bare CLI has no live plugin session; fell back to cooperative mode; use teamwork_swarm_add in-session to bind a session)`,
+    `added-unbound ${name} (registered waiting; no host session created — bare CLI has no live plugin session; fell back to cooperative mode; use teamwork_swarm_add in-session to bind a session)${
+      workspaceMode === undefined || workspaceMode === "inherit"
+        ? ""
+        : `; no ${workspaceMode} workspace exists yet: only the mode is recorded, and swarm_add makes the folder when it binds a session`
+    }`,
   );
   if (briefSeq !== undefined) {
     await updateAuthorReceipt(core, runDir, "coordinator", briefSeq, projectDir, io.env, io);

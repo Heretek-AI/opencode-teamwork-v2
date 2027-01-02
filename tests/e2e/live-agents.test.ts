@@ -387,6 +387,7 @@ describe("/swarm on a real host", () => {
           ? { tool: "teamwork_swarm_add", args: { runId: runIdOf(turn), name: "checker", role: "verifier", brief: "Check it" } }
           : { text: "Waiting." };
       const command = commands[called(turn, "shell").length];
+      if (command === undefined && called(turn, "write").length === 0) return { tool: "write", args: { path: "edited.txt", content: "x\n" } };
       if (command === undefined && called(turn, "teamwork_board_post").length === 0)
         return { tool: "teamwork_board_post", args: { runId: runIdOf(turn), from: nameOf(turn), kind: "done", text: "[done] PASS" } };
       return command === undefined ? { text: "Checked." } : { tool: "shell", args: { command, description: "Check" } };
@@ -398,6 +399,8 @@ describe("/swarm on a real host", () => {
     expect(results[0]).toContain("PASS even");
     expect(results[1]).toContain("Permission denied");
     expect(existsSync(join(live.project, "made.txt"))).toBe(false);
+    await live.until("the verifier tried to write", () => live.turns.some((t) => t.agent === "verifier" && called(t, "write").length === 1));
+    expect(existsSync(join(live.project, "edited.txt"))).toBe(false);
     await live.until("the coordinator hears the verdict", () => live.turns.some((t) => t.agent === "coordinator" && t.incoming.includes("@checker: [done] PASS")));
   }, 60_000);
 
