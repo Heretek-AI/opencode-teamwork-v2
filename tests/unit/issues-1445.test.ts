@@ -81,6 +81,7 @@ describe("#1445 names in quoted code", () => {
       "``@alice `x` @#build`` @bob",
       "`@alice` @bob `@#build`",
       `${fence}@alice${fence} @bob`,
+      `@bob ${fence}ts\n@alice\n${fence}\nand\n${fence}\n@alice\n${fence}`,
     ];
     for (const text of quoted) {
       expect(core.mentionsFromText(text)).toEqual(["bob"]);
@@ -91,6 +92,7 @@ describe("#1445 names in quoted code", () => {
   test("text that only looks like code still reaches people", () => {
     expect(core.mentionsFromText("```\n@alice no closing fence")).toEqual(["alice"]);
     expect(core.mentionsFromText("``@alice` and @bob")).toEqual(["alice", "bob"]);
+    expect(core.mentionsFromText("@a1 ```\nx\n```\n@bob see\n```\ny\n```")).toEqual(["a1", "bob"]);
     expect(core.mentionsFromText("a ` b @alice\nc ` d")).toEqual(["alice"]);
   });
 
@@ -98,6 +100,8 @@ describe("#1445 names in quoted code", () => {
     const started = Date.now();
     core.mentionsFromText("` `` ".repeat(13_000));
     core.mentionsFromText(Array.from({ length: 350 }, (_, index) => "`".repeat(index + 1)).join(" "));
+    core.mentionsFromText(`${" ".repeat(60_000)}x`);
+    core.mentionsFromText(`~${" \t>".repeat(20_000)}x`);
     expect(Date.now() - started).toBeLessThan(2000);
   });
 

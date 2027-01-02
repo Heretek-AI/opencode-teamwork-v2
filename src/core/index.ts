@@ -3881,21 +3881,26 @@ export function stripJsoncSyntax(text: string): string {
   return noComments.replace(/"(?:\\.|[^"\\])*"|,(?=\s*[}\]])/g, (t) => (t.startsWith('"') ? t : ""));
 }
 
-const CODE_FENCE_OPEN = /^[ \t>]*(`{3,}(?=[^`]*$)|~{3,})/;
+/** A fence on its own line, or one at the end of a line of text, as in `@name ```ts`. */
+const CODE_FENCE_OPEN = /^([ \t>]*)(`{3,}(?=[^`]*$)|~{3,})|^(.*\s)(`{3,})[^\s`]*[ \t]*$/;
 
-/** Line indexes of closed fenced code blocks. An unclosed fence is plain text, so a forgotten fence hides nobody's name. */
-function fencedCodeLines(lines: readonly string[]): Set<number> {
-  const fenced = new Set<number>();
-  let open: { marker: string; length: number; line: number } | null = null;
+/**
+ * Closed fenced code blocks: how much of each of their lines is still text.
+ * An unclosed fence is plain text, so a forgotten one hides nobody's name.
+ */
+function fencedCodeLines(lines: readonly string[]): Map<number, number> {
+  const fenced = new Map<number, number>();
+  let open: { fence: string; line: number; textLength: number } | null = null;
   for (const [index, line] of lines.entries()) {
     if (open === null) {
-      const fence = CODE_FENCE_OPEN.exec(line)?.[1];
-      if (fence !== undefined) open = { marker: fence.charAt(0), length: fence.length, line: index };
+      const match = CODE_FENCE_OPEN.exec(line);
+      const fence = match?.[2] ?? match?.[4];
+      if (fence !== undefined) open = { fence, line: index, textLength: match?.[3]?.length ?? 0 };
       continue;
     }
     const text = line.replace(/^[ \t>]*/, "").trimEnd();
-    if (text.length < open.length || text !== open.marker.repeat(text.length)) continue;
-    for (let at = open.line; at <= index; at += 1) fenced.add(at);
+    if (text.length < open.fence.length || text !== open.fence.charAt(0).repeat(text.length)) continue;
+    for (let at = open.line; at <= index; at += 1) fenced.set(at, at === open.line ? open.textLength : 0);
     open = null;
   }
   return fenced;
@@ -3925,7 +3930,7 @@ export function withoutQuotedCode(text: string): string {
   if (!/[`~]/.test(text)) return text;
   const lines = text.split("\n");
   const fenced = fencedCodeLines(lines);
-  return lines.map((line, index) => (fenced.has(index) ? "" : withoutCodeSpans(line))).join("\n");
+  return lines.map((line, index) => withoutCodeSpans(line.slice(0, fenced.get(index)))).join("\n");
 }
 
 /**
